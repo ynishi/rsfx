@@ -477,6 +477,39 @@ pub struct Placed<'a> {
     pub lowered: bool,
     /// An initializer or a contract: it has no name a call could use.
     pub nameless: bool,
+    /// A contract of a function: its name is that of the function.
+    pub is_contract: bool,
+}
+
+/// The lines a function stands on, in its file.
+#[derive(Debug, Clone)]
+pub struct Lines {
+    file: Option<String>,
+    lines: std::ops::RangeInclusive<usize>,
+}
+
+impl Lines {
+    pub fn has(&self, said: &Diagnostic) -> bool {
+        self.file == said.file && self.lines.contains(&said.line)
+    }
+}
+
+/// Where every function of a program stands.
+pub fn lines_of_functions(program: &Program) -> Vec<Lines> {
+    let symbols = Symbols::of(program);
+    let (code, _) = symbols.code_of(program);
+    let of = |placed: &Placed<'_>| {
+        let func = &placed.func;
+        let end = func.body_span.line + func.body.matches('\n').count();
+        Lines {
+            file: symbols.file_of(&placed.module).map(str::to_string),
+            lines: func.span.line..=end,
+        }
+    };
+    code.iter()
+        .filter(|placed| !placed.nameless)
+        .map(of)
+        .collect()
 }
 
 impl<'a> Placed<'a> {
@@ -491,6 +524,7 @@ impl<'a> Placed<'a> {
             trait_name: None,
             lowered: true,
             nameless: false,
+            is_contract: false,
         }
     }
 }
@@ -1238,8 +1272,12 @@ impl Symbols {
                 }
                 _ => {}
             }
-            let contracts: Vec<Placed<'a>> = code[from..].iter().flat_map(contracts_of).collect();
-            code.extend(contracts);
+            // Those of a module are there already.
+            if !matches!(item, Item::ModInline { .. }) {
+                let contracts: Vec<Placed<'a>> =
+                    code[from..].iter().flat_map(contracts_of).collect();
+                code.extend(contracts);
+            }
         }
     }
 
@@ -1970,6 +2008,7 @@ impl RawCode<'_> {
             trait_name: None,
             lowered: false,
             nameless: true,
+            is_contract: false,
         }
     }
 
@@ -2018,6 +2057,7 @@ fn contracts_of<'a>(placed: &Placed<'a>) -> Vec<Placed<'a>> {
             );
             code.func.to_mut().span = contract.span;
             code.func.to_mut().body_span = contract.span;
+            code.is_contract = true;
             code
         })
         .collect()

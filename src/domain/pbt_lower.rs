@@ -8,6 +8,7 @@ use crate::domain::ast::{ContractKind, Effect, EffectTraitDecl, FnDecl, Item, Pr
 use crate::domain::fitted::Fitted;
 use crate::domain::lower::{LoweredRust, lower_with, renamed};
 use crate::domain::own_types::{Given, OwnTypes, cfg_of, cfgs};
+use crate::domain::reach::{Site, Sites, marked};
 use crate::domain::symbols::{Open, Placed, Symbols, head_of, submodule};
 
 /// Configuration parsed from `#[property]` or `#[property(cases = N, seed = S)]`.
@@ -47,8 +48,10 @@ pub struct Asked {
 /// Lower an `.rsfx` program into a deterministic PBT runner binary with SplitMix64 PRNG,
 /// `requires` filtering, shrinking, and automatic `Clock`/`Draw` mocks.
 pub fn lower_to_pbt(program: &Program, asked: &Asked) -> Result<LoweredPbt> {
+    let (program, sites) = &marked(program);
     let symbols = Symbols::of(program);
     let mut walk = Walk {
+        sites,
         symbols: &symbols,
         own: OwnTypes::of(program, &symbols),
         needed: BTreeSet::new(),
@@ -57,7 +60,12 @@ pub fn lower_to_pbt(program: &Program, asked: &Asked) -> Result<LoweredPbt> {
         properties: Vec::new(),
         skipped: Vec::new(),
         at_end: BTreeMap::new(),
+        mocks: Vec::new(),
+        declared: BTreeMap::new(),
+        used_mocks: Vec::new(),
+        modules: BTreeMap::new(),
     };
+    walk.collect_mocks(program, "", "");
     walk.module(program, "")?;
     if let Some(only) = &asked.only
         && walk.properties.is_empty()
@@ -65,6 +73,7 @@ pub fn lower_to_pbt(program: &Program, asked: &Asked) -> Result<LoweredPbt> {
     {
         bail!("nothing that `rsfx test` tries has `{only}` in its name");
     }
+    walk.mocks_at_end();
     let Walk {
         properties,
         skipped,
@@ -96,6 +105,9 @@ fn main() {{
     std::panic::set_hook(Box::new(__rsfx_keep));
     let all: &[&str] = &{properties:?};
     let mut skipped: Vec<(&str, String)> = vec![{skipped}];
+    let mut mocks = Vec::new();
+    __rsfx_mocks(&mut mocks);
+    let _ = __RSFX_MOCKS.set(mocks);
     let mut run: Vec<(&'static str, fn() -> Result<bool, String>)> = Vec::new();
     __rsfx_tests(&mut run);
     let left_out = all.iter().filter(|name| run.iter().all(|(ran, _)| ran != *name));
@@ -201,6 +213,7 @@ fn mock_of(decl: &EffectTraitDecl) -> Option<&'static str> {
 
 /// Goes through the modules of a program for its properties.
 struct Walk<'a> {
+    sites: &'a Sites,
     symbols: &'a Symbols,
     own: OwnTypes<'a>,
     /// The types of the program that inputs are made of.
@@ -213,9 +226,157 @@ struct Walk<'a> {
     skipped: Vec<(String, String)>,
     /// What stands at the end of each module: there a runner sees what the property sees.
     at_end: BTreeMap<String, String>,
+    mocks: Vec<Mock>,
+    /// Where each effect trait is declared: `crate::ports::Store`.
+    declared: BTreeMap<Effect, String>,
+    /// The mocks that stand for a handler somewhere, with the effect; a place in it is an id.
+    used_mocks: Vec<(usize, Effect)>,
+    /// The `#[cfg(..)]` of every module.
+    modules: BTreeMap<String, String>,
+}
+
+/// A type of the program that is marked `#[mock(..)]`.
+struct Mock {
+    module: String,
+    ty: String,
+    cfg: String,
+    effects: Vec<Effect>,
+}
+
+/// A mock as it stands for the handler of one capability.
+struct UsedMock {
+    id: usize,
+    effect: Effect,
+    is_mut: bool,
+    /// The trait, from everywhere.
+    of: String,
 }
 
 impl Walk<'_> {
+    fn collect_mocks(&mut self, program: &Program, module: &str, cfg: &str) {
+        self.modules.insert(module.to_string(), cfg.to_string());
+        for mock in &program.mocks {
+            self.mocks.push(Mock {
+                module: module.to_string(),
+                ty: mock.ty.clone(),
+                cfg: mock.cfg.clone(),
+                effects: mock
+                    .effects
+                    .iter()
+                    .filter_map(|name| self.symbols.effects.get(name))
+                    .cloned()
+                    .collect(),
+            });
+        }
+        for item in &program.items {
+            match item {
+                Item::EffectTrait(decl) => {
+                    let path = submodule(module, &decl.name);
+                    self.declared
+                        .insert(decl.effect.clone(), format!("crate::{path}"));
+                }
+                Item::ModInline {
+                    attrs,
+                    name,
+                    program,
+                    ..
+                } => {
+                    self.collect_mocks(program, &submodule(module, name), &cfg_of(attrs));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The marked type that handles an effect: itself, or one that brings it.
+    fn mock_for(&self, effect: &Effect) -> Option<usize> {
+        let handles = |mock: &Mock| {
+            mock.effects
+                .iter()
+                .any(|of| self.symbols.covers(of, effect))
+        };
+        self.declared.get(effect)?;
+        self.mocks.iter().position(handles)
+    }
+
+    /// The marked types that stand for the handlers of a function; `Err` with why they cannot.
+    fn mocks_of(&mut self, func: &FnDecl) -> Result<Vec<UsedMock>, String> {
+        let mut used: Vec<(usize, UsedMock)> = Vec::new();
+        for (effect, is_mut) in self.symbols.capabilities(&func.effects, &Open::new()) {
+            let Some(at) = self.mock_for(&effect) else {
+                continue;
+            };
+            let mock = &self.mocks[at];
+            // Each is a value of its own: what one of them keeps, the other does not see.
+            if let Some((_, other)) = used
+                .iter()
+                .find(|(other, one)| *other == at && (one.is_mut || is_mut))
+            {
+                return Err(format!(
+                    "its mock `{}` would stand for `{}` and for `{effect}` as two values",
+                    mock.ty, other.effect
+                ));
+            }
+            let ty: syn::Type = syn::parse_str(&mock.ty).map_err(|error| error.to_string())?;
+            let needed = self.own.needed(&ty, &mock.module, None);
+            self.needed
+                .extend(needed.map_err(|why| format!("of its mock, {why}"))?);
+            let id = self
+                .used_mocks
+                .iter()
+                .position(|(mock, of)| *mock == at && *of == effect);
+            let id = id.unwrap_or_else(|| {
+                self.used_mocks.push((at, effect.clone()));
+                self.used_mocks.len() - 1
+            });
+            used.push((
+                at,
+                UsedMock {
+                    id,
+                    of: self.declared[&effect].clone(),
+                    effect,
+                    is_mut,
+                },
+            ));
+        }
+        Ok(used.into_iter().map(|(_, used)| used).collect())
+    }
+
+    /// Every module hands on the mocks in it and below it: only there their types have a name.
+    fn mocks_at_end(&mut self) {
+        let mut own: BTreeMap<String, String> = BTreeMap::from([(String::new(), String::new())]);
+        for (id, (at, effect)) in self.used_mocks.iter().enumerate() {
+            let Mock {
+                module, ty, cfg, ..
+            } = &self.mocks[*at];
+            let of = &self.declared[effect];
+            own.entry(module.clone()).or_default().push_str(&format!(
+                "    {cfg}all.push(crate::__rsfx_mocked::<dyn {of}>({id}, crate::__rsfx_arg::<{ty}>(\"{effect}\", \"{ty}\"), |tree| <{ty} as crate::__RsfxGen>::build(tree).map(|one| Box::new(one) as Box<dyn {of}>)));\n"
+            ));
+        }
+        // Down to them from the root.
+        let mut below: BTreeSet<String> = BTreeSet::new();
+        for module in own.keys() {
+            let mut at = module.as_str();
+            while !at.is_empty() {
+                below.insert(at.to_string());
+                at = at.rsplit_once("::").map_or("", |(above, _)| above);
+            }
+        }
+        for module in &below {
+            let (above, name) = module.rsplit_once("::").unwrap_or(("", module));
+            let cfg = &self.modules[module];
+            own.entry(above.to_string())
+                .or_default()
+                .push_str(&format!("    {cfg}{name}::__rsfx_mocks(all);\n"));
+        }
+        for (module, calls) in own {
+            self.at_end.entry(module).or_default().push_str(&format!(
+                "\npub(crate) fn __rsfx_mocks(all: &mut Vec<crate::__RsfxMock>) {{\n{calls}}}\n"
+            ));
+        }
+    }
+
     /// Whether the module has something to run, in it or below it.
     fn module(&mut self, program: &Program, module: &str) -> Result<bool> {
         let mut end = String::new();
@@ -351,7 +512,16 @@ impl Walk<'_> {
             }
             None
         });
-        if let Some(why) = why {
+        let mocks = if why.is_none() {
+            self.mocks_of(func)
+        } else {
+            Ok(Vec::new())
+        };
+        let (mocks, unmocked) = match mocks {
+            Ok(mocks) => (mocks, None),
+            Err(why) => (Vec::new(), Some(why)),
+        };
+        if let Some(why) = why.or(unmocked) {
             self.skipped.push((name, why));
             return Ok(None);
         }
@@ -360,6 +530,8 @@ impl Walk<'_> {
             func,
             args,
             fitted: fitted.clone(),
+            mocks,
+            sites: self.sites.get(&func.body).map_or(&[], Vec::as_slice),
             name: &name,
             call: {
                 // A `const fn` does not check what it `ensures`; what checks it stands beside it.
@@ -396,10 +568,16 @@ impl Walk<'_> {
 
     /// Why a function that nobody asked to be tested is not: it would reach outside.
     fn not_unasked(&self, func: &FnDecl) -> Option<String> {
-        let has_mock = |effect: &&Effect| self.mocked.get(effect) == Some(&true);
+        let has_mock = |effect: &&Effect| {
+            self.mocked.get(effect) == Some(&true) || self.mock_for(effect).is_some()
+        };
         let effect = func.effects.iter().find(|effect| !has_mock(effect))?;
+        let mark = match self.declared.contains_key(effect) {
+            true => format!(" (`#[mock({effect})]` marks a type as one)"),
+            false => String::new(),
+        };
         Some(format!(
-            "it has the effect `{effect}`, for which there is no mock"
+            "it has the effect `{effect}`, for which there is no mock{mark}"
         ))
     }
 }
@@ -442,6 +620,9 @@ struct Property<'a> {
     func: &'a FnDecl,
     args: Vec<Arg>,
     fitted: Fitted,
+    mocks: Vec<UsedMock>,
+    /// The places in it that are marked.
+    sites: &'a [Site],
     /// With its module and its type.
     name: &'a str,
     call: String,
@@ -463,6 +644,8 @@ fn emit_property_runner(
         func,
         ref args,
         ref fitted,
+        ref mocks,
+        sites,
         name,
         ref call,
         is_asked,
@@ -477,13 +660,23 @@ fn emit_property_runner(
         .map(|c| c.expr.as_str())
         .collect();
     // A `bool` says whether the property holds; of any other function it is what it gives.
-    let returns_bool = is_asked && func.return_type.as_deref() == Some("bool");
+    let returns: Option<String> = func
+        .return_type
+        .as_ref()
+        .map(|ty| ty.split_whitespace().collect());
+    let verdict = returns.filter(|_| is_asked);
+    let may_say_nothing = verdict.as_deref() == Some("Option<bool>");
+    let returns_bool = verdict.as_deref() == Some("bool");
 
     // Capabilities required by this property function that match declared effect traits.
     let mut cap_setup = String::new();
     let mut cap_args = Vec::new();
     for (effect, is_mut) in symbols.capabilities(&func.effects, &Open::new()) {
         let borrow = if is_mut { "&mut" } else { "&" };
+        if let Some(mock) = mocks.iter().find(|mock| mock.effect == effect) {
+            cap_args.push(format!("{borrow} *__rsfx_mock_{}", mock.id));
+            continue;
+        }
         match (&effect, mocked.get(&effect)) {
             (Effect::Clock, Some(true)) => {
                 cap_setup.push_str("        let mut __sim_clock = __RsfxSimClock(case_rng.next_u64() % 10_000_000);\n");
@@ -494,7 +687,7 @@ fn emit_property_runner(
                 cap_args.push(format!("{borrow} __sim_draw"));
             }
             _ => bail!(
-                "property `{name}` requires effect `{effect}`, which has no built-in deterministic mock yet (supported: a `Clock` with `fn now(&self) -> u64` alone, a `Draw` with `fn next_u64(&mut self) -> u64` alone)"
+                "property `{name}` requires effect `{effect}`, which has no mock: mark a type that handles it with `#[mock({effect})]` (built in are a `Clock` with `fn now(&self) -> u64` alone and a `Draw` with `fn next_u64(&mut self) -> u64` alone)"
             ),
         }
     }
@@ -515,10 +708,31 @@ fn emit_property_runner(
     };
 
     // What it `ensures` it checks itself.
-    let ensures_code = match returns_bool {
-        true => "            assert!(result, \"property returned false\");\n",
-        false => "",
+    let ensures_code = match (returns_bool, may_say_nothing) {
+        (true, _) => "            assert!(result, \"property returned false\");\n",
+        (_, true) => {
+            "            let Some(result) = result else { return None; };\n            assert!(result, \"property returned false\");\n"
+        }
+        _ => "",
     };
+    // Whether it did what it is there for, or refused.
+    let outcome = match returns_bool || may_say_nothing {
+        true => None,
+        false => func
+            .return_type
+            .as_deref()
+            .and_then(|ty| ty.split('<').next())
+            .and_then(|ty| ty.rsplit("::").next()),
+    };
+    let ensures_code = match outcome.map(str::trim) {
+        Some("Result") => "            crate::__rsfx_outcome(result.is_ok(), \"Err\");\n",
+        Some("Option") => "            crate::__rsfx_outcome(result.is_some(), \"None\");\n",
+        _ => ensures_code,
+    };
+    let sites: String = sites
+        .iter()
+        .map(|site| format!("({:?}, {}, {:?}), ", site.id, site.line, site.after))
+        .collect();
     let types: Vec<String> = args
         .iter()
         .map(|arg| arg.given.made.to_token_stream().to_string())
@@ -538,9 +752,22 @@ fn emit_property_runner(
                 "let Some(mut __rsfx_{at}) = <{ty} as crate::__RsfxGen>::build(&__rsfx_made[{at}]) else {{ return {refused}; }}; "
             )
         };
-        types.iter().enumerate().map(one).collect()
+        let mocked = |(at, mock): (usize, &UsedMock)| {
+            let (id, of) = (mock.id, &mock.of);
+            let at = types.len() + at;
+            format!(
+                "let Some(mut __rsfx_mock_{id}) = crate::__rsfx_mock_value::<dyn {of}>({id}, &__rsfx_made[{at}]) else {{ return {refused}; }}; "
+            )
+        };
+        let args: String = types.iter().enumerate().map(one).collect();
+        args + &mocks.iter().enumerate().map(mocked).collect::<String>()
     };
-    let (made_to_ask, made_to_try) = (build("false"), build("true"));
+    let ids: Vec<usize> = mocks.iter().map(|mock| mock.id).collect();
+    let mocked: String = ids
+        .iter()
+        .map(|id| format!("crate::__rsfx_mock({id}).expect(\"a mock\").arg, "))
+        .collect();
+    let (made_to_ask, made_to_try) = (build("false"), build("Some(true)"));
     let named: String = args
         .iter()
         .enumerate()
@@ -556,17 +783,19 @@ fn emit_property_runner(
     out.push_str(&format!(
         r#"pub(crate) fn {runner}() -> Result<bool, String> {{
     use crate::{{__RsfxRng, __RsfxSimClock, __RsfxSimDraw}};
+    let __rsfx_ids: &[usize] = &{ids:?};
+    if __rsfx_ids.iter().any(|id| crate::__rsfx_mock(*id).is_none()) {{ return Err("the `cfg` of its mock leaves it out".to_string()); }}
     let __rsfx_meets = |__rsfx_made: &[crate::__RsfxTree]| -> bool {{
         crate::__rsfx_caught(|| -> bool {{ {made_to_ask}{named}{req_cond} }}).unwrap_or(false)
     }};
-    let __rsfx_holds = |__rsfx_case: u64, __rsfx_made: &[crate::__RsfxTree]| -> bool {{
+    let __rsfx_holds = |__rsfx_case: u64, __rsfx_made: &[crate::__RsfxTree]| -> Option<bool> {{
         let mut case_rng = __RsfxRng::new(__rsfx_case);
         let case_seed = __rsfx_case;
-{cap_setup}        crate::__rsfx_caught(move || -> bool {{
+{cap_setup}        crate::__rsfx_caught(move || -> Option<bool> {{
             {made_to_try}let result = {call}({call_args});
 {ensures_code}            let _ = result;
-            true
-        }}).unwrap_or(false)
+            Some(true)
+        }}).unwrap_or(Some(false))
     }};
     crate::__rsfx_try(&crate::__RsfxAsk {{
         name: {name:?},
@@ -576,7 +805,8 @@ fn emit_property_runner(
         floats: &{floats:?},
         requires: {requires:?},
         is_asked: {is_asked},
-        args: &[{descriptions}],
+        args: &[{descriptions}{mocked}],
+        sites: &[{sites}],
         meets: &__rsfx_meets,
         holds: &__rsfx_holds,
     }})

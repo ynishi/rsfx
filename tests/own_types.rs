@@ -133,7 +133,7 @@ fn a_counterexample_says_how_its_values_are_made() {
         (
             "same",
             "fn f(a: ids::Digest, all: Vec<ids::Digest>) -> bool ensures !result { all.contains(&a) }",
-            "\")]): rsfx ensures failed: !result",
+            "a=Digest::new(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"), all=[Digest::new(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\")])",
         ),
         (
             "method",

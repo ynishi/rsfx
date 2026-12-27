@@ -11,6 +11,7 @@ pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     check_linear_not_copied(program, None, &mut diagnostics);
     check_operations(program, None, &mut diagnostics);
+    check_mocks(program, None, &symbols, &mut diagnostics);
     check_module_contracts(program, &symbols, &mut diagnostics);
     check_no_alloc(program, &symbols, &mut diagnostics);
     check_port_structs(program, None, &symbols, &mut diagnostics);
@@ -67,13 +68,27 @@ pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
         }
 
         match analyze(&placed, &symbols) {
-            Ok(analysis) => diagnostics.extend(analysis.diagnostics),
+            Ok(analysis) => {
+                // What a `with` that is not known would give is not known, too.
+                let known = func.effect_aliases.is_empty();
+                diagnostics.extend(
+                    analysis
+                        .diagnostics
+                        .into_iter()
+                        .filter(|said| known || said.code != "E0101"),
+                );
+            }
             Err(error) => {
                 diagnostics.push(Diagnostic::new("E0001", error.to_string(), func.span.line));
             }
         }
         for said in &mut diagnostics[from..] {
             said.file = file.map(str::to_string);
+            if placed.is_contract && said.code == "E0101" {
+                said.message.push_str(
+                    "; a contract speaks of the arguments and of `result`, and uses no effect",
+                );
+            }
         }
     }
 
@@ -125,6 +140,45 @@ fn say(effects: &EffectSet) -> String {
         format!("{mutable}{}{grade}{step}", spec.effect)
     });
     specs.collect::<Vec<_>>().join(", ")
+}
+
+/// A mock is for effects there are.
+fn check_mocks(
+    program: &Program,
+    within: Option<&str>,
+    symbols: &Symbols,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let file = program.file.as_deref().or(within);
+    for mock in &program.mocks {
+        let unknown = mock
+            .effects
+            .iter()
+            .filter(|name| !symbols.effects.contains_key(*name));
+        let mut said: Vec<String> = unknown
+            .map(|name| {
+                format!(
+                    "`{}` is marked as a mock of `{name}`, which is no `#[effect] trait`",
+                    mock.ty
+                )
+            })
+            .collect();
+        if mock.effects.is_empty() {
+            said.push(format!(
+                "`{}` is marked as a mock of nothing: write `#[mock(Effect)]`",
+                mock.ty
+            ));
+        }
+        let said = said
+            .into_iter()
+            .map(|said| Diagnostic::new("E0103", said, mock.span.line).in_file(file));
+        diagnostics.extend(said);
+    }
+    for item in &program.items {
+        if let Item::ModInline { program, .. } = item {
+            check_mocks(program, file, symbols, diagnostics);
+        }
+    }
 }
 
 /// The `with` of an operation names only what there is.

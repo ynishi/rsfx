@@ -66,15 +66,74 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
         settled: BTreeSet::new(),
         diverged: BTreeSet::new(),
         diagnostics: Vec::new(),
+        lacks: Vec::new(),
         edits: Edits::new(),
         reading: read(placed, symbols),
         behind_ref: false,
     };
     walk.function();
+    let covers = |held: &Effect, effect: &Effect| held != effect && walk.covers(held, effect);
+    let diagnostics = said_once(walk.diagnostics.clone(), &walk.lacks, covers);
     Ok(Analysis {
-        diagnostics: walk.diagnostics,
+        diagnostics,
         edits: walk.edits,
     })
+}
+
+/// One missing word in a `with` is one mistake, however many lines need it: it is said where it
+/// is needed first, and only for the effect that brings the others with it. `lacks` has the
+/// effect each such diagnostic is about.
+fn said_once(
+    said: Vec<Diagnostic>,
+    lacks: &[(Diagnostic, Effect)],
+    covers: impl Fn(&Effect, &Effect) -> bool,
+) -> Vec<Diagnostic> {
+    let about = |one: &Diagnostic| {
+        lacks
+            .iter()
+            .find(|(said, _)| said == one)
+            .map(|(_, effect)| effect.clone())
+    };
+    let about: Vec<Option<Effect>> = said.iter().map(about).collect();
+    // The first that says it, for each.
+    let first = |at: usize| {
+        let effect = about[at].as_ref()?;
+        let same = |other: &usize| said[*other].code == said[at].code;
+        let mut all = (0..said.len())
+            .filter(same)
+            .filter(|other| about[*other].is_some());
+        let widest = all.clone().find(|other| {
+            about[*other]
+                .as_ref()
+                .is_some_and(|other| covers(other, effect))
+        });
+        let widest = widest.and_then(|at| about[at].as_ref()).unwrap_or(effect);
+        all.find(|other| about[*other].as_ref() == Some(widest))
+    };
+    let mut lines: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    let mut kept: Vec<Option<Diagnostic>> = said.iter().cloned().map(Some).collect();
+    for at in 0..said.len() {
+        if let Some(first) = first(at) {
+            lines.entry(first).or_default().insert(said[at].line);
+            if first != at {
+                kept[at] = None;
+            }
+        }
+    }
+    for (at, lines) in lines {
+        let Some(one) = &mut kept[at] else { continue };
+        let others: Vec<String> = lines
+            .iter()
+            .filter(|line| **line != one.line)
+            .map(ToString::to_string)
+            .collect();
+        if !others.is_empty() {
+            let lines = if others.len() == 1 { "line" } else { "lines" };
+            one.message
+                .push_str(&format!(" (needed on {lines} {}, too)", others.join(", ")));
+        }
+    }
+    kept.into_iter().flatten().collect()
 }
 
 /// The types in the body, for what the walk does not know: it stops where a container begins.
@@ -290,6 +349,7 @@ struct Walk<'a> {
     /// The indexed effects something was said about already.
     diverged: BTreeSet<Effect>,
     diagnostics: Vec<Diagnostic>,
+    lacks: Vec<(Diagnostic, Effect)>,
     edits: Edits,
     reading: Reading,
     /// In a pattern that starts with `&`: nothing is moved there.
@@ -414,6 +474,13 @@ impl Walk<'_> {
 
     fn line(&self, span: Span) -> usize {
         self.func.body_span.line + span.start().line - 1
+    }
+
+    /// An effect the function uses and does not have, or not to change.
+    fn lack(&mut self, code: &str, effect: &Effect, message: String, line: usize) {
+        self.lacks
+            .push((Diagnostic::new(code, message.clone(), line), effect.clone()));
+        self.report(code, message, line);
     }
 
     fn report(&mut self, code: &str, message: String, line: usize) {
@@ -702,16 +769,18 @@ impl Walk<'_> {
                 ),
                 line,
             ),
-            None if within.is_none() => self.report(
+            None if within.is_none() => self.lack(
                 "E0101",
+                effect,
                 format!(
                     "function `{func}` {does} {kind}`{callee}` requiring effect `{effect}`, which is neither declared in `with {{ ... }}` nor provided by `using {effect} = ...`"
                 ),
                 line,
             ),
             Some(spec) if !needs_mut || spec.is_mut || within == Some(true) => {}
-            _ => self.report(
+            _ => self.lack(
                 "E0104",
+                effect,
                 format!(
                     "function `{func}` {does} `{callee}` requiring mutable effect `mut {effect}`, but only immutable `{effect}` is available"
                 ),

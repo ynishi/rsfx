@@ -116,6 +116,102 @@ fn what_was_never_tried_does_not_pass() {
 }
 
 #[test]
+fn a_property_may_say_nothing_of_an_input() {
+    let some = "#[property]\nfn some(a: u64) -> Option<bool> with {} { if a < 500 { return None; } Some(a >= 500) }\n";
+    let (ok, said) = tested("some_said", some, &[]);
+    assert!(ok && said.contains("PASS some (1000 cases"), "{said}");
+    let rare = "#[property]\nfn rare(a: u64) -> Option<bool> with {} { (a > 5000 && a % 100 == 7).then_some(true) }\n";
+    let (ok, said) = tested("rare", rare, &[]);
+    assert!(
+        ok && said.contains(" of 1000 cases were such that it says something"),
+        "{said}"
+    );
+    // What speaks of nothing did not pass.
+    let none = "#[property]\nfn none(a: u64) -> Option<bool> with {} { let _ = a; None }\n";
+    let (ok, said) = tested("none_said", none, &[]);
+    assert!(
+        !ok && said.contains("NOT TESTED none: it says nothing (`None`) of any of the"),
+        "{said}"
+    );
+    fails_at(
+        "wrong_said",
+        "#[property]\nfn wrong(a: u64) -> Option<bool> with {} { (a > 700).then_some(false) }\n",
+        "a=701",
+        "returned false",
+    );
+}
+
+#[test]
+fn what_no_case_came_to_is_said() {
+    let src = r#"
+fn open(key: u64) -> Result<u64, String> { if key % 1_000_003 == 77 && key > 9_000_000 { Ok(key) } else { Err("shut".into()) } }
+#[property]
+fn hollow(key: u64) -> bool with {} {
+    let Ok(open) = open(key) else {
+        return true;
+    };
+    let half = open / 2;
+    half < open
+}
+#[property]
+fn sound(a: u64, b: Option<bool>) -> bool with {} {
+    let most = [a, 1].iter().max().map(|n| { let n = *n; n });
+    match b {
+        Some(true) => { assert!(most.is_some()); true }
+        Some(false) if a == a => most >= Some(1),
+        Some(_) => unreachable!(),
+        None => return true,
+    }
+}
+#[property]
+fn seldom(a: u64) -> bool with {} {
+    if a > 2_000_000 && a % 600 == 7 {
+        let near = a;
+        return near > 0;
+    }
+    a == a
+}
+#[property]
+fn shy(a: u64) -> Option<bool> with {} {
+    if a % 2 == 1 {
+        let _ = a;
+        return None;
+    }
+    Some(a == a)
+}
+fn refuses(key: u64) -> Result<u64, String> ensures result.as_ref().map_or(true, |n| *n > 9) { open(key) }
+fn finds(n: u8) -> Option<u8> ensures result != Some(3) { (n > 3).then_some(n) }
+"#;
+    let (ok, said) = tested("came_to", src, &["--seed", "5"]);
+    assert!(ok, "{said}");
+    assert!(
+        said.contains("PASS hollow (1000 cases, base_seed=5); no case came to line 8\n"),
+        "{said}"
+    );
+    assert!(
+        said.contains("PASS sound (1000 cases, base_seed=5)\n"),
+        "{said}"
+    );
+    assert!(
+        said.contains("PASS seldom (1000 cases, base_seed=5); few came to line 24 ("),
+        "{said}"
+    );
+    // What it came to before it said nothing counts, too.
+    assert!(
+        said.contains("PASS shy (1000 cases, base_seed=5)\n"),
+        "{said}"
+    );
+    assert!(
+        said.contains("PASS refuses (1000 cases, base_seed=5); it gave `Err` each time\n"),
+        "{said}"
+    );
+    assert!(
+        said.contains("PASS finds (1000 cases, base_seed=5)\n"),
+        "{said}"
+    );
+}
+
+#[test]
 fn few_cases_are_said_to_be_few() {
     let few =
         "#[property]\nfn few(a: u64) -> bool with {} requires a > 5000 && a % 100 == 7 { true }\n";
