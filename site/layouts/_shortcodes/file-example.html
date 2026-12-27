@@ -1,0 +1,15 @@
+{{- /*
+  Embeds a tested example file from the repository's `examples/` directory
+  (mounted at `assets/examples` in `site/hugo.yaml`) as a highlighted code block.
+  Usage: {{< file-example "hello.rsfx" >}} or {{< file-example "hello.rsfx" "rust" >}}
+  The build fails if the referenced file does not exist.
+*/ -}}
+{{- $name := .Get 0 -}}
+{{- $resource := resources.Get (printf "examples/%s" $name) -}}
+{{- if not $resource -}}
+  {{- errorf "file-example: no file examples/%s; see the mount in site/hugo.yaml (used in %s)" $name .Position -}}
+{{- end -}}
+{{- $ext := strings.TrimPrefix "." (path.Ext $name) -}}
+{{- $default_lang := cond (eq $ext "rsfx") "rust" $ext -}}
+{{- $language := .Get 1 | default $default_lang -}}
+{{ highlight $resource.Content $language "" }}
