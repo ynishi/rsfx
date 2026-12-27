@@ -32,3 +32,11 @@ jobs:
           tool: cargo-deny
       - run: just ci
 
+  site:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+      - run: just site-build
+

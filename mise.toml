@@ -1,0 +1,9 @@
+# Tools besides the Rust toolchain (`rust-toolchain.toml`).
+# `mise install` installs them; CI uses the same file via jdx/mise-action.
+min_version = "2026.9.12"
+
+[tools]
+just = "1.59.0"
+cargo-deny = "0.22.3"
+go = "1.23.1"        # Hugo fetches the Hextra theme module with Go
+hugo = "0.171.0"

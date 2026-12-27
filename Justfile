@@ -47,6 +47,22 @@ bench:
 coverage:
     cargo llvm-cov --workspace
 
+# Serve the documentation site locally with drafts and live reload.
+site-serve:
+    cd site && HUGO_ENVIRONMENT=development hugo server --buildDrafts
+
+# Build the documentation site into site/public.
+site-build $base_url="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd site
+    export HUGO_ENVIRONMENT=production
+    if [ -n "$base_url" ]; then
+        hugo --gc --minify --baseURL "$base_url"
+    else
+        hugo --gc --minify
+    fi
+
 # One worktree per issue, cut from a freshly fetched origin/main.
 worktree-new type slug:
     git fetch origin
