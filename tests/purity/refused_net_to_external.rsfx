@@ -1,0 +1,6 @@
+// refused: E0101
+use std::net::TcpStream;
+fn send(stream: &mut TcpStream) with {} {
+    ext_crate::send_packet(stream);
+}
+fn main() {}
