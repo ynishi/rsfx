@@ -1,0 +1,28 @@
+[package]
+name = "rsfx"
+version = "0.1.0"
+edition = "2024"
+description = "Pure Rust-based language with typed effects, linear resources, and verifiable contracts"
+license = "MIT OR Apache-2.0"
+authors = ["Yutaka Nishimura <ytk.nishimura@gmail.com>"]
+repository = "https://github.com/ynishi/rsfx"
+homepage = "https://github.com/ynishi/rsfx"
+documentation = "https://docs.rs/rsfx"
+readme = "README.md"
+keywords = ["compiler", "effects", "linear-types", "verification", "rust"]
+categories = ["compilers", "development-tools"]
+
+[dependencies]
+
+# The test tools are here from the start, so that nobody writes a snapshot
+# comparison or a timing loop by hand: insta for snapshots, Criterion for
+# benchmarks (`benches/`, `just bench`). Coverage is `just coverage`.
+# arch-lint runs the rules of `arch-lint.toml` in `cargo test`.
+[dev-dependencies]
+arch-lint = "0.11"
+criterion = "0.8"
+insta = "1"
+
+[[bench]]
+name = "bench"
+harness = false
