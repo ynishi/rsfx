@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 
-use crate::domain::ast::{FnDecl, Item, Program};
+use crate::domain::ast::{Attr, FnDecl, Item, Program};
 use crate::domain::body::parse_body;
 
 /// A place in a property.
@@ -31,11 +31,7 @@ pub fn marked(program: &Program) -> (Program, Sites) {
 
 fn mark_all(program: &mut Program, sites: &mut Sites, next: &mut usize) {
     let mut mark = |func: &mut FnDecl| {
-        if func
-            .attrs
-            .lines()
-            .any(|line| line.trim().starts_with("#[property"))
-        {
+        if func.attrs.iter().any(Attr::is_property) {
             // One that cannot be read is said by who reads it as code.
             if let Some((body, found)) = mark_body(func, next) {
                 func.body = body.clone();

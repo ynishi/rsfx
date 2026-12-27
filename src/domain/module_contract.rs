@@ -355,7 +355,7 @@ fn walk_module(
                     );
                 }
             }
-            Item::RawRust { text, span } => {
+            Item::RawRust { text, span, .. } => {
                 if let Some(allowed) = allowed_deps {
                     check_use_dependencies(
                         text,

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use proc_macro2::{TokenStream, TokenTree};
@@ -6,7 +6,7 @@ use quote::ToTokens;
 use syn::parse::Parser;
 use syn::spanned::Spanned;
 
-use crate::domain::ast::{Contract, ContractKind, Effect, FnDecl, Item, Program};
+use crate::domain::ast::{Attr, Contract, ContractKind, DocComment, Effect, FnDecl, Item, Program};
 use crate::domain::flow::{Edits, analyze, capability_param};
 use crate::domain::symbols::{Open, Placed, Symbols, submodule};
 use crate::domain::verus_lower::{names, where_at};
@@ -98,12 +98,14 @@ fn lower_items(
         match item {
             Item::EffectAlias(_) => {}
             Item::ModDecl {
+                docs,
                 attrs,
                 visibility,
                 name,
                 span,
                 ..
             } => {
+                lower_docs(docs, out, span_map, out_line);
                 for line in attrs.lines() {
                     span_map.insert(*out_line, span.line);
                     out.push_str(line);
@@ -115,6 +117,7 @@ fn lower_items(
                 *out_line += 2;
             }
             Item::ModInline {
+                docs,
                 attrs,
                 visibility,
                 name,
@@ -122,6 +125,7 @@ fn lower_items(
                 span,
                 ..
             } => {
+                lower_docs(docs, out, span_map, out_line);
                 for line in attrs.lines() {
                     span_map.insert(*out_line, span.line);
                     out.push_str(line);
@@ -171,56 +175,41 @@ fn lower_items(
                         }
                     }
                 }
-                for (offset, line) in apply_edits(&decl.raw_trait, &edits).lines().enumerate() {
-                    let gap = if offset >= decl.doc_lines {
-                        decl.doc_gap
-                    } else {
-                        0
-                    };
-                    span_map.insert(*out_line, decl.span.line + offset + gap);
-                    out.push_str(line);
-                    out.push('\n');
-                    *out_line += 1;
-                }
+                lower_docs(&decl.docs, out, span_map, out_line);
+                let text = apply_edits(&decl.raw_trait, &edits);
+                let first = decl.span.line;
+                lower_lines(&text, first, &decl.blanked, out, span_map, out_line);
                 out.push('\n');
                 *out_line += 1;
             }
             Item::LinearStruct(decl) | Item::EffectStruct(decl) => {
-                for (offset, line) in decl.raw_struct.lines().enumerate() {
-                    let gap = if offset >= decl.doc_lines {
-                        decl.doc_gap
-                    } else {
-                        0
-                    };
-                    span_map.insert(*out_line, decl.span.line + offset + gap);
-                    out.push_str(line);
-                    out.push('\n');
-                    *out_line += 1;
-                }
+                lower_docs(&decl.docs, out, span_map, out_line);
+                let (text, first) = (&decl.raw_struct, decl.span.line);
+                lower_lines(text, first, &decl.blanked, out, span_map, out_line);
                 out.push('\n');
                 *out_line += 1;
             }
-            Item::RawRust { text, span } => {
-                for (offset, line) in text.lines().enumerate() {
-                    span_map.insert(*out_line, span.line + offset);
-                    out.push_str(line);
-                    out.push('\n');
-                    *out_line += 1;
-                }
+            Item::RawRust {
+                docs,
+                text,
+                blanked,
+                span,
+            } => {
+                lower_docs(docs, out, span_map, out_line);
+                lower_lines(text, span.line, blanked, out, span_map, out_line);
                 out.push('\n');
                 *out_line += 1;
             }
             Item::ImplBlock(block) => {
+                lower_docs(&block.docs, out, span_map, out_line);
                 span_map.insert(*out_line, block.span.line);
                 out.push_str(&format!("{} {{\n", block.header));
                 *out_line += block.header.lines().count();
-                for (text, span) in &block.raw_items {
-                    for (offset, line) in text.lines().enumerate() {
-                        span_map.insert(*out_line, span.line + offset);
-                        out.push_str(line);
-                        out.push('\n');
-                        *out_line += 1;
-                    }
+                lower_docs(&block.inner_docs, out, span_map, out_line);
+                for member in &block.raw_items {
+                    lower_docs(&member.docs, out, span_map, out_line);
+                    let (text, first) = (&member.text, member.span.line);
+                    lower_lines(text, first, &BTreeSet::new(), out, span_map, out_line);
                 }
                 for placed in symbols.methods_of(block, module) {
                     lower_function(&placed, symbols, out, span_map, out_line);
@@ -246,6 +235,43 @@ fn lower_items(
     if let Some(text) = at_end.get(module) {
         out.push_str(text);
         *out_line += text.matches('\n').count();
+    }
+}
+
+/// Write the doc comments of an item or a member, each line with the line it comes from.
+fn lower_docs(
+    docs: &[DocComment],
+    out: &mut String,
+    span_map: &mut BTreeMap<usize, usize>,
+    out_line: &mut usize,
+) {
+    for doc in docs {
+        let (text, first) = (&doc.text, doc.span.line);
+        lower_lines(text, first, &BTreeSet::new(), out, span_map, out_line);
+    }
+}
+
+/// Write a text, each of its lines with the line it comes from; `first` is that of its first. A
+/// line in `blanked` is written without the blanks it starts with, or not at all if it has no
+/// more.
+fn lower_lines(
+    text: &str,
+    first: usize,
+    blanked: &BTreeSet<usize>,
+    out: &mut String,
+    span_map: &mut BTreeMap<usize, usize>,
+    out_line: &mut usize,
+) {
+    for (offset, line) in text.lines().enumerate() {
+        let is_blanked = blanked.contains(&offset);
+        let line = if is_blanked { line.trim_start() } else { line };
+        if is_blanked && line.is_empty() {
+            continue;
+        }
+        span_map.insert(*out_line, first + offset);
+        out.push_str(line);
+        out.push('\n');
+        *out_line += 1;
     }
 }
 
@@ -283,19 +309,14 @@ fn lower_function(
         }
         None => String::new(),
     };
-    for (offset, line) in func.attrs.lines().enumerate() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("#[property") || trimmed == "#[no_alloc]" {
-            continue;
-        }
-        span_map.insert(
-            *out_line,
-            (func.span.line + offset).saturating_sub(func.doc_lines()),
-        );
-        out.push_str(line);
-        out.push('\n');
-        *out_line += 1;
+    // Docs and attributes stand on the function that has the name, which is written first.
+    lower_docs(&func.docs, out, span_map, out_line);
+    let is_of_rust = |attr: &&Attr| !attr.is_property() && !attr.is_no_alloc();
+    for attr in func.attrs.iter().filter(is_of_rust) {
+        let (text, first) = (&attr.text, attr.span.line);
+        lower_lines(text, first, &BTreeSet::new(), out, span_map, out_line);
     }
+    let head_line = func.head_span.line;
     let mut code = Code {
         out,
         span_map,
@@ -315,13 +336,11 @@ fn lower_function(
     // What can run without the check is there still when the check is not.
     let beside = format!(
         "{}#[allow(dead_code, clippy::all)]\n",
-        kept_attrs(&func.attrs)
+        kept_attrs(&func.attr_text())
     );
     if ensures.is_empty() {
-        code.put(
-            &head(&func.visibility, &func.name, &params),
-            func.head_line(),
-        );
+        code.put(&head(&func.visibility, &func.name, &params), head_line);
+        code.docs(&func.inner_docs);
         code.requires(func);
         code.body(placed, symbols);
         code.put("}\n", func.body_span.line);
@@ -330,12 +349,10 @@ fn lower_function(
     let called = Called::of(func, &params, &ensures);
     if placed.of_trait {
         // Nothing may stand beside it in its `impl`: the body is a closure in it.
-        code.put(
-            &head(&func.visibility, &func.name, &params),
-            func.head_line(),
-        );
+        code.put(&head(&func.visibility, &func.name, &params), head_line);
+        code.docs(&func.inner_docs);
         code.requires(func);
-        let again = called.keep_names(&mut code, func.head_line());
+        let again = called.keep_names(&mut code, head_line);
         let returns = func
             .return_type
             .as_deref()
@@ -348,7 +365,7 @@ fn lower_function(
         } else {
             ("", "")
         };
-        code.put(&format!("    #[allow(clippy::redundant_closure_call)]\n    let result = ({is_async}||{returns} {{\n"), func.head_line());
+        code.put(&format!("    #[allow(clippy::redundant_closure_call)]\n    let result = ({is_async}||{returns} {{\n"), head_line);
         code.body(placed, symbols);
         code.put(&format!("    }})(){wait};\n"), func.body_span.line);
         called.check(&mut code, func, &ensures, &again);
@@ -377,21 +394,22 @@ fn lower_function(
             .collect(),
     };
     if is_const {
-        code.put(&head(&inner, &body_name, &params), func.head_line());
+        code.put(&head(&inner, &body_name, &params), head_line);
+        code.docs(&func.inner_docs);
         code.requires(func);
         code.body(placed, symbols);
         code.put(&format!("}}\n{beside}"), func.body_span.line);
     }
-    code.put(
-        &head(&outer, &checked_name, &called.params),
-        func.head_line(),
-    );
+    code.put(&head(&outer, &checked_name, &called.params), head_line);
+    if !is_const {
+        code.docs(&func.inner_docs);
+    }
     // What takes an argument apart gives the names only in the body.
     let in_body = called.args.iter().any(|arg| arg.starts_with("__rsfx_arg"));
     if !is_const && !in_body {
         code.requires(func);
     }
-    let again = called.keep(&mut code, func.head_line());
+    let again = called.keep(&mut code, head_line);
     let on = match (called.has_self, &placed.owner) {
         (true, _) => "self.",
         (false, Some(_)) => "Self::",
@@ -410,13 +428,13 @@ fn lower_function(
     }
     code.put(
         &format!("    #[allow(clippy::let_unit_value)]\n    let result = {call};\n"),
-        func.head_line(),
+        head_line,
     );
     called.check(&mut code, func, &ensures, &again);
     code.put("    result\n}\n", func.body_span.line);
     if !is_const {
-        code.put(&beside, func.head_line());
-        code.put(&head(&inner, &body_name, &params), func.head_line());
+        code.put(&beside, head_line);
+        code.put(&head(&inner, &body_name, &params), head_line);
         if in_body {
             code.requires(func);
         }
@@ -461,6 +479,10 @@ impl Code<'_> {
             *self.out_line += 1;
         }
         self.out.push_str(text);
+    }
+
+    fn docs(&mut self, docs: &[DocComment]) {
+        lower_docs(docs, self.out, self.span_map, self.out_line);
     }
 
     fn requires(&mut self, func: &FnDecl) {
@@ -639,7 +661,7 @@ impl Called {
     fn check(&self, code: &mut Code<'_>, func: &FnDecl, ensures: &[&Contract], again: &[String]) {
         code.put(
             &format!("    #[cfg(debug_assertions)]\n    {{ {}\n", again.join(" ")),
-            func.head_line(),
+            func.head_span.line,
         );
         let takes_self = self.kept.iter().any(|kept| kept.arg == "self");
         for contract in ensures {

@@ -1246,12 +1246,12 @@ impl Symbols {
                 Item::Function(func) => code.push(Placed::function(func, module)),
                 Item::ImplBlock(block) => {
                     code.extend(self.methods_of(block, module));
-                    for (text, span) in &block.raw_items {
-                        let text = format!("impl T {{ {text} }}");
-                        self.collect_raw_code(&text, span.line, module, code, unreadable);
+                    for member in &block.raw_items {
+                        let text = format!("impl T {{ {} }}", member.text);
+                        self.collect_raw_code(&text, member.span.line, module, code, unreadable);
                     }
                 }
-                Item::RawRust { text, span } => {
+                Item::RawRust { text, span, .. } => {
                     self.collect_raw_code(text, span.line, module, code, unreadable);
                 }
                 Item::EffectTrait(decl) => {
@@ -2034,7 +2034,9 @@ impl RawCode<'_> {
         let span = Span::new(self.line + body_at.start().line - 1);
         Placed {
             func: Cow::Owned(FnDecl {
-                attrs: String::new(),
+                docs: Vec::new(),
+                inner_docs: Vec::new(),
+                attrs: Vec::new(),
                 visibility: String::new(),
                 name,
                 generics: String::new(),
@@ -2046,6 +2048,7 @@ impl RawCode<'_> {
                 contracts: Vec::new(),
                 body,
                 body_span: span,
+                head_span: span,
                 span,
             }),
             module: self.module.to_string(),
@@ -2071,6 +2074,7 @@ impl RawCode<'_> {
         placed.nameless = false;
         let func = placed.func.to_mut();
         func.span = Span::new(self.line + sig.ident.span().start().line - 1);
+        func.head_span = func.span;
         func.params = self.slice(sig.paren_token.span.join());
         if let (Some(lt), Some(gt)) = (&sig.generics.lt_token, &sig.generics.gt_token) {
             let (start, end) = (lt.span().byte_range().start, gt.span().byte_range().end);

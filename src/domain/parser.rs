@@ -1,13 +1,14 @@
 use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 
 use anyhow::{Result, bail};
 use syn::parse::Parser as _;
 use syn::spanned::Spanned;
 
 use crate::domain::ast::{
-    Contract, ContractKind, Effect, EffectAliasDecl, EffectGrade, EffectMethod, EffectSet,
-    EffectSpec, EffectTraitDecl, FnDecl, ImplBlock, Item, MockDecl, ModuleContract, Program, Span,
-    StateTransition, StructDecl,
+    Attr, Contract, ContractKind, DocComment, Effect, EffectAliasDecl, EffectGrade, EffectMethod,
+    EffectSet, EffectSpec, EffectTraitDecl, FnDecl, ImplBlock, Item, MockDecl, ModuleContract,
+    Program, RawMember, Span, StateTransition, StructDecl,
 };
 use crate::domain::body::parse_body;
 
@@ -32,7 +33,12 @@ fn note_mocks(program: &mut Program) {
     for item in &mut program.items {
         match item {
             Item::ModInline { program, .. } => note_mocks(program),
-            Item::RawRust { text, span } if text.contains("#[mock") => {
+            Item::RawRust {
+                text,
+                blanked,
+                span,
+                ..
+            } if text.contains("#[mock") => {
                 let Ok(file) = syn::parse_file(text) else {
                     continue;
                 };
@@ -56,13 +62,7 @@ fn note_mocks(program: &mut Program) {
                             cfg: crate::domain::own_types::cfgs(attrs),
                             span: Span::new(span.line + mark.span().start().line - 1),
                         });
-                        let marked = mark.span().byte_range();
-                        // What stands behind it stays where it is.
-                        let blank = text[marked.clone()]
-                            .bytes()
-                            .map(|byte| if byte == b'\n' { '\n' } else { ' ' });
-                        let blank: String = blank.collect();
-                        text.replace_range(marked, &blank);
+                        blank_mark(text, mark.span().byte_range(), blanked);
                     }
                 }
             }
@@ -252,10 +252,48 @@ fn resolve_effects(
     }
 }
 
+/// Which way a doc comment documents: what follows it, or what it stands in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DocStyle {
+    Outer,
+    Inner,
+}
+
+/// A doc comment that stands where rsfx cannot keep it.
+struct MisplacedDoc {
+    kind: MisplacedKind,
+    span: Span,
+}
+
+enum MisplacedKind {
+    /// An inner one behind a member of its `impl`.
+    BehindMember,
+    /// An inner one between an outer one and the member that one documents.
+    BehindOuterDoc,
+    /// An outer one with no member behind it in its `impl`.
+    DocumentsNothing,
+    /// An inner one between or behind attributes.
+    BehindAttribute,
+}
+
+impl MisplacedKind {
+    fn said(&self) -> &'static str {
+        match self {
+            Self::BehindMember => "an inner doc comment stands before the members of its `impl`",
+            Self::BehindOuterDoc => "an inner doc comment cannot follow an outer doc comment",
+            Self::DocumentsNothing => "this doc comment documents nothing",
+            Self::BehindAttribute => "an inner doc comment cannot follow an attribute",
+        }
+    }
+}
+
 struct Parser<'a> {
     src: &'a str,
     pos: usize,
     line: usize,
+    /// Noted on the way, and said by [`Parser::parse_items`]: what a parser that only looks ahead
+    /// notes goes away with it.
+    misplaced: Vec<MisplacedDoc>,
 }
 
 impl<'a> Parser<'a> {
@@ -264,6 +302,7 @@ impl<'a> Parser<'a> {
             src,
             pos: 0,
             line: 1,
+            misplaced: Vec::new(),
         }
     }
 
@@ -275,31 +314,19 @@ impl<'a> Parser<'a> {
             if self.is_eof() || (in_module && self.peek_char() == Some('}')) {
                 return Ok(items);
             }
-            // Inner doc comments (`//! ...`) belong to the enclosing module/crate.
-            if self.looks_like_inner_doc_comment() {
-                let doc_line = self.current_line();
-                let doc = self.consume_doc_comment_lines("//!");
-                items.push(Item::RawRust {
-                    text: doc,
-                    span: Span::new(doc_line),
-                });
+            // An inner doc comment documents what it stands in, and stays where it is.
+            if self.doc_style() == Some(DocStyle::Inner) {
+                let line = self.current_line();
+                items.push(raw_item(Vec::new(), self.consume_inner_doc(), line));
                 continue;
             }
-            // Outer doc comments (`/// ...`, not `////`) attach to the immediately following item.
-            let doc_line = self.current_line();
-            let doc_prefix = if self.looks_like_outer_doc_comment() {
-                let docs = self.consume_doc_comment_lines("///");
-                self.skip_ws_and_non_doc_comments();
-                Some(docs)
-            } else {
-                None
-            };
+            // Outer doc comments belong to the item that follows them.
+            let mut docs = Vec::new();
+            self.consume_outer_docs(&mut docs);
             if self.is_eof() || (in_module && self.peek_char() == Some('}')) {
-                if let Some(docs) = doc_prefix {
-                    items.push(Item::RawRust {
-                        text: docs,
-                        span: Span::new(doc_line),
-                    });
+                // They are kept, for rustc to say that they document nothing.
+                if let Some(line) = docs.first().map(|doc| doc.span.line) {
+                    items.push(raw_item(docs, String::new(), line));
                 }
                 return Ok(items);
             }
@@ -321,111 +348,85 @@ impl<'a> Parser<'a> {
             } else if self.looks_like_fn_decl() {
                 Item::Function(self.parse_fn_decl(start_line)?)
             } else {
-                Item::RawRust {
-                    text: self.consume_raw_item(),
-                    span: Span::new(start_line),
-                }
+                raw_item(Vec::new(), self.consume_raw_item(), start_line)
             };
-            if let Some(docs) = doc_prefix {
-                attach_outer_doc(&mut item, &docs, doc_line);
+            if let Some(doc) = self.misplaced.first() {
+                bail!("line {}: {}", doc.span.line, doc.kind.said());
             }
+            prepend_docs(&mut item, docs);
             items.push(item);
         }
     }
 
-    fn looks_like_inner_doc_comment(&self) -> bool {
-        self.rest().starts_with("//!")
-    }
-
-    fn looks_like_outer_doc_comment(&self) -> bool {
+    /// Whether a doc comment starts here, and which way it documents. Every reading of what is a
+    /// doc comment goes through here.
+    fn doc_style(&self) -> Option<DocStyle> {
         let rest = self.rest();
-        rest.starts_with("///") && !rest.starts_with("////")
-    }
-
-    fn consume_doc_comment_lines(&mut self, prefix: &str) -> String {
-        let mut lines = Vec::new();
-        loop {
-            let matches = if prefix == "///" {
-                self.looks_like_outer_doc_comment()
-            } else {
-                self.rest().starts_with(prefix)
-            };
-            if !matches {
-                break;
-            }
-            let line_start = self.pos;
-            while let Some(ch) = self.bump() {
-                if ch == '\n' {
-                    break;
-                }
-            }
-            let raw = self.src[line_start..self.pos].trim_end_matches(['\r', '\n']);
-            lines.push(raw.to_string());
-            // Skip indentation before checking whether the next line continues the doc block.
-            let saved_pos = self.pos;
-            let saved_line = self.line;
-            while let Some(ch) = self.peek_char() {
-                if ch == ' ' || ch == '\t' {
-                    self.bump();
-                } else {
-                    break;
-                }
-            }
-            let next_matches = if prefix == "///" {
-                self.looks_like_outer_doc_comment()
-            } else {
-                self.rest().starts_with(prefix)
-            };
-            if !next_matches {
-                self.pos = saved_pos;
-                self.line = saved_line;
-                break;
-            }
+        if rest.starts_with("//!") || rest.starts_with("/*!") {
+            Some(DocStyle::Inner)
+        } else if rest
+            .strip_prefix("///")
+            .is_some_and(|rest| !rest.starts_with('/'))
+            || rest
+                .strip_prefix("/**")
+                .is_some_and(|rest| !rest.starts_with(['*', '/']))
+        {
+            Some(DocStyle::Outer)
+        } else {
+            None
         }
-        lines.join("\n")
     }
 
-    /// Skip whitespace and non-doc comments (`//`, `////`, `/* ... */`), leaving `///` and `//!`.
+    /// The doc comment that starts here, as it is written.
+    fn consume_doc(&mut self) -> DocComment {
+        let (start, line) = (self.pos, self.line);
+        if self.rest().starts_with("//") {
+            self.consume_line_comment();
+        } else {
+            self.consume_block_comment();
+        }
+        DocComment {
+            text: self.src[start..self.pos].trim_end_matches('\r').to_string(),
+            span: Span::new(line),
+        }
+    }
+
+    /// Add to `docs` the outer doc comments from here on, passing over blank lines and other
+    /// comments. It stops at what is neither.
+    fn consume_outer_docs(&mut self, docs: &mut Vec<DocComment>) {
+        loop {
+            self.skip_ws_and_non_doc_comments();
+            if self.doc_style() != Some(DocStyle::Outer) {
+                return;
+            }
+            docs.push(self.consume_doc());
+        }
+    }
+
+    /// The inner doc comment that starts here, as text of what it stands in. `//!` lines that
+    /// follow each other are one text.
+    fn consume_inner_doc(&mut self) -> String {
+        let mut text = self.consume_doc().text;
+        while text.starts_with("//") {
+            let mut ahead = self.lookahead();
+            ahead.bump();
+            while matches!(ahead.peek_char(), Some(' ' | '\t')) {
+                ahead.bump();
+            }
+            if !(ahead.rest().starts_with("//") && ahead.doc_style() == Some(DocStyle::Inner)) {
+                break;
+            }
+            let next = ahead.consume_doc();
+            text.push('\n');
+            text.push_str(&next.text);
+            (self.pos, self.line) = (ahead.pos, ahead.line);
+        }
+        text
+    }
+
+    /// Skip whitespace and the comments that are no doc comments.
     fn skip_ws_and_non_doc_comments(&mut self) {
-        loop {
-            let before = self.pos;
-            while let Some(ch) = self.peek_char() {
-                if ch.is_whitespace() {
-                    self.bump();
-                } else {
-                    break;
-                }
-            }
-            if self.rest().starts_with("//")
-                && !self.looks_like_outer_doc_comment()
-                && !self.looks_like_inner_doc_comment()
-            {
-                while let Some(ch) = self.bump() {
-                    if ch == '\n' {
-                        break;
-                    }
-                }
-            } else if self.rest().starts_with("/*") {
-                let mut depth = 0usize;
-                while !self.is_eof() {
-                    if self.rest().starts_with("/*") {
-                        depth += 1;
-                        self.bump_bytes(2);
-                    } else if self.rest().starts_with("*/") {
-                        depth -= 1;
-                        self.bump_bytes(2);
-                        if depth == 0 {
-                            break;
-                        }
-                    } else {
-                        self.bump();
-                    }
-                }
-            }
-            if self.pos == before {
-                break;
-            }
-        }
+        self.skip_ws_and(false);
     }
 
     /// `mod name { ... }`, with attributes or without.
@@ -442,7 +443,8 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_inline_mod(&mut self, start_line: usize) -> Result<Item> {
-        let raw_attrs = self.consume_attrs()?;
+        let mut docs = Vec::new();
+        let raw_attrs = self.consume_item_attrs(&mut docs)?;
         let (attrs, contract) = extract_module_contract(&raw_attrs, start_line)?;
         let visibility = self.consume_visibility()?;
         self.consume_keyword("mod");
@@ -454,6 +456,7 @@ impl<'a> Parser<'a> {
             bail!("line {start_line}: unclosed `mod {name}`");
         }
         Ok(Item::ModInline {
+            docs,
             attrs,
             visibility,
             name,
@@ -492,42 +495,51 @@ impl<'a> Parser<'a> {
         Some(ch)
     }
 
+    /// Skip whitespace and every comment, doc comments too.
     fn skip_ws_and_comments(&mut self) {
+        self.skip_ws_and(true);
+    }
+
+    fn skip_ws_and(&mut self, docs_too: bool) {
         loop {
-            let before = self.pos;
-            while let Some(ch) = self.peek_char() {
-                if ch.is_whitespace() {
-                    self.bump();
-                } else {
-                    break;
-                }
+            while self.peek_char().is_some_and(char::is_whitespace) {
+                self.bump();
+            }
+            if !docs_too && self.doc_style().is_some() {
+                return;
             }
             if self.rest().starts_with("//") {
-                while let Some(ch) = self.bump() {
-                    if ch == '\n' {
-                        break;
-                    }
-                }
+                self.consume_line_comment();
             } else if self.rest().starts_with("/*") {
-                // A comment may be inside a comment.
-                let mut depth = 0usize;
-                while !self.is_eof() {
-                    if self.rest().starts_with("/*") {
-                        depth += 1;
-                        self.bump_bytes(2);
-                    } else if self.rest().starts_with("*/") {
-                        depth -= 1;
-                        self.bump_bytes(2);
-                        if depth == 0 {
-                            break;
-                        }
-                    } else {
-                        self.bump();
-                    }
-                }
+                self.consume_block_comment();
+            } else {
+                return;
             }
-            if self.pos == before {
-                break;
+        }
+    }
+
+    /// Consume the `//` comment that starts here, up to the end of its line.
+    fn consume_line_comment(&mut self) {
+        while self.peek_char().is_some_and(|ch| ch != '\n') {
+            self.bump();
+        }
+    }
+
+    /// Consume the `/* .. */` comment that starts here; a comment may be inside a comment.
+    fn consume_block_comment(&mut self) {
+        let mut depth = 0usize;
+        while !self.is_eof() {
+            if self.rest().starts_with("/*") {
+                depth += 1;
+                self.bump_bytes(2);
+            } else if self.rest().starts_with("*/") {
+                depth -= 1;
+                self.bump_bytes(2);
+                if depth == 0 {
+                    break;
+                }
+            } else {
+                self.bump();
             }
         }
     }
@@ -557,7 +569,8 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_mod_decl(&mut self, start_line: usize) -> Result<Item> {
-        let raw_attrs = self.consume_attrs()?;
+        let mut docs = Vec::new();
+        let raw_attrs = self.consume_item_attrs(&mut docs)?;
         let (attrs, contract) = extract_module_contract(&raw_attrs, start_line)?;
         let visibility = self.consume_visibility()?;
         self.skip_ws_and_comments();
@@ -570,6 +583,7 @@ impl<'a> Parser<'a> {
             bail!("line {}: expected `;` after `mod {name}`", self.line);
         }
         Ok(Item::ModDecl {
+            docs,
             attrs,
             visibility,
             name,
@@ -631,7 +645,7 @@ impl<'a> Parser<'a> {
         let mut ahead = self.lookahead();
         ahead
             .consume_attrs()
-            .is_ok_and(|attrs| attrs.iter().any(|attr| attr == "#[effect]"))
+            .is_ok_and(|attrs| attrs.iter().any(|attr| attr.text == "#[effect]"))
             && ahead.consume_visibility().is_ok()
             && ahead.consume_keyword("struct")
     }
@@ -644,7 +658,7 @@ impl<'a> Parser<'a> {
     fn looks_like_linear_struct(&self) -> bool {
         self.lookahead()
             .consume_attrs()
-            .is_ok_and(|attrs| attrs.iter().any(|attr| is_linear_mark(attr)))
+            .is_ok_and(|attrs| attrs.iter().any(|attr| is_linear_mark(&attr.text)))
     }
 
     fn lookahead(&self) -> Parser<'a> {
@@ -652,18 +666,59 @@ impl<'a> Parser<'a> {
             src: self.src,
             pos: self.pos,
             line: self.line,
+            misplaced: Vec::new(),
         }
     }
 
-    /// Consume the outer attributes the parser is at (`#[...]`), without what follows them.
-    fn consume_attrs(&mut self) -> Result<Vec<String>> {
+    /// The outer attribute (`#[...]`) that starts here, if one does.
+    fn consume_attr(&mut self) -> Result<Option<Attr>> {
+        if !self.rest().starts_with("#[") {
+            return Ok(None);
+        }
+        let line = self.line;
+        self.bump();
+        let text = format!("#{}", self.consume_balanced('[', ']')?);
+        Ok(Some(Attr {
+            text,
+            span: Span::new(line),
+        }))
+    }
+
+    /// Consume the outer attributes the parser is at, without what follows them. The comments
+    /// between and behind them are passed over, doc comments too.
+    fn consume_attrs(&mut self) -> Result<Vec<Attr>> {
         let mut attrs = Vec::new();
-        while self.rest().starts_with("#[") {
-            self.bump();
-            attrs.push(format!("#{}", self.consume_balanced('[', ']')?));
+        while let Some(attr) = self.consume_attr()? {
+            attrs.push(attr);
             self.skip_ws_and_comments();
         }
         Ok(attrs)
+    }
+
+    /// The attributes of an item that rsfx takes apart (`fn`, `impl`, `mod`). The doc comments
+    /// between and behind them are read by [`Parser::consume_docs_behind_attr`].
+    fn consume_item_attrs(&mut self, docs: &mut Vec<DocComment>) -> Result<Vec<Attr>> {
+        let mut attrs = Vec::new();
+        while let Some(attr) = self.consume_attr()? {
+            attrs.push(attr);
+            self.consume_docs_behind_attr(docs);
+        }
+        Ok(attrs)
+    }
+
+    /// Behind an attribute, the outer doc comments join `docs`; an inner one there is misplaced.
+    fn consume_docs_behind_attr(&mut self, docs: &mut Vec<DocComment>) {
+        loop {
+            self.consume_outer_docs(docs);
+            if self.doc_style() != Some(DocStyle::Inner) {
+                return;
+            }
+            let span = self.consume_doc().span;
+            self.misplaced.push(MisplacedDoc {
+                kind: MisplacedKind::BehindAttribute,
+                span,
+            });
+        }
     }
 
     /// Consume `pub` or `pub(...)`; the text comes with a trailing space, or is empty.
@@ -698,7 +753,8 @@ impl<'a> Parser<'a> {
         for _ in "#[effect]".chars() {
             self.bump();
         }
-        self.skip_ws_and_comments();
+        let mut docs = Vec::new();
+        self.consume_docs_behind_attr(&mut docs);
         let trait_start = self.pos;
         let trait_line = self.line;
 
@@ -715,22 +771,31 @@ impl<'a> Parser<'a> {
         let body = self.consume_balanced('{', '}')?;
         let text = &self.src[trait_start..self.pos];
         let inside = text.len() - body.len() + 1..text.len() - 1;
-        let (raw_trait, methods) = read_effect_trait(text, inside, trait_line)?;
+        let (raw_trait, blanked, methods) = read_effect_trait(text, inside, trait_line)?;
 
         Ok(EffectTraitDecl {
+            docs,
             effect: Effect::parse(&name),
             name,
             raw_trait,
             methods,
-            doc_lines: 0,
-            doc_gap: 0,
+            blanked,
             span: Span::new(trait_line),
         })
     }
 
     fn parse_marked_struct(&mut self, start_line: usize, mark: &str) -> Result<StructDecl> {
         let start = self.pos;
-        let mut attrs = self.consume_attrs()?;
+        // Each with where it stands in the text that starts here.
+        let mut attrs = Vec::new();
+        loop {
+            let at = self.pos - start;
+            let Some(attr) = self.consume_attr()? else {
+                break;
+            };
+            attrs.push((attr.text, at..self.pos - start));
+            self.skip_ws_and_comments();
+        }
         let is_mark = |attr: &str| {
             if mark == "#[linear" {
                 is_linear_mark(attr)
@@ -739,9 +804,9 @@ impl<'a> Parser<'a> {
             }
         };
         let mut or_error = false;
-        for attr in attrs
+        for (attr, _) in attrs
             .iter()
-            .filter(|attr| is_mark(attr) && mark == "#[linear")
+            .filter(|(attr, _)| is_mark(attr) && mark == "#[linear")
         {
             match attr.split_whitespace().collect::<String>().as_str() {
                 "#[linear]" => {}
@@ -751,16 +816,12 @@ impl<'a> Parser<'a> {
                 ),
             }
         }
-        // Rust has no such mark; its line stays, so that those behind it are where they were.
-        let mut raw_struct = self.src[start..self.pos].to_string();
-        for mark in attrs.iter().filter(|attr| is_mark(attr)) {
-            raw_struct = raw_struct.replacen(mark.as_str(), &blank(mark), 1);
-        }
-        attrs.retain(|attr| !is_mark(attr));
-        if attrs.iter().any(|attr| is_linear_mark(attr)) {
+        if attrs
+            .iter()
+            .any(|(attr, _)| !is_mark(attr) && is_linear_mark(attr))
+        {
             bail!("line {start_line}: a struct cannot be both `#[linear]` and `#[effect]`");
         }
-        let struct_start = self.pos;
 
         let _ = self.consume_visibility()?;
         if !self.consume_keyword("struct") {
@@ -787,13 +848,18 @@ impl<'a> Parser<'a> {
             }
         }
 
-        raw_struct.push_str(&self.src[struct_start..self.pos]);
+        // Rust has no such mark.
+        let mut raw_struct = self.src[start..self.pos].to_string();
+        let mut blanked = BTreeSet::new();
+        for (_, at) in attrs.iter().filter(|(attr, _)| is_mark(attr)) {
+            blank_mark(&mut raw_struct, at.clone(), &mut blanked);
+        }
         Ok(StructDecl {
+            docs: Vec::new(),
             name,
             raw_struct,
             or_error,
-            doc_lines: 0,
-            doc_gap: 0,
+            blanked,
             span: Span::new(start_line),
         })
     }
@@ -826,34 +892,76 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_impl(&mut self, start_line: usize) -> Result<ImplBlock> {
-        let attrs = self.consume_attrs()?;
-        let mut header = attrs;
+        let mut docs = Vec::new();
+        let attrs = self.consume_item_attrs(&mut docs)?;
+        let mut header: Vec<String> = attrs.into_iter().map(|attr| attr.text).collect();
         header.push(self.consume_impl_header());
         let header = header.join("\n");
         if self.bump() != Some('{') {
             bail!("line {}: expected `{{` in impl block", self.line);
         }
 
+        let mut inner_docs = Vec::new();
         let mut methods = Vec::new();
         let mut raw_items = Vec::new();
+        // Whether a member stands there that no inner doc comment may follow; an inner attribute
+        // is none.
+        let mut has_member = false;
         loop {
-            self.skip_ws_and_comments();
+            let mut member_docs = Vec::new();
+            loop {
+                self.consume_outer_docs(&mut member_docs);
+                if self.doc_style() != Some(DocStyle::Inner) {
+                    break;
+                }
+                let doc = self.consume_doc();
+                let kind = if has_member {
+                    MisplacedKind::BehindMember
+                } else if !member_docs.is_empty() {
+                    MisplacedKind::BehindOuterDoc
+                } else {
+                    inner_docs.push(doc);
+                    continue;
+                };
+                self.misplaced.push(MisplacedDoc {
+                    kind,
+                    span: doc.span,
+                });
+            }
             if self.is_eof() {
                 bail!("line {}: unclosed impl block", start_line);
             }
             if self.peek_char() == Some('}') {
                 self.bump();
+                if let Some(doc) = member_docs.last() {
+                    self.misplaced.push(MisplacedDoc {
+                        kind: MisplacedKind::DocumentsNothing,
+                        span: doc.span,
+                    });
+                }
                 break;
             }
             let m_line = self.current_line();
             if self.looks_like_fn_decl() {
-                methods.push(self.parse_fn_decl(m_line)?);
+                let mut method = self.parse_fn_decl(m_line)?;
+                member_docs.append(&mut method.docs);
+                method.docs = member_docs;
+                methods.push(method);
+                has_member = true;
             } else {
-                raw_items.push((self.consume_raw_item(), Span::new(m_line)));
+                let text = self.consume_raw_item();
+                has_member |= !text.starts_with("#![");
+                raw_items.push(RawMember {
+                    docs: member_docs,
+                    text,
+                    span: Span::new(m_line),
+                });
             }
         }
 
         Ok(ImplBlock {
+            docs,
+            inner_docs,
             header,
             methods,
             raw_items,
@@ -1017,7 +1125,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_fn_decl(&mut self, start_line: usize) -> Result<FnDecl> {
-        let attrs = self.consume_attrs()?.join("\n");
+        let mut docs = Vec::new();
+        let attrs = self.consume_item_attrs(&mut docs)?;
+        let head_line = self.line;
         let visibility = self.consume_fn_qualifiers()?;
         if !self.consume_keyword("fn") {
             bail!("line {}: expected 'fn'", self.line);
@@ -1065,10 +1175,13 @@ impl<'a> Parser<'a> {
 
         self.skip_ws_and_comments();
         let body_start_line = self.line;
-        let body = self.consume_balanced('{', '}')?;
+        let mut body = self.consume_balanced('{', '}')?;
+        let inner_docs = take_inner_docs(&mut body, body_start_line);
         parse_body(&body, body_start_line)?;
 
         Ok(FnDecl {
+            docs,
+            inner_docs,
             attrs,
             visibility,
             name,
@@ -1081,6 +1194,7 @@ impl<'a> Parser<'a> {
             contracts,
             body,
             body_span: Span::new(body_start_line),
+            head_span: Span::new(head_line),
             span: Span::new(start_line),
         })
     }
@@ -1239,12 +1353,12 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn extract_module_contract(attrs: &[String], line: usize) -> Result<(String, ModuleContract)> {
+fn extract_module_contract(attrs: &[Attr], line: usize) -> Result<(String, ModuleContract)> {
     let mut pass_through = Vec::new();
     let mut contract = ModuleContract::default();
 
     for attr in attrs {
-        let trimmed = attr.trim();
+        let trimmed = attr.text.trim();
         if let Some(inner) = trimmed
             .strip_prefix("#[allow_effects(")
             .and_then(|s| s.strip_suffix(")]"))
@@ -1278,82 +1392,68 @@ fn extract_module_contract(attrs: &[String], line: usize) -> Result<(String, Mod
             }
         } else if trimmed == "#[require_contracts]" {
             contract.require_contracts = true;
-        } else if trimmed == "#[no_alloc]" {
+        } else if attr.is_no_alloc() {
             contract.no_alloc = true;
         } else {
-            pass_through.push(attr.clone());
+            pass_through.push(attr.text.clone());
         }
     }
 
     Ok((pass_through.join("\n"), contract))
 }
 
-/// Put the doc comment an item has before its text. What is read or said line by line counts from
-/// the comment then, with the lines between the two.
-fn attach_outer_doc(item: &mut Item, docs: &str, doc_line: usize) {
-    let whole = |target: &mut String, span: &mut Span| {
-        let between = (span.line - doc_line).saturating_sub(docs.lines().count());
-        let before = format!("{docs}\n{}", "\n".repeat(between));
-        target.insert_str(0, &before);
-        span.line = doc_line;
-        before.len()
-    };
-    let tight =
-        |target: &mut String, span: &mut Span, doc_lines: &mut usize, doc_gap: &mut usize| {
-            let trimmed_leading = target.trim_start_matches([' ', '\t', '\r', '\n']);
-            let removed = target.len() - trimmed_leading.len();
-            let removed_newlines = target[..removed].matches('\n').count();
-            if removed > 0 {
-                target.drain(..removed);
-            }
-            let dlines = docs.lines().count();
-            let between = (span.line - doc_line).saturating_sub(dlines);
-            *doc_lines = dlines;
-            *doc_gap = between + removed_newlines;
-            let before = format!("{docs}\n");
-            target.insert_str(0, &before);
-            span.line = doc_line;
-            (before.len(), removed)
-        };
-    let prepend = |target: &mut String| {
-        if target.is_empty() {
-            *target = docs.to_string();
-        } else {
-            *target = format!("{docs}\n{target}");
-        }
-    };
-    match item {
-        Item::Function(func) => prepend(&mut func.attrs),
-        Item::ModDecl { attrs, .. } | Item::ModInline { attrs, .. } => prepend(attrs),
-        Item::EffectTrait(decl) => {
-            let (added, removed) = tight(
-                &mut decl.raw_trait,
-                &mut decl.span,
-                &mut decl.doc_lines,
-                &mut decl.doc_gap,
-            );
-            decl.methods.iter_mut().for_each(|method| {
-                method.params_end = method.params_end + added - removed;
-                if let Some(range) = &mut method.body_range {
-                    range.start = range.start + added - removed;
-                    range.end = range.end + added - removed;
-                }
-            });
-        }
-        Item::LinearStruct(decl) | Item::EffectStruct(decl) => {
-            tight(
-                &mut decl.raw_struct,
-                &mut decl.span,
-                &mut decl.doc_lines,
-                &mut decl.doc_gap,
-            );
-        }
-        Item::ImplBlock(block) => prepend(&mut block.header),
-        Item::RawRust { text, span } => {
-            whole(text, span);
-        }
-        Item::EffectAlias(_) => {}
+/// An item that rsfx passes on as it is.
+fn raw_item(docs: Vec<DocComment>, text: String, line: usize) -> Item {
+    Item::RawRust {
+        docs,
+        text,
+        blanked: BTreeSet::new(),
+        span: Span::new(line),
     }
+}
+
+/// Put the doc comments that stand before an item in front of those found inside its head.
+fn prepend_docs(item: &mut Item, mut docs: Vec<DocComment>) {
+    let own = match item {
+        Item::ModDecl { docs, .. } | Item::ModInline { docs, .. } | Item::RawRust { docs, .. } => {
+            docs
+        }
+        Item::EffectTrait(decl) => &mut decl.docs,
+        Item::LinearStruct(decl) | Item::EffectStruct(decl) => &mut decl.docs,
+        Item::ImplBlock(block) => &mut block.docs,
+        Item::Function(func) => &mut func.docs,
+        // An alias is not in the Rust.
+        Item::EffectAlias(_) => return,
+    };
+    docs.append(own);
+    *own = docs;
+}
+
+/// Take the inner doc comments at the start of a body out of it: they document the function, and
+/// stand before whatever rsfx writes into it. Blanks stay in their place, so that what follows
+/// keeps its place.
+fn take_inner_docs(body: &mut String, line: usize) -> Vec<DocComment> {
+    let mut docs = Vec::new();
+    let mut places = Vec::new();
+    {
+        let mut parser = Parser::new(body);
+        parser.line = line;
+        // Its `{`.
+        parser.bump();
+        loop {
+            parser.skip_ws_and_non_doc_comments();
+            if parser.doc_style() != Some(DocStyle::Inner) {
+                break;
+            }
+            let start = parser.pos;
+            docs.push(parser.consume_doc());
+            places.push(start..parser.pos);
+        }
+    }
+    for place in places {
+        blank_out(body, place);
+    }
+    docs
 }
 
 fn parse_effect_set_inner(inner: &str, line: usize) -> Result<EffectSet> {
@@ -1461,7 +1561,33 @@ fn split_top_level_commas(input: &str) -> Vec<&str> {
     parts
 }
 
-/// Blanks in place of a piece of text; the lines stay as they are.
+/// Take a mark of rsfx out of a text that goes to Rust. The text keeps its length and its
+/// lines. Noted in `blanked`, so that the blanks are not written: the lines that start with what
+/// the mark leaves, and, where it leaves its last line empty, the empty lines that follow, which
+/// would stand between a doc comment and what it documents.
+fn blank_mark(text: &mut String, mark: Range<usize>, blanked: &mut BTreeSet<usize>) {
+    let before = &text[..mark.start];
+    let first = before.matches('\n').count();
+    let last = first + text[mark.clone()].matches('\n').count();
+    let starts_its_line = before
+        .rsplit('\n')
+        .next()
+        .is_none_or(|head| head.trim().is_empty());
+    blank_out(text, mark);
+    let from = if starts_its_line { first } else { first + 1 };
+    blanked.extend(from..=last);
+    let behind = text.lines().skip(last);
+    let empty = behind.take_while(|line| line.trim().is_empty()).count();
+    blanked.extend(last..last + empty);
+}
+
+/// Blanks in place of a piece of a text.
+fn blank_out(text: &mut String, piece: Range<usize>) {
+    let blanks = blank(&text[piece.clone()]);
+    text.replace_range(piece, &blanks);
+}
+
+/// Blanks for a piece of text; the lines stay as they are.
 fn blank(text: &str) -> String {
     let blanks = |ch: char| {
         if ch == '\n' {
@@ -1473,17 +1599,19 @@ fn blank(text: &str) -> String {
     text.chars().map(blanks).collect()
 }
 
-/// The trait as Rust, and its methods, however they are laid out over lines. `body` is where
-/// the text inside the trait's braces is.
+/// The trait as Rust, the lines of it that [`blank_mark`] notes, and its methods, however they
+/// are laid out over lines. `body` is where the text inside the trait's braces is.
 fn read_effect_trait(
     text: &str,
-    body: std::ops::Range<usize>,
+    body: Range<usize>,
     first_line: usize,
-) -> Result<(String, Vec<EffectMethod>)> {
+) -> Result<(String, BTreeSet<usize>, Vec<EffectMethod>)> {
     let line_at = |at: usize| first_line + text[..at].matches('\n').count();
     let mut parser = Parser::new(&text[..body.end]);
     parser.bump_bytes(body.start);
-    let mut hidden = Vec::new();
+    // What only rsfx reads: its marks, and its `with` clauses.
+    let mut marks = Vec::new();
+    let mut clauses = Vec::new();
     let mut methods = Vec::new();
 
     loop {
@@ -1505,7 +1633,7 @@ fn read_effect_trait(
                 .and_then(|s| s.strip_suffix(")]"))
             {
                 transition = Some(parse_transition(states, line_at(start))?);
-                hidden.push(start..parser.pos);
+                marks.push(start..parser.pos);
             }
         }
         let start = parser.pos;
@@ -1540,7 +1668,7 @@ fn read_effect_trait(
                 break;
             }
             declares = true;
-            hidden.push(clause..parser.pos);
+            clauses.push(clause..parser.pos);
             parser.skip_ws_and_comments();
         }
         let body_range = if parser.peek_char() == Some('{') {
@@ -1566,15 +1694,15 @@ fn read_effect_trait(
             span: Span::new(line_at(start)),
         });
     }
-    let mut raw = String::with_capacity(text.len());
-    let mut done = 0;
-    for piece in hidden {
-        raw.push_str(&text[done..piece.start]);
-        raw.push_str(&blank(&text[piece.clone()]));
-        done = piece.end;
+    let mut raw = text.to_string();
+    for clause in clauses {
+        blank_out(&mut raw, clause);
     }
-    raw.push_str(&text[done..]);
-    Ok((raw, methods))
+    let mut blanked = BTreeSet::new();
+    for mark in marks {
+        blank_mark(&mut raw, mark, &mut blanked);
+    }
+    Ok((raw, blanked, methods))
 }
 
 /// `#[linear]`, with an argument or without.

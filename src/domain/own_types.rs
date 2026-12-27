@@ -956,7 +956,7 @@ impl Found {
                             let method = (
                                 module.to_string(),
                                 header.clone(),
-                                attributes(&func.attrs),
+                                attributes(&func.attr_text()),
                                 is_public,
                                 sig,
                             );

@@ -968,7 +968,7 @@ fn emit_fn(func: &FnDecl, file: Option<&str>, out: &mut Text) {
         line,
         in_contract,
     };
-    let head = func.head_line();
+    let head = func.head_span.line;
     let visibility = &func.visibility;
     let is_seen = !func.contracts.is_empty();
     if !is_seen {

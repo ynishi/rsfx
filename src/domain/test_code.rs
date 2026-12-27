@@ -3,7 +3,7 @@
 
 use syn::parse::Parser;
 
-use crate::domain::ast::{ContractKind, FnDecl, Item, Program};
+use crate::domain::ast::{Attr, ContractKind, FnDecl, Item, Program};
 
 /// The program without the test code that holds nothing to try, and nothing to try with.
 pub fn without_tests(program: &Program) -> Program {
@@ -12,7 +12,7 @@ pub fn without_tests(program: &Program) -> Program {
     let has_mock = program.mocks.iter().any(|mock| !mock.cfg.is_empty());
     let stays = |item: &Item| match item {
         Item::ModInline { .. } => holds_something_to_try(item),
-        Item::Function(func) if func.attrs.lines().any(|line| line.trim() == "#[test]") => false,
+        Item::Function(func) if func.attrs.iter().any(Attr::is_test) => false,
         _ => has_mock,
     };
     for item in program
@@ -57,9 +57,7 @@ pub fn tests_hold_something_to_try(program: &Program) -> bool {
 
 fn holds_something_to_try(item: &Item) -> bool {
     let is_tried = |func: &FnDecl| {
-        func.attrs
-            .lines()
-            .any(|line| line.trim().starts_with("#[property"))
+        func.attrs.iter().any(Attr::is_property)
             || func
                 .contracts
                 .iter()
@@ -83,7 +81,7 @@ fn is_test(item: &Item) -> bool {
     };
     match item {
         Item::ModInline { attrs, .. } | Item::ModDecl { attrs, .. } => are_test(&read(attrs)),
-        Item::Function(func) => are_test(&read(&func.attrs)),
+        Item::Function(func) => are_test(&read(&func.attr_text())),
         Item::ImplBlock(block) => {
             let head = syn::parse_str::<syn::ItemImpl>(&format!("{} {{}}", block.header));
             head.is_ok_and(|head| are_test(&head.attrs))
