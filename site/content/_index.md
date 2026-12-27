@@ -4,7 +4,7 @@ layout: hextra-home
 ---
 
 {{< hextra/hero-badge link="https://crates.io/crates/rsfx" >}}
-  Available on crates.io — v0.1.0
+  Available on crates.io — v0.2.0
 {{< /hextra/hero-badge >}}
 
 <div class="hx:mt-6 hx:mb-6">
