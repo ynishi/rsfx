@@ -237,9 +237,28 @@ fn lower_function(
     let func = &*placed.func;
     let open = symbols.open_effects(func, &placed.module);
     let given = symbols.capabilities(&func.effects, &open);
+    let dyn_sig = capability_dyn_sig(&given, symbols);
+    let generics = if dyn_sig.is_empty() {
+        func.generics.clone()
+    } else {
+        augment_fn_trait_bounds(&func.generics, &dyn_sig)
+    };
     let params = augment_params(&func.params, &given, symbols);
     let ret = match &func.return_type {
-        Some(ty) => format!(" -> {ty}"),
+        Some(ty) => {
+            let rewritten = if dyn_sig.is_empty() {
+                ty.clone()
+            } else if let Some(at) = where_at(ty) {
+                format!(
+                    "{}{}",
+                    &ty[..at],
+                    augment_fn_trait_bounds(&ty[at..], &dyn_sig)
+                )
+            } else {
+                ty.clone()
+            };
+            format!(" -> {rewritten}")
+        }
         None => String::new(),
     };
     for (offset, line) in func.attrs.lines().enumerate() {
@@ -263,7 +282,7 @@ fn lower_function(
     };
     let words: Vec<&str> = func.visibility.split_whitespace().collect();
     let head = |visibility: &str, name: &str, params: &str| {
-        format!("{visibility}fn {name}{}{params}{ret} {{\n", func.generics)
+        format!("{visibility}fn {name}{generics}{params}{ret} {{\n")
     };
     let ensures = func
         .contracts
@@ -733,6 +752,14 @@ fn split_params_top_level(inner: &str) -> Vec<&str> {
     parts
 }
 
+fn capability_dyn_sig(caps: &[(Effect, bool)], symbols: &Symbols) -> String {
+    caps.iter()
+        .map(|(effect, is_mut)| capability_param(effect, *is_mut, symbols))
+        .filter_map(|param| param.split_once(": ").map(|(_, ty)| ty.to_string()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn augment_params(raw_params: &str, caps: &[(Effect, bool)], symbols: &Symbols) -> String {
     if caps.is_empty() {
         return raw_params.to_string();
@@ -741,12 +768,7 @@ fn augment_params(raw_params: &str, caps: &[(Effect, bool)], symbols: &Symbols) 
         .iter()
         .map(|(effect, is_mut)| capability_param(effect, *is_mut, symbols))
         .collect();
-    let dyn_sig = cap_params
-        .iter()
-        .filter_map(|param| param.split_once(": "))
-        .map(|(_, ty)| ty)
-        .collect::<Vec<_>>()
-        .join(", ");
+    let dyn_sig = capability_dyn_sig(caps, symbols);
 
     let inner = raw_params
         .strip_prefix('(')
@@ -758,7 +780,7 @@ fn augment_params(raw_params: &str, caps: &[(Effect, bool)], symbols: &Symbols) 
         .into_iter()
         .map(str::trim)
         .filter(|p| !p.is_empty())
-        .map(|p| augment_fn_trait_param(p, &dyn_sig))
+        .map(|p| augment_fn_trait_bounds(p, &dyn_sig))
         .collect();
 
     if rewritten_inner.is_empty() {
@@ -772,37 +794,65 @@ fn augment_params(raw_params: &str, caps: &[(Effect, bool)], symbols: &Symbols) 
     }
 }
 
-/// Expand `FnMut(A) -> R` into `FnMut(A, &dyn Clock, &mut dyn Store) -> R`.
-fn augment_fn_trait_param(param: &str, dyn_caps: &str) -> String {
-    for kw in ["FnMut(", "FnOnce(", "Fn("] {
-        if let Some(pos) = param.find(kw) {
-            let open_paren = pos + kw.len() - 1;
-            let bytes = param.as_bytes();
-            let mut depth = 0usize;
-            let mut close_paren = None;
-            for (j, &b) in bytes.iter().enumerate().skip(open_paren) {
-                if b == b'(' {
-                    depth += 1;
-                } else if b == b')' {
-                    depth -= 1;
-                    if depth == 0 {
-                        close_paren = Some(j);
-                        break;
+/// Expand every `Fn(A) -> R`, `FnMut(A) -> R`, or `FnOnce(A) -> R` bound in `text`
+/// into `Fn*(A, &dyn Clock, &mut dyn Store) -> R`.
+fn augment_fn_trait_bounds(text: &str, dyn_caps: &str) -> String {
+    let mut out = String::with_capacity(text.len() + dyn_caps.len());
+    let mut cursor = 0usize;
+    let bytes = text.as_bytes();
+    while cursor < text.len() {
+        let next = ["FnMut(", "FnOnce(", "Fn("]
+            .iter()
+            .filter_map(|kw| {
+                let mut search = cursor;
+                while let Some(rel) = text[search..].find(kw) {
+                    let pos = search + rel;
+                    let boundary_ok = pos == 0
+                        || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
+                    if boundary_ok {
+                        return Some((pos, *kw));
                     }
+                    search = pos + 1;
+                }
+                None
+            })
+            .min_by_key(|(pos, _)| *pos);
+
+        let Some((pos, kw)) = next else {
+            out.push_str(&text[cursor..]);
+            break;
+        };
+        let open_paren = pos + kw.len() - 1;
+        let mut depth = 0usize;
+        let mut close_paren = None;
+        for (j, &b) in bytes.iter().enumerate().skip(open_paren) {
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    close_paren = Some(j);
+                    break;
                 }
             }
-            if let Some(close) = close_paren {
-                let existing = param[open_paren + 1..close].trim();
-                let new_args = if existing.is_empty() {
-                    dyn_caps.to_string()
-                } else {
-                    format!("{existing}, {dyn_caps}")
-                };
-                return format!("{}{new_args}{}", &param[..open_paren + 1], &param[close..]);
-            }
         }
+        let Some(close) = close_paren else {
+            out.push_str(&text[cursor..]);
+            break;
+        };
+        out.push_str(&text[cursor..=open_paren]);
+        let existing = text[open_paren + 1..close].trim();
+        if existing.is_empty() {
+            out.push_str(dyn_caps);
+        } else {
+            out.push_str(existing);
+            out.push_str(", ");
+            out.push_str(dyn_caps);
+        }
+        out.push(')');
+        cursor = close + 1;
     }
-    param.to_string()
+    out
 }
 
 #[cfg(test)]

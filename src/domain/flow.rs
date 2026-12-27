@@ -370,7 +370,7 @@ impl Walk<'_> {
             self.bind("self", ty, func.span.line);
         }
         for param in &params.typed {
-            let is_closure = is_closure_type(&param.ty);
+            let is_closure = is_closure_type(&param.ty, &params.closure_type_params);
             if is_closure && let Pat::Ident(name) = &*param.pat {
                 self.closure_params.insert(name.ident.to_string());
             }
@@ -2871,6 +2871,26 @@ impl Walk<'_> {
                     line,
                 ),
             }
+        } else if let Some(given) = hint.capabilities.filter(|given| !given.is_empty()) {
+            let params: Vec<String> = given
+                .iter()
+                .map(|given| match given.is_open {
+                    true if given.is_mut => "_: &mut _".to_string(),
+                    true => "_: &_".to_string(),
+                    false => {
+                        let ty = capability_param(&given.effect, given.is_mut, self.symbols);
+                        let ty = ty.split_once(": ").map_or("_", |(_, ty)| ty);
+                        format!("_: {ty}")
+                    }
+                })
+                .collect();
+            let comma = if closure.inputs.is_empty() || closure.inputs.trailing_punct() {
+                ""
+            } else {
+                ", "
+            };
+            let end = closure.or2_token.span().byte_range().start;
+            self.edit(end..end, format!("{comma}{}", params.join(", ")));
         }
         let index = self.state.index.clone();
         let was_async = self.in_async;
@@ -3123,13 +3143,20 @@ fn root_name(expr: &Expr) -> Option<String> {
     }
 }
 
-/// Whether a parameter's type is a closure bound (`impl FnMut(..)`, `&mut dyn FnMut(..)`).
-fn is_closure_type(ty: &syn::Type) -> bool {
+/// Whether a parameter's type is a closure bound (`impl FnMut(..)`, `&mut dyn FnMut(..)`,
+/// or a generic type parameter `F` bounded by `Fn` / `FnMut` / `FnOnce`).
+fn is_closure_type(ty: &syn::Type, closure_type_params: &BTreeSet<String>) -> bool {
     let bounds = match ty {
         syn::Type::ImplTrait(ty) => &ty.bounds,
         syn::Type::TraitObject(ty) => &ty.bounds,
-        syn::Type::Reference(ty) => return is_closure_type(&ty.elem),
-        syn::Type::Paren(ty) => return is_closure_type(&ty.elem),
+        syn::Type::Path(path) => {
+            return path
+                .path
+                .get_ident()
+                .is_some_and(|ident| closure_type_params.contains(&ident.to_string()));
+        }
+        syn::Type::Reference(ty) => return is_closure_type(&ty.elem, closure_type_params),
+        syn::Type::Paren(ty) => return is_closure_type(&ty.elem, closure_type_params),
         _ => return false,
     };
     bounds.iter().any(|bound| match bound {

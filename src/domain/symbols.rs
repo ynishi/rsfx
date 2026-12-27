@@ -2216,6 +2216,8 @@ pub struct Params {
     pub changes_self: bool,
     pub typed: Vec<syn::PatType>,
     pub bounds: HashMap<String, Ty>,
+    /// Generic type parameters bounded by `Fn`, `FnMut`, or `FnOnce`.
+    pub closure_type_params: BTreeSet<String>,
 }
 
 /// The head of a function as Rust (a `where` clause stands behind the type it returns).
@@ -2224,16 +2226,46 @@ pub fn head_of(func: &FnDecl) -> String {
     format!("fn f{}{} -> {ret} {{}}", func.generics, func.params)
 }
 
+fn has_fn_trait_bound<'a>(bounds: impl IntoIterator<Item = &'a syn::TypeParamBound>) -> bool {
+    bounds.into_iter().any(|bound| match bound {
+        syn::TypeParamBound::Trait(bound) => bound.path.segments.last().is_some_and(|last| {
+            matches!(last.ident.to_string().as_str(), "Fn" | "FnMut" | "FnOnce")
+        }),
+        _ => false,
+    })
+}
+
+fn closure_type_params_of(generics: &syn::Generics) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    for param in generics.type_params() {
+        if has_fn_trait_bound(&param.bounds) {
+            set.insert(param.ident.to_string());
+        }
+    }
+    for predicate in generics.where_clause.iter().flat_map(|w| &w.predicates) {
+        if let syn::WherePredicate::Type(predicate) = predicate
+            && let syn::Type::Path(path) = &predicate.bounded_ty
+            && let Some(ident) = path.path.get_ident()
+            && has_fn_trait_bound(&predicate.bounds)
+        {
+            set.insert(ident.to_string());
+        }
+    }
+    set
+}
+
 pub fn params_of(func: &FnDecl) -> Params {
-    let text = format!("fn f{}{} {{}}", func.generics, func.params);
+    let text = head_of(func);
     let mut params = Params {
         receiver: Receiver::None,
         changes_self: false,
         typed: Vec::new(),
         bounds: HashMap::new(),
+        closure_type_params: BTreeSet::new(),
     };
     if let Ok(parsed) = syn::parse_str::<syn::ItemFn>(&text) {
         params.bounds = bounds_of(&parsed.sig.generics);
+        params.closure_type_params = closure_type_params_of(&parsed.sig.generics);
         for input in parsed.sig.inputs {
             match input {
                 syn::FnArg::Receiver(this) => {
