@@ -10,6 +10,7 @@ pub mod no_alloc;
 pub mod own_types;
 pub mod parser;
 pub mod pbt_lower;
+pub mod reach;
 pub mod std_effects;
 pub mod symbols;
 pub mod test_code;

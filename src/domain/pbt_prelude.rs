@@ -24,6 +24,9 @@ thread_local! {
     static __RSFX_PLAINEST: std::cell::RefCell<std::collections::BTreeMap<&'static str, Vec<__RsfxTree>>> = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
     /// What is to be said of the property, and whether it is an error: in the order of the program.
     static __RSFX_LINES: std::cell::RefCell<Vec<(bool, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The places this case came to, and how many of all came to each.
+    static __RSFX_HIT: std::cell::RefCell<std::collections::BTreeSet<&'static str>> = const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+    static __RSFX_OUTCOME: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
     static __RSFX_SAID: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
@@ -235,6 +238,22 @@ impl __RsfxTree {
             _ => 1,
         }
     }
+    fn texts<'t>(&'t self, all: &mut Vec<&'t String>) {
+        match self {
+            __RsfxTree::Text(text) => all.push(text),
+            __RsfxTree::Row(parts) | __RsfxTree::Way(_, parts) => parts.iter().for_each(|part| part.texts(all)),
+            _ => {}
+        }
+    }
+    fn with_text(&self, was: &str, is: &str) -> Self {
+        let all = |parts: &[Self]| parts.iter().map(|part| part.with_text(was, is)).collect();
+        match self {
+            __RsfxTree::Text(text) if text == was => __RsfxTree::Text(is.to_string()),
+            __RsfxTree::Row(parts) => __RsfxTree::Row(all(parts)),
+            __RsfxTree::Way(way, parts) => __RsfxTree::Way(*way, all(parts)),
+            other => other.clone(),
+        }
+    }
     fn way(&self) -> (usize, &[__RsfxTree]) {
         match self { __RsfxTree::Way(way, parts) => (*way, parts), _ => (usize::MAX, &[]) }
     }
@@ -383,6 +402,9 @@ impl __RsfxInputs<'_> {
             _ if self.shaped && self.depth < 4 && self.below(4) == 0 => 8 + self.below(33) as usize,
             // There is much already.
             _ if self.made_own.len() > 40 => self.below(2) as usize,
+            // Now and then many, where they stand in nothing else: it may take some steps to get
+            // somewhere.
+            _ if self.depth == 0 && self.below(4) == 0 => self.below(33) as usize,
             _ => self.below((9 >> self.depth).max(2)) as usize,
         }
     }
@@ -788,7 +810,32 @@ impl<T: ?Sized> __RsfxPlainKey for __RsfxKey<'_, T> {
     fn key(&self) -> String { String::new() }
 }
 
+/// A type of the program that stands for the handler of an effect: `T` is the effect.
+struct __RsfxMock {
+    id: usize,
+    arg: __RsfxArg,
+    /// `fn(&__RsfxTree) -> Option<Box<T>>`
+    build: Box<dyn std::any::Any + Send + Sync>,
+}
+
+static __RSFX_MOCKS: std::sync::OnceLock<Vec<__RsfxMock>> = std::sync::OnceLock::new();
+
+fn __rsfx_mocked<T: ?Sized + 'static>(id: usize, arg: __RsfxArg, build: fn(&__RsfxTree) -> Option<Box<T>>) -> __RsfxMock {
+    __RsfxMock { id, arg, build: Box::new(build) }
+}
+
+/// `None` where its `cfg` leaves it out.
+fn __rsfx_mock(id: usize) -> Option<&'static __RsfxMock> {
+    __RSFX_MOCKS.get()?.iter().find(|mock| mock.id == id)
+}
+
+fn __rsfx_mock_value<T: ?Sized + 'static>(id: usize, tree: &__RsfxTree) -> Option<Box<T>> {
+    let build = __rsfx_mock(id)?.build.downcast_ref::<fn(&__RsfxTree) -> Option<Box<T>>>()?;
+    build(tree)
+}
+
 /// An argument of what is tried.
+#[derive(Clone, Copy)]
 struct __RsfxArg {
     name: &'static str,
     ty: &'static str,
@@ -814,7 +861,42 @@ struct __RsfxAsk<'a> {
     is_asked: bool,
     args: &'a [__RsfxArg],
     meets: &'a dyn Fn(&[__RsfxTree]) -> bool,
-    holds: &'a dyn Fn(u64, &[__RsfxTree]) -> bool,
+    /// The places in it, each with its line and the place before it.
+    sites: &'a [(&'static str, usize, Option<&'static str>)],
+    /// `None`: it says nothing of these.
+    holds: &'a dyn Fn(u64, &[__RsfxTree]) -> Option<bool>,
+}
+
+fn __rsfx_hit(place: &'static str) {
+    __RSFX_HIT.with(|hit| hit.borrow_mut().insert(place));
+}
+
+/// What a function gave that may refuse: `refused` is the name of its refusal.
+fn __rsfx_outcome(is_done: bool, refused: &'static str) {
+    __RSFX_OUTCOME.with(|outcome| outcome.set((!is_done).then_some(refused)));
+}
+
+/// What no case came to, or hardly one: of places that follow each other, the first.
+fn __rsfx_missed(ask: &__RsfxAsk<'_>, hits: &std::collections::BTreeMap<&str, usize>, all: usize) -> String {
+    let of = |place: &str| hits.get(place).copied().unwrap_or(0);
+    let (mut never, mut hardly) = (Vec::new(), Vec::new());
+    for (place, line, after) in ask.sites {
+        let before = after.map_or(all, of);
+        match of(place) {
+            0 if before > 0 => never.push(line.to_string()),
+            some if some > 0 && some * 100 < all && before * 100 >= all => hardly.push(format!("{line} ({some})")),
+            _ => {}
+        }
+    }
+    let lines = |which: &[String]| if which.len() == 1 { "line" } else { "lines" };
+    let mut said = String::new();
+    if !never.is_empty() {
+        said.push_str(&format!("; no case came to {} {}", lines(&never), never.join(", ")));
+    }
+    if !hardly.is_empty() {
+        said.push_str(&format!("; few came to {} {}", lines(&hardly), hardly.join(", ")));
+    }
+    said
 }
 
 /// Whether what it says holds for all it was tried with; `Err` with why it was not tried.
@@ -827,7 +909,12 @@ fn __rsfx_try(ask: &__RsfxAsk<'_>) -> Result<bool, String> {
     let mut passed = 0usize;
     // Those for which there were inputs, and the type there was no value of.
     let mut had = 0usize;
+    // Those of which it said nothing.
+    let mut unsaid = 0usize;
     let mut refused = "";
+    let mut hits = std::collections::BTreeMap::new();
+    // The cases in which it refused, and with what.
+    let mut declined = (0usize, "");
     for attempt in 0..cases.saturating_mul(50) {
         if passed >= cases || (had == 0 && attempt >= 100) { break; }
         let case = rng.next_u64();
@@ -839,9 +926,18 @@ fn __rsfx_try(ask: &__RsfxAsk<'_>) -> Result<bool, String> {
         };
         had += 1;
         if !(ask.meets)(&made) { continue; }
-        if (ask.holds)(case, &made) {
-            passed += 1;
-            continue;
+        __RSFX_HIT.with(|hit| hit.borrow_mut().clear());
+        __RSFX_OUTCOME.with(|outcome| outcome.set(None));
+        let held = (ask.holds)(case, &made);
+        __RSFX_HIT.with(|hit| hit.borrow().iter().for_each(|place| *hits.entry(*place).or_insert(0) += 1));
+        match held {
+            Some(true) => {
+                passed += 1;
+                if let Some(refusal) = __RSFX_OUTCOME.with(|outcome| outcome.get()) { declined = (declined.0 + 1, refusal); }
+                continue;
+            }
+            None => { unsaid += 1; continue; }
+            Some(false) => {}
         }
         __rsfx_shrink(ask, case, &mut made);
         // Once more, for what it says.
@@ -857,6 +953,8 @@ fn __rsfx_try(ask: &__RsfxAsk<'_>) -> Result<bool, String> {
             "0 cases were asked for".to_string()
         } else if had == 0 && !refused.is_empty() {
             format!("the constructors of `{refused}` refused all they were given")
+        } else if unsaid > 0 {
+            format!("it says nothing (`None`) of any of the {unsaid} inputs it was given")
         } else {
             format!("none of the inputs generated meets its `requires` ({})", ask.requires)
         };
@@ -864,10 +962,15 @@ fn __rsfx_try(ask: &__RsfxAsk<'_>) -> Result<bool, String> {
         __rsfx_say(true, format!("NOT TESTED {name}: {why}"));
         return Ok(false);
     }
+    let mut missed = __rsfx_missed(ask, &hits, passed + unsaid);
+    if declined.0 == passed {
+        missed.push_str(&format!("; it gave `{}` each time", declined.1));
+    }
     if passed < cases {
-        __rsfx_say(false, format!("PASS {name} (only {passed} of {cases} cases met its `requires`, base_seed={seed})"));
+        let what = if unsaid > 0 { "were such that it says something" } else { "met its `requires`" };
+        __rsfx_say(false, format!("PASS {name} (only {passed} of {cases} cases {what}, base_seed={seed}){missed}"));
     } else {
-        __rsfx_say(false, format!("PASS {name} ({passed} cases, base_seed={seed})"));
+        __rsfx_say(false, format!("PASS {name} ({passed} cases, base_seed={seed}){missed}"));
     }
     Ok(true)
 }
@@ -884,6 +987,26 @@ fn __rsfx_shrink(ask: &__RsfxAsk<'_>, case: u64, made: &mut Vec<__RsfxTree>) {
     let mut left = 1_000_000usize;
     for _ in 0..1000 {
         let mut shrunk = false;
+        // A name that stands in several places is one name: it is made smaller in all of them.
+        let mut texts = Vec::new();
+        made.iter().for_each(|one| one.texts(&mut texts));
+        let mut texts: Vec<String> = texts.into_iter().cloned().collect();
+        texts.sort();
+        let shared: Vec<String> = texts.chunk_by(|a, b| a == b).filter(|same| same.len() > 1).map(|same| same[0].clone()).collect();
+        for text in shared {
+            for smaller in String::shrink(&__RsfxTree::Text(text.clone())) {
+                let __RsfxTree::Text(smaller) = smaller else { continue };
+                let with: Vec<__RsfxTree> = made.iter().map(|one| one.with_text(&text, &smaller)).collect();
+                let size = 1 + with.iter().map(__RsfxTree::size).sum::<usize>();
+                if left < size { return; }
+                left -= size;
+                if (ask.meets)(&with) && (ask.holds)(case, &with) == Some(false) {
+                    *made = with;
+                    shrunk = true;
+                    break;
+                }
+            }
+        }
         for set in &sets {
             if set.iter().any(|at| made[*at] != made[set[0]]) { continue; }
             for smaller in (args[set[0]].shrink)(&made[set[0]]) {
@@ -892,7 +1015,7 @@ fn __rsfx_shrink(ask: &__RsfxAsk<'_>, case: u64, made: &mut Vec<__RsfxTree>) {
                 let size = 1 + with.iter().map(__RsfxTree::size).sum::<usize>();
                 if left < size { return; }
                 left -= size;
-                if (ask.meets)(&with) && !(ask.holds)(case, &with) {
+                if (ask.meets)(&with) && (ask.holds)(case, &with) == Some(false) {
                     *made = with;
                     shrunk = true;
                     break;

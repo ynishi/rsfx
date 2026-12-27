@@ -5,29 +5,54 @@ use syn::parse::Parser;
 
 use crate::domain::ast::{ContractKind, FnDecl, Item, Program};
 
-/// The program without its test code.
+/// The program without the test code that holds nothing to try, and nothing to try with.
 pub fn without_tests(program: &Program) -> Program {
     let mut items = Vec::new();
-    for item in program.items.iter().filter(|item| !is_test(item)) {
+    // What a mock stands on stands beside it.
+    let has_mock = program.mocks.iter().any(|mock| !mock.cfg.is_empty());
+    let stays = |item: &Item| match item {
+        Item::ModInline { .. } => holds_something_to_try(item),
+        Item::Function(func) if func.attrs.lines().any(|line| line.trim() == "#[test]") => false,
+        _ => has_mock,
+    };
+    for item in program
+        .items
+        .iter()
+        .filter(|item| !is_test(item) || stays(item))
+    {
         let mut item = item.clone();
-        if let Item::ModInline { program, .. } = &mut item {
-            *program = without_tests(program);
+        if let Item::ModInline { attrs, program, .. } = &mut item {
+            let item_attrs = attrs.clone();
+            // One that is there for tests stays as it is.
+            if !is_test_module(&item_attrs) {
+                *program = without_tests(program);
+            }
         }
         items.push(item);
     }
     Program {
         file: program.file.clone(),
         items,
+        mocks: program.mocks.clone(),
     }
 }
 
-/// Whether its test code holds a property or a function that says what it ensures.
+fn is_test_module(attrs: &str) -> bool {
+    are_test(
+        &syn::Attribute::parse_outer
+            .parse_str(attrs)
+            .unwrap_or_default(),
+    )
+}
+
+/// Whether its test code holds a property, a function that says what it ensures, or a mock.
 pub fn tests_hold_something_to_try(program: &Program) -> bool {
-    program.items.iter().any(|item| match item {
-        _ if is_test(item) => holds_something_to_try(item),
-        Item::ModInline { program, .. } => tests_hold_something_to_try(program),
-        _ => false,
-    })
+    program.mocks.iter().any(|mock| !mock.cfg.is_empty())
+        || program.items.iter().any(|item| match item {
+            _ if is_test(item) => holds_something_to_try(item),
+            Item::ModInline { program, .. } => tests_hold_something_to_try(program),
+            _ => false,
+        })
 }
 
 fn holds_something_to_try(item: &Item) -> bool {
@@ -43,7 +68,9 @@ fn holds_something_to_try(item: &Item) -> bool {
     match item {
         Item::Function(func) => is_tried(func),
         Item::ImplBlock(block) => block.methods.iter().any(is_tried),
-        Item::ModInline { program, .. } => program.items.iter().any(holds_something_to_try),
+        Item::ModInline { program, .. } => {
+            !program.mocks.is_empty() || program.items.iter().any(holds_something_to_try)
+        }
         _ => false,
     }
 }

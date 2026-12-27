@@ -11,6 +11,7 @@ use crate::domain::effect_check::check_effects;
 use crate::domain::lower::{LoweredRust, lower_to_rust};
 use crate::domain::parser::{parse_program, resolve_program_symbols};
 use crate::domain::pbt_lower::{Asked, LoweredPbt, lower_to_pbt};
+use crate::domain::symbols::{Lines, lines_of_functions};
 use crate::domain::test_code::{tests_hold_something_to_try, without_tests};
 use crate::domain::verus_lower::{LoweredVerus, Refused, Uncovered, lower_to_verus};
 
@@ -186,14 +187,24 @@ pub fn check_source(
     work_dir: &Path,
 ) -> Result<CheckReport> {
     let program = load_program(store, input)?;
-    let diagnostics = check_effects(&program);
-    if !diagnostics.is_empty() {
+    let mut said = check_effects(&program);
+    // What is said of the body of a function leaves the rest as it is, for rustc to look at.
+    let wrong: Option<Vec<Lines>> = match said.is_empty() {
+        true => Some(Vec::new()),
+        false => {
+            let functions = lines_of_functions(&program);
+            said.iter()
+                .map(|one| functions.iter().find(|function| function.has(one)).cloned())
+                .collect()
+        }
+    };
+    let Some(wrong) = wrong else {
         return Ok(CheckReport {
             ok: false,
-            diagnostics,
+            diagnostics: said,
             rustc_stderr: String::new(),
         });
-    }
+    };
 
     let lowered = lower_to_rust(&program);
     let gen_rs = work_dir.join(generated_rs_name(input));
@@ -203,7 +214,17 @@ pub fn check_source(
         .iter()
         .any(|item| matches!(item, Item::Function(f) if f.name == "main"));
     let rustc = compiler.check(&gen_rs, work_dir, is_lib)?;
-    Ok(rustc_report(rustc, &lowered))
+    let mut report = rustc_report(rustc, &lowered);
+    if !said.is_empty() {
+        report.ok = false;
+        // A call without its capability is wrong for rustc, too, in words that help nobody.
+        report
+            .diagnostics
+            .retain(|one| !wrong.iter().any(|function| function.has(one)));
+        said.append(&mut report.diagnostics);
+        report.diagnostics = said;
+    }
+    Ok(report)
 }
 
 /// What `rustc` said of the generated Rust, said of the `.rsfx` files.
@@ -245,14 +266,16 @@ fn parse_rustc_json_diagnostics(stderr: &str, lowered: &LoweredRust) -> Vec<Diag
         if message.starts_with("aborting due to") {
             continue;
         }
-        let gen_line = val
-            .get("spans")
-            .and_then(|s| s.as_array())
-            .and_then(|arr| {
-                arr.iter()
-                    .find(|sp| sp.get("is_primary").and_then(|p| p.as_bool()) == Some(true))
-                    .or_else(|| arr.first())
-            })
+        let span = val.get("spans").and_then(|s| s.as_array()).and_then(|arr| {
+            arr.iter()
+                .find(|sp| sp.get("is_primary").and_then(|p| p.as_bool()) == Some(true))
+                .or_else(|| arr.first())
+        });
+        let label = span
+            .and_then(|sp| sp.get("label"))
+            .and_then(|label| label.as_str());
+        let message = explained(message, label);
+        let gen_line = span
             .and_then(|sp| sp.get("line_start"))
             .and_then(|l| l.as_u64())
             .unwrap_or(1) as usize;
@@ -264,6 +287,23 @@ fn parse_rustc_json_diagnostics(stderr: &str, lowered: &LoweredRust) -> Vec<Diag
         }
     }
     out
+}
+
+/// What rustc says of the place adds to what it says of the error: the type it found there.
+fn explained(message: String, label: Option<&str>) -> String {
+    let mut said = message;
+    if let Some(label) = label.filter(|label| !label.is_empty() && !said.contains(label)) {
+        said.push_str(&format!(": {label}"));
+    }
+    let found = said
+        .strip_prefix("expected value, found trait `")
+        .and_then(|rest| rest.split('`').next());
+    if let Some(name) = found.map(str::to_string) {
+        said.push_str(&format!(
+            " (an effect is no value: `{name}::operation(..)` uses it, `&{name}` and `&mut {name}` lend it)"
+        ));
+    }
+    said
 }
 
 /// Check, lower, and compile `.rsfx` to a native binary via `rustc`.
@@ -541,11 +581,15 @@ pub fn emit_test(
     asked: &Asked,
 ) -> Result<(LoweredPbt, Vec<Diagnostic>)> {
     let mut program = load_program(store, input)?;
-    // Test code has a part in it only where it holds something to try.
-    if !tests_hold_something_to_try(&program) {
-        program = without_tests(&program);
-    }
-    let diagnostics = check_effects(&program);
+    // Test code has a part in it only where it holds something to try, or to try with.
+    let all = tests_hold_something_to_try(&program).then(|| check_effects(&program));
+    let diagnostics = match all {
+        Some(said) if said.is_empty() => said,
+        _ => {
+            program = without_tests(&program);
+            check_effects(&program)
+        }
+    };
     let lowered = lower_to_pbt(&program, asked)?;
     Ok((lowered, diagnostics))
 }

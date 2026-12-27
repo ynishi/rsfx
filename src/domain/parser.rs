@@ -1,10 +1,12 @@
 use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{Result, bail};
+use syn::parse::Parser as _;
+use syn::spanned::Spanned;
 
 use crate::domain::ast::{
     Contract, ContractKind, Effect, EffectAliasDecl, EffectGrade, EffectMethod, EffectSet,
-    EffectSpec, EffectTraitDecl, FnDecl, ImplBlock, Item, ModuleContract, Program, Span,
+    EffectSpec, EffectTraitDecl, FnDecl, ImplBlock, Item, MockDecl, ModuleContract, Program, Span,
     StateTransition, StructDecl,
 };
 use crate::domain::body::parse_body;
@@ -15,14 +17,65 @@ pub fn parse_program(source: &str) -> Result<Program> {
     let items = Parser::new(source).parse_items(false)?;
 
     // Second pass: expand effect aliases.
-    let mut program = Program { file: None, items };
+    let mut program = Program {
+        file: None,
+        items,
+        mocks: Vec::new(),
+    };
     resolve_program_symbols(&mut program);
     Ok(program)
+}
+
+/// Take the `#[mock(..)]` of every type out of its text, which is Rust's, and keep it beside.
+fn note_mocks(program: &mut Program) {
+    let mut mocks = Vec::new();
+    for item in &mut program.items {
+        match item {
+            Item::ModInline { program, .. } => note_mocks(program),
+            Item::RawRust { text, span } if text.contains("#[mock") => {
+                let Ok(file) = syn::parse_file(text) else {
+                    continue;
+                };
+                for item in &file.items {
+                    let (attrs, name) = match item {
+                        syn::Item::Struct(item) => (&item.attrs, &item.ident),
+                        syn::Item::Enum(item) => (&item.attrs, &item.ident),
+                        _ => continue,
+                    };
+                    for mark in attrs.iter().filter(|attr| attr.path().is_ident("mock")) {
+                        type Names = syn::punctuated::Punctuated<syn::Path, syn::Token![,]>;
+                        let names = mark
+                            .parse_args_with(Names::parse_terminated)
+                            .unwrap_or_default();
+                        let last = |path: &syn::Path| {
+                            path.segments.last().map(|last| last.ident.to_string())
+                        };
+                        mocks.push(MockDecl {
+                            ty: name.to_string(),
+                            effects: names.iter().filter_map(last).collect(),
+                            cfg: crate::domain::own_types::cfgs(attrs),
+                            span: Span::new(span.line + mark.span().start().line - 1),
+                        });
+                        let marked = mark.span().byte_range();
+                        // What stands behind it stays where it is.
+                        let blank = text[marked.clone()]
+                            .bytes()
+                            .map(|byte| if byte == b'\n' { '\n' } else { ' ' });
+                        let blank: String = blank.collect();
+                        text.replace_range(marked, &blank);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    program.mocks.extend(mocks);
 }
 
 /// Expand effect aliases across a single or multi-module program,
 /// scoping each alias to the module that declares it.
 pub fn resolve_program_symbols(program: &mut Program) {
+    note_mocks(program);
     let mut alias_map: HashMap<(String, String), EffectSet> = HashMap::new();
     collect_aliases(program, "", &mut alias_map);
     apply_aliases(program, "", &alias_map);
@@ -405,7 +458,11 @@ impl<'a> Parser<'a> {
             visibility,
             name,
             contract,
-            program: Program { file: None, items },
+            program: Program {
+                file: None,
+                items,
+                mocks: Vec::new(),
+            },
             span: Span::new(start_line),
         })
     }
@@ -994,21 +1051,9 @@ impl<'a> Parser<'a> {
                 let returns = return_type.as_deref().unwrap_or("()");
                 return_type = Some(format!("{returns} {bounds}"));
             } else if self.consume_keyword("requires") {
-                let line = self.line;
-                let expr = self.consume_until_header_clause(false)?;
-                contracts.push(Contract {
-                    kind: ContractKind::Requires,
-                    expr,
-                    span: Span::new(line),
-                });
+                contracts.extend(self.consume_contracts(ContractKind::Requires)?);
             } else if self.consume_keyword("ensures") {
-                let line = self.line;
-                let expr = self.consume_until_header_clause(false)?;
-                contracts.push(Contract {
-                    kind: ContractKind::Ensures,
-                    expr,
-                    span: Span::new(line),
-                });
+                contracts.extend(self.consume_contracts(ContractKind::Ensures)?);
             } else {
                 break;
             }
@@ -1034,6 +1079,36 @@ impl<'a> Parser<'a> {
             body_span: Span::new(body_start_line),
             span: Span::new(start_line),
         })
+    }
+
+    /// What stands behind `requires` or `ensures`: one expression, or some with commas between.
+    fn consume_contracts(&mut self, kind: ContractKind) -> Result<Vec<Contract>> {
+        self.skip_ws_and_comments();
+        let line = self.line;
+        let text = self.consume_until_header_clause(false)?;
+        if text.ends_with(';') {
+            bail!(
+                "line {line}: a contract ends without `;`: the body or the next clause follows it"
+            );
+        }
+        type Listed = syn::punctuated::Punctuated<syn::Expr, syn::Token![,]>;
+        let one = |expr: &str, line: usize| Contract {
+            kind,
+            expr: expr.to_string(),
+            span: Span::new(line),
+        };
+        // One that cannot be read is said by who reads it as code.
+        let listed = Listed::parse_terminated
+            .parse_str(&text)
+            .unwrap_or_default();
+        if listed.len() < 2 && !listed.trailing_punct() {
+            return Ok(vec![one(&text, line)]);
+        }
+        let of = |expr: &syn::Expr| {
+            let span = expr.span();
+            one(&text[span.byte_range()], line + span.start().line - 1)
+        };
+        Ok(listed.iter().map(of).collect())
     }
 
     /// `with { .. }` or `with Alias`, if one stands here.

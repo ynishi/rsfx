@@ -303,12 +303,24 @@ pub enum Item {
     },
 }
 
+/// `#[mock(Store, Clock)]` on a type: `rsfx test` makes values of it to handle these effects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MockDecl {
+    pub ty: String,
+    pub effects: Vec<String>,
+    /// The `#[cfg(..)]` of the type.
+    pub cfg: String,
+    pub span: Span,
+}
+
 /// Parsed `.rsfx` compilation unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Program {
     /// The file it was read from (`None`: the one of the module it stands in).
     pub file: Option<String>,
     pub items: Vec<Item>,
+    /// The types marked `#[mock(..)]`. The mark itself is taken out of the text of the item.
+    pub mocks: Vec<MockDecl>,
 }
 
 impl FnDecl {
