@@ -84,3 +84,84 @@ fn hard_bodies_compile_and_run() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+const GENERIC_CLOSURES_PROGRAM: &str = r##"
+#[effect]
+trait Clock { fn now(&self) -> u64; }
+
+#[effect]
+trait Store {
+    fn put(&mut self, value: u64) -> usize;
+    fn len(&self) -> usize;
+}
+
+struct FixedClock(u64);
+impl Clock for FixedClock {
+    fn now(&self) -> u64 { self.0 }
+}
+
+struct MemStore { values: Vec<u64> }
+impl Store for MemStore {
+    fn put(&mut self, value: u64) -> usize {
+        self.values.push(value);
+        self.values.len()
+    }
+    fn len(&self) -> usize { self.values.len() }
+}
+
+// Inline generic `F: Fn` bound
+fn run_inline<F: Fn() -> u64>(f: F) -> u64 with { Clock } {
+    f() + Clock::now()
+}
+
+// `where` clause generic `F: FnMut` bound + pure closure mixed with effectful closure
+fn run_where<F, G>(times: u64, tag: G, mut step: F) -> usize
+where
+    G: Fn() -> u64,
+    F: FnMut(u64) -> usize,
+with { Clock, mut Store }
+{
+    let mut last = 0;
+    for i in 0..times {
+        last = step(i + tag());
+    }
+    last
+}
+
+// Generic `F: FnOnce` bound
+fn run_once<F: FnOnce(u64) -> usize>(seed: u64, f: F) -> usize with { mut Store } {
+    f(seed)
+}
+
+fn main() with { Console } {
+    using Clock = FixedClock(10);
+    using mut Store = MemStore { values: Vec::new() };
+
+    let a = run_inline(with || Clock::now() + 5);
+    let b = run_inline(|| 3);
+    let c = run_where(2, || 100, with |n| Store::put(n + Clock::now()));
+    let d = run_once(42, with |n| Store::put(n));
+    println!("{a} {b} {c} {d} {}", Store::len());
+}
+"##;
+
+#[test]
+fn generic_fn_closures_compile_and_run() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("lowering_generic_fn");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("generic_closures.rsfx");
+    std::fs::write(&file, GENERIC_CLOSURES_PROGRAM).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_rsfx"))
+        .arg("--work-dir")
+        .arg(&dir)
+        .arg("run")
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "25 13 2 3 3\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
