@@ -15,6 +15,38 @@ impl Span {
     }
 }
 
+/// A doc comment as it is written (`///`, `//!`, `/** */` or `/*! */`), which may take several
+/// lines, and the line it starts on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocComment {
+    pub text: String,
+    pub span: Span,
+}
+
+/// An outer attribute (`#[must_use]`) as it is written, and the line it starts on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attr {
+    pub text: String,
+    pub span: Span,
+}
+
+impl Attr {
+    /// `#[property]`, with options or without: `rsfx test` tries the function.
+    pub fn is_property(&self) -> bool {
+        self.text.trim().starts_with("#[property")
+    }
+
+    /// `#[no_alloc]`: what it marks allocates nothing on the heap.
+    pub fn is_no_alloc(&self) -> bool {
+        self.text.trim() == "#[no_alloc]"
+    }
+
+    /// `#[test]`: the function is there for `cargo test`.
+    pub fn is_test(&self) -> bool {
+        self.text.trim() == "#[test]"
+    }
+}
+
 /// First-class effect tracked in function signatures (`with { Console, FS, ... }`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Effect {
@@ -211,15 +243,15 @@ pub struct EffectMethod {
 /// User-defined effect trait declared with `#[effect] trait Name { ... }`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectTraitDecl {
+    pub docs: Vec<DocComment>,
     pub effect: Effect,
     pub name: String,
     /// The trait as Rust, with blanks in place of what only rsfx reads.
     pub raw_trait: String,
     pub methods: Vec<EffectMethod>,
-    /// Number of leading outer doc lines attached at the front of `raw_trait`.
-    pub doc_lines: usize,
-    /// Source lines elided between those doc lines and the item header (e.g. `#[effect]`).
-    pub doc_gap: usize,
+    /// The lines of `raw_trait` (the first is 0) that start with the blanks a mark of rsfx left,
+    /// and the empty lines that follow one it left empty.
+    pub blanked: BTreeSet<usize>,
     pub span: Span,
 }
 
@@ -227,22 +259,24 @@ pub struct EffectTraitDecl {
 /// holds ports (`#[effect] struct Name { ... }`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructDecl {
+    pub docs: Vec<DocComment>,
     pub name: String,
     pub raw_struct: String,
     /// `#[linear(or_error)]`: a proof, which may be dropped where the function leaves by an error.
     pub or_error: bool,
-    /// Number of leading outer doc lines attached at the front of `raw_struct`.
-    pub doc_lines: usize,
-    /// Source lines elided between those doc lines and the item header (e.g. `#[linear]`).
-    pub doc_gap: usize,
+    /// As in [`EffectTraitDecl`], for the lines of `raw_struct`.
+    pub blanked: BTreeSet<usize>,
     pub span: Span,
 }
 
 /// Parsed top-level function declaration in `.rsfx`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FnDecl {
-    /// Outer attributes (`#[must_use]`, ...), one per line, passed through to Rust.
-    pub attrs: String,
+    pub docs: Vec<DocComment>,
+    /// The inner doc comments at the start of the body, which has blanks in their place.
+    pub inner_docs: Vec<DocComment>,
+    /// Outer attributes (`#[must_use]`, ...), passed through to Rust.
+    pub attrs: Vec<Attr>,
     /// Visibility and qualifiers before `fn` (`pub(crate) const `), with a trailing space.
     pub visibility: String,
     pub name: String,
@@ -257,6 +291,9 @@ pub struct FnDecl {
     pub body: String,
     /// The line the body's `{` is on (a header may take several lines).
     pub body_span: Span,
+    /// The line the head starts on, behind the attributes.
+    pub head_span: Span,
+    /// The line of the first attribute, or of the head; its doc comments stand before it.
     pub span: Span,
 }
 
@@ -264,10 +301,21 @@ pub struct FnDecl {
 /// `impl Trait for Type { ... }` that uses what only rsfx reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImplBlock {
+    pub docs: Vec<DocComment>,
+    /// The inner doc comments that stand before the members.
+    pub inner_docs: Vec<DocComment>,
     pub header: String,
     pub methods: Vec<FnDecl>,
     /// Items that are not methods (`const`, `type`, macros), passed through to Rust.
-    pub raw_items: Vec<(String, Span)>,
+    pub raw_items: Vec<RawMember>,
+    pub span: Span,
+}
+
+/// A member of an `impl` block that is not a method.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawMember {
+    pub docs: Vec<DocComment>,
+    pub text: String,
     pub span: Span,
 }
 
@@ -287,6 +335,7 @@ pub struct ModuleContract {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item {
     ModDecl {
+        docs: Vec<DocComment>,
         attrs: String,
         visibility: String,
         name: String,
@@ -296,6 +345,7 @@ pub enum Item {
         span: Span,
     },
     ModInline {
+        docs: Vec<DocComment>,
         attrs: String,
         visibility: String,
         name: String,
@@ -310,7 +360,10 @@ pub enum Item {
     ImplBlock(ImplBlock),
     Function(FnDecl),
     RawRust {
+        docs: Vec<DocComment>,
         text: String,
+        /// As in [`EffectTraitDecl`], for the lines of `text`.
+        blanked: BTreeSet<usize>,
         span: Span,
     },
 }
@@ -336,17 +389,10 @@ pub struct Program {
 }
 
 impl FnDecl {
-    /// The lines of its doc comment, which stand before the line of its span.
-    pub fn doc_lines(&self) -> usize {
-        self.attrs
-            .lines()
-            .take_while(|line| line.starts_with("///"))
-            .count()
-    }
-
-    /// The line its `fn` is on.
-    pub fn head_line(&self) -> usize {
-        self.span.line + self.attrs.lines().count() - self.doc_lines()
+    /// Its attributes as one text, one behind the other, for who reads them as Rust.
+    pub fn attr_text(&self) -> String {
+        let texts: Vec<&str> = self.attrs.iter().map(|attr| attr.text.as_str()).collect();
+        texts.join("\n")
     }
 }
 

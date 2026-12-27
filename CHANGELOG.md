@@ -8,6 +8,15 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep `///` and `/** */` doc comments on the members of `impl` blocks in the Rust that `rsfx` generates, on the public function when a method has contracts (#16).
+- Keep block doc comments (`/** */`, `/*! */`) on items and modules (#17).
+- Keep inner doc comments at the start of an `impl` block, and report an error with its line, instead of dropping the text, for a doc comment there that documents nothing, an inner doc comment behind the members of an `impl` block or behind the outer doc comment of one, and an inner doc comment behind an attribute (#18).
+- Put the inner doc comments of a function body ahead of the `assert!` of its `requires`, so that the generated Rust compiles (#19).
+- Report `E0202` for a `#[linear]` struct only when it derives `Clone` or `Copy`, not when a doc comment uses either word.
+- Leave no line of blanks where a mark of `rsfx` (`#[linear]`, `#[effect]`, `#[mock]`, `#[transition]`) was taken out.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added

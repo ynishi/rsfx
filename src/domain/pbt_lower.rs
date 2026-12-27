@@ -4,7 +4,7 @@ use anyhow::{Result, bail};
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
 
-use crate::domain::ast::{ContractKind, Effect, EffectTraitDecl, FnDecl, Item, Program};
+use crate::domain::ast::{Attr, ContractKind, Effect, EffectTraitDecl, FnDecl, Item, Program};
 use crate::domain::fitted::Fitted;
 use crate::domain::lower::{LoweredRust, lower_with, renamed};
 use crate::domain::own_types::{Given, OwnTypes, cfg_of, cfgs};
@@ -387,7 +387,7 @@ impl Walk<'_> {
                 Item::Function(func) => {
                     let placed = Placed::function(func, module);
                     if let Some((runner, name)) = self.property(&placed, None, program, &mut end)? {
-                        let cfg = cfg_of(&func.attrs);
+                        let cfg = cfg_of(&func.attr_text());
                         calls.push_str(&format!("    {cfg}run.push(({name:?}, {runner}));\n"));
                     }
                 }
@@ -404,7 +404,7 @@ impl Walk<'_> {
                         {
                             let ty = within.held(&header.self_ty).to_token_stream();
                             let of_block = cfgs(&header.attrs);
-                            let cfg = format!("{of_block}{}", cfg_of(&placed.func.attrs));
+                            let cfg = format!("{of_block}{}", cfg_of(&placed.func.attr_text()));
                             end.push_str(&format!("\n{of_block}impl {ty} {{{runners}}}\n"));
                             calls.push_str(&format!(
                                 "    {cfg}run.push(({name:?}, <{ty}>::{runner}));\n"
@@ -560,7 +560,7 @@ impl Walk<'_> {
             seed: self.asked.seed.unwrap_or(cfg.seed),
         };
         out.push('\n');
-        out.push_str(&cfg_of(&func.attrs));
+        out.push_str(&cfg_of(&func.attr_text()));
         emit_property_runner(&property, program, self.symbols, &self.mocked, out)?;
         self.properties.push(name.clone());
         Ok(Some((runner, name)))
@@ -857,9 +857,10 @@ fn numbers_of(func: &FnDecl, program: &Program) -> (Vec<i128>, Vec<f64>) {
     (ints.into_iter().collect(), floats)
 }
 
-fn parse_property_attr(attrs: &str) -> Result<Option<PropertyConfig>> {
-    for line in attrs.lines() {
-        let trimmed = line.trim();
+/// What the `#[property]` among the attributes asks for, if there is one.
+fn parse_property_attr(attrs: &[Attr]) -> Result<Option<PropertyConfig>> {
+    for attr in attrs.iter().filter(|attr| attr.is_property()) {
+        let trimmed = attr.text.trim();
         if trimmed == "#[property]" {
             return Ok(Some(PropertyConfig::default()));
         }

@@ -68,15 +68,16 @@ fn read_modules(
     open: &mut Vec<PathBuf>,
 ) -> Result<()> {
     for item in &mut program.items {
-        let (attrs, visibility, name, contract, missing, span) = match item {
+        let (docs, attrs, visibility, name, contract, missing, span) = match item {
             Item::ModDecl {
+                docs,
                 attrs,
                 visibility,
                 name,
                 contract,
                 missing,
                 span,
-            } => (attrs, visibility, name, contract, missing, span),
+            } => (docs, attrs, visibility, name, contract, missing, span),
             Item::ModInline { name, program, .. } => {
                 let below = below.join(bare(name));
                 read_modules(store, program, &below, &below, open)?;
@@ -97,6 +98,7 @@ fn read_modules(
         }
         let read = read_file(store, &path, &inner, open)?;
         *item = Item::ModInline {
+            docs: docs.clone(),
             attrs: attrs.clone(),
             visibility: visibility.clone(),
             name: name.clone(),

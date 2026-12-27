@@ -240,22 +240,17 @@ fn check_linear_not_copied(
     for item in &program.items {
         match item {
             Item::LinearStruct(decl) => {
-                let derives_copy = decl
-                    .raw_struct
-                    .lines()
-                    .take_while(|line| {
-                        let t = line.trim_start();
-                        t.is_empty() || t.starts_with('#') || t.starts_with("///")
-                    })
-                    .any(|attr| derives(attr, "Clone") || derives(attr, "Copy"));
-                if derives_copy {
+                // One that cannot be read is said by rustc.
+                let derived = syn::parse_str::<syn::ItemStruct>(&decl.raw_struct)
+                    .is_ok_and(|read| read.attrs.iter().any(|attr| derives_copy(&attr.meta)));
+                if derived {
                     let said = Diagnostic::new(
                         "E0202",
                         format!(
                             "linear struct `{}` must not derive `Clone` or `Copy`",
                             decl.name
                         ),
-                        decl.span.line + docs_before(&decl.raw_struct),
+                        decl.span.line,
                     );
                     diagnostics.push(said.in_file(file));
                 }
@@ -290,23 +285,24 @@ fn check_ensures(placed: &Placed<'_>, diagnostics: &mut Vec<Diagnostic>) {
     }
 }
 
-/// How many lines stand before an item for its doc comment.
-fn docs_before(text: &str) -> usize {
-    let docs = text
-        .lines()
-        .take_while(|line| line.trim_start().starts_with("///"))
-        .count();
-    let between = text
-        .lines()
-        .skip(docs)
-        .take_while(|line| docs > 0 && line.is_empty())
-        .count();
-    docs + between
-}
-
-fn derives(attr: &str, name: &str) -> bool {
-    attr.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .any(|word| word == name)
+/// Whether an attribute derives `Clone` or `Copy`, by itself or under a `cfg_attr`.
+fn derives_copy(attr: &syn::Meta) -> bool {
+    type Metas = syn::punctuated::Punctuated<syn::Meta, syn::Token![,]>;
+    let syn::Meta::List(list) = attr else {
+        return false;
+    };
+    let Ok(given) = list.parse_args_with(Metas::parse_terminated) else {
+        return false;
+    };
+    if list.path.is_ident("derive") {
+        given.iter().any(|derived| {
+            let last = derived.path().segments.last();
+            last.is_some_and(|name| name.ident == "Clone" || name.ident == "Copy")
+        })
+    } else {
+        // The first of a `cfg_attr` is its condition.
+        list.path.is_ident("cfg_attr") && given.iter().skip(1).any(derives_copy)
+    }
 }
 
 #[cfg(test)]

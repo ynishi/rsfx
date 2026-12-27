@@ -1,7 +1,7 @@
 //! The items that the program's own `macro_rules!` make, written out: `id!(Key);` may stand for
 //! a type and its `impl`s.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::{Delimiter, Group, Ident, TokenStream, TokenTree};
 use quote::ToTokens;
@@ -20,6 +20,7 @@ pub fn expanded(program: &Program, symbols: &Symbols) -> Program {
     for item in &program.items {
         match item {
             Item::ModInline {
+                docs,
                 attrs,
                 visibility,
                 name,
@@ -28,6 +29,7 @@ pub fn expanded(program: &Program, symbols: &Symbols) -> Program {
                 span,
             } => {
                 items.push(Item::ModInline {
+                    docs: docs.clone(),
                     attrs: attrs.clone(),
                     visibility: visibility.clone(),
                     name: name.clone(),
@@ -36,8 +38,15 @@ pub fn expanded(program: &Program, symbols: &Symbols) -> Program {
                     span: *span,
                 });
             }
-            Item::RawRust { text, span } => match made_by(text, symbols) {
-                Some(text) => items.push(Item::RawRust { text, span: *span }),
+            Item::RawRust {
+                docs, text, span, ..
+            } => match made_by(text, symbols) {
+                Some(text) => items.push(Item::RawRust {
+                    docs: docs.clone(),
+                    text,
+                    blanked: BTreeSet::new(),
+                    span: *span,
+                }),
                 None => items.push(item.clone()),
             },
             _ => items.push(item.clone()),

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 
-use crate::domain::ast::{ContractKind, Diagnostic, Effect, FnDecl, Item, Program};
+use crate::domain::ast::{Attr, ContractKind, Diagnostic, Effect, FnDecl, Item, Program};
 use crate::domain::macros::expanded;
 use crate::domain::symbols::{
     ARRAY, Found, Imports, Placed, Receiver, SLICE, Symbols, Ty, params_of, submodule,
@@ -44,7 +44,7 @@ pub fn check_no_alloc(program: &Program, symbols: &Symbols, diagnostics: &mut Ve
 }
 
 fn is_marked(func: &FnDecl) -> bool {
-    func.attrs.lines().any(|line| line.trim() == "#[no_alloc]")
+    func.attrs.iter().any(Attr::is_no_alloc)
 }
 
 fn has_marked(program: &Program) -> bool {

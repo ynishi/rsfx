@@ -1,7 +1,7 @@
 //! Bodies that are hard to edit as text: they are checked, compiled by `rustc`, and run.
 
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
 
 const PROGRAM: &str = r##"
 #[effect]
@@ -228,4 +228,538 @@ fn effect_trait_default_method_compiles_and_runs() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// What `rsfx <command>` makes of a program.
+fn rsfx(name: &str, command: &str, program: &str) -> Output {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("main.rsfx");
+    std::fs::write(&file, program).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_rsfx"))
+        .current_dir(&dir)
+        .args(["--work-dir", "work", command, "main.rsfx"])
+        .output()
+        .unwrap()
+}
+
+/// The Rust of a program that `rsfx check` accepts.
+fn emitted(name: &str, program: &str) -> String {
+    let succeeded = |command: &str| {
+        let out = rsfx(name, command, program);
+        assert!(
+            out.status.success(),
+            "{command}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    succeeded("check");
+    succeeded("emit-rust")
+}
+
+/// `doc` is written once, and the line behind it starts with `next`.
+fn stands_above(rust: &str, doc: &str, next: &str) {
+    let lines: Vec<&str> = rust.lines().map(str::trim).collect();
+    let found: Vec<usize> = (0..lines.len()).filter(|at| lines[*at] == doc).collect();
+    assert_eq!(found.len(), 1, "{doc}: {rust}");
+    assert!(lines[found[0] + 1].starts_with(next), "{doc}: {rust}");
+}
+
+const MEMBER_DOCS_PROGRAM: &str = r##"
+pub struct Counter(u8);
+
+impl Counter {
+    /// The largest value.
+    pub const MAX: u8 = 9;
+
+    /** The smallest value. */
+    pub const MIN: u8 = 0;
+
+    /// The step.
+
+    // between the doc and the attribute
+    #[allow(dead_code)]
+    const STEP: u8 = 1;
+
+    /**
+     * The current value,
+     * as it is.
+     */
+    pub fn get(&self) -> u8 {
+        self.0
+    }
+
+    /// The next one.
+    // between the doc and the attribute
+    #[inline]
+    /// Said behind the attribute.
+
+    #[must_use]
+    pub fn next(&self) -> u8 {
+        self.0 + Self::STEP
+    }
+
+    //// four slashes
+    /*** three stars */
+    /**/
+    pub fn previous(&self) -> u8 {
+        self.0 - Self::STEP
+    }
+}
+
+fn main() {}
+"##;
+
+#[test]
+fn doc_comments_of_members_stand_above_them() {
+    let rust = emitted("member_docs", MEMBER_DOCS_PROGRAM);
+    for written in [
+        "/// The largest value.\npub const MAX: u8 = 9;\n",
+        "/** The smallest value. */\npub const MIN: u8 = 0;\n",
+        "/// The step.\n#[allow(dead_code)]\n    const STEP: u8 = 1;\n",
+        "/**\n     * The current value,\n     * as it is.\n     */\npub fn get(&self) -> u8 {\n",
+        "/// The next one.\n/// Said behind the attribute.\n#[inline]\n#[must_use]\npub fn next(&self) -> u8 {\n",
+    ] {
+        assert!(rust.contains(written), "{written}: {rust}");
+    }
+    for comment in ["four slashes", "three stars", "/**/"] {
+        assert!(!rust.contains(comment), "{comment}: {rust}");
+    }
+    insta::assert_snapshot!(rust);
+}
+
+const CONTRACT_DOCS_PROGRAM: &str = r##"
+#[effect]
+trait Clock { fn now(&self) -> u64; }
+
+pub struct Meter(u64);
+
+impl Meter {
+    /// With a clock.
+    pub fn at(&self) -> u64 with { Clock } { self.0 + Clock::now() }
+
+    /// Above nothing.
+    pub fn above(&self, n: u64) -> u64
+        requires n > 0
+    {
+        n + self.0
+    }
+
+    /// Never less.
+    pub fn grown(&self) -> u64
+        ensures result >= 1
+    {
+        self.0.max(1)
+    }
+
+    /// Known when compiled.
+    pub const fn one() -> u64
+        ensures result == 1
+    {
+        1
+    }
+}
+
+pub trait Size {
+    type Unit;
+    fn size(&self) -> Self::Unit;
+}
+
+impl Size for Meter {
+    /// What it is counted in.
+    type Unit = u64;
+
+    /// Never nothing.
+    fn size(&self) -> Self::Unit
+        ensures result > 0
+    {
+        self.0.max(1)
+    }
+}
+
+fn main() {}
+"##;
+
+#[test]
+fn doc_comments_stand_on_the_public_function_alone() {
+    let rust = emitted("contract_docs", CONTRACT_DOCS_PROGRAM);
+    stands_above(&rust, "/// With a clock.", "pub fn at(");
+    stands_above(&rust, "/// Above nothing.", "pub fn above(");
+    stands_above(&rust, "/// Never less.", "pub fn grown(");
+    stands_above(&rust, "/// Known when compiled.", "pub const fn one(");
+    stands_above(&rust, "/// What it is counted in.", "type Unit = u64;");
+    stands_above(&rust, "/// Never nothing.", "fn size(");
+    insta::assert_snapshot!(rust);
+}
+
+const ITEM_DOCS_PROGRAM: &str = r##"/*! The file. */
+
+/** A struct. */
+pub struct Plain;
+
+/** An enum. */
+pub enum Kind { One }
+
+/** A trait. */
+pub trait Shape { fn sides(&self) -> u8; }
+
+/** A proof. */
+#[linear]
+struct Proof;
+
+/** A function. */
+fn f() {}
+
+/** An impl. */
+impl Plain {}
+
+/** A module. */
+mod inner {
+    /*! Inside the module. */
+}
+
+/** A constant. */
+const ONE: u8 = 1;
+
+fn main() {}
+"##;
+
+#[test]
+fn block_doc_comments_of_items_are_kept() {
+    let rust = emitted("item_docs", ITEM_DOCS_PROGRAM);
+    // Behind the inner attribute of every generated file, and before the first item.
+    let at_top = "clippy::borrow_deref_ref)]\n/*! The file. */\n";
+    assert!(rust.contains(at_top), "{rust}");
+    stands_above(&rust, "/** A struct. */", "pub struct Plain;");
+    stands_above(&rust, "/** An enum. */", "pub enum Kind");
+    stands_above(&rust, "/** A trait. */", "pub trait Shape");
+    stands_above(&rust, "/** A proof. */", "struct Proof;");
+    stands_above(&rust, "/** A function. */", "fn f()");
+    stands_above(&rust, "/** An impl. */", "impl Plain");
+    stands_above(&rust, "/** A module. */", "mod inner");
+    stands_above(&rust, "/** A constant. */", "const ONE");
+    assert_eq!(rust.matches("/*! Inside the module. */").count(), 1);
+    insta::assert_snapshot!(rust);
+}
+
+const IMPL_INNER_DOCS_PROGRAM: &str = r##"
+pub struct A;
+pub struct B;
+
+impl A {
+    //! What `A` does,
+    //! said inside.
+
+    /// One.
+    pub fn one(&self) -> u8 { 1 }
+}
+
+impl B {
+    /*! What `B` does. */
+    pub const TWO: u8 = 2;
+}
+
+fn main() {}
+"##;
+
+#[test]
+fn inner_doc_comments_of_an_impl_stand_behind_its_brace() {
+    let rust = emitted("impl_inner_docs", IMPL_INNER_DOCS_PROGRAM);
+    for written in [
+        "impl A {\n//! What `A` does,\n//! said inside.\n",
+        "impl B {\n/*! What `B` does. */\n",
+    ] {
+        assert!(rust.contains(written), "{written}: {rust}");
+    }
+    insta::assert_snapshot!(rust);
+}
+
+const ATTRIBUTES_IN_DOCS_PROGRAM: &str = r##"
+pub struct Code(u8);
+
+/**
+Said of it:
+#[no_alloc]
+#[property]
+*/
+pub fn text(n: u8) -> String {
+    n.to_string()
+}
+
+impl Code {
+    /**
+    #[no_alloc]
+    #[property]
+    */
+    pub fn text(&self) -> String {
+        self.0.to_string()
+    }
+}
+
+fn main() {}
+"##;
+
+#[test]
+fn a_line_of_a_doc_comment_is_no_attribute() {
+    let rust = emitted("attributes_in_docs", ATTRIBUTES_IN_DOCS_PROGRAM);
+    for attr in ["#[no_alloc]", "#[property]"] {
+        let lines = rust.lines().filter(|line| line.trim() == attr);
+        assert_eq!(lines.count(), 2, "{attr}: {rust}");
+    }
+    insta::assert_snapshot!(rust);
+}
+
+const DOCS_BEHIND_EFFECT_PROGRAM: &str = r##"
+#[effect]
+/// A clock.
+/** That counts. */
+trait Clock {
+    fn now(&self) -> u64;
+}
+
+fn main() {}
+"##;
+
+#[test]
+fn doc_comments_behind_the_effect_mark_are_kept() {
+    let rust = emitted("docs_behind_effect", DOCS_BEHIND_EFFECT_PROGRAM);
+    let written = "/// A clock.\n/** That counts. */\ntrait Clock {\n";
+    assert!(rust.contains(written), "{rust}");
+    insta::assert_snapshot!(rust);
+}
+
+const MARKS_PROGRAM: &str = r##"
+#[effect]
+trait Store {
+    fn put(&mut self, n: u64);
+}
+
+#[effect]
+trait Door {
+    /// Opens it.
+    #[transition(Closed -> Open)]
+    fn open(&mut self);
+}
+
+/// A store for tests.
+#[mock(Store)]
+struct Kept(Vec<u64>);
+
+impl Store for Kept {
+    fn put(&mut self, n: u64) {
+        self.0.push(n);
+    }
+}
+
+/// A proof.
+#[linear]
+struct Proof;
+
+#[linear]
+struct Bare;
+
+/// Its ports.
+#[effect]
+struct Ports<'a, S: Store + ?Sized> { store: &'a S }
+
+fn main() {}
+"##;
+
+#[test]
+fn a_mark_of_rsfx_leaves_no_line_of_blanks() {
+    let rust = emitted("marks", MARKS_PROGRAM);
+    let blanks = rust
+        .lines()
+        .any(|line| !line.is_empty() && line.trim().is_empty());
+    assert!(!blanks, "{rust}");
+    stands_above(&rust, "/// Opens it.", "fn open(");
+    stands_above(&rust, "/// A store for tests.", "struct Kept(");
+    stands_above(&rust, "/// A proof.", "struct Proof;");
+    stands_above(&rust, "/// Its ports.", "struct Ports");
+    insta::assert_snapshot!(rust);
+}
+
+#[test]
+fn an_empty_line_behind_a_mark_is_not_written() {
+    let program = r##"
+#[effect]
+trait Store {
+    fn put(&mut self, n: u64);
+}
+
+#[effect]
+trait Door {
+    /// Opens it.
+    #[transition(Closed -> Open)]
+
+    fn open(&mut self);
+}
+
+/// A store for tests.
+#[mock(Store)]
+
+struct Kept(Vec<u64>);
+
+/// A proof.
+#[linear]
+
+
+struct Proof;
+
+/// Its ports.
+#[effect]
+
+struct Ports<'a, S: Store + ?Sized> { store: &'a S }
+
+/// Not of a mark.
+#[derive(Debug)]
+
+struct Plain;
+
+fn main() {}
+"##;
+    let rust = emitted("empty_behind_mark", program);
+    stands_above(&rust, "/// Opens it.", "fn open(");
+    stands_above(&rust, "/// A store for tests.", "struct Kept(");
+    stands_above(&rust, "/// A proof.", "struct Proof;");
+    stands_above(&rust, "/// Its ports.", "struct Ports");
+    let plain = "/// Not of a mark.\n#[derive(Debug)]\n\nstruct Plain;\n";
+    assert!(rust.contains(plain), "{rust}");
+}
+
+#[test]
+fn a_mark_on_the_line_of_what_it_marks_leaves_no_blanks_before_it() {
+    let program = r##"
+#[effect]
+trait Store {
+    fn put(&mut self, n: u64);
+}
+
+#[effect]
+trait Door {
+    /// Opens it.
+    #[transition(Closed -> Open)] fn open(&mut self);
+}
+
+/// A store for tests.
+#[mock(Store)] struct Kept(Vec<u64>);
+
+/// A pass.
+#[linear] pub struct Pass;
+
+/// A proof.
+#[linear(
+    or_error
+)] struct Proof;
+
+/// Its ports.
+#[effect] struct Ports<'a, S: Store + ?Sized> { store: &'a S }
+
+fn main() {}
+"##;
+    let rust = emitted("mark_on_the_line", program);
+    for written in [
+        "/// Opens it.\nfn open(&mut self);\n",
+        "/// A store for tests.\nstruct Kept(Vec<u64>);\n",
+        "/// A pass.\npub struct Pass;\n",
+        "/// A proof.\nstruct Proof;\n",
+        "/// Its ports.\nstruct Ports<",
+    ] {
+        assert!(rust.contains(written), "{written}: {rust}");
+    }
+}
+
+const MARK_IN_A_DOC_PROGRAM: &str = r##"
+#[derive(Debug)]
+/// Not the mark: #[linear]
+#[linear]
+struct Token;
+
+fn main() {}
+"##;
+
+#[test]
+fn the_mark_is_taken_out_and_not_its_name_in_a_doc_comment() {
+    let rust = emitted("mark_in_a_doc", MARK_IN_A_DOC_PROGRAM);
+    let written = "#[derive(Debug)]\n/// Not the mark: #[linear]\nstruct Token;\n";
+    assert!(rust.contains(written), "{rust}");
+    insta::assert_snapshot!(rust);
+}
+
+const BODY_INNER_DOCS_PROGRAM: &str = r##"
+pub fn plain() -> u8 {
+    //! Nothing is asked of it.
+    1
+}
+
+pub fn asked(n: u8) -> u8
+    requires n > 0
+{
+    //! Asked.
+    n
+}
+
+pub fn promised(n: u8) -> u8
+    ensures result >= n
+{
+    /*! Promised. */
+    n
+}
+
+pub const fn known() -> u8
+    ensures result == 1
+{
+    //! Known.
+    1
+}
+
+fn main() {}
+"##;
+
+#[test]
+fn inner_doc_comments_of_a_body_stand_behind_the_brace_of_the_public_function() {
+    let rust = emitted("body_inner_docs", BODY_INNER_DOCS_PROGRAM);
+    let lines: Vec<&str> = rust.lines().collect();
+    for (doc, head) in [
+        ("//! Nothing is asked of it.", "pub fn plain("),
+        ("//! Asked.", "pub fn asked("),
+        ("/*! Promised. */", "pub fn promised("),
+        ("//! Known.", "pub const fn known("),
+    ] {
+        assert_eq!(rust.matches(doc).count(), 1, "{doc}: {rust}");
+        let at = lines.iter().position(|line| line.trim() == doc).unwrap();
+        let before = lines[at - 1];
+        assert!(
+            before.starts_with(head) && before.ends_with('{'),
+            "{doc}: {rust}"
+        );
+    }
+    insta::assert_snapshot!(rust);
+}
+
+#[test]
+fn a_word_of_a_doc_comment_is_no_derive() {
+    let program = r##"
+/// Neither `Clone` nor `Copy`.
+#[linear]
+struct Once;
+
+#[derive(Debug)]
+/// Not a `Clone`.
+#[linear]
+struct Twice;
+
+fn main() {}
+"##;
+    emitted("derive_in_a_doc", program);
+    let program = "#[linear]\n#[derive(Clone)]\nstruct A;\n#[linear]\n#[cfg_attr(all(), derive(Clone))]\nstruct B;\nfn main() {}\n";
+    let out = rsfx("derive_copied", "check", program);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "{text}");
+    for line in [1, 4] {
+        let said = format!("error[E0202] main.rsfx:{line}: ");
+        assert!(text.contains(&said), "{said}: {text}");
+    }
 }

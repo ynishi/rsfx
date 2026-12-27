@@ -252,6 +252,195 @@ fn main() {}
 }
 
 #[test]
+fn a_doc_comment_of_a_member_or_a_block_does_not_move_the_lines() {
+    let main = r#"struct Own;
+impl Own {
+    /// One.
+    /// Two.
+    fn signature(&self, a: Missing1) {}
+
+    /** One.
+    Two.
+    */
+    #[inline]
+    fn body(&self) {
+        //! Inside.
+        let x: Missing2;
+    }
+
+    /** One.
+    Two. */
+    const C: Missing3 = 0;
+
+    /** One.
+    Two. */
+    fn kept(&self) -> u64
+        ensures result > 0
+    {
+        let x: u64 = "a";
+        1
+    }
+}
+
+/** One.
+Two.
+*/
+struct Raw {
+    a: Missing4,
+}
+
+/** One.
+Two.
+*/
+fn free(a: Missing5) {}
+
+/** One.
+Two.
+*/
+#[linear]
+struct Lin {
+    a: Missing6,
+}
+fn main() {}
+"#;
+    let text = said("block-docs", "check", &[("main.rsfx", main)]);
+    let lines: Vec<usize> = main
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains("Missing") || line.contains("let x: u64"))
+        .map(|(at, _)| at + 1)
+        .collect();
+    for line in &lines {
+        assert!(
+            text.contains(&format!(" main.rsfx:{line}: ")),
+            "{line}: {text}"
+        );
+    }
+    assert_eq!(text.lines().count(), lines.len(), "{text}");
+}
+
+#[test]
+fn an_attribute_behind_a_doc_comment_is_said_of_its_line() {
+    let main = "struct Own;\nimpl Own {\n    #[inline]\n    /// Doc.\n    #[must_usee]\n    fn a(&self) {}\n}\n#[inline]\n/// Doc.\n#[must_usee]\nfn b() {}\nfn main() {}\n";
+    let text = said("attribute-behind-doc", "check", &[("main.rsfx", main)]);
+    for line in [5, 10] {
+        assert!(
+            text.contains(&format!("error[RUSTC] main.rsfx:{line}: ")),
+            "{line}: {text}"
+        );
+    }
+}
+
+#[test]
+fn a_doc_comment_that_cannot_be_kept_is_said_of_its_line() {
+    let inherent = "struct A;\nimpl A {\n    fn a(&self) {}\n";
+    let of_trait = "struct A;\ntrait T { fn a(&self) -> u8; }\nimpl T for A {\n    fn a(&self) -> u8 ensures result > 0 { 1 }\n";
+    for (name, head, line) in [("inherent", inherent, 4), ("trait", of_trait, 5)] {
+        for (kind, doc, why) in [
+            (
+                "dangling",
+                "/// About nothing.",
+                "this doc comment documents nothing",
+            ),
+            (
+                "late",
+                "//! Late.",
+                "an inner doc comment stands before the members of its `impl`",
+            ),
+        ] {
+            let main = format!("{head}    {doc}\n}}\nfn main() {{}}\n");
+            let text = said(&format!("{name}-{kind}"), "check", &[("main.rsfx", &main)]);
+            let said_of = format!("main.rsfx: line {line}: {why}");
+            assert!(text.contains(&said_of), "{said_of}: {text}");
+        }
+    }
+    let behind_attribute = "an inner doc comment cannot follow an attribute";
+    for (name, head, line, why) in [
+        (
+            "attribute-fn",
+            "#[inline]\n//! Late.\nfn a() {}\n",
+            2,
+            behind_attribute,
+        ),
+        (
+            "attribute-effect",
+            "#[effect]\n//! Late.\ntrait T { fn a(&self); }\n",
+            2,
+            behind_attribute,
+        ),
+        (
+            "attribute-trait-impl",
+            "struct A;\ntrait T { fn a(&self) -> u8; }\nimpl T for A {\n    #[inline]\n    //! Late.\n    fn a(&self) -> u8 ensures result > 0 { 1 }\n}\n",
+            5,
+            behind_attribute,
+        ),
+        (
+            "outer-doc",
+            "struct A;\nimpl A {\n    /// Of the member.\n    //! Late.\n    fn a(&self) {}\n}\n",
+            4,
+            "an inner doc comment cannot follow an outer doc comment",
+        ),
+    ] {
+        let main = format!("{head}fn main() {{}}\n");
+        let text = said(name, "check", &[("main.rsfx", &main)]);
+        let said_of = format!("main.rsfx: line {line}: {why}");
+        assert!(text.contains(&said_of), "{said_of}: {text}");
+    }
+}
+
+#[test]
+fn an_empty_line_behind_a_mark_does_not_move_the_lines() {
+    let main = r#"#[effect]
+trait Store {
+    fn put(&mut self, n: u64);
+}
+
+#[effect]
+trait Door {
+    /// Opens it.
+    #[transition(Closed -> Open)]
+
+    fn open(&mut self, a: Missing1);
+}
+
+/// A store for tests.
+#[mock(Store)]
+
+struct Kept {
+    a: Missing2,
+}
+
+/// A proof.
+#[linear]
+
+struct Proof {
+    a: Missing3,
+}
+
+/// Its ports.
+#[effect]
+
+struct Ports<'a, S: Store + ?Sized> {
+    store: &'a S,
+    a: Missing4,
+}
+fn main() {}
+"#;
+    let text = said("empty-behind-mark", "check", &[("main.rsfx", main)]);
+    for (at, _) in main
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains("Missing"))
+    {
+        let line = at + 1;
+        assert!(
+            text.contains(&format!(" main.rsfx:{line}: ")),
+            "{line}: {text}"
+        );
+    }
+}
+
+#[test]
 fn a_test_that_does_not_compile_is_said_of_its_line() {
     let property = "    #[property]\n    fn p(n: u64) -> bool with {} { n == n }\n";
     let main = format!("mod a {{\n{property}{property}}}\nmod b {{\n    pub fn wrong() -> u64 {{ \"x\" }}\n}}\nfn main() {{}}\n")
