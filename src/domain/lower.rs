@@ -158,6 +158,18 @@ fn lower_items(
                         };
                         edits.insert((at, at), format!("{comma}{}", params.join(", ")));
                     }
+                    if method.declares
+                        && let Some(body_range) = &method.body_range
+                        && let Some(placed) = symbols.default_method_placed(decl, method, module)
+                        && let Ok(analysis) = analyze(&placed, symbols)
+                    {
+                        for ((start, end), replacement) in analysis.edits {
+                            edits.insert(
+                                (body_range.start + start, body_range.start + end),
+                                replacement,
+                            );
+                        }
+                    }
                 }
                 for (offset, line) in apply_edits(&decl.raw_trait, &edits).lines().enumerate() {
                     span_map.insert(*out_line, decl.span.line + offset);

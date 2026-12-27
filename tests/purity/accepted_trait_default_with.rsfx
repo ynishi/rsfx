@@ -1,0 +1,29 @@
+// accepted
+#[effect]
+trait Clock { fn now(&self) -> u64; }
+
+#[effect]
+trait Store {
+    fn put(&mut self, value: u64) -> usize;
+    fn put_now(&mut self) -> usize with { Clock } {
+        let at = Clock::now();
+        self.put(at)
+    }
+}
+
+struct FixedClock(u64);
+impl Clock for FixedClock { fn now(&self) -> u64 { self.0 } }
+
+struct MemStore { count: usize }
+impl Store for MemStore {
+    fn put(&mut self, _value: u64) -> usize {
+        self.count += 1;
+        self.count
+    }
+}
+
+fn record() -> usize with { Clock, mut Store } {
+    Store::put_now()
+}
+
+fn main() {}

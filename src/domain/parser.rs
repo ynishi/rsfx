@@ -1508,13 +1508,16 @@ fn read_effect_trait(
             hidden.push(clause..parser.pos);
             parser.skip_ws_and_comments();
         }
-        if declares && parser.peek_char() == Some('{') {
-            bail!(
-                "line {}: `{name}` has a body in its `#[effect] trait`, and cannot have a `with` there",
-                line_at(start)
-            );
-        }
-        let _ = parser.consume_raw_item();
+        let body_range = if parser.peek_char() == Some('{') {
+            let body_start = parser.pos;
+            let body_line = line_at(body_start);
+            let body = parser.consume_balanced('{', '}')?;
+            parse_body(&body, body_line)?;
+            Some(body_start..parser.pos)
+        } else {
+            let _ = parser.consume_raw_item();
+            None
+        };
         methods.push(EffectMethod {
             name,
             takes_mut: params.contains("&mut self"),
@@ -1523,6 +1526,8 @@ fn read_effect_trait(
             effects,
             effect_aliases,
             params_end,
+            declares,
+            body_range,
             span: Span::new(line_at(start)),
         });
     }
