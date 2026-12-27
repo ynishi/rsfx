@@ -679,6 +679,19 @@ impl<T: __RsfxGen, E: __RsfxGen> __RsfxGen for Result<T, E> {
     }
 }
 
+impl __RsfxGen for std::io::Error {
+    fn sample(inputs: &mut __RsfxInputs<'_>, attempt: usize) -> Option<__RsfxTree> {
+        String::sample(inputs, attempt)
+    }
+    fn shrink(tree: &__RsfxTree) -> Vec<__RsfxTree> { String::shrink(tree) }
+    fn build(tree: &__RsfxTree) -> Option<Self> {
+        String::build(tree).map(std::io::Error::other)
+    }
+    fn show(tree: &__RsfxTree) -> String {
+        format!("std::io::Error::other({})", String::show(tree))
+    }
+}
+
 impl<T: __RsfxGen> __RsfxGen for Vec<T> {
     fn sample(inputs: &mut __RsfxInputs<'_>, attempt: usize) -> Option<__RsfxTree> {
         let len = inputs.len(attempt);

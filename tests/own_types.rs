@@ -206,16 +206,17 @@ fn bounded(n: u8, f: impl Fn(u8) -> u8) -> u8 requires f(n) < 9 ensures result <
 fn kept(all: Vec<u8>, mut keep: impl FnMut(&u8) -> bool) -> usize ensures result <= all.len() { all.into_iter().filter(|n| keep(n)).count() }
 fn hidden(one: Opaque, once: impl FnOnce(&Opaque, &mut Vec<u8>)) -> u8 ensures result == 0 { once(&one, &mut Vec::new()); 0 }
 fn lends(f: impl Fn(&str) -> &str) ensures true { f("a"); }
+fn lends_mut(f: impl Fn(&mut u64) -> &mut u64) ensures true { let mut x = 1; f(&mut x); }
 "#;
     let (ok, text) = tested("functions", program);
-    for name in ["Page::same", "twice", "bounded", "kept", "hidden"] {
+    for name in ["Page::same", "twice", "bounded", "kept", "hidden", "lends"] {
         assert!(
             text.contains(&format!("PASS {name} (1000 cases")),
             "{name}: {text}"
         );
     }
     assert!(
-        ok && text.contains("SKIPPED lends: there is no way to make a `&str`"),
+        ok && text.contains("SKIPPED lends_mut: there is no way to make a `&mut u64`"),
         "{text}"
     );
     // It does not always give the same, and is said as simply as it can be.
@@ -343,6 +344,62 @@ fn h(n: u64) -> bool ensures result == (n > 5) { n > 5 }
         "PASS h (1000 cases",
     ] {
         assert!(text.contains(said), "{said}: {text}");
+    }
+    assert!(ok, "{text}");
+}
+
+#[test]
+fn result_aliases_and_ref_returning_functions_are_generated() {
+    let program = r#"
+mod fake_anyhow {
+    #[derive(Debug)]
+    pub struct Error;
+    pub type Result<T> = std::result::Result<T, Error>;
+}
+
+pub struct Tag(String);
+impl Tag {
+    pub fn parse(s: &str) -> fake_anyhow::Result<Self> {
+        if s.is_empty() { Err(fake_anyhow::Error) } else { Ok(Self(s.to_string())) }
+    }
+    pub fn len(&self) -> usize ensures result > 0 { self.0.len() }
+}
+
+fn with_io_result(r: &std::io::Result<u64>) -> bool ensures result == r.is_ok() { r.is_ok() }
+fn with_result_fn(x: u64, f: &impl Fn(u64) -> fake_anyhow::Result<u64>) -> bool
+    ensures result == f(x).is_ok()
+{
+    f(x).is_ok()
+}
+fn with_str_ref_fn<'a>(x: u64, f: &impl Fn(u64) -> &'a str) -> usize
+    ensures result == f(x).len()
+{
+    f(x).len()
+}
+fn with_slice_ref_fn<'a>(x: u64, f: &impl Fn(u64) -> &'a [u8]) -> usize
+    ensures result == f(x).len()
+{
+    f(x).len()
+}
+fn with_val_ref_fn<'a>(x: u64, f: &impl Fn(u64) -> &'a u64) -> u64
+    ensures result == *f(x)
+{
+    *f(x)
+}
+"#;
+    let (ok, text) = tested("result-and-ref-fn", program);
+    for name in [
+        "Tag::len",
+        "with_io_result",
+        "with_result_fn",
+        "with_str_ref_fn",
+        "with_slice_ref_fn",
+        "with_val_ref_fn",
+    ] {
+        assert!(
+            text.contains(&format!("PASS {name} (1000 cases")),
+            "{name}: {text}"
+        );
     }
     assert!(ok, "{text}");
 }
