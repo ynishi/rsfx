@@ -201,6 +201,10 @@ pub struct EffectMethod {
     pub effect_aliases: Vec<String>,
     /// Where in `raw_trait` the capabilities go: the `)` of its parameters.
     pub params_end: usize,
+    /// Whether this method declared an explicit `with` clause.
+    pub declares: bool,
+    /// Byte range of the default method body `{ ... }` inside `raw_trait`, if present.
+    pub body_range: Option<std::ops::Range<usize>>,
     pub span: Span,
 }
 

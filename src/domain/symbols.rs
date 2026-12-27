@@ -11,7 +11,8 @@ use syn::parse::{ParseStream, Parser};
 use syn::spanned::Spanned;
 
 use crate::domain::ast::{
-    Diagnostic, Effect, EffectSet, FnDecl, ImplBlock, Item, Program, Span, StateTransition,
+    Diagnostic, Effect, EffectMethod, EffectSet, EffectTraitDecl, FnDecl, ImplBlock, Item, Program,
+    Span, StateTransition,
 };
 use crate::domain::std_effects::{
     is_cell, outside_effect, static_effect, std_effect, std_method_effect,
@@ -1255,7 +1256,19 @@ impl Symbols {
                 }
                 Item::EffectTrait(decl) => {
                     let line = decl.span.line;
+                    let start = code.len();
                     self.collect_raw_code(&decl.raw_trait, line, module, code, unreadable);
+                    for placed in &mut code[start..] {
+                        if let Some(method) = decl.methods.iter().find(|m| {
+                            m.declares && m.body_range.is_some() && m.name == placed.func.name
+                        }) {
+                            let func = placed.func.to_mut();
+                            func.effects = method.effects.clone();
+                            func.declares = true;
+                            placed.lowered = true;
+                            placed.handles = None;
+                        }
+                    }
                 }
                 Item::ModDecl {
                     name,
@@ -1657,9 +1670,44 @@ impl Symbols {
 
     /// The effects the head of a function hands it by its parameters: it has no `with`, and
     /// takes ports as ordinary arguments.
+    /// Build a `Placed` for a default method with `with { .. }` inside an `#[effect] trait`.
+    pub fn default_method_placed<'a>(
+        &self,
+        decl: &EffectTraitDecl,
+        method: &EffectMethod,
+        module: &str,
+    ) -> Option<Placed<'a>> {
+        let mut code = Vec::new();
+        let mut unreadable = Vec::new();
+        self.collect_raw_code(
+            &decl.raw_trait,
+            decl.span.line,
+            module,
+            &mut code,
+            &mut unreadable,
+        );
+        for mut placed in code {
+            if placed.func.name == method.name {
+                let func = placed.func.to_mut();
+                func.effects = method.effects.clone();
+                func.declares = true;
+                placed.lowered = true;
+                placed.handles = None;
+                return Some(placed);
+            }
+        }
+        None
+    }
+
     pub fn handed(&self, placed: &Placed<'_>) -> BTreeSet<Effect> {
         let (func, module) = (&*placed.func, &*placed.module);
         if func.declares {
+            if let Some(owner) = placed.owner.as_deref()
+                && let Some(effect) = self.effects.get(owner)
+                && params_of(func).receiver != Receiver::None
+            {
+                return BTreeSet::from([effect.clone()]);
+            }
             return BTreeSet::new();
         }
         // A `where` clause stands behind the type that is returned.

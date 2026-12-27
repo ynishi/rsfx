@@ -165,3 +165,67 @@ fn generic_fn_closures_compile_and_run() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+const EFFECT_TRAIT_DEFAULT_METHOD_PROGRAM: &str = r##"
+#[effect]
+trait Clock { fn now(&self) -> u64; }
+
+#[effect]
+trait Store {
+    fn put(&mut self, value: u64) -> usize;
+    fn put_now(&mut self, delta: u64) -> usize with { Clock } {
+        let ts = Clock::now() + delta;
+        self.put(ts)
+    }
+    fn last(&self) -> u64;
+}
+
+struct FixedClock(u64);
+impl Clock for FixedClock {
+    fn now(&self) -> u64 { self.0 }
+}
+
+struct MemStore { values: Vec<u64> }
+impl Store for MemStore {
+    fn put(&mut self, value: u64) -> usize {
+        self.values.push(value);
+        self.values.len()
+    }
+    fn last(&self) -> u64 {
+        self.values.last().copied().unwrap_or(0)
+    }
+}
+
+fn record_two() -> (usize, u64) with { Clock, mut Store } {
+    let n = Store::put_now(5);
+    (n, Store::last())
+}
+
+fn main() with { Console } {
+    using Clock = FixedClock(100);
+    using mut Store = MemStore { values: Vec::new() };
+    let (n, v) = record_two();
+    println!("{n} {v}");
+}
+"##;
+
+#[test]
+fn effect_trait_default_method_compiles_and_runs() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("lowering_effect_default_method");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("effect_default.rsfx");
+    std::fs::write(&file, EFFECT_TRAIT_DEFAULT_METHOD_PROGRAM).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_rsfx"))
+        .arg("--work-dir")
+        .arg(&dir)
+        .arg("run")
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "1 105\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

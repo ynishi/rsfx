@@ -1,0 +1,15 @@
+// refused: E0101
+#[effect]
+trait Clock { fn now(&self) -> u64; }
+
+#[effect]
+trait Store {
+    fn put(&mut self, value: u64) -> usize;
+    fn put_now(&mut self) -> usize with { Clock } {
+        println!("undeclared console");
+        let at = Clock::now();
+        self.put(at)
+    }
+}
+
+fn main() {}
