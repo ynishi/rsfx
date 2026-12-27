@@ -216,6 +216,10 @@ pub struct EffectTraitDecl {
     /// The trait as Rust, with blanks in place of what only rsfx reads.
     pub raw_trait: String,
     pub methods: Vec<EffectMethod>,
+    /// Number of leading outer doc lines attached at the front of `raw_trait`.
+    pub doc_lines: usize,
+    /// Source lines elided between those doc lines and the item header (e.g. `#[effect]`).
+    pub doc_gap: usize,
     pub span: Span,
 }
 
@@ -227,6 +231,10 @@ pub struct StructDecl {
     pub raw_struct: String,
     /// `#[linear(or_error)]`: a proof, which may be dropped where the function leaves by an error.
     pub or_error: bool,
+    /// Number of leading outer doc lines attached at the front of `raw_struct`.
+    pub doc_lines: usize,
+    /// Source lines elided between those doc lines and the item header (e.g. `#[linear]`).
+    pub doc_gap: usize,
     pub span: Span,
 }
 
