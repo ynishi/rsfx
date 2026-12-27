@@ -1,0 +1,6 @@
+// refused: E0101
+use std::fs::File;
+fn dump(file: &mut File) with {} {
+    ext_crate::write_out(file);
+}
+fn main() {}

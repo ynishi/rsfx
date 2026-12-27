@@ -1161,6 +1161,28 @@ impl Walk<'_> {
         }
     }
 
+    /// Passing a tracked std I/O resource (e.g. `&mut File`, `&mut TcpStream`, `&mut Command`)
+    /// into an unknown/external function requires the corresponding effect.
+    fn check_external_io_args(
+        &mut self,
+        args: &Punctuated<Expr, syn::Token![,]>,
+        given: &[Option<Ty>],
+        callee: &str,
+        line: usize,
+    ) {
+        for (arg, ty) in args.iter().zip(given) {
+            let ty = ty
+                .as_ref()
+                .filter(|ty| ty.is_known())
+                .cloned()
+                .or_else(|| self.reading.expr(arg.span()).cloned());
+            let ty = ty.filter(|ty| !self.symbols.types.contains(&ty.pointee().name));
+            if let Some(effect) = ty.as_ref().and_then(outside) {
+                self.call_std(&effect, callee, line);
+            }
+        }
+    }
+
     fn ambiguous(&mut self, callee: &str, line: usize) {
         self.report(
             "E0105",
@@ -2268,11 +2290,23 @@ impl Walk<'_> {
             }
             Callee::Unknown => {
                 let given = self.args(&call.args, None);
-                if let Some(method) = found.iter().find_map(|found| io_function(&found.path)) {
-                    for (arg, ty) in call.args.iter().zip(&given) {
-                        self.use_outside(arg, ty.as_ref(), method, &callee, line);
-                    }
-                }
+                let is_io_fn =
+                    if let Some(method) = found.iter().find_map(|found| io_function(&found.path)) {
+                        for (arg, ty) in call.args.iter().zip(&given) {
+                            self.use_outside(arg, ty.as_ref(), method, &callee, line);
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                let is_mem_op = matches!(names.as_slice(), [.., of, _] if of == "mem")
+                    || matches!(last, "drop" | "forget");
+                let is_io_wrapper_ctor = matches!(
+                    names.as_slice(),
+                    [.., ty, ctor]
+                        if matches!(ty.as_str(), "BufReader" | "BufWriter" | "LineWriter")
+                            && matches!(ctor.as_str(), "new" | "with_capacity")
+                );
                 if let [.., of, name] = names.as_slice()
                     && of == "mem"
                     && let Some(Expr::Reference(from)) = call.args.first()
@@ -2291,16 +2325,26 @@ impl Walk<'_> {
                         self.discard(ty.as_ref(), line);
                     }
                 }
+                let variant = self.variant_named(&found);
+                let tuple_ty = self.type_named(&found);
+                if !is_io_fn
+                    && !is_mem_op
+                    && !is_io_wrapper_ctor
+                    && variant.is_none()
+                    && tuple_ty.is_none()
+                {
+                    self.check_external_io_args(&call.args, &given, &callee, line);
+                }
                 let given = given
                     .into_iter()
                     .enumerate()
                     .map(|(idx, ty)| (idx.to_string(), ty));
                 let given: Vec<(String, Option<Ty>)> = given.collect();
-                if let Some(variant) = self.variant_named(&found) {
+                if let Some(variant) = variant {
                     return Some(self.symbols.built(&variant, &given));
                 }
                 // `Name(..)` of a tuple struct.
-                self.type_named(&found).map(|ty| self.made(ty))
+                tuple_ty.map(|ty| self.made(ty))
             }
         }
     }
@@ -2420,7 +2464,13 @@ impl Walk<'_> {
                 None
             }
             Callee::Unknown => {
-                self.args(&call.args, None);
+                let given = self.args(&call.args, None);
+                let is_known_std_receiver = on
+                    .as_ref()
+                    .is_some_and(|on| types::is_std(&on.pointee().name));
+                if !is_known_std_receiver {
+                    self.check_external_io_args(&call.args, &given, &name, line);
+                }
                 self.looked_at(ty.as_ref(), place, line);
                 matches!(name.as_str(), "clone" | "to_owned")
                     .then(|| ty.map(Ty::owned))
@@ -3888,5 +3938,43 @@ fn f(all: &[Outer]) -> String with {} { all[0].read_it() }
                 ("using Tack = 1; spend(p)", &["E0106"]),
             ],
         );
+    }
+
+    #[test]
+    fn passing_std_io_resource_to_external_function_requires_effect() {
+        let refused_fn = r#"
+use std::fs::File;
+fn dump(file: &mut File) with {} { serde_json::to_writer(file, &1); }
+"#;
+        let diags = check_effects(&parse_program(refused_fn).unwrap());
+        assert_eq!(
+            diags.into_iter().map(|d| d.code).collect::<Vec<_>>(),
+            ["E0101"]
+        );
+
+        let allowed_fn = r#"
+use std::fs::File;
+fn dump(file: &mut File) with { FS } { serde_json::to_writer(file, &1); }
+"#;
+        let diags = check_effects(&parse_program(allowed_fn).unwrap());
+        assert!(diags.is_empty(), "{diags:?}");
+
+        let refused_method = r#"
+use std::fs::File;
+fn dump(w: &ext::Writer, file: &mut File) with {} { w.write_to(file); }
+"#;
+        let diags = check_effects(&parse_program(refused_method).unwrap());
+        assert_eq!(
+            diags.into_iter().map(|d| d.code).collect::<Vec<_>>(),
+            ["E0101"]
+        );
+
+        let wrapper_ctor = r#"
+use std::fs::File;
+use std::io::BufWriter;
+fn wrap(file: File) -> BufWriter<File> with {} { BufWriter::new(file) }
+"#;
+        let diags = check_effects(&parse_program(wrapper_ctor).unwrap());
+        assert!(diags.is_empty(), "{diags:?}");
     }
 }
