@@ -1,0 +1,11 @@
+// refused: E0101
+#[effect]
+trait PassStore { fn head(&self) -> u32; fn write(&mut self, n: u32); }
+#[effect]
+trait MergeStore: PassStore { fn merges(&mut self) -> u32; }
+#[effect]
+trait Clock { fn pause(&self); }
+#[effect]
+trait Hasher { fn id(&self) -> u32; }
+fn moving<S: PassStore + ?Sized>() -> u32 with { mut S } { MergeStore::merges() }
+fn main() {}

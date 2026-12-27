@@ -1,0 +1,7 @@
+// refused: E0101
+#[effect]
+trait Read { fn get(&self) -> u8; }
+#[effect]
+trait Clock { fn now(&self) -> u8; }
+fn pure<T: Read + Clock>(o: &T) -> u8 with {} { o.now() }
+fn main() {}

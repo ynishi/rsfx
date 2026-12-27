@@ -1,0 +1,13 @@
+// refused: E0201
+#[linear(or_error)]
+#[derive(Debug)]
+struct Proof { n: u64 }
+impl Proof { fn spend(self) -> u64 { let Proof { n } = self; n } fn look(&self) -> u64 { self.n } }
+fn ask(n: u64) -> Result<Proof, String> { if n > 0 { Ok(Proof { n }) } else { Err("no".to_string()) } }
+fn may(n: u64) -> Result<u64, String> { if n > 0 { Ok(n) } else { Err("zero".to_string()) } }
+enum Grounds<'a> { Green { proof: Proof, on: &'a str }, Plain, Other(u64) }
+fn write(grounds: Grounds<'_>) -> u64 {
+    match grounds { Grounds::Green { proof, .. } => proof.spend(), Grounds::Plain => 0, Grounds::Other(n) => n }
+}
+fn f(grounds: Grounds<'_>) -> u64 { match &grounds { Grounds::Green { proof, .. } => proof.look(), _ => 0 } }
+fn main() {}

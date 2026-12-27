@@ -1,0 +1,15 @@
+// accepted
+#[effect]
+trait Clock { fn now(&self) -> u64; }
+mod a {
+    use super::Clock;
+    // a comment
+    pub fn at() -> u64 with { Clock } { Clock::now() }
+}
+struct F;
+impl Clock for F { fn now(&self) -> u64 { 1 } }
+fn go() -> u64 with {} {
+    using Clock = F;
+    a::at()
+}
+fn main() {}

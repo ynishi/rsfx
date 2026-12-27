@@ -1,0 +1,7 @@
+// refused: E0101
+#[effect]
+trait Log { fn record(&self, n: u64) -> u64; }
+struct Disk { n: u64 }
+impl Log for Disk { fn record(&self, n: u64) -> u64 { self.n + n } }
+fn sum(disks: &[Disk]) -> u64 with {} { disks.iter().map(|disk| disk.record(1)).sum() }
+fn main() {}

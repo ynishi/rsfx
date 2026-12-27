@@ -1,0 +1,9 @@
+// refused: E0101
+mod low { pub mod files { pub fn save() with { FS } { let _ = std::fs::write("a", "b"); } } }
+mod mid { pub use super::low::*; }
+use mid::*;
+use files::*;
+use std::cmp::*;
+use std::fmt::*;
+fn f() with {} { save(); }
+fn main() {}

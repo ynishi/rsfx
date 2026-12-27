@@ -1,0 +1,6 @@
+// refused: E0101
+use std::sync::atomic::{AtomicU64, Ordering};
+mod state { use super::*; pub static COUNT: AtomicU64 = AtomicU64::new(0); }
+use state::COUNT as SEEN;
+fn seen() -> u64 with {} { SEEN.load(Ordering::SeqCst) }
+fn main() {}

@@ -1,0 +1,9 @@
+// accepted
+#[effect]
+trait Clock { fn now(&self) -> u64; }
+struct A;
+#[allow(dead_code)]
+impl A {
+    fn at(&self) -> u64 with { Clock } { Clock::now() }
+}
+fn main() {}

@@ -1,0 +1,3 @@
+// refused: E0101
+fn pure() with {} { let _ = std::env::var("HOME"); }
+fn main() {}

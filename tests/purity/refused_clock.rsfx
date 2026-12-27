@@ -1,0 +1,3 @@
+// refused: E0101
+fn pure() with {} { let _ = std::time::Instant::now(); }
+fn main() {}

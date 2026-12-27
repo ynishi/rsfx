@@ -1,0 +1,96 @@
+use std::marker::PhantomData;
+
+// Domain Newtypes & Phantom State Types (zero runtime cost)
+struct OrderId(u64);
+struct OrderCtx;
+struct Draft;
+struct Confirmed;
+
+struct Order<State> {
+    id: OrderId,
+    amount: u64,
+    _state: PhantomData<State>,
+}
+
+// Linear Tx boundary token scoped to a Bounded Context
+#[linear]
+struct TxScope<Ctx> {
+    tx_id: u64,
+    _ctx: PhantomData<Ctx>,
+}
+
+// Domain Port Effects
+#[effect]
+trait OrderTx {
+    fn open(&self) -> TxScope<OrderCtx>;
+    #[transition(Open -> Committed)]
+    fn commit(&self, tx: TxScope<OrderCtx>, order_id: u64) -> u64;
+}
+
+#[effect]
+trait Audit {
+    fn record(&self, msg: &str);
+}
+
+// Named Domain Boundary Policy (Effect Alias)
+type OrderWrite = { OrderTx(Open -> Committed), Audit[1] };
+
+// Pure domain transition (no effects allowed)
+fn confirm_order(draft: Order<Draft>) -> Order<Confirmed>
+    with {}
+    requires draft.amount > 0
+{
+    Order {
+        id: draft.id,
+        amount: draft.amount,
+        _state: PhantomData,
+    }
+}
+
+// Domain usecase constrained by Effect Alias + Linear TxScope + Transition + Grade[1]
+fn place_order(draft: Order<Draft>) -> Order<Confirmed>
+    with OrderWrite
+    requires draft.amount > 0
+{
+    let tx = OrderTx::open();
+    let confirmed = confirm_order(draft);
+    let _committed_tx = OrderTx::commit(tx, confirmed.id.0);
+    Audit::record("order confirmed");
+    confirmed
+}
+
+// Adapters (Pure Rust impls)
+struct InMemoryOrderTx;
+impl OrderTx for InMemoryOrderTx {
+    fn open(&self) -> TxScope<OrderCtx> {
+        TxScope {
+            tx_id: 101,
+            _ctx: PhantomData,
+        }
+    }
+    fn commit(&self, tx: TxScope<OrderCtx>, order_id: u64) -> u64 {
+        let TxScope { tx_id, .. } = tx;
+        println!("[tx#{}] committed order #{}", tx_id, order_id);
+        tx_id
+    }
+}
+
+struct StdoutAudit;
+impl Audit for StdoutAudit {
+    fn record(&self, msg: &str) {
+        println!("[audit] {}", msg);
+    }
+}
+
+fn main() with { Console } {
+    using OrderTx = InMemoryOrderTx;
+    using Audit = StdoutAudit;
+
+    let draft = Order::<Draft> {
+        id: OrderId(42),
+        amount: 3500,
+        _state: PhantomData,
+    };
+    let confirmed = place_order(draft);
+    println!("order #{} confirmed (amount={})", confirmed.id.0, confirmed.amount);
+}

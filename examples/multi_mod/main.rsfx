@@ -1,0 +1,30 @@
+mod ports;
+mod usecase;
+
+use ports::{ApprovalToken, AuditLog, Clock};
+
+struct FixedClock(u64);
+impl Clock for FixedClock {
+    fn now(&self) -> u64 {
+        self.0
+    }
+}
+
+struct MemAuditLog {
+    count: u64,
+}
+impl AuditLog for MemAuditLog {
+    fn append(&mut self, _channel: &str, token: ApprovalToken, _at: u64) -> u64 {
+        let ApprovalToken { .. } = token;
+        self.count += 1;
+        self.count
+    }
+}
+
+fn main() with { Console } {
+    using Clock = FixedClock(1_700_000_999);
+    using mut AuditLog = MemAuditLog { count: 0 };
+
+    let seq = usecase::publish_entry("release", 0xCAFE);
+    println!("multi-mod recorded #{}", seq);
+}

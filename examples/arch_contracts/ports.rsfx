@@ -1,0 +1,6 @@
+#[effect]
+pub trait OrderRepo {
+    fn save(&mut self, id: u64, amount: u64) -> u64;
+}
+
+pub type OrderWrite = { mut OrderRepo[1] };

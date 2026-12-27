@@ -1,0 +1,12 @@
+// refused: E0401
+#[effect]
+trait Clock { fn now(&self) -> u64; }
+trait Plain { fn at(&self, c: &dyn Clock) -> u64; }
+#[allow_effects()]
+mod domain {
+    mod inner {
+        pub struct S;
+        impl crate::Plain for S { fn at(&self, c: &dyn crate::Clock) -> u64 { c.now() } }
+    }
+}
+fn main() {}

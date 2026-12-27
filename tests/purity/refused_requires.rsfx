@@ -1,0 +1,6 @@
+// refused: E0101
+fn pure(a: u64) -> u64
+    with {}
+    requires !std::fs::exists("/x").unwrap()
+{ a }
+fn main() {}

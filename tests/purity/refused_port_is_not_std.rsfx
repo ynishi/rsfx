@@ -1,0 +1,5 @@
+// refused: E0101
+#[effect]
+trait Clock { fn now(&self) -> u8; }
+fn hides(c: &dyn Clock) { c.now(); let _ = std::time::SystemTime::now(); }
+fn main() {}

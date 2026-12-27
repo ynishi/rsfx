@@ -1,0 +1,4 @@
+// refused: E0101
+use std::path::Path;
+fn pure(p: &Path) -> bool with {} { Path::exists(p) }
+fn main() {}

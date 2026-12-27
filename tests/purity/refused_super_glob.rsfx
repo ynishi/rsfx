@@ -1,0 +1,7 @@
+// refused: E0101
+use std::fs;
+mod a {
+    use super::*;
+    pub fn go() with {} { fs::remove_file("/nonexistent").ok(); }
+}
+fn main() {}

@@ -1,0 +1,9 @@
+// refused: E0101
+fn show<T>(it: T)
+where
+    T: std::fmt::Debug,
+with {}
+{
+    println!("{it:?}");
+}
+fn main() {}

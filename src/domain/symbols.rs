@@ -1,0 +1,2216 @@
+//! What the names of a program stand for: its effects, functions, methods and fields.
+
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+
+use proc_macro2::{TokenStream, TokenTree};
+use syn::parse::{ParseStream, Parser};
+use syn::spanned::Spanned;
+
+use crate::domain::ast::{
+    Diagnostic, Effect, EffectSet, FnDecl, ImplBlock, Item, Program, Span, StateTransition,
+};
+use crate::domain::std_effects::{
+    is_cell, outside_effect, static_effect, std_effect, std_method_effect,
+};
+use crate::domain::types::{COLLECTED, ITERATOR, Returns, is_container};
+
+/// A type as far as the checks need it: its last name and its arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ty {
+    pub name: String,
+    pub args: Vec<Ty>,
+    pub by_ref: bool,
+    /// The other traits, where a trait is all that is known (`impl Read + Write`).
+    pub also: Vec<String>,
+    /// An `#[effect] struct` put together here: for the ports in it was asked then.
+    pub is_made: bool,
+}
+
+/// A type as it is written, with the module it is written in.
+struct Written {
+    ty: Ty,
+    /// The same with what stands in slices, arrays and iterators.
+    full: Ty,
+    module: String,
+}
+
+const TUPLE: &str = "(..)";
+const UNKNOWN: &str = "_";
+/// The names of `[T]` and `[T; N]`, where they are read (`Ty::full`).
+pub const SLICE: &str = "[]";
+pub const ARRAY: &str = "[;]";
+
+impl Ty {
+    pub fn named(name: &str) -> Self {
+        Self::with(name, Vec::new())
+    }
+
+    pub fn with(name: &str, args: Vec<Ty>) -> Self {
+        Self {
+            name: name.to_string(),
+            args,
+            by_ref: false,
+            also: Vec::new(),
+            is_made: false,
+        }
+    }
+
+    pub fn tuple(parts: Vec<Option<Ty>>) -> Self {
+        let unknown = || Self::named(UNKNOWN);
+        Self::with(
+            TUPLE,
+            parts
+                .into_iter()
+                .map(|p| p.unwrap_or_else(unknown))
+                .collect(),
+        )
+    }
+
+    pub fn unknown() -> Self {
+        Self::named(UNKNOWN)
+    }
+
+    pub fn is_tuple(&self) -> bool {
+        self.name == TUPLE
+    }
+
+    pub fn is_known(&self) -> bool {
+        self.name != UNKNOWN
+    }
+
+    pub fn referenced(mut self) -> Self {
+        self.by_ref = true;
+        self
+    }
+
+    pub fn owned(mut self) -> Self {
+        self.by_ref = false;
+        self
+    }
+
+    /// Whether an `#[effect] struct` that was put together here is in it.
+    pub fn holds_made(&self) -> bool {
+        self.is_made || self.args.iter().any(Self::holds_made)
+    }
+
+    /// The same, when it is not known which value of the type it is.
+    pub fn any(mut self) -> Self {
+        self.is_made = false;
+        self.args = self.args.into_iter().map(Self::any).collect();
+        self
+    }
+
+    pub fn is_wrapper(&self) -> bool {
+        matches!(self.name.as_str(), "Result" | "Option")
+    }
+
+    /// The `T` of `Result<T, E>` or `Option<T>` (a reference to it, when this is one).
+    pub fn payload(&self) -> Option<Ty> {
+        if !self.is_wrapper() {
+            return None;
+        }
+        let mut inner = self.args.first()?.clone();
+        inner.by_ref |= self.by_ref;
+        Some(inner)
+    }
+
+    /// With its type parameters replaced by what they are; where that is not known, by nothing
+    /// known if `forget`.
+    fn with_args(mut self, params: &[String], args: &[Ty], forget: bool) -> Self {
+        if let Some(idx) = params.iter().position(|param| *param == self.name) {
+            let by_ref = self.by_ref;
+            match args.get(idx).filter(|arg| arg.is_known()) {
+                Some(arg) => self = arg.clone(),
+                None if forget => self = Self::named(UNKNOWN),
+                None => {}
+            }
+            self.by_ref |= by_ref;
+            return self;
+        }
+        let inner = self.args.into_iter();
+        self.args = inner
+            .map(|arg| arg.with_args(params, args, forget))
+            .collect();
+        self
+    }
+
+    pub fn replace_self(mut self, owner: &str) -> Self {
+        if self.name == "Self" {
+            self.name = owner.to_string();
+        }
+        self.args = self
+            .args
+            .into_iter()
+            .map(|arg| arg.replace_self(owner))
+            .collect();
+        self
+    }
+
+    pub fn of(ty: &syn::Type) -> Self {
+        Self::read(ty, false)
+    }
+
+    /// The same, with what stands in slices, arrays and iterators. The checks of effects and
+    /// linear values do not look into those.
+    pub fn full(ty: &syn::Type) -> Self {
+        Self::read(ty, true)
+    }
+
+    fn read(ty: &syn::Type, full: bool) -> Self {
+        match ty {
+            syn::Type::Path(path) => {
+                let Some(last) = path.path.segments.last() else {
+                    return Self::named(UNKNOWN);
+                };
+                let args = match &last.arguments {
+                    syn::PathArguments::AngleBracketed(args) => args
+                        .args
+                        .iter()
+                        .filter_map(|arg| match arg {
+                            syn::GenericArgument::Type(ty) => Some(Self::read(ty, full)),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                Self::with(&last.ident.to_string(), args)
+            }
+            syn::Type::Reference(inner) => Self::read(&inner.elem, full).referenced(),
+            syn::Type::Paren(inner) => Self::read(&inner.elem, full),
+            syn::Type::Group(inner) => Self::read(&inner.elem, full),
+            syn::Type::Tuple(tuple) => Self::with(
+                TUPLE,
+                tuple.elems.iter().map(|ty| Self::read(ty, full)).collect(),
+            ),
+            // What is known of the value is what its trait says.
+            syn::Type::TraitObject(ty) => Self::of_bounds(&ty.bounds).with_item(&ty.bounds, full),
+            syn::Type::ImplTrait(ty) => Self::of_bounds(&ty.bounds).with_item(&ty.bounds, full),
+            syn::Type::Slice(ty) if full => Self::with(SLICE, vec![Self::read(&ty.elem, full)]),
+            syn::Type::Array(ty) if full => Self::with(ARRAY, vec![Self::read(&ty.elem, full)]),
+            _ => Self::named(UNKNOWN),
+        }
+    }
+
+    /// Of `impl Iterator<Item = T>`, the `T`.
+    fn with_item<'a>(
+        mut self,
+        bounds: impl IntoIterator<Item = &'a syn::TypeParamBound>,
+        full: bool,
+    ) -> Self {
+        for bound in bounds.into_iter().filter(|_| full) {
+            if let syn::TypeParamBound::Trait(bound) = bound
+                && let Some(last) = bound.path.segments.last()
+                && last.ident.to_string().ends_with("Iterator")
+                && let syn::PathArguments::AngleBracketed(args) = &last.arguments
+            {
+                self.name = "Iterator".to_string();
+                self.args = args
+                    .args
+                    .iter()
+                    .filter_map(|arg| match arg {
+                        syn::GenericArgument::AssocType(item) if item.ident == "Item" => {
+                            Some(Self::read(&item.ty, full))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+            }
+        }
+        self
+    }
+
+    fn of_bounds<'a>(bounds: impl IntoIterator<Item = &'a syn::TypeParamBound>) -> Self {
+        let mut names = bounds.into_iter().filter_map(|bound| match bound {
+            syn::TypeParamBound::Trait(bound) => bound
+                .path
+                .segments
+                .last()
+                .map(|last| last.ident.to_string())
+                .filter(|name| !matches!(name.as_str(), "Send" | "Sync" | "Sized" | "Unpin")),
+            _ => None,
+        });
+        Self {
+            name: names.next().unwrap_or_else(|| UNKNOWN.to_string()),
+            also: names.collect(),
+            ..Self::named(UNKNOWN)
+        }
+    }
+
+    /// What a method call on the value reaches through `Box`, `Rc` and `Arc`.
+    pub fn pointee(&self) -> &Self {
+        match self.args.first() {
+            Some(inner) if matches!(self.name.as_str(), "Box" | "Rc" | "Arc") => inner.pointee(),
+            _ => self,
+        }
+    }
+
+    /// The type a text starts with (a `where` clause may follow it).
+    fn parse(text: &str) -> Option<Self> {
+        Self::parse_as(text, false)
+    }
+
+    pub fn parse_full(text: &str) -> Option<Self> {
+        Self::parse_as(text, true)
+    }
+
+    fn parse_as(text: &str, full: bool) -> Option<Self> {
+        let leading_type = |input: ParseStream<'_>| {
+            let ty: syn::Type = input.parse()?;
+            input.parse::<proc_macro2::TokenStream>()?;
+            Ok(ty)
+        };
+        leading_type
+            .parse_str(text)
+            .ok()
+            .map(|ty| Self::read(&ty, full))
+    }
+}
+
+impl fmt::Display for Ty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let args: Vec<String> = self.args.iter().map(Ty::to_string).collect();
+        if self.name == SLICE || self.name == ARRAY {
+            let more = if self.name == ARRAY { "; _" } else { "" };
+            return write!(f, "[{}{more}]", args.join(", "));
+        }
+        if self.is_tuple() {
+            return write!(f, "({})", args.join(", "));
+        }
+        f.write_str(match self.name.as_str() {
+            ITERATOR => "Iterator",
+            COLLECTED => "_",
+            name => name,
+        })?;
+        if !args.is_empty() {
+            write!(f, "<{}>", args.join(", "))?;
+        }
+        Ok(())
+    }
+}
+
+/// How a method takes the value it is called on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Receiver {
+    None,
+    Ref,
+    Value,
+}
+
+/// The type parameters a function names in its `with` (`fn f<S: Store>() with { mut S }`), with
+/// the effects they are bound by. Its caller says which effect each is.
+pub type Open = BTreeMap<Effect, Vec<Effect>>;
+
+#[derive(Debug, Clone)]
+pub struct FnSig {
+    pub module: String,
+    /// The type whose `impl` holds it.
+    pub owner: Option<String>,
+    pub name: String,
+    pub receiver: Receiver,
+    pub effects: EffectSet,
+    pub ret: Option<Ty>,
+    /// The same, with what stands in slices, arrays and iterators.
+    pub full_ret: Option<Ty>,
+    /// The effects a call hands it capabilities for: all of a function that rsfx lowers, those of
+    /// the `with` of an operation of an `#[effect] trait`.
+    pub given: EffectSet,
+    pub open: Open,
+    /// Whether it is a method of an `#[effect] trait` or of a handler: called on a value, and
+    /// not through a capability, it has the effect all the same.
+    pub handler: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpSig {
+    /// The module its trait is in.
+    module: String,
+    pub takes_mut: bool,
+    pub ret: Option<Ty>,
+    pub transition: Option<StateTransition>,
+    /// Its `with`: what a call hands to the handler.
+    pub given: EffectSet,
+}
+
+/// What a call may mean.
+pub enum Callee<'a> {
+    /// Something of the standard library that has an effect.
+    Std(Effect),
+    /// Nothing the program declares with rsfx.
+    Unknown,
+    Known(&'a FnSig),
+    /// Several functions of that name, which do not have the same effects.
+    Ambiguous,
+}
+
+/// An `#[effect] struct`: a value that holds ports. Its methods are what it can do.
+#[derive(Debug, Default)]
+pub struct PortStruct {
+    /// The effects of the ports in it; `mut` where it holds a port to change it.
+    holds: EffectSet,
+    lifetimes: usize,
+    /// Its type parameters are not known to who takes it as a capability.
+    pub is_generic: bool,
+}
+
+#[derive(Default)]
+pub struct Symbols {
+    pub effects: BTreeMap<String, Effect>,
+    /// The effects each effect holds through its supertraits.
+    supers: BTreeMap<Effect, BTreeSet<Effect>>,
+    port_structs: BTreeMap<Effect, PortStruct>,
+    pub ops: HashMap<(Effect, String), OpSig>,
+    pub fns: Vec<FnSig>,
+    /// The types a value of which must be consumed, with whether it may be dropped where a
+    /// function leaves by an error (`#[linear(or_error)]`).
+    linear: BTreeMap<String, bool>,
+    /// The fields of each struct, and of each variant (`Enum::Variant`), in order.
+    shapes: BTreeMap<String, Vec<String>>,
+    variants: HashMap<String, Vec<String>>,
+    /// The type parameters of each type, with those it holds a value of.
+    params: HashMap<String, Vec<String>>,
+    holds_params: BTreeSet<(String, usize)>,
+    pub fields: HashMap<(String, String), Ty>,
+    /// The same, read by `Ty::full`.
+    full_fields: HashMap<(String, String), Ty>,
+    pub types: BTreeSet<String>,
+    /// The fields as their structs write them, until every alias is known.
+    written_fields: HashMap<(String, String), Written>,
+    /// The `use`s of each module.
+    imports: HashMap<String, Imports>,
+    /// The modules, with the file each is in.
+    modules: BTreeMap<String, Option<String>>,
+    /// `type Name = Target;`, by module and name.
+    aliases: HashMap<(String, String), Ty>,
+    /// `macro_rules!`, with the module it is in.
+    macros: HashMap<String, (String, TokenStream)>,
+    /// The type of each `static`, by module and name, until every alias is known (`None`: it may
+    /// be changed, whatever it is).
+    written_statics: HashMap<(String, String), Option<Ty>>,
+    /// The `static`s and `const`s, by module and name, with whether they are state that changes.
+    statics: HashMap<(String, String), bool>,
+    /// Where the paths asked for so far lead, by module and path.
+    #[allow(clippy::type_complexity)]
+    led: RefCell<HashMap<(String, Vec<String>), Vec<Found>>>,
+    /// The functions of `extern "C" { .. }`, with the module they are in.
+    foreign: Vec<(String, String)>,
+}
+
+/// What `use` brings into a module or a block.
+#[derive(Debug, Default, Clone)]
+pub struct Imports {
+    /// By the name it has here.
+    pub names: HashMap<String, Vec<String>>,
+    pub globs: Vec<Vec<String>>,
+}
+
+impl Imports {
+    pub fn add(&mut self, tree: &syn::UseTree, prefix: &mut Vec<String>) {
+        let depth = prefix.len();
+        match tree {
+            syn::UseTree::Path(path) => {
+                prefix.push(path.ident.to_string());
+                self.add(&path.tree, prefix);
+            }
+            syn::UseTree::Name(name) => self.name(prefix, &name.ident, &name.ident),
+            syn::UseTree::Rename(name) => self.name(prefix, &name.ident, &name.rename),
+            syn::UseTree::Glob(_) => self.globs.push(prefix.clone()),
+            syn::UseTree::Group(group) => {
+                for tree in &group.items {
+                    self.add(tree, prefix);
+                }
+            }
+        }
+        prefix.truncate(depth);
+    }
+
+    fn name(&mut self, prefix: &[String], name: &syn::Ident, here: &syn::Ident) {
+        let mut path = prefix.to_vec();
+        if name != "self" {
+            path.push(name.to_string());
+        }
+        // `use a::b::{self}` is called `b` here.
+        let here = if here == "self" {
+            path.last().cloned().unwrap_or_default()
+        } else {
+            here.to_string()
+        };
+        self.names.insert(here, path);
+    }
+}
+
+/// A path followed through the `use`s to where it leads: names as seen from `module`.
+#[derive(Debug, Clone)]
+pub struct Found {
+    pub module: String,
+    pub path: Vec<String>,
+}
+
+/// What a macro's text may do.
+#[derive(Default)]
+pub struct Hidden {
+    /// Effects of the standard library and of its macros.
+    pub effects: BTreeSet<Effect>,
+    /// The first name that needs a capability, which cannot be passed inside a macro.
+    pub needs_capability: Option<String>,
+}
+
+/// A piece of code of the program, with where it stands.
+#[derive(Clone)]
+pub struct Placed<'a> {
+    pub func: Cow<'a, FnDecl>,
+    pub module: String,
+    pub owner: Option<String>,
+    /// The trait each type parameter in scope is bound by.
+    pub bounds: HashMap<String, Ty>,
+    /// The effect it is a handler's method of (`impl EffectTrait for T`): the place where
+    /// effects happen.
+    pub handles: Option<Effect>,
+    /// Whether it stands in an `impl Trait for T`.
+    pub of_trait: bool,
+    /// The name of that trait.
+    pub trait_name: Option<String>,
+    /// Whether rsfx lowers it.
+    pub lowered: bool,
+    /// An initializer or a contract: it has no name a call could use.
+    pub nameless: bool,
+}
+
+impl<'a> Placed<'a> {
+    pub fn function(func: &'a FnDecl, module: &str) -> Self {
+        Self {
+            func: Cow::Borrowed(func),
+            module: module.to_string(),
+            owner: None,
+            bounds: HashMap::new(),
+            handles: None,
+            of_trait: false,
+            trait_name: None,
+            lowered: true,
+            nameless: false,
+        }
+    }
+}
+
+impl Symbols {
+    /// The methods of an `impl` that rsfx lowers.
+    pub fn methods_of<'a>(&self, block: &'a ImplBlock, module: &str) -> Vec<Placed<'a>> {
+        let header = syn::parse_str::<syn::ItemImpl>(&format!("{} {{}}", block.header)).ok();
+        let owner = header.as_ref().map(|header| Ty::of(&header.self_ty).name);
+        let of_trait = header.as_ref().and_then(|header| header.trait_.as_ref());
+        let handles = of_trait.and_then(|(_, path, _)| self.effect_named(&names_of(path), module));
+        let trait_name = of_trait.and_then(|(_, path, _)| names_of(path).pop());
+        let of_trait = of_trait.is_some();
+        let bounds = header.map_or_else(HashMap::new, |header| bounds_of(&header.generics));
+        block
+            .methods
+            .iter()
+            .map(|func| Placed {
+                owner: owner.clone(),
+                bounds: bounds.clone(),
+                handles: handles.cloned(),
+                of_trait,
+                trait_name: trait_name.clone(),
+                ..Placed::function(func, module)
+            })
+            .collect()
+    }
+
+    pub fn of(program: &Program) -> Self {
+        let mut symbols = Self::default();
+        symbols.collect_names(program, "", None);
+        symbols.settle_types();
+        symbols.spread_linear();
+        symbols.collect_supers(program, "");
+        symbols.close_supers();
+        symbols.collect_held(program, "");
+        let (all_code, _) = symbols.code_of(program);
+        let mut fns = Vec::new();
+        for placed in all_code.into_iter().filter(|placed| !placed.nameless) {
+            let func = &*placed.func;
+            let settled = |ty: Ty| {
+                let ty = match &placed.owner {
+                    Some(owner) => ty.replace_self(owner),
+                    None => ty,
+                };
+                symbols.settle(ty, &placed.module)
+            };
+            let returns = func.return_type.as_deref();
+            let ret = returns.and_then(Ty::parse).map(settled);
+            let full_ret = returns.and_then(Ty::parse_full).map(settled);
+            let params = params_of(func);
+            // A method of an `#[effect] struct` may use the ports in it.
+            let on_ports = match params.receiver {
+                Receiver::None => None,
+                _ if placed.handles.is_some() => None,
+                _ => placed
+                    .owner
+                    .as_ref()
+                    .and_then(|owner| symbols.port_struct(owner)),
+            };
+            let mut effects = match &placed.handles {
+                Some(effect) => symbols.handler_effects(effect, &func.name),
+                None => func.effects.clone(),
+            };
+            if let Some(effect) = on_ports {
+                effects.insert_mut(effect.clone(), params.changes_self);
+            }
+            fns.push(FnSig {
+                receiver: params.receiver,
+                effects,
+                name: func.name.clone(),
+                ret,
+                full_ret,
+                given: match &placed.handles {
+                    Some(effect) => symbols.op(effect, &func.name).map(|op| op.given.clone()),
+                    None => placed.lowered.then(|| func.effects.clone()),
+                }
+                .unwrap_or_default(),
+                open: symbols.open_effects(func, &placed.module),
+                handler: placed.handles.is_some() || on_ports.is_some(),
+                module: placed.module,
+                owner: placed.owner,
+            });
+        }
+        for (name, effect) in &symbols.effects {
+            for ((_, op), sig) in symbols.ops.iter().filter(|((of, _), _)| of == effect) {
+                let mut effects = EffectSet::empty();
+                effects.insert_mut(effect.clone(), sig.takes_mut);
+                effects.extend_from(&sig.given);
+                fns.push(FnSig {
+                    module: String::new(),
+                    owner: Some(name.clone()),
+                    name: op.clone(),
+                    receiver: Receiver::Ref,
+                    effects,
+                    ret: sig.ret.clone(),
+                    full_ret: sig.ret.clone(),
+                    given: sig.given.clone(),
+                    open: Open::new(),
+                    handler: true,
+                });
+            }
+        }
+        // What is behind a foreign function is not known; its call says so.
+        for (module, name) in &symbols.foreign {
+            let mut effects = EffectSet::empty();
+            effects.insert_mut(Effect::Custom("Ffi".to_string()), false);
+            fns.push(FnSig {
+                module: module.clone(),
+                owner: None,
+                name: name.clone(),
+                receiver: Receiver::None,
+                effects,
+                ret: None,
+                full_ret: None,
+                given: EffectSet::empty(),
+                open: Open::new(),
+                handler: false,
+            });
+        }
+        symbols.fns = fns;
+        symbols
+    }
+
+    fn collect_names(&mut self, program: &Program, module: &str, within: Option<&str>) {
+        let file = program.file.as_deref().or(within);
+        self.modules
+            .insert(module.to_string(), file.map(str::to_string));
+        for item in &program.items {
+            match item {
+                Item::EffectTrait(decl) => {
+                    self.effects.insert(decl.name.clone(), decl.effect.clone());
+                    for method in &decl.methods {
+                        self.ops.insert(
+                            (decl.effect.clone(), method.name.clone()),
+                            OpSig {
+                                takes_mut: method.takes_mut,
+                                ret: method.return_type.as_deref().and_then(Ty::parse),
+                                module: module.to_string(),
+                                transition: method.transition.clone(),
+                                given: method.effects.clone(),
+                            },
+                        );
+                    }
+                }
+                Item::LinearStruct(decl) => {
+                    self.linear.insert(decl.name.clone(), decl.or_error);
+                    self.collect_raw_names(&decl.raw_struct, module);
+                }
+                Item::EffectStruct(decl) => {
+                    let effect = Effect::parse(&decl.name);
+                    self.effects.insert(decl.name.clone(), effect.clone());
+                    self.port_structs.insert(effect, PortStruct::default());
+                    self.collect_raw_names(&decl.raw_struct, module);
+                }
+                Item::RawRust { text, .. } => self.collect_raw_names(text, module),
+                Item::ModInline { name, program, .. } => {
+                    self.collect_names(program, &submodule(module, name), file);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_raw_names(&mut self, raw: &str, module: &str) {
+        for item in read_items(raw).unwrap_or_default() {
+            match item {
+                syn::Item::Struct(decl) => {
+                    let name = decl.ident.to_string();
+                    self.collect_fields(name.clone(), &decl.fields, module);
+                    self.params
+                        .insert(name.clone(), type_params(&decl.generics));
+                    self.types.insert(name);
+                }
+                syn::Item::Enum(decl) => {
+                    let name = decl.ident.to_string();
+                    let mut variants = Vec::new();
+                    for variant in &decl.variants {
+                        let of = variant.ident.to_string();
+                        self.collect_fields(format!("{name}::{of}"), &variant.fields, module);
+                        variants.push(of);
+                    }
+                    self.variants.insert(name.clone(), variants);
+                    self.params
+                        .insert(name.clone(), type_params(&decl.generics));
+                    self.types.insert(name);
+                }
+                syn::Item::Use(item) => self
+                    .imports
+                    .entry(module.to_string())
+                    .or_default()
+                    .add(&item.tree, &mut Vec::new()),
+                syn::Item::ForeignMod(item) => {
+                    for item in &item.items {
+                        match item {
+                            syn::ForeignItem::Fn(item) => self
+                                .foreign
+                                .push((module.to_string(), item.sig.ident.to_string())),
+                            syn::ForeignItem::Static(item) => {
+                                let key = (module.to_string(), item.ident.to_string());
+                                self.written_statics.insert(key, None);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                syn::Item::ExternCrate(item) => {
+                    if let Some((_, name)) = &item.rename {
+                        self.import(module, name, vec![item.ident.to_string()]);
+                    }
+                }
+                syn::Item::Type(item) => {
+                    if let syn::Type::Path(target) = &*item.ty {
+                        let path = target.path.segments.iter();
+                        self.import(
+                            module,
+                            &item.ident,
+                            path.map(|s| s.ident.to_string()).collect(),
+                        );
+                    }
+                    let key = (module.to_string(), item.ident.to_string());
+                    self.aliases.insert(key, Ty::of(&item.ty));
+                }
+                syn::Item::Const(item) => {
+                    let key = (module.to_string(), item.ident.to_string());
+                    self.statics.insert(key, false);
+                }
+                syn::Item::Static(item) => {
+                    let key = (module.to_string(), item.ident.to_string());
+                    self.written_statics.insert(key, static_type(&item));
+                }
+                syn::Item::Macro(item) => {
+                    for item in thread_locals(&item.mac) {
+                        let key = (module.to_string(), item.ident.to_string());
+                        self.written_statics.insert(key, static_type(&item));
+                    }
+                    if let Some(name) = &item.ident {
+                        self.macros.insert(
+                            name.to_string(),
+                            (module.to_string(), item.mac.tokens.clone()),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_fields(&mut self, owner: String, fields: &syn::Fields, module: &str) {
+        let mut names = Vec::new();
+        for (idx, field) in fields.iter().enumerate() {
+            let name = match &field.ident {
+                Some(ident) => ident.to_string(),
+                None => idx.to_string(),
+            };
+            let written = Written {
+                ty: Ty::of(&field.ty),
+                full: Ty::full(&field.ty),
+                module: module.to_string(),
+            };
+            self.written_fields
+                .insert((owner.clone(), name.clone()), written);
+            names.push(name);
+        }
+        self.shapes.insert(owner, names);
+    }
+
+    /// What holds a linear value is linear itself, and may be dropped on an error only if all
+    /// in it may.
+    fn spread_linear(&mut self) {
+        loop {
+            let mut linear = self.linear.clone();
+            let mut holds = self.holds_params.clone();
+            for (owner, fields) in &self.shapes {
+                let name = owner.split("::").next().unwrap_or(owner);
+                let params = self.params.get(name).map_or(&[][..], Vec::as_slice);
+                for field in fields {
+                    let Some(ty) = self.full_fields.get(&(owner.clone(), field.clone())) else {
+                        continue;
+                    };
+                    if let Some(or_error) = self.linear_kind(ty) {
+                        let known = linear.entry(name.to_string()).or_insert(or_error);
+                        *known &= or_error;
+                    }
+                    for (idx, param) in params.iter().enumerate() {
+                        if self.holds_by_value(ty, param) {
+                            holds.insert((name.to_string(), idx));
+                        }
+                    }
+                }
+            }
+            if linear == self.linear && holds == self.holds_params {
+                return;
+            }
+            (self.linear, self.holds_params) = (linear, holds);
+        }
+    }
+
+    /// The parts of a value that are moved with it, as far as linear values are followed.
+    fn parts<'t>(&self, ty: &'t Ty) -> Vec<&'t Ty> {
+        if ty.by_ref {
+            return Vec::new();
+        }
+        if ty.name == "Box" || ty.is_tuple() || is_container(&ty.name) {
+            return ty.args.iter().collect();
+        }
+        if ty.is_wrapper() {
+            return ty.args.iter().take(1).collect();
+        }
+        let held = |idx: &usize| self.holds_params.contains(&(ty.name.clone(), *idx));
+        ty.args
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| held(idx))
+            .map(|(_, arg)| arg)
+            .collect()
+    }
+
+    fn holds_by_value(&self, ty: &Ty, param: &str) -> bool {
+        !ty.by_ref
+            && (ty.name == param
+                || self
+                    .parts(ty)
+                    .into_iter()
+                    .any(|part| self.holds_by_value(part, param)))
+    }
+
+    /// The type of a field of a struct or of a variant (`Enum::Variant`), of a value of `whole`.
+    pub fn field(&self, owner: &str, field: &str, whole: Option<&Ty>) -> Option<Ty> {
+        self.field_among(&self.fields, owner, field, whole)
+    }
+
+    /// The same, with what stands in slices, arrays and iterators.
+    pub fn full_field(&self, owner: &str, field: &str, whole: Option<&Ty>) -> Option<Ty> {
+        self.field_among(&self.full_fields, owner, field, whole)
+    }
+
+    fn field_among(
+        &self,
+        fields: &HashMap<(String, String), Ty>,
+        owner: &str,
+        field: &str,
+        whole: Option<&Ty>,
+    ) -> Option<Ty> {
+        let ty = fields.get(&(owner.to_string(), field.to_string()))?.clone();
+        let (name, is_variant) = match owner.split_once("::") {
+            Some((name, _)) => (name, true),
+            None => (owner, false),
+        };
+        let params = self.params.get(name)?;
+        let args = whole.map_or(&[][..], |whole| &whole.args);
+        let mut ty = ty.with_args(params, args, is_variant);
+        ty.by_ref |= whole.is_some_and(|whole| whole.by_ref);
+        Some(ty)
+    }
+
+    /// The fields of a struct, or of a variant (`Enum::Variant`).
+    pub fn fields_of(&self, owner: &str) -> &[String] {
+        self.shapes.get(owner).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn has_variant(&self, name: &str, variant: &str) -> bool {
+        self.variants
+            .get(name)
+            .is_some_and(|all| all.iter().any(|one| one == variant))
+    }
+
+    /// The type of a value put together from these fields: its type parameters are what they are.
+    pub fn built(&self, owner: &str, given: &[(String, Option<Ty>)]) -> Ty {
+        let name = owner.split("::").next().unwrap_or(owner);
+        let of = |param: &String| {
+            given.iter().find_map(|(field, ty)| {
+                let written = self.fields.get(&(owner.to_string(), field.clone()))?;
+                ty.clone()
+                    .filter(|_| written.name == *param && !written.by_ref)
+            })
+        };
+        let args = self.params.get(name).into_iter().flatten().map(of);
+        let args: Vec<Option<Ty>> = args.collect();
+        if args.iter().all(Option::is_none) {
+            return Ty::named(name);
+        }
+        let args = args
+            .into_iter()
+            .map(|arg| arg.unwrap_or_else(|| Ty::named(UNKNOWN)));
+        Ty::with(name, args.collect())
+    }
+
+    /// The ways a value of `ty` may be, each with whether it holds something linear then (`None`:
+    /// it is no enum).
+    pub fn ways(&self, ty: &Ty) -> Option<Vec<(String, bool)>> {
+        let holds = |ty: Option<&Ty>| ty.is_some_and(|ty| self.is_linear(ty));
+        let named = |name: &str, holds: bool| (name.to_string(), holds);
+        match ty.name.as_str() {
+            "Result" => Some(vec![
+                named("Ok", holds(ty.args.first())),
+                named("Err", holds(ty.args.get(1))),
+            ]),
+            "Option" => Some(vec![
+                named("Some", holds(ty.args.first())),
+                named("None", false),
+            ]),
+            name => {
+                let all = self.variants.get(name)?.iter().map(|variant| {
+                    let owner = format!("{name}::{variant}");
+                    let mut fields = self.fields_of(&owner).iter();
+                    let is_linear =
+                        fields.any(|field| holds(self.field(&owner, field, Some(ty)).as_ref()));
+                    (variant.clone(), is_linear)
+                });
+                Some(all.collect())
+            }
+        }
+    }
+
+    fn import(&mut self, module: &str, here: &syn::Ident, path: Vec<String>) {
+        let imports = self.imports.entry(module.to_string()).or_default();
+        imports.names.insert(here.to_string(), path);
+    }
+
+    /// Follow the aliases in the types of fields and operations, now that all are known.
+    fn settle_types(&mut self) {
+        let written = std::mem::take(&mut self.written_fields);
+        self.full_fields = written
+            .iter()
+            .map(|(field, written)| {
+                (
+                    field.clone(),
+                    self.settle(written.full.clone(), &written.module),
+                )
+            })
+            .collect();
+        self.fields = written
+            .into_iter()
+            .map(|(field, written)| (field, self.settle(written.ty, &written.module)))
+            .collect();
+        let mut ops = std::mem::take(&mut self.ops);
+        for op in ops.values_mut() {
+            op.ret = op.ret.take().map(|ty| self.settle(ty, &op.module));
+        }
+        self.ops = ops;
+        for ((module, name), ty) in std::mem::take(&mut self.written_statics) {
+            let changes = self.is_state(ty, &module);
+            self.statics.insert((module, name), changes);
+        }
+    }
+
+    /// Whether a `static` of this type, written in `module`, is state that changes.
+    pub fn is_state(&self, ty: Option<Ty>, module: &str) -> bool {
+        ty.is_none_or(|ty| self.holds_cell(&self.settle(ty, module), &mut BTreeSet::new()))
+    }
+
+    /// Whether something in a value may change behind a shared reference to it.
+    fn holds_cell(&self, ty: &Ty, seen: &mut BTreeSet<String>) -> bool {
+        if ty.args.iter().any(|arg| self.holds_cell(arg, seen)) {
+            return true;
+        }
+        if !self.types.contains(&ty.name) {
+            return is_cell(&ty.name);
+        }
+        if !seen.insert(ty.name.clone()) {
+            return false;
+        }
+        let variants = self.variants.get(&ty.name).into_iter().flatten();
+        let owners = variants.map(|variant| format!("{}::{variant}", ty.name));
+        owners.chain([ty.name.clone()]).any(|owner| {
+            let fields = self.fields_of(&owner).iter();
+            let mut types =
+                fields.filter_map(|field| self.full_fields.get(&(owner.clone(), field.clone())));
+            types.any(|ty| self.holds_cell(ty, seen))
+        })
+    }
+
+    /// Whether a path leads to a `static` that is state that changes.
+    pub fn names_state(&self, found: &[Found]) -> bool {
+        let known = |found: &Found| match found.path.as_slice() {
+            [name] => self
+                .statics
+                .get(&(found.module.clone(), name.clone()))
+                .copied(),
+            _ => None,
+        };
+        found.iter().find_map(known).unwrap_or(false)
+    }
+
+    /// The type with every name followed through `use` and `type` to the one it was declared by.
+    pub fn settle(&self, ty: Ty, module: &str) -> Ty {
+        self.settle_within(ty, module, 0)
+    }
+
+    fn settle_within(&self, mut ty: Ty, module: &str, depth: usize) -> Ty {
+        ty.args = ty
+            .args
+            .into_iter()
+            .map(|arg| self.settle_within(arg, module, depth))
+            .collect();
+        for name in &mut ty.also {
+            let found = self.expand(std::slice::from_ref(name), module);
+            if let Some(last) = found
+                .into_iter()
+                .next()
+                .and_then(|found| found.path.last().cloned())
+            {
+                *name = last;
+            }
+        }
+        if depth > MOST_STEPS || !ty.is_known() || ty.is_tuple() {
+            return ty;
+        }
+        if let Some(target) = self.aliases.get(&(module.to_string(), ty.name.clone())) {
+            let mut target = self.settle_within(target.clone(), module, depth + 1);
+            target.by_ref |= ty.by_ref;
+            if target.args.is_empty() || target.args.len() == ty.args.len() {
+                target.args = ty.args;
+            }
+            return target;
+        }
+        let Some(found) = self.expand(&[ty.name.clone()], module).into_iter().next() else {
+            return ty;
+        };
+        let name = found.path.last().cloned().unwrap_or_default();
+        if found.module != module
+            && self
+                .aliases
+                .contains_key(&(found.module.clone(), name.clone()))
+        {
+            ty.name = name;
+            return self.settle_within(ty, &found.module, depth + 1);
+        }
+        ty.name = name;
+        ty
+    }
+
+    /// Whether a name of a module is a `type Name = ..;`.
+    pub fn is_alias(&self, name: &(String, String)) -> bool {
+        self.aliases.contains_key(name)
+    }
+
+    /// The file a module is in.
+    pub fn file_of(&self, module: &str) -> Option<&str> {
+        self.modules.get(module)?.as_deref()
+    }
+
+    /// Where a path may lead, the likeliest first (the others come through `use ..::*`).
+    pub fn expand(&self, path: &[String], module: &str) -> Vec<Found> {
+        let asked = (module.to_string(), path.to_vec());
+        if let Some(found) = self.led.borrow().get(&asked) {
+            return found.clone();
+        }
+        let mut found = Vec::new();
+        let way = Way {
+            len: path.len(),
+            ..Way::default()
+        };
+        self.follow(path.to_vec(), module, way, &mut BTreeSet::new(), &mut found);
+        self.led.borrow_mut().insert(asked, found.clone());
+        found
+    }
+
+    /// The same, up to the first `type Name = ..;` on the way, if one is there.
+    pub fn expand_to_alias(&self, path: &[String], module: &str) -> Vec<Found> {
+        let mut found = Vec::new();
+        let way = Way {
+            len: path.len(),
+            to_alias: true,
+            ..Way::default()
+        };
+        self.follow(path.to_vec(), module, way, &mut BTreeSet::new(), &mut found);
+        found
+    }
+
+    /// The same in a body that has `use`s of its own.
+    pub fn expand_with(&self, path: &[String], module: &str, uses: &Imports) -> Vec<Found> {
+        let mut path = path.to_vec();
+        if let Some(target) = path.first().and_then(|first| uses.names.get(first)) {
+            path.splice(..1, target.iter().cloned());
+        }
+        let mut found = self.expand(&path, module);
+        for glob in &uses.globs {
+            let through: Vec<String> = glob.iter().chain(&path).cloned().collect();
+            found.extend(self.expand(&through, module));
+        }
+        found
+    }
+
+    /// The type a function gives back, of a value of `whole` when it is a method.
+    pub fn full_return(&self, placed: &Placed<'_>, whole: Option<&Ty>) -> Option<Ty> {
+        let ty = Ty::parse_full(placed.func.return_type.as_deref()?)?;
+        let ty = match &placed.owner {
+            Some(owner) => ty.replace_self(owner),
+            None => ty,
+        };
+        let ty = self.settle(ty, &placed.module);
+        let params = placed
+            .owner
+            .as_ref()
+            .and_then(|owner| self.params.get(owner));
+        let args = whole.map_or(&[][..], |whole| &whole.args);
+        Some(ty.with_args(params.map_or(&[][..], Vec::as_slice), args, true))
+    }
+
+    fn follow(
+        &self,
+        path: Vec<String>,
+        module: &str,
+        way: Way,
+        seen: &mut BTreeSet<(String, Vec<String>)>,
+        found: &mut Vec<Found>,
+    ) {
+        if !seen.insert((module.to_string(), path.clone())) {
+            return;
+        }
+        let mut next = Way {
+            steps: way.steps + 1,
+            ..way
+        };
+        let here = |path: Vec<String>| Found {
+            module: module.to_string(),
+            path,
+        };
+        let Some((first, rest)) = path.split_first() else {
+            return;
+        };
+        if way.steps > MOST_STEPS {
+            found.push(here(path));
+            return;
+        }
+        if !rest.is_empty() {
+            let from = match first.as_str() {
+                "crate" => Some(String::new()),
+                "self" => Some(module.to_string()),
+                "super" => Some(parent(module).to_string()),
+                _ => Some(submodule(module, first)).filter(|sub| self.modules.contains_key(sub)),
+            };
+            if let Some(from) = from {
+                // The path is shorter then: that comes to an end by itself.
+                next.steps = way.steps;
+                if !matches!(first.as_str(), "crate" | "self" | "super") {
+                    next = Way {
+                        len: rest.len(),
+                        guesses: 0,
+                        ..next
+                    };
+                }
+                self.follow(rest.to_vec(), &from, next, seen, found);
+                return;
+            }
+        }
+        if way.to_alias
+            && self
+                .aliases
+                .contains_key(&(module.to_string(), first.clone()))
+        {
+            found.push(here(path));
+            return;
+        }
+        let imports = self.imports.get(module);
+        if let Some(target) = imports.and_then(|imports| imports.names.get(first))
+            && target.as_slice() != std::slice::from_ref(first)
+        {
+            let whole: Vec<String> = target.iter().chain(rest).cloned().collect();
+            // `use anyhow::anyhow;`: `anyhow::Result` is of the crate still.
+            if target.first() == Some(first) {
+                found.push(here(if rest.is_empty() { whole } else { path }));
+                return;
+            }
+            next = Way {
+                len: whole.len(),
+                guesses: 0,
+                ..next
+            };
+            self.follow(whole, module, next, seen, found);
+            return;
+        }
+        // What a glob names may itself come through a glob, and that is all: every glob behind
+        // every other would have no end.
+        if path.len() > way.len {
+            next = Way {
+                len: path.len(),
+                guesses: way.guesses + 1,
+                ..next
+            };
+        }
+        let is_std = is_std(first);
+        if next.guesses > 1 && !is_std {
+            return;
+        }
+        let whole = path.clone();
+        found.push(here(path));
+        if is_std {
+            return;
+        }
+        for glob in imports.into_iter().flat_map(|imports| &imports.globs) {
+            let through = glob.iter().chain(&whole).cloned().collect();
+            self.follow(through, module, next, seen, found);
+        }
+    }
+
+    /// All the code of a program: what rsfx reads itself, and the bodies and initializers in the
+    /// Rust it passes on. Also said: the Rust it cannot read, and the files it did not find.
+    pub fn code_of<'a>(&self, program: &'a Program) -> (Vec<Placed<'a>>, Vec<Diagnostic>) {
+        let mut code = Vec::new();
+        let mut unreadable = Vec::new();
+        self.collect_code(program, "", &mut code, &mut unreadable);
+        (code, unreadable)
+    }
+
+    fn collect_code<'a>(
+        &self,
+        program: &'a Program,
+        module: &str,
+        code: &mut Vec<Placed<'a>>,
+        unreadable: &mut Vec<Diagnostic>,
+    ) {
+        for item in &program.items {
+            let from = code.len();
+            match item {
+                Item::Function(func) => code.push(Placed::function(func, module)),
+                Item::ImplBlock(block) => {
+                    code.extend(self.methods_of(block, module));
+                    for (text, span) in &block.raw_items {
+                        let text = format!("impl T {{ {text} }}");
+                        self.collect_raw_code(&text, span.line, module, code, unreadable);
+                    }
+                }
+                Item::RawRust { text, span } => {
+                    self.collect_raw_code(text, span.line, module, code, unreadable);
+                }
+                Item::EffectTrait(decl) => {
+                    let line = decl.span.line;
+                    self.collect_raw_code(&decl.raw_trait, line, module, code, unreadable);
+                }
+                Item::ModDecl {
+                    name,
+                    missing: Some(missing),
+                    span,
+                    ..
+                } => {
+                    let message = format!("rsfx cannot check the module `{name}`: {missing}");
+                    let said = Diagnostic::new("E0583", message, span.line);
+                    unreadable.push(said.in_file(self.file_of(module)));
+                }
+                Item::ModInline { name, program, .. } => {
+                    self.collect_code(program, &submodule(module, name), code, unreadable);
+                }
+                _ => {}
+            }
+            let contracts: Vec<Placed<'a>> = code[from..].iter().flat_map(contracts_of).collect();
+            code.extend(contracts);
+        }
+    }
+
+    fn collect_raw_code(
+        &self,
+        text: &str,
+        line: usize,
+        module: &str,
+        code: &mut Vec<Placed<'_>>,
+        unreadable: &mut Vec<Diagnostic>,
+    ) {
+        let items = match read_items(text) {
+            Ok(items) => items,
+            Err(error) => {
+                let said = Diagnostic::new(
+                    "E0001",
+                    format!("rsfx cannot read this item, so it cannot check it: {error}"),
+                    line + error.span().start().line - 1,
+                );
+                unreadable.push(said.in_file(self.file_of(module)));
+                return;
+            }
+        };
+        let raw = RawCode { text, line, module };
+        for item in &items {
+            match item {
+                syn::Item::Fn(item) => code.push(raw.method(&item.sig, &item.block)),
+                syn::Item::Const(item) => code.push(raw.value(&item.ident, &item.expr)),
+                syn::Item::Static(item) => code.push(raw.value(&item.ident, &item.expr)),
+                syn::Item::Macro(item) if item.ident.is_none() => {
+                    code.push(raw.value(&item.mac.path, item));
+                }
+                syn::Item::Impl(block) => {
+                    let owner = Ty::of(&block.self_ty).name;
+                    let handles = block
+                        .trait_
+                        .as_ref()
+                        .and_then(|(_, path, _)| self.effect_named(&names_of(path), module));
+                    for item in &block.items {
+                        let mut placed = match item {
+                            syn::ImplItem::Fn(item) => raw.method(&item.sig, &item.block),
+                            syn::ImplItem::Const(item) => raw.value(&item.ident, &item.expr),
+                            _ => continue,
+                        };
+                        placed.owner = Some(owner.clone());
+                        placed.bounds = bounds_of(&block.generics);
+                        placed.handles = handles.cloned();
+                        placed.of_trait = block.trait_.is_some();
+                        let of_trait = block.trait_.as_ref();
+                        placed.trait_name = of_trait.and_then(|(_, path, _)| names_of(path).pop());
+                        code.push(placed);
+                    }
+                }
+                syn::Item::Trait(decl) => {
+                    let name = decl.ident.to_string();
+                    let handles = self.effects.get(&name);
+                    for item in &decl.items {
+                        let mut placed = match item {
+                            syn::TraitItem::Fn(item) => match &item.default {
+                                Some(block) => raw.method(&item.sig, block),
+                                None => continue,
+                            },
+                            syn::TraitItem::Const(item) => match &item.default {
+                                Some((_, value)) => raw.value(&item.ident, value),
+                                None => continue,
+                            },
+                            _ => continue,
+                        };
+                        placed.owner = Some(name.clone());
+                        placed.handles = handles.cloned();
+                        code.push(placed);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The same, with whether it is handed the port to change it (`&mut dyn Store`, or `&mut S`
+    /// where `S: Store`).
+    pub fn handed_ports(&self, placed: &Placed<'_>) -> EffectSet {
+        let (func, module) = (&*placed.func, &*placed.module);
+        let mut ports = EffectSet::empty();
+        for effect in self.handed(placed) {
+            ports.insert_mut(effect, false);
+        }
+        if ports.is_empty() {
+            return ports;
+        }
+        let text = head_of(func);
+        let Ok(head) = syn::parse_str::<syn::ItemFn>(&text) else {
+            return ports;
+        };
+        let bounds = bounds_of(&head.sig.generics);
+        for input in &head.sig.inputs {
+            let syn::FnArg::Typed(param) = input else {
+                continue;
+            };
+            let mut names = Vec::new();
+            if let Ok(tokens) = text[param.ty.span().byte_range()].parse() {
+                idents_of(tokens, &mut names);
+            }
+            if !may_change(&param.ty, &names) {
+                continue;
+            }
+            for effect in self.ports_named(&names, &bounds, module) {
+                if self.can_change(&effect) {
+                    ports.insert_mut(effect, true);
+                }
+            }
+        }
+        ports
+    }
+
+    /// The type parameters among the effects of a function.
+    pub fn open_effects(&self, func: &FnDecl, module: &str) -> Open {
+        if func.generics.is_empty() || func.effects.is_empty() {
+            return Open::new();
+        }
+        let Ok(head) = syn::parse_str::<syn::ItemFn>(&head_of(func)) else {
+            return Open::new();
+        };
+        let bounds = bounds_of(&head.sig.generics);
+        let params = head.sig.generics.type_params();
+        params
+            .map(|param| param.ident.to_string())
+            .map(|name| (Effect::parse(&name), name))
+            .filter(|(effect, _)| func.effects.contains(effect))
+            .map(|(effect, name)| {
+                let bound = bounds.get(&name).into_iter();
+                let bound = bound.flat_map(|ty| std::iter::once(&ty.name).chain(&ty.also));
+                let bound =
+                    bound.filter_map(|name| self.effect_named(std::slice::from_ref(name), module));
+                (effect, bound.cloned().collect())
+            })
+            .collect()
+    }
+
+    fn collect_supers(&mut self, program: &Program, module: &str) {
+        for item in &program.items {
+            match item {
+                Item::EffectTrait(decl) => {
+                    let Ok(read) = syn::parse_str::<syn::ItemTrait>(&decl.raw_trait) else {
+                        continue;
+                    };
+                    let supers = read.supertraits.iter().filter_map(|bound| match bound {
+                        syn::TypeParamBound::Trait(bound) => {
+                            self.effect_named(&names_of(&bound.path), module).cloned()
+                        }
+                        _ => None,
+                    });
+                    let supers = supers.collect();
+                    self.supers.insert(decl.effect.clone(), supers);
+                }
+                Item::ModInline { name, program, .. } => {
+                    self.collect_supers(program, &submodule(module, name));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The ports in every `#[effect] struct`.
+    fn collect_held(&mut self, program: &Program, module: &str) {
+        for item in &program.items {
+            match item {
+                Item::EffectStruct(decl) => {
+                    let Ok(read) = syn::parse_str::<syn::ItemStruct>(&decl.raw_struct) else {
+                        continue;
+                    };
+                    let bounds = bounds_of(&read.generics);
+                    let mut holds = EffectSet::empty();
+                    for field in &read.fields {
+                        let mut names = Vec::new();
+                        let text = &decl.raw_struct[field.ty.span().byte_range()];
+                        if let Ok(tokens) = text.parse() {
+                            idents_of(tokens, &mut names);
+                        }
+                        for effect in self.ports_named(&names, &bounds, module) {
+                            let is_mut = may_change(&field.ty, &names) && self.can_change(&effect);
+                            holds.insert_mut(effect, is_mut);
+                        }
+                    }
+                    let known = PortStruct {
+                        holds,
+                        lifetimes: read.generics.lifetimes().count(),
+                        is_generic: read.generics.type_params().next().is_some()
+                            || read.generics.const_params().next().is_some(),
+                    };
+                    self.port_structs.insert(Effect::parse(&decl.name), known);
+                }
+                Item::ModInline { name, program, .. } => {
+                    self.collect_held(program, &submodule(module, name));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The effects the names in a type stand for, those of its type parameters' bounds included.
+    fn ports_named(
+        &self,
+        names: &[String],
+        bounds: &HashMap<String, Ty>,
+        module: &str,
+    ) -> BTreeSet<Effect> {
+        let bound = names.iter().filter_map(|name| bounds.get(name));
+        let bound = bound.flat_map(|ty| std::iter::once(&ty.name).chain(&ty.also));
+        names
+            .iter()
+            .chain(bound)
+            .filter_map(|name| {
+                self.effect_named(std::slice::from_ref(name), module)
+                    .cloned()
+            })
+            .collect()
+    }
+
+    /// The effect an `#[effect] struct` of this name is.
+    fn port_struct(&self, name: &str) -> Option<&Effect> {
+        let effect = self.effects.get(name)?;
+        self.is_port_struct(effect).then_some(effect)
+    }
+
+    pub fn is_port_struct(&self, effect: &Effect) -> bool {
+        self.port_structs.contains_key(effect)
+    }
+
+    pub fn port_structs(&self) -> &BTreeMap<Effect, PortStruct> {
+        &self.port_structs
+    }
+
+    /// The effects of the ports in an `#[effect] struct`, and in those within it.
+    pub fn held_in(&self, effect: &Effect) -> EffectSet {
+        let mut all = EffectSet::empty();
+        let mut seen = BTreeSet::new();
+        let mut open = vec![effect.clone()];
+        while let Some(one) = open.pop() {
+            if !seen.insert(one.clone()) {
+                continue;
+            }
+            for spec in self
+                .port_structs
+                .get(&one)
+                .iter()
+                .flat_map(|it| it.holds.specs())
+            {
+                if self.is_port_struct(&spec.effect) {
+                    open.push(spec.effect.clone());
+                } else {
+                    all.insert_mut(spec.effect.clone(), spec.is_mut);
+                }
+            }
+        }
+        all
+    }
+
+    /// Whether an `#[effect] struct` holds a port for `effect`, and if so, whether to change it.
+    /// Who has the struct may use the port in it, but has no capability for its effect.
+    pub fn port_within(&self, held: &Effect, effect: &Effect) -> Option<bool> {
+        let within = self.held_in(held);
+        let ports = within
+            .specs()
+            .filter(|spec| self.covers(&spec.effect, effect));
+        let ports: Vec<bool> = ports.map(|spec| spec.is_mut).collect();
+        // One within one is not a port itself.
+        let nested = self.is_port_struct(effect) && held != effect && self.nests(held, effect);
+        (!ports.is_empty() || nested).then(|| nested || ports.contains(&true))
+    }
+
+    fn nests(&self, held: &Effect, effect: &Effect) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut open = vec![held];
+        while let Some(one) = open.pop() {
+            if one == effect && one != held {
+                return true;
+            }
+            if seen.insert(one)
+                && let Some(known) = self.port_structs.get(one)
+            {
+                open.extend(known.holds.iter().filter(|one| self.is_port_struct(one)));
+            }
+        }
+        false
+    }
+
+    /// The type of the parameter that holds a capability, without its `&`.
+    pub fn capability_type(&self, effect: &Effect) -> String {
+        let declared = self
+            .effects
+            .iter()
+            .find(|(_, declared)| *declared == effect);
+        match (declared, self.port_structs.get(effect)) {
+            // What is no effect of the program is a type parameter.
+            (None, _) => effect.to_string(),
+            (Some((name, _)), None) => format!("dyn {name}"),
+            (Some((name, _)), Some(known)) if known.lifetimes == 0 => name.clone(),
+            (Some((name, _)), Some(known)) => {
+                format!("{name}<{}>", vec!["'_"; known.lifetimes].join(", "))
+            }
+        }
+    }
+
+    /// The supertraits of the supertraits, too.
+    fn close_supers(&mut self) {
+        loop {
+            let mut more = Vec::new();
+            for (effect, supers) in &self.supers {
+                for beyond in supers
+                    .iter()
+                    .filter_map(|one| self.supers.get(one))
+                    .flatten()
+                {
+                    if !supers.contains(beyond) {
+                        more.push((effect.clone(), beyond.clone()));
+                    }
+                }
+            }
+            if more.is_empty() {
+                return;
+            }
+            for (effect, beyond) in more {
+                self.supers.entry(effect).or_default().insert(beyond);
+            }
+        }
+    }
+
+    /// Whether who holds `held` holds `effect`: the same one, or a supertrait of it.
+    pub fn covers(&self, held: &Effect, effect: &Effect) -> bool {
+        held == effect
+            || self
+                .supers
+                .get(held)
+                .is_some_and(|supers| supers.contains(effect))
+    }
+
+    /// An operation of an effect, or of a supertrait of it.
+    pub fn op(&self, effect: &Effect, name: &str) -> Option<&OpSig> {
+        std::iter::once(effect)
+            .chain(self.supers.get(effect).into_iter().flatten())
+            .find_map(|effect| self.ops.get(&(effect.clone(), name.to_string())))
+    }
+
+    /// A method of an `#[effect] struct`, called on the capability for it.
+    pub fn struct_op(&self, effect: &Effect, name: &str) -> Option<OpSig> {
+        let sig = self.fns.iter().find(|sig| {
+            let owner = sig.owner.as_ref().and_then(|owner| self.port_struct(owner));
+            sig.name == name && sig.receiver != Receiver::None && owner == Some(effect)
+        })?;
+        Some(OpSig {
+            module: sig.module.clone(),
+            takes_mut: sig.effects.get(effect).is_some_and(|spec| spec.is_mut),
+            ret: sig.ret.clone(),
+            transition: None,
+            given: sig.given.clone(),
+        })
+    }
+
+    /// Whether an effect, or a supertrait of it, has an operation that takes `&mut self`.
+    fn can_change(&self, effect: &Effect) -> bool {
+        self.ops
+            .iter()
+            .any(|((of, _), op)| op.takes_mut && self.covers(effect, of))
+    }
+
+    /// The effects a value of this type carries, when all that is known of it is its traits.
+    pub fn ports(&self, ty: &Ty) -> Vec<Effect> {
+        let ty = ty.pointee();
+        if ty.is_made {
+            return Vec::new();
+        }
+        let own = std::iter::once(&ty.name).chain(&ty.also);
+        own.filter_map(|name| self.effects.get(name).cloned())
+            .chain(ty.args.iter().flat_map(|arg| self.ports(arg)))
+            .collect()
+    }
+
+    /// The effects the head of a function hands it by its parameters: it has no `with`, and
+    /// takes ports as ordinary arguments.
+    pub fn handed(&self, placed: &Placed<'_>) -> BTreeSet<Effect> {
+        let (func, module) = (&*placed.func, &*placed.module);
+        if func.declares {
+            return BTreeSet::new();
+        }
+        // A `where` clause stands behind the type that is returned.
+        let bounds = func
+            .return_type
+            .as_deref()
+            .and_then(|text| text.split_once("where"))
+            .map_or("", |(_, bounds)| bounds);
+        let mut names = Vec::new();
+        for text in [&*func.generics, &*func.params, bounds] {
+            if let Ok(tokens) = text.parse() {
+                idents_of(tokens, &mut names);
+            }
+        }
+        if params_of(func).receiver != Receiver::None {
+            names.extend(
+                placed
+                    .owner
+                    .iter()
+                    .filter(|owner| self.port_struct(owner).is_some())
+                    .cloned(),
+            );
+        }
+        names
+            .into_iter()
+            .filter_map(|name| self.effect_named(&[name], module).cloned())
+            .collect()
+    }
+
+    /// The effect a path to a trait names.
+    fn effect_named(&self, path: &[String], module: &str) -> Option<&Effect> {
+        self.expand(path, module)
+            .iter()
+            .find_map(|found| self.effects.get(found.path.last()?))
+    }
+
+    /// The effect a handler's method has when it is called on the handler itself.
+    fn handler_effects(&self, effect: &Effect, method: &str) -> EffectSet {
+        let mut effects = EffectSet::empty();
+        let op = self.ops.get(&(effect.clone(), method.to_string()));
+        effects.insert_mut(effect.clone(), op.is_some_and(|op| op.takes_mut));
+        if let Some(op) = op {
+            effects.extend_from(&op.given);
+        }
+        effects
+    }
+
+    /// What the text of a macro may do, as far as its names tell.
+    pub fn hidden_in(&self, tokens: TokenStream, module: &str) -> Hidden {
+        let mut hidden = Hidden::default();
+        self.scan(tokens, module, &mut BTreeSet::new(), &mut hidden);
+        hidden
+    }
+
+    /// The same of a `macro_rules!` of the program (`None`: it has none of that name).
+    pub fn hidden_in_macro(&self, name: &str) -> Option<Hidden> {
+        let (module, tokens) = self.macros.get(name)?;
+        let mut hidden = Hidden::default();
+        let mut seen = BTreeSet::from([name.to_string()]);
+        self.scan(tokens.clone(), module, &mut seen, &mut hidden);
+        Some(hidden)
+    }
+
+    /// A `macro_rules!` of the program, with the module it is in.
+    pub fn macro_rules(&self, name: &str) -> Option<(&str, &TokenStream)> {
+        let (module, tokens) = self.macros.get(name)?;
+        Some((module, tokens))
+    }
+
+    fn scan(
+        &self,
+        tokens: TokenStream,
+        module: &str,
+        seen: &mut BTreeSet<String>,
+        hidden: &mut Hidden,
+    ) {
+        let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+        let punct = |at: usize, ch: char| matches!(tokens.get(at), Some(TokenTree::Punct(p)) if p.as_char() == ch);
+        let mut at = 0;
+        while at < tokens.len() {
+            let first = match &tokens[at] {
+                TokenTree::Group(group) => {
+                    self.scan(group.stream(), module, seen, hidden);
+                    at += 1;
+                    continue;
+                }
+                // `static NAME: ..`: declared here, and not used.
+                TokenTree::Ident(ident)
+                    if ident == "static" && !(at > 0 && punct(at - 1, '\'')) =>
+                {
+                    let is_mut =
+                        matches!(tokens.get(at + 1), Some(TokenTree::Ident(it)) if it == "mut");
+                    at += 2 + usize::from(is_mut);
+                    continue;
+                }
+                TokenTree::Ident(ident) => ident.to_string(),
+                _ => {
+                    at += 1;
+                    continue;
+                }
+            };
+            let after_dot = at > 0 && punct(at - 1, '.');
+            let mut path = vec![first];
+            at += 1;
+            while punct(at, ':') && punct(at + 1, ':') {
+                let Some(TokenTree::Ident(next)) = tokens.get(at + 2) else {
+                    break;
+                };
+                path.push(next.to_string());
+                at += 3;
+            }
+            let last = path.last().cloned().unwrap_or_default();
+            if after_dot {
+                hidden.effects.extend(std_method_effect(None, &last));
+            } else if punct(at, '!') && !punct(at + 1, '=') {
+                if is_console_macro(&last) {
+                    hidden.effects.insert(Effect::Console);
+                } else if seen.insert(last.clone())
+                    && let Some((module, tokens)) = self.macros.get(&last)
+                {
+                    self.scan(tokens.clone(), module, seen, hidden);
+                }
+            } else {
+                self.scan_path(&path, module, hidden);
+            }
+        }
+    }
+
+    fn scan_path(&self, path: &[String], module: &str, hidden: &mut Hidden) {
+        let found = self.expand(path, module);
+        let names_effect = found.iter().any(|found| {
+            found
+                .path
+                .iter()
+                .any(|name| self.effects.contains_key(name))
+        });
+        if self.names_state(&found) {
+            hidden.effects.insert(static_effect());
+        }
+        let mut needs = names_effect;
+        match self.function(&found, None) {
+            Callee::Std(effect) => {
+                hidden.effects.insert(effect);
+            }
+            Callee::Known(sig) => {
+                needs |= !self.capabilities(&sig.effects, &sig.open).is_empty();
+                hidden.effects.extend(
+                    sig.effects
+                        .iter()
+                        .filter(|effect| !self.effects.values().any(|e| e == *effect))
+                        .cloned(),
+                );
+            }
+            Callee::Ambiguous => needs = true,
+            Callee::Unknown => {}
+        }
+        if needs && hidden.needs_capability.is_none() {
+            hidden.needs_capability = Some(path.join("::"));
+        }
+    }
+
+    /// Whether a value of `ty` must be consumed: a linear type, or what may hold one.
+    pub fn is_linear(&self, ty: &Ty) -> bool {
+        self.linear_kind(ty).is_some()
+    }
+
+    /// Whether it is linear, and if so, whether it may be dropped where a function leaves by an
+    /// error.
+    pub fn linear_kind(&self, ty: &Ty) -> Option<bool> {
+        if ty.by_ref {
+            return None;
+        }
+        let own = self.linear.get(&ty.name).copied();
+        let parts = self
+            .parts(ty)
+            .into_iter()
+            .filter_map(|part| self.linear_kind(part));
+        own.into_iter()
+            .chain(parts)
+            .reduce(|one, other| one && other)
+    }
+
+    pub fn is_capability(&self, effect: &Effect, open: &Open) -> bool {
+        open.contains_key(effect) || self.effects.values().any(|known| known == effect)
+    }
+
+    /// The effects of a set that are passed as capabilities, with whether they are `mut`.
+    pub fn capabilities(&self, effects: &EffectSet, open: &Open) -> Vec<(Effect, bool)> {
+        effects
+            .specs()
+            .filter(|spec| self.is_capability(&spec.effect, open))
+            .map(|spec| (spec.effect.clone(), spec.is_mut))
+            .collect()
+    }
+
+    /// The function a path names, by the places the path may lead to.
+    pub fn function(&self, found: &[Found], owner: Option<&str>) -> Callee<'_> {
+        for place in found {
+            if let Some(effect) = std_effect(&place.path) {
+                return Callee::Std(effect);
+            }
+            match self.function_at(place, owner) {
+                Callee::Unknown => {}
+                callee => return callee,
+            }
+        }
+        Callee::Unknown
+    }
+
+    fn function_at(&self, place: &Found, owner: Option<&str>) -> Callee<'_> {
+        let Some((name, qualifiers)) = place.path.split_last() else {
+            return Callee::Unknown;
+        };
+        let owner = match qualifiers.last().map(String::as_str) {
+            Some("Self") => owner,
+            other => other,
+        };
+        choose(
+            self.fns
+                .iter()
+                .filter(|sig| sig.name == *name && sig.owner.as_deref() == owner)
+                .filter(|sig| sig.owner.is_some() || sig.module == place.module)
+                .collect(),
+        )
+    }
+
+    /// The method `name` of a value of type `ty` (`None`: the type is not known here).
+    pub fn method(&self, ty: Option<&Ty>, name: &str) -> Callee<'_> {
+        let ty = ty.map(Ty::pointee).filter(|ty| ty.is_known());
+        // A method of a trait may be one of its supertraits.
+        let through: Vec<&Effect> = ty
+            .into_iter()
+            .flat_map(|ty| std::iter::once(&ty.name).chain(&ty.also))
+            .filter_map(|name| self.effects.get(name))
+            .filter_map(|effect| self.supers.get(effect))
+            .flatten()
+            .collect();
+        let owned_by = |sig: &FnSig, ty: &Ty| {
+            sig.owner.as_ref().is_some_and(|owner| {
+                *owner == ty.name
+                    || ty.also.contains(owner)
+                    || (sig.handler
+                        && self
+                            .effects
+                            .get(owner)
+                            .is_some_and(|effect| through.contains(&effect)))
+            })
+        };
+        let callee = choose(
+            self.fns
+                .iter()
+                .filter(|sig| sig.receiver != Receiver::None && sig.name == name)
+                .filter(|sig| match ty {
+                    Some(ty) => owned_by(sig, ty),
+                    // Names like `len` and `get` are operations of many effects.
+                    None => !sig.handler,
+                })
+                .collect(),
+        );
+        let outside = || {
+            let ty = ty.filter(|ty| !self.types.contains(&ty.name))?;
+            outside_effect(ty, name)
+        };
+        match (callee, std_method_effect(ty, name).or_else(outside)) {
+            (Callee::Unknown, Some(effect)) => Callee::Std(effect),
+            (callee, _) => callee,
+        }
+    }
+}
+
+impl Returns for Symbols {
+    fn of_path(&self, found: &[Found], owner: Option<&str>, _: &HashMap<String, Ty>) -> Option<Ty> {
+        match self.function(found, owner) {
+            Callee::Known(sig) => sig.full_ret.clone(),
+            _ => None,
+        }
+    }
+
+    fn of_method(&self, on: &Ty, name: &str) -> Option<Ty> {
+        let Callee::Known(sig) = self.method(Some(on), name) else {
+            return None;
+        };
+        let params = sig.owner.as_ref().and_then(|owner| self.params.get(owner));
+        let ty = sig.full_ret.clone()?;
+        Some(ty.with_args(params.map_or(&[][..], Vec::as_slice), &on.args, false))
+    }
+}
+
+fn choose(candidates: Vec<&FnSig>) -> Callee<'_> {
+    match candidates.split_first() {
+        None => Callee::Unknown,
+        Some((first, rest)) => {
+            let same = |sig: &&FnSig| {
+                sig.effects == first.effects
+                    && sig.ret == first.ret
+                    && sig.receiver == first.receiver
+            };
+            if rest.iter().all(same) {
+                Callee::Known(first)
+            } else if candidates.iter().all(|sig| sig.effects.is_empty()) {
+                // Whichever it is, it has no effect.
+                Callee::Unknown
+            } else {
+                Callee::Ambiguous
+            }
+        }
+    }
+}
+
+/// The code of an item that rsfx passes on as it is.
+struct RawCode<'t> {
+    text: &'t str,
+    /// The line the text starts on.
+    line: usize,
+    module: &'t str,
+}
+
+impl RawCode<'_> {
+    fn slice(&self, span: proc_macro2::Span) -> String {
+        self.text[span.byte_range()].to_string()
+    }
+
+    fn code(&self, name: String, body: String, body_at: proc_macro2::Span) -> Placed<'static> {
+        let span = Span::new(self.line + body_at.start().line - 1);
+        Placed {
+            func: Cow::Owned(FnDecl {
+                attrs: String::new(),
+                visibility: String::new(),
+                name,
+                generics: String::new(),
+                params: "()".to_string(),
+                return_type: None,
+                effects: EffectSet::empty(),
+                declares: false,
+                effect_aliases: Vec::new(),
+                contracts: Vec::new(),
+                body,
+                body_span: span,
+                span,
+            }),
+            module: self.module.to_string(),
+            owner: None,
+            bounds: HashMap::new(),
+            handles: None,
+            of_trait: false,
+            trait_name: None,
+            lowered: false,
+            nameless: true,
+        }
+    }
+
+    fn value(&self, name: &impl Spanned, value: &impl Spanned) -> Placed<'static> {
+        let body = format!("{{ {} }}", self.slice(value.span()));
+        self.code(self.slice(name.span()), body, value.span())
+    }
+
+    fn method(&self, sig: &syn::Signature, block: &syn::Block) -> Placed<'static> {
+        let body = block.brace_token.span.join();
+        let mut placed = self.code(sig.ident.to_string(), self.slice(body), body);
+        placed.nameless = false;
+        let func = placed.func.to_mut();
+        func.span = Span::new(self.line + sig.ident.span().start().line - 1);
+        func.params = self.slice(sig.paren_token.span.join());
+        if let (Some(lt), Some(gt)) = (&sig.generics.lt_token, &sig.generics.gt_token) {
+            let (start, end) = (lt.span().byte_range().start, gt.span().byte_range().end);
+            func.generics = self.text[start..end].to_string();
+        }
+        if let syn::ReturnType::Type(_, ty) = &sig.output {
+            let bounds = sig.generics.where_clause.as_ref();
+            let bounds = bounds.map_or_else(String::new, |bounds| self.slice(bounds.span()));
+            func.return_type = Some(format!("{} {bounds}", self.slice(ty.span())));
+        }
+        placed
+    }
+}
+
+/// What a function checks when it is called and when it gives back; it runs, and has no effect.
+fn contracts_of<'a>(placed: &Placed<'a>) -> Vec<Placed<'a>> {
+    placed
+        .func
+        .contracts
+        .iter()
+        .map(|contract| {
+            let raw = RawCode {
+                text: "",
+                line: contract.span.line,
+                module: &placed.module,
+            };
+            let body = format!("{{ {} }}", contract.expr);
+            let mut code = raw.code(
+                placed.func.name.clone(),
+                body,
+                proc_macro2::Span::call_site(),
+            );
+            code.func.to_mut().span = contract.span;
+            code.func.to_mut().body_span = contract.span;
+            code
+        })
+        .collect()
+}
+
+fn idents_of(tokens: TokenStream, names: &mut Vec<String>) {
+    for token in tokens {
+        match token {
+            TokenTree::Group(group) => idents_of(group.stream(), names),
+            TokenTree::Ident(ident) => names.push(ident.to_string()),
+            _ => {}
+        }
+    }
+}
+
+/// The type of a `static` (`None`: it is `static mut`).
+pub fn static_type(item: &syn::ItemStatic) -> Option<Ty> {
+    let is_mut = matches!(item.mutability, syn::StaticMutability::Mut(_));
+    (!is_mut).then(|| Ty::full(&item.ty))
+}
+
+/// The `static`s of `thread_local! { .. }`.
+pub fn thread_locals(mac: &syn::Macro) -> Vec<syn::ItemStatic> {
+    if mac
+        .path
+        .segments
+        .last()
+        .is_none_or(|last| last.ident != "thread_local")
+    {
+        return Vec::new();
+    }
+    // The `;` behind the last one may be left out.
+    let mut tokens = mac.tokens.clone();
+    tokens.extend([TokenTree::Punct(proc_macro2::Punct::new(
+        ';',
+        proc_macro2::Spacing::Alone,
+    ))]);
+    let parser = |input: ParseStream<'_>| {
+        let mut items = Vec::new();
+        while !input.is_empty() {
+            if input.parse::<Option<syn::Token![;]>>()?.is_none() {
+                items.push(input.parse()?);
+            }
+        }
+        Ok(items)
+    };
+    parser.parse2(tokens).unwrap_or_default()
+}
+
+fn type_params(generics: &syn::Generics) -> Vec<String> {
+    generics
+        .type_params()
+        .map(|param| param.ident.to_string())
+        .collect()
+}
+
+/// Whether a port of this type may be changed: it is owned, or behind `&mut`.
+fn may_change(ty: &syn::Type, names: &[String]) -> bool {
+    let shared = matches!(ty, syn::Type::Reference(ty) if ty.mutability.is_none());
+    !shared || names.iter().any(|name| name == "mut")
+}
+
+/// The items of a piece of Rust.
+fn read_items(text: &str) -> syn::Result<Vec<syn::Item>> {
+    if text.trim() == ";" {
+        return Ok(Vec::new());
+    }
+    syn::parse_str::<syn::File>(text).map(|file| file.items)
+}
+
+/// How far a name was followed.
+#[derive(Default, Clone, Copy)]
+struct Way {
+    steps: usize,
+    /// How long the path was when its beginning was last known, or guessed.
+    len: usize,
+    /// How often a glob was put before a beginning that is not known.
+    guesses: usize,
+    /// Whether an alias ends it.
+    to_alias: bool,
+}
+
+/// How far a name is followed through `use`s: enough for any program, and an end for a circle.
+const MOST_STEPS: usize = 8;
+
+pub fn submodule(module: &str, name: &str) -> String {
+    if module.is_empty() {
+        name.to_string()
+    } else {
+        format!("{module}::{name}")
+    }
+}
+
+fn parent(module: &str) -> &str {
+    module.rsplit_once("::").map_or("", |(parent, _)| parent)
+}
+
+pub fn is_std(name: &str) -> bool {
+    matches!(name, "std" | "core" | "alloc")
+}
+
+pub fn is_console_macro(name: &str) -> bool {
+    matches!(name, "println" | "print" | "eprintln" | "eprint" | "dbg")
+}
+
+pub fn names_of(path: &syn::Path) -> Vec<String> {
+    path.segments.iter().map(|s| s.ident.to_string()).collect()
+}
+
+/// The names of a path in an expression: `<Type>::name` is `Type::name`.
+pub fn names_of_expr(path: &syn::ExprPath) -> Vec<String> {
+    let mut names = names_of(&path.path);
+    if let Some(on) = &path.qself
+        && on.position == 0
+        && let syn::Type::Path(ty) = &*on.ty
+    {
+        names.splice(..0, names_of(&ty.path));
+    }
+    names
+}
+
+/// The trait each type parameter is bound by, where it stands and in the `where` clause.
+fn bounds_of(generics: &syn::Generics) -> HashMap<String, Ty> {
+    let mut bounds = HashMap::new();
+    // A parameter may be bound where it stands and in the `where` clause.
+    let mut add = |name: String, ty: Ty| {
+        if ty.is_known() {
+            match bounds.entry(name) {
+                Entry::Vacant(place) => {
+                    place.insert(ty);
+                }
+                Entry::Occupied(mut place) => {
+                    let known: &mut Ty = place.get_mut();
+                    known.also.push(ty.name);
+                    known.also.extend(ty.also);
+                }
+            }
+        }
+    };
+    for param in generics.type_params() {
+        add(param.ident.to_string(), Ty::of_bounds(&param.bounds));
+    }
+    for predicate in generics.where_clause.iter().flat_map(|w| &w.predicates) {
+        if let syn::WherePredicate::Type(predicate) = predicate {
+            let name = Ty::of(&predicate.bounded_ty).name;
+            add(name, Ty::of_bounds(&predicate.bounds));
+        }
+    }
+    bounds
+}
+
+/// The head of a function, read.
+pub struct Params {
+    pub receiver: Receiver,
+    /// `&mut self`.
+    pub changes_self: bool,
+    pub typed: Vec<syn::PatType>,
+    pub bounds: HashMap<String, Ty>,
+}
+
+/// The head of a function as Rust (a `where` clause stands behind the type it returns).
+pub fn head_of(func: &FnDecl) -> String {
+    let ret = func.return_type.as_deref().unwrap_or("()");
+    format!("fn f{}{} -> {ret} {{}}", func.generics, func.params)
+}
+
+pub fn params_of(func: &FnDecl) -> Params {
+    let text = format!("fn f{}{} {{}}", func.generics, func.params);
+    let mut params = Params {
+        receiver: Receiver::None,
+        changes_self: false,
+        typed: Vec::new(),
+        bounds: HashMap::new(),
+    };
+    if let Ok(parsed) = syn::parse_str::<syn::ItemFn>(&text) {
+        params.bounds = bounds_of(&parsed.sig.generics);
+        for input in parsed.sig.inputs {
+            match input {
+                syn::FnArg::Receiver(this) => {
+                    params.changes_self = match &*this.ty {
+                        syn::Type::Reference(ty) => ty.mutability.is_some(),
+                        _ => false,
+                    };
+                    let by_ref = this.reference.is_some() || Ty::of(&this.ty).by_ref;
+                    params.receiver = if by_ref {
+                        Receiver::Ref
+                    } else {
+                        Receiver::Value
+                    };
+                }
+                syn::FnArg::Typed(param) => params.typed.push(param),
+            }
+        }
+    }
+    params
+}

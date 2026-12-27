@@ -1,0 +1,9 @@
+// refused: E0401
+#[effect]
+trait Clock { fn now(&self) -> u64; }
+#[allow_effects()]
+mod domain {
+    use crate::Clock;
+    pub fn at(c: &dyn Clock) -> u64 { c.now() }
+}
+fn main() {}

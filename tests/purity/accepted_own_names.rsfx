@@ -1,0 +1,8 @@
+// accepted
+mod fs {
+    pub fn write(n: u64) -> u64 { n }
+}
+struct Doc;
+impl Doc { fn exists(&self) -> bool { true } }
+fn pure(d: &Doc) -> bool with {} { fs::write(1) == 1 && d.exists() }
+fn main() {}

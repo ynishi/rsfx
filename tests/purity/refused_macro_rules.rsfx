@@ -1,0 +1,6 @@
+// refused: E0101
+macro_rules! quiet {
+    () => { println!("x") };
+}
+fn pure() with {} { quiet!(); }
+fn main() {}

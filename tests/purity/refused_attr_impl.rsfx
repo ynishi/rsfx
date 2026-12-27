@@ -1,0 +1,7 @@
+// refused: E0101
+struct A;
+#[allow(dead_code)]
+impl A {
+    fn go(&self) with {} { println!("x"); }
+}
+fn main() {}

@@ -1,0 +1,4 @@
+// refused: E0101
+use std::fs::{self as f, write as put};
+fn pure() with {} { put("/dev/null", "x").unwrap(); }
+fn main() {}

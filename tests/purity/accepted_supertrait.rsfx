@@ -1,0 +1,17 @@
+// accepted
+#[effect]
+trait Read { fn get(&self) -> u8; }
+#[effect]
+trait Write { fn put(&mut self, n: u8); }
+#[effect]
+trait Store: Read + Write {}
+impl<T: Read + Write + ?Sized> Store for T {}
+fn read() -> u8 with { Read } { Read::get() }
+fn plain(s: &dyn Read) -> u8 { s.get() }
+fn plain_store(s: &mut dyn Store) { let n = s.get(); s.put(n); }
+fn go() with { mut Store } {
+    let n = read() + Store::get() + plain(&Store);
+    Store::put(n);
+    plain_store(&mut Store);
+}
+fn main() {}

@@ -1,0 +1,9 @@
+// refused: E0103
+#[effect]
+trait Store { fn get(&self) -> u8; fn put(&mut self, n: u8); }
+#[effect]
+trait Clock { fn now(&self) -> u8; }
+type Ask = { mut Store, Clock };
+#[effect]
+trait Gate { fn pass(&mut self) with Unknown; }
+fn main() {}

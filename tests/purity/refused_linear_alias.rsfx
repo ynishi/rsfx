@@ -1,0 +1,6 @@
+// refused: E0201
+#[linear]
+struct P { h: u64 }
+type Q = P;
+fn f(p: Q) -> u64 { 1 }
+fn main() {}

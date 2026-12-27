@@ -1,0 +1,13 @@
+// accepted
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+static NAMES: [&str; 2] = ["a", "b"];
+static TABLE: LazyLock<BTreeMap<u64, u64>> = LazyLock::new(|| BTreeMap::from([(1, 2)]));
+const FRESH: AtomicU64 = AtomicU64::new(0);
+fn known(n: u64) -> u64 with {} {
+    static MORE: u64 = 3;
+    TABLE.get(&n).copied().unwrap_or(MORE) + NAMES.len() as u64 + FRESH.load(Ordering::SeqCst)
+}
+fn counted(count: &AtomicU64) -> u64 with {} { count.fetch_add(1, Ordering::SeqCst) }
+fn main() {}

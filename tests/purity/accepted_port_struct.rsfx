@@ -1,0 +1,43 @@
+// accepted
+#[effect]
+trait Mixer { fn mix(&self, n: u8) -> u8; }
+#[effect]
+trait Store { fn get(&self) -> u8; fn put(&mut self, n: u8); }
+/// The ways there are.
+#[derive(Clone, Copy)]
+#[effect]
+pub struct Ways<'a> { pub line: &'a dyn Mixer, pub other: Option<&'a dyn Mixer> }
+impl<'a> Ways<'a> {
+    pub fn new(line: &'a dyn Mixer) -> Self { Ways { line, other: None } }
+    pub fn pick(&self, n: u8) -> (&'a dyn Mixer, bool) {
+        match self.other { Some(way) if n > 0 => (way, true), _ => (self.line, false) }
+    }
+    pub fn run(&self, n: u8) -> u8 { self.line.mix(n) }
+}
+struct Real;
+impl Mixer for Real { fn mix(&self, n: u8) -> u8 { n } }
+fn plain(m: &dyn Mixer) -> u8 { m.mix(1) }
+fn whole(w: Ways<'_>) -> u8 { w.run(2) }
+fn by_value(ways: Ways<'_>) -> u8 { let (way, _) = ways.pick(1); plain(way) + way.mix(2) + ways.run(1) + ways.line.mix(1) }
+fn by_ref(ways: &Ways<'_>) -> u8 { by_value(*ways) }
+fn merge() -> u8 with { Ways, mut Store } {
+    let (way, _) = Ways::pick(1);
+    Store::put(plain(way) + way.mix(3));
+    Ways::run(1) + by_ref(&Ways) + whole(*Ways) + deeper()
+}
+fn deeper() -> u8 with { Ways } { Ways::run(4) }
+fn start(s: &mut dyn Store) -> u8 {
+    using mut Store = *s;
+    using Ways = Ways { line: &Real, other: None };
+    merge()
+}
+fn bridge(ways: Ways<'_>, s: &mut dyn Store) -> u8 {
+    using mut Store = *s;
+    using Ways = ways;
+    let made = Ways::new(&Real);
+    whole(made) + merge()
+}
+fn made() -> u8 with {} { let ways = Ways { line: &Real, other: None }; whole(ways) }
+#[allow_effects(Mixer)]
+mod app { pub fn go(ways: &crate::Ways<'_>) -> u8 { ways.run(1) } }
+fn main() {}

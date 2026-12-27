@@ -1,0 +1,12 @@
+// accepted
+#[effect]
+trait Clock { fn now(&self) -> u64; }
+/// A store that needs a clock.
+/// Said twice.
+#[effect]
+trait Store { fn put(&self, n: u64) with { Clock }; }
+struct C;
+impl Clock for C { fn now(&self) -> u64 { 7 } }
+struct S;
+impl Store for S { fn put(&self, n: u64) with { Clock } { assert_eq!(n, Clock::now()); } }
+fn main() { using Clock = C; using Store = S; Store::put(7); }

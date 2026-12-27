@@ -1,0 +1,50 @@
+// Deterministic property-based testing (`rsfx test`) for continuous f64 conservation laws
+// and seeded simulation effects (`Clock`, `Draw`).
+
+#[effect]
+trait Clock {
+    fn now(&self) -> u64;
+}
+
+#[effect]
+trait Draw {
+    fn next_u64(&mut self) -> u64;
+}
+
+/// Mixing two solutions conserves total mass within floating-point tolerance.
+#[property(cases = 200, seed = 42)]
+fn mix_conserves_mass(mass_a: f64, mass_b: f64) -> f64
+    with {}
+    requires mass_a >= 0.0
+    requires mass_b >= 0.0
+    ensures (result - (mass_a + mass_b)).abs() < 1e-9
+{
+    mass_a + mass_b
+}
+
+/// Equivalent-nutrient substitution preserves target nutrient mass (`--same` invariant).
+#[property(cases = 200, seed = 99)]
+fn swap_preserves_nutrient(orig_mass: f64, orig_density: f64, new_density: f64) -> f64
+    with {}
+    requires orig_mass > 0.0
+    requires orig_density > 0.0
+    requires new_density > 0.0
+    ensures ((result * new_density) - (orig_mass * orig_density)).abs() < 1e-6
+{
+    (orig_mass * orig_density) / new_density
+}
+
+/// Effect-aware deterministic simulation: `Clock` and `mut Draw` are auto-mocked from seed.
+#[property(cases = 100, seed = 7)]
+fn seeded_sample_stays_in_range(limit: u64) -> u64
+    with { Clock, mut Draw }
+    requires limit > 0
+    ensures result < limit
+{
+    let _ts = Clock::now();
+    Draw::next_u64() % limit
+}
+
+fn main() with { Console } {
+    println!("pbt_chemistry ready (run with `rsfx test examples/pbt_chemistry.rsfx`)");
+}

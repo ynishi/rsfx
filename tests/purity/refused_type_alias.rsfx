@@ -1,0 +1,4 @@
+// refused: E0101
+type F = std::fs::File;
+fn pure() with {} { let _ = F::open("/dev/null"); }
+fn main() {}

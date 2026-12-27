@@ -1,0 +1,5 @@
+// refused: E0101
+use std::{fs::File, io::{BufWriter, Write}};
+struct Log { out: BufWriter<File> }
+fn save(log: &mut Log) -> bool with {} { log.out.flush().is_ok() }
+fn main() {}

@@ -1,0 +1,6 @@
+// accepted
+#[effect]
+trait Clock { fn now(&self) -> u64; }
+use Clock as Time;
+fn at() -> u64 with { Clock } { Time::now() }
+fn main() {}

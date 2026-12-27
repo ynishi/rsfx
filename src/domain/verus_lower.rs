@@ -1,0 +1,1613 @@
+//! The functions with contracts (`requires` / `ensures`) as one Verus program, in the modules and
+//! `impl`s they stand in, with the types and constants they need and nothing else.
+//!
+//! Of a function without a contract that one of them calls, Verus is given the head alone: it looks
+//! at one function at a time, and at another only by its contract. Nothing is assumed of what it
+//! gives, and nobody looks into it (`unseen`).
+//!
+//! What Verus could not read is left out, for one such function would keep it from proving any
+//! other; which those are, and why, is said (`Uncovered`). Here that is told of what the program
+//! itself says; what Verus has no words for, it says itself, and is asked again without
+//! (`Refused`).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
+
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use quote::ToTokens;
+use serde::Serialize;
+use syn::spanned::Spanned;
+use syn::visit::Visit;
+
+use crate::domain::ast::{ContractKind, Diagnostic, FnDecl, ImplBlock, Item, Program};
+use crate::domain::body::parse_body;
+use crate::domain::flow::read;
+use crate::domain::macros::expanded;
+use crate::domain::no_alloc::uses_and_names;
+use crate::domain::symbols::{
+    Callee, Found, Imports, Placed, Receiver, Symbols, is_std, params_of, submodule,
+};
+use crate::domain::types::Reading;
+
+/// Generated Verus verification source.
+#[derive(Debug, Clone)]
+pub struct LoweredVerus {
+    text: Text,
+    pub verified_functions: Vec<String>,
+    /// The functions without a contract that those call.
+    pub unseen: Vec<String>,
+    pub uncovered: Vec<Uncovered>,
+}
+
+impl LoweredVerus {
+    pub fn code(&self) -> &str {
+        &self.text.code
+    }
+
+    /// Where a line of the code comes from.
+    pub fn source(&self, line: usize) -> Option<&Source> {
+        self.text.sources.get(&line)
+    }
+}
+
+/// A function whose contract is not part of what Verus is given.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Uncovered {
+    pub function: String,
+    pub reason: String,
+    pub file: Option<String>,
+    pub line: usize,
+}
+
+impl std::fmt::Display for Uncovered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let file = self.file.as_deref().unwrap_or("(line");
+        let end = if self.file.is_some() { "" } else { ")" };
+        write!(
+            f,
+            "NOT COVERED {} {file}:{}{end}: {}",
+            self.function, self.line, self.reason
+        )
+    }
+}
+
+/// The functions with contracts, each covered or said to be not.
+pub fn lower_to_verus(program: &Program, refused: &Refused) -> LoweredVerus {
+    // A macro may make the types that are needed.
+    let program = &expanded(program, &Symbols::of(program));
+    let symbols = Symbols::of(program);
+    let mut scope = Scope {
+        symbols: &symbols,
+        items: HashMap::new(),
+        functions: BTreeSet::new(),
+        methods: BTreeSet::new(),
+        plain: BTreeMap::new(),
+        refused,
+    };
+    scope.collect(program, "");
+    let (given, plain): (Vec<Given<'_>>, Vec<Given<'_>>) = functions_of(program, "", &symbols)
+        .into_iter()
+        .partition(|one| !one.placed.func.contracts.is_empty());
+    scope.plain = plain.into_iter().map(|one| (one.key(), one)).collect();
+    let mut covered = Vec::new();
+    let mut uncovered = Vec::new();
+    for one in &given {
+        match scope.needs_of(one) {
+            Ok(needs) => covered.push((one, needs)),
+            Err(reason) => uncovered.push(one.left_out(reason, &symbols)),
+        }
+    }
+    // Who calls one that is left out is left out, too.
+    loop {
+        let has: BTreeSet<Key> = covered.iter().map(|(one, _)| one.key()).collect();
+        let (stays, goes): (Vec<_>, Vec<_>) = covered
+            .into_iter()
+            .partition(|(_, needs)| needs.calls.is_subset(&has));
+        covered = stays;
+        if goes.is_empty() {
+            break;
+        }
+        for (one, needs) in goes {
+            let missing = needs
+                .calls
+                .difference(&has)
+                .next()
+                .map(Key::to_string)
+                .unwrap_or_default();
+            uncovered.push(one.left_out(
+                format!("it calls `{missing}`, which is not covered itself"),
+                &symbols,
+            ));
+        }
+    }
+    uncovered.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
+
+    let unseen: BTreeSet<Key> = covered
+        .iter()
+        .flat_map(|(_, needs)| needs.unseen.iter().cloned())
+        .collect();
+    let mut output = Output {
+        scope: &scope,
+        functions: covered
+            .iter()
+            .map(|(one, _)| one.key())
+            .chain(unseen.iter().cloned())
+            .collect(),
+        items: covered
+            .iter()
+            .flat_map(|(_, needs)| needs.items.iter().cloned())
+            .collect(),
+        modules: covered
+            .iter()
+            .flat_map(|(_, needs)| needs.modules.iter().cloned())
+            .collect(),
+    };
+    output.close(program);
+    let mut text = Text {
+        line: 1,
+        ..Text::default()
+    };
+    text.push("// Generated by rsfx compiler (Verus Layer 2 target)\n");
+    text.push("use vstd::prelude::*;\n\nverus! {\n\n");
+    output.module(program, "", &mut text);
+    text.push("} // verus!\n");
+    // Verus takes a file for a program.
+    if !output.functions.iter().any(|key| key.is_main()) {
+        text.push("\nfn main() {}\n");
+    }
+    LoweredVerus {
+        text,
+        verified_functions: covered
+            .iter()
+            .map(|(one, _)| one.key().to_string())
+            .collect(),
+        unseen: unseen.iter().map(Key::to_string).collect(),
+        uncovered,
+    }
+}
+
+/// A function by where it stands.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Key {
+    module: String,
+    owner: Option<String>,
+    name: String,
+}
+
+impl Key {
+    fn is_main(&self) -> bool {
+        self.module.is_empty() && self.owner.is_none() && self.name == "main"
+    }
+}
+
+impl std::fmt::Display for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let parts = [
+            &*self.module,
+            self.owner.as_deref().unwrap_or_default(),
+            &self.name,
+        ];
+        let parts: Vec<&str> = parts.into_iter().filter(|part| !part.is_empty()).collect();
+        f.write_str(&parts.join("::"))
+    }
+}
+
+/// A function rsfx has read.
+struct Given<'a> {
+    placed: Placed<'a>,
+    /// The `impl` it is in.
+    header: Option<String>,
+}
+
+impl Given<'_> {
+    fn key(&self) -> Key {
+        key_of(&self.placed)
+    }
+
+    fn left_out(&self, reason: String, symbols: &Symbols) -> Uncovered {
+        Uncovered {
+            function: self.key().to_string(),
+            reason,
+            file: symbols.file_of(&self.placed.module).map(str::to_string),
+            line: self.placed.func.span.line,
+        }
+    }
+}
+
+fn key_of(placed: &Placed<'_>) -> Key {
+    Key {
+        module: placed.module.clone(),
+        owner: placed.owner.clone(),
+        name: placed.func.name.clone(),
+    }
+}
+
+/// The functions Verus may be given: not those in the Rust that rsfx passes on.
+fn functions_of<'a>(program: &'a Program, module: &str, symbols: &Symbols) -> Vec<Given<'a>> {
+    let mut all = Vec::new();
+    for item in &program.items {
+        match item {
+            Item::Function(func) => all.push(Given {
+                placed: Placed::function(func, module),
+                header: None,
+            }),
+            Item::ImplBlock(block) => {
+                let header = Some(header_of(block));
+                let methods = symbols.methods_of(block, module).into_iter();
+                all.extend(methods.map(|placed| Given {
+                    placed,
+                    header: header.clone(),
+                }));
+            }
+            Item::ModInline { name, program, .. } => {
+                all.extend(functions_of(program, &submodule(module, name), symbols));
+            }
+            _ => {}
+        }
+    }
+    all
+}
+
+/// The header of an `impl` without its attributes.
+fn header_of(block: &ImplBlock) -> String {
+    match syn::parse_str::<syn::ItemImpl>(&format!("{} {{}}", block.header)) {
+        Ok(read) => without_attrs(&block.header, &read.attrs),
+        Err(_) => block.header.clone(),
+    }
+}
+
+/// What a name of a module stands for.
+enum Kind {
+    /// A type, an alias or a constant, as Verus is given it.
+    Item(String),
+    /// What Verus is not given.
+    Other(&'static str),
+}
+
+struct Scope<'a> {
+    symbols: &'a Symbols,
+    items: HashMap<(String, String), Kind>,
+    /// Every function of the program.
+    functions: BTreeSet<Key>,
+    /// Those without a contract that Verus may be given the head of.
+    plain: BTreeMap<Key, Given<'a>>,
+    /// The names of all methods of the program.
+    methods: BTreeSet<String>,
+    refused: &'a Refused,
+}
+
+/// What a function needs beside it.
+#[derive(Default)]
+struct Needs {
+    calls: BTreeSet<Key>,
+    /// The functions without a contract among what it calls.
+    unseen: BTreeSet<Key>,
+    items: BTreeSet<(String, String)>,
+    /// The modules its paths lead through.
+    modules: BTreeSet<String>,
+}
+
+/// Where a piece of code stands, and the names in it that are of no item.
+struct Around<'n> {
+    module: &'n str,
+    owner: Option<&'n str>,
+    uses: &'n Imports,
+    own: &'n BTreeSet<String>,
+}
+
+impl Scope<'_> {
+    fn collect(&mut self, program: &Program, module: &str) {
+        for item in &program.items {
+            match item {
+                Item::RawRust { text, .. } => self.collect_raw(text, module),
+                Item::LinearStruct(decl) => self.collect_raw(&decl.raw_struct, module),
+                Item::EffectStruct(decl) => {
+                    self.add(module, &decl.name, Kind::Other("struct of ports"))
+                }
+                Item::EffectTrait(decl) => self.add(module, &decl.name, Kind::Other("trait")),
+                Item::ModInline { name, program, .. } => {
+                    self.collect(program, &submodule(module, name))
+                }
+                _ => {}
+            }
+        }
+        if module.is_empty() {
+            let (code, _) = self.symbols.code_of(program);
+            for placed in code.iter().filter(|placed| !placed.nameless) {
+                if params_of(&placed.func).receiver != Receiver::None {
+                    self.methods.insert(placed.func.name.clone());
+                }
+                self.functions.insert(key_of(placed));
+            }
+        }
+    }
+
+    fn add(&mut self, module: &str, name: &str, kind: Kind) {
+        self.items
+            .insert((module.to_string(), name.to_string()), kind);
+    }
+
+    fn collect_raw(&mut self, text: &str, module: &str) {
+        let Ok(file) = syn::parse_str::<syn::File>(text) else {
+            return;
+        };
+        for item in &file.items {
+            let source = &text[item.span().byte_range()];
+            let base = item.span().byte_range().start;
+            let given =
+                |attrs: Vec<&syn::Attribute>| Kind::Item(opened(clean(source, base, &attrs)));
+            match item {
+                syn::Item::Struct(item) => {
+                    let attrs = item
+                        .attrs
+                        .iter()
+                        .chain(item.fields.iter().flat_map(|field| &field.attrs));
+                    self.add(module, &item.ident.to_string(), given(attrs.collect()));
+                }
+                syn::Item::Enum(item) => {
+                    let inner = item.variants.iter().flat_map(|variant| {
+                        variant
+                            .attrs
+                            .iter()
+                            .chain(variant.fields.iter().flat_map(|field| &field.attrs))
+                    });
+                    self.add(
+                        module,
+                        &item.ident.to_string(),
+                        given(item.attrs.iter().chain(inner).collect()),
+                    );
+                }
+                syn::Item::Const(item) => {
+                    let text = clean(source, base, &item.attrs.iter().collect::<Vec<_>>());
+                    self.add(
+                        module,
+                        &item.ident.to_string(),
+                        Kind::Item(opened(with_static(text))),
+                    );
+                }
+                syn::Item::Type(item) => {
+                    self.add(
+                        module,
+                        &item.ident.to_string(),
+                        given(item.attrs.iter().collect()),
+                    );
+                }
+                syn::Item::Static(item) => {
+                    self.add(module, &item.ident.to_string(), Kind::Other("static"))
+                }
+                syn::Item::Union(item) => {
+                    self.add(module, &item.ident.to_string(), Kind::Other("union"))
+                }
+                syn::Item::Trait(item) => {
+                    self.add(module, &item.ident.to_string(), Kind::Other("trait"))
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn needs_of(&self, given: &Given<'_>) -> Result<Needs, String> {
+        let placed = &given.placed;
+        let func = &*placed.func;
+        self.may_be_given(given)?;
+        let body =
+            parse_body(&func.body, func.body_span.line).map_err(|error| error.to_string())?;
+        if !body.usings.is_empty() || !body.with_closures.is_empty() {
+            return Err("it puts an effect together with `using`".to_string());
+        }
+        let mut uses = Imports::default();
+        uses_and_names(tokens_of(&func.body)?, &mut uses, &mut BTreeSet::new());
+        let mut own = own_names(given)?;
+        Bound(&mut own).visit_block(&body.block);
+        let around = Around {
+            module: &placed.module,
+            owner: placed.owner.as_deref(),
+            uses: &uses,
+            own: &own,
+        };
+        let mut needs = Needs::default();
+        self.head(given, &mut needs)?;
+        for contract in &func.contracts {
+            // What a constant in it is made with is no call of the contract.
+            let items = self.items.keys().cloned().collect();
+            let mut own_calls = Needs {
+                items,
+                ..Needs::default()
+            };
+            let tokens = tokens_of(&contract.expr)?;
+            self.scan(tokens.clone(), &around, None, &mut own_calls)?;
+            self.scan(tokens, &around, None, &mut needs)?;
+            if let Some(called) = own_calls.calls.iter().chain(&own_calls.unseen).next() {
+                return Err(format!(
+                    "its contract calls `{called}`, which is no `spec` function"
+                ));
+            }
+        }
+        if let Some(reason) = self.turns_errors(placed, &tokens_of(&func.body)?) {
+            return Err(reason);
+        }
+        let reading = read(placed, self.symbols);
+        self.scan(tokens_of(&func.body)?, &around, Some(&reading), &mut needs)?;
+        Ok(needs)
+    }
+
+    /// Whether Verus may be given it at all.
+    fn may_be_given(&self, given: &Given<'_>) -> Result<(), String> {
+        let placed = &given.placed;
+        let func = &*placed.func;
+        if let Some(why) = self
+            .refused
+            .of_function(func, self.symbols.file_of(&placed.module))
+        {
+            return Err(why);
+        }
+        if let Some(why) = self.refused.unread.get(&Part::Function(given.key())) {
+            return Err(why.clone());
+        }
+        if let Some(effect) = func.effects.iter().next() {
+            return Err(format!("it has the effect `{effect}`"));
+        }
+        if placed.of_trait {
+            return Err("it is a method of a trait".to_string());
+        }
+        if func
+            .visibility
+            .split_whitespace()
+            .any(|word| word == "async")
+        {
+            return Err("it is `async`".to_string());
+        }
+        Ok(())
+    }
+
+    /// What the head of a function needs.
+    fn head(&self, given: &Given<'_>, needs: &mut Needs) -> Result<(), String> {
+        let (placed, own) = (&given.placed, own_names(given)?);
+        let (uses, owner) = (&Imports::default(), placed.owner.as_deref());
+        let around = Around {
+            module: &placed.module,
+            owner,
+            uses,
+            own: &own,
+        };
+        let func = &*placed.func;
+        let header = given.header.as_deref().unwrap_or_default();
+        let returns = func.return_type.as_deref().unwrap_or_default();
+        for text in [header, &func.generics, &func.params, returns] {
+            self.scan(tokens_of(text)?, &around, None, needs)?;
+        }
+        Ok(())
+    }
+
+    /// Everything the names in a piece of code lead to. `reading`: the types in it, if it is a body.
+    fn scan(
+        &self,
+        tokens: TokenStream,
+        around: &Around<'_>,
+        reading: Option<&Reading>,
+        needs: &mut Needs,
+    ) -> Result<(), String> {
+        let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+        let punct = |at: usize, ch: char| matches!(tokens.get(at), Some(TokenTree::Punct(p)) if p.as_char() == ch);
+        let mut at = 0;
+        while at < tokens.len() {
+            let first = match &tokens[at] {
+                TokenTree::Group(group) => {
+                    self.scan(group.stream(), around, reading, needs)?;
+                    at += 1;
+                    continue;
+                }
+                TokenTree::Ident(ident) if !(at > 0 && punct(at - 1, '\'')) => ident,
+                _ => {
+                    at += 1;
+                    continue;
+                }
+            };
+            let after_dot = at > 0 && punct(at - 1, '.') && !(at > 1 && punct(at - 2, '.'));
+            let mut path = vec![first.to_string()];
+            at += 1;
+            while punct(at, ':') && punct(at + 1, ':') {
+                let Some(TokenTree::Ident(next)) = tokens.get(at + 2) else {
+                    break;
+                };
+                path.push(next.to_string());
+                at += 3;
+            }
+            if after_dot {
+                let is_call = matches!(tokens.get(at), Some(TokenTree::Group(_))) || punct(at, ':');
+                if let Some(reading) = reading.filter(|_| is_call) {
+                    self.method(first, reading, needs)?;
+                }
+            } else if punct(at, '=')
+                && !punct(at + 1, '=')
+                && path[0].starts_with(char::is_uppercase)
+            {
+                // `Iterator<Item = T>`
+            } else if punct(at, '!') && !punct(at + 1, '=') && !is_word(&path[0]) {
+                if path.last().is_none_or(|name| name != "vec") {
+                    return Err(format!("it uses `{}!`", path.join("::")));
+                }
+            } else if !(punct(at, ':')
+                && !punct(at + 1, ':')
+                && path.len() == 1
+                && reading.is_some())
+            {
+                let is_call = matches!(tokens.get(at), Some(TokenTree::Group(args))
+                    if args.delimiter() == Delimiter::Parenthesis);
+                self.path(path, is_call, around, needs)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn method(
+        &self,
+        name: &proc_macro2::Ident,
+        reading: &Reading,
+        needs: &mut Needs,
+    ) -> Result<(), String> {
+        let called = name.to_string();
+        let Some(on) = reading.receivers.get(&name.span().byte_range().start) else {
+            return if self.methods.contains(&called) {
+                Err(format!(
+                    "it calls `{called}` on a value whose type rsfx cannot tell"
+                ))
+            } else {
+                Ok(())
+            };
+        };
+        match self.symbols.method(Some(on), &called) {
+            Callee::Known(sig) => self.call(
+                Key {
+                    module: sig.module.clone(),
+                    owner: sig.owner.clone(),
+                    name: sig.name.clone(),
+                },
+                needs,
+            ),
+            Callee::Ambiguous => Err(format!(
+                "it calls `{called}`, of which there is more than one"
+            )),
+            Callee::Std(effect) => Err(format!(
+                "it calls `{called}`, which has the effect `{effect}`"
+            )),
+            Callee::Unknown => {
+                let on = on.pointee();
+                let derived = matches!(
+                    called.as_str(),
+                    "clone"
+                        | "eq"
+                        | "ne"
+                        | "cmp"
+                        | "partial_cmp"
+                        | "hash"
+                        | "borrow"
+                        | "as_ref"
+                        | "into"
+                );
+                if self.symbols.types.contains(&on.name) && !derived {
+                    return Err(format!(
+                        "it calls `{called}` on `{}`, which a trait gives it",
+                        on.name
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// A `?` that turns one error into another does it with an `impl From` of the program.
+    fn turns_errors(&self, placed: &Placed<'_>, body: &TokenStream) -> Option<String> {
+        let error = self
+            .symbols
+            .full_return(placed, None)?
+            .args
+            .get(1)?
+            .name
+            .clone();
+        let mut from = self.functions.iter();
+        let from = from.any(|key| key.owner.as_ref() == Some(&error) && key.name == "from");
+        (from && has_question(body))
+            .then(|| format!("its `?` may turn an error into `{error}`, which a trait does"))
+    }
+
+    fn call(&self, key: Key, needs: &mut Needs) -> Result<(), String> {
+        let Some(plain) = self.plain.get(&key) else {
+            needs.calls.insert(key);
+            return Ok(());
+        };
+        if needs.unseen.contains(&key) {
+            return Ok(());
+        }
+        let head = self
+            .may_be_given(plain)
+            .and_then(|()| self.head(plain, needs));
+        head.map_err(|reason| format!("it calls `{key}`: {reason}"))?;
+        needs.unseen.insert(key);
+        Ok(())
+    }
+
+    fn path(
+        &self,
+        mut path: Vec<String>,
+        is_call: bool,
+        around: &Around<'_>,
+        needs: &mut Needs,
+    ) -> Result<(), String> {
+        if path[0] == "Self" {
+            match around.owner {
+                Some(owner) => path[0] = owner.to_string(),
+                None => return Ok(()),
+            }
+        } else if around.own.contains(&path[0]) {
+            // `let reach = reach(doing);`
+            let found = self.symbols.expand_with(&path, around.module, around.uses);
+            let functions = found
+                .into_iter()
+                .filter(|found| is_call && found.path.len() == 1);
+            let mut functions = functions.map(|found| Key {
+                module: found.module,
+                owner: None,
+                name: found.path[0].clone(),
+            });
+            return match functions.find(|key| self.functions.contains(key)) {
+                Some(key) => self.call(key, needs),
+                None => Ok(()),
+            };
+        }
+        // A field or a word of Rust, a name of a body's own `use`, or one of its functions.
+        let is_type = path[0].starts_with(|ch: char| ch.is_uppercase());
+        self.through(&path, around.module, needs);
+        // An alias is written itself, with what it stands for.
+        for Found { module, path } in self.symbols.expand_to_alias(&path, around.module) {
+            let key = (module, path[0].clone());
+            if self.symbols.is_alias(&key)
+                && let Some(kind) = self.items.get(&key)
+            {
+                self.item(key, kind, needs)?;
+                if path.len() == 1 {
+                    return Ok(());
+                }
+                break;
+            }
+        }
+        let found = self.symbols.expand_with(&path, around.module, around.uses);
+        for Found {
+            module,
+            path: found,
+        } in &found
+        {
+            let key = (module.clone(), found[0].clone());
+            if let Some(kind) = self.items.get(&key) {
+                self.item(key, kind, needs)?;
+                let Some(name) = found.get(1) else {
+                    return Ok(());
+                };
+                if self.symbols.has_variant(&found[0], name) {
+                    return Ok(());
+                }
+                let mut of_type = self.functions.iter();
+                let of_type =
+                    of_type.find(|key| key.owner.as_ref() == Some(&found[0]) && key.name == *name);
+                return match of_type {
+                    Some(key) => self.call(key.clone(), needs),
+                    None => Err(format!(
+                        "it uses `{}`, which is made by a trait or stands in an `impl`",
+                        path.join("::")
+                    )),
+                };
+            }
+            let function = Key {
+                module: module.clone(),
+                owner: None,
+                name: found[0].clone(),
+            };
+            if found.len() == 1 && self.functions.contains(&function) {
+                return self.call(function, needs);
+            }
+        }
+        let outside = found
+            .iter()
+            .map(|found| &found.path)
+            .find(|path| path.len() > 1);
+        match outside {
+            Some(path) if !is_std(&path[0]) && is_crate(&path[0]) => Err(format!(
+                "it uses `{}`, which is of another crate",
+                path.join("::")
+            )),
+            // A macro may have made it.
+            None if (is_type && !PRELUDE.contains(&path[0].as_str()))
+                || (is_call
+                    && !is_type
+                    && path.len() == 1
+                    && !is_word(&path[0])
+                    && path[0] != "drop") =>
+            {
+                Err(format!(
+                    "it uses `{}`, which rsfx does not find",
+                    path.join("::")
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// An item, and what it needs itself.
+    fn item(&self, key: (String, String), kind: &Kind, needs: &mut Needs) -> Result<(), String> {
+        let text = match kind {
+            Kind::Item(text) => text,
+            Kind::Other(what) => return Err(format!("it uses the {what} `{}`", key.1)),
+        };
+        if let Some(why) = self.refused.unread.get(&Part::Item(key.clone())) {
+            return Err(format!("of `{}`, which it needs: {why}", key.1));
+        }
+        if !needs.items.insert(key.clone()) {
+            return Ok(());
+        }
+        let tokens = tokens_of(text)?;
+        let mut own = BTreeSet::from([key.1.clone()]);
+        generic_names(&tokens, &mut own);
+        let (module, uses) = (&*key.0, &Imports::default());
+        let around = Around {
+            module,
+            owner: Some(&key.1),
+            uses,
+            own: &own,
+        };
+        // The names of the variants are no names of types.
+        let tokens = match syn::parse_str::<syn::ItemEnum>(text) {
+            Ok(item) => {
+                let mut types = item.generics.to_token_stream();
+                item.generics.where_clause.to_tokens(&mut types);
+                for field in item.variants.iter().flat_map(|variant| &variant.fields) {
+                    field.ty.to_tokens(&mut types);
+                }
+                types
+            }
+            Err(_) => without_attr_tokens(tokens),
+        };
+        self.scan(tokens, &around, None, needs)
+            .map_err(|reason| format!("of `{}`, which it needs: {reason}", key.1))
+    }
+
+    /// The modules a path leads through.
+    fn through(&self, path: &[String], module: &str, needs: &mut Needs) {
+        for end in 1..path.len() {
+            needs.modules.extend(self.module_at(&path[..end], module));
+        }
+    }
+
+    /// The module of the program a path names.
+    fn module_at(&self, path: &[String], module: &str) -> Option<String> {
+        const INSIDE: &str = "{inside}";
+        let mut path = path.to_vec();
+        path.push(INSIDE.to_string());
+        let found = self.symbols.expand(&path, module);
+        found
+            .into_iter()
+            .find(|found| found.path == [INSIDE])
+            .map(|found| found.module)
+    }
+}
+
+/// What is written for Verus.
+struct Output<'a> {
+    scope: &'a Scope<'a>,
+    functions: BTreeSet<Key>,
+    items: BTreeSet<(String, String)>,
+    modules: BTreeSet<String>,
+}
+
+impl Output<'_> {
+    /// Add the modules what is written stands in, and those its `use`s lead through.
+    fn close(&mut self, program: &Program) {
+        self.modules
+            .extend(self.functions.iter().map(|key| key.module.clone()));
+        self.modules
+            .extend(self.items.iter().map(|(module, _)| module.clone()));
+        loop {
+            let mut all = self.modules.clone();
+            for module in &self.modules {
+                let mut outer = module.as_str();
+                while let Some((parent, _)) = outer.rsplit_once("::") {
+                    all.insert(parent.to_string());
+                    outer = parent;
+                }
+            }
+            self.used(program, "", &mut all);
+            if all == self.modules {
+                return;
+            }
+            self.modules = all;
+        }
+    }
+
+    fn used(&self, program: &Program, module: &str, all: &mut BTreeSet<String>) {
+        for item in &program.items {
+            match item {
+                Item::RawRust { text, .. } if self.modules.contains(module) => {
+                    for one in uses_in(text).iter().filter(|one| self.is_used(one, module)) {
+                        for end in 1..=one.path.len() {
+                            all.extend(self.scope.module_at(&one.path[..end], module));
+                        }
+                    }
+                }
+                Item::ModInline { name, program, .. } => {
+                    self.used(program, &submodule(module, name), all)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether a `use` brings in something that is written, or of the standard library.
+    fn is_used(&self, one: &Use, module: &str) -> bool {
+        if one.path.first().is_some_and(|root| is_std(root)) {
+            return self.functions.iter().any(|key| key.module == module)
+                || self.items.iter().any(|(of, _)| of == module);
+        }
+        if let Some(inside) = self.scope.module_at(&one.path, module)
+            && self.modules.contains(&inside)
+        {
+            return true;
+        }
+        !one.is_glob
+            && self.found(&one.path, module).iter().any(|found| {
+                let [name, rest @ ..] = found.path.as_slice() else {
+                    return false;
+                };
+                let function = Key {
+                    module: found.module.clone(),
+                    owner: None,
+                    name: name.clone(),
+                };
+                self.items.contains(&(found.module.clone(), name.clone()))
+                    || (rest.is_empty() && self.functions.contains(&function))
+            })
+    }
+
+    fn found(&self, path: &[String], module: &str) -> Vec<Found> {
+        let symbols = self.scope.symbols;
+        let mut found = symbols.expand_to_alias(path, module);
+        found.extend(symbols.expand(path, module));
+        found
+    }
+
+    fn module(&self, program: &Program, module: &str, out: &mut Text) {
+        let file = self.scope.symbols.file_of(module);
+        for item in &program.items {
+            match item {
+                Item::RawRust { text, .. } => {
+                    for one in uses_in(text).iter().filter(|one| self.is_used(one, module)) {
+                        out.push(&format!("{one}\n\n"));
+                    }
+                    let names = syn::parse_str::<syn::File>(text)
+                        .map(|file| file.items)
+                        .unwrap_or_default();
+                    names
+                        .iter()
+                        .filter_map(name_of)
+                        .for_each(|name| self.item(module, &name, out));
+                }
+                Item::LinearStruct(decl) => self.item(module, &decl.name, out),
+                Item::Function(func) => {
+                    let key = key_of(&Placed::function(func, module));
+                    if self.functions.contains(&key) {
+                        out.part(Part::Function(key), |out| emit_fn(func, file, out));
+                        out.push("\n");
+                    }
+                }
+                Item::ImplBlock(block) => {
+                    let methods = self.scope.symbols.methods_of(block, module).into_iter();
+                    let methods = methods.filter(|placed| self.functions.contains(&key_of(placed)));
+                    let methods: Vec<Placed<'_>> = methods.collect();
+                    if !methods.is_empty() {
+                        out.push(&format!("{} {{\n\n", header_of(block)));
+                        for placed in methods {
+                            let part = Part::Function(key_of(&placed));
+                            out.part(part, |out| emit_fn(&placed.func, file, out));
+                            out.push("\n");
+                        }
+                        out.push("}\n\n");
+                    }
+                }
+                Item::ModInline {
+                    visibility,
+                    name,
+                    program,
+                    ..
+                } => {
+                    let inner = submodule(module, name);
+                    if self.modules.contains(&inner) {
+                        out.push(&format!(
+                            "{visibility}mod {name} {{\n\nuse vstd::prelude::*;\n\n"
+                        ));
+                        self.module(program, &inner, out);
+                        out.push(&format!("}} // mod {name}\n\n"));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn item(&self, module: &str, name: &str, out: &mut Text) {
+        let key = (module.to_string(), name.to_string());
+        if self.items.contains(&key)
+            && let Some(Kind::Item(text)) = self.scope.items.get(&key)
+        {
+            out.part(Part::Item(key), |out| out.push(text));
+            out.push("\n\n");
+        }
+    }
+}
+
+fn emit_fn(func: &FnDecl, file: Option<&str>, out: &mut Text) {
+    let of = |kind: ContractKind| {
+        let contracts = func
+            .contracts
+            .iter()
+            .filter(move |contract| contract.kind == kind);
+        contracts.collect::<Vec<_>>()
+    };
+    let (requires, ensures) = (of(ContractKind::Requires), of(ContractKind::Ensures));
+    let (returns, bounds) = func.return_type.as_deref().map_or((None, ""), |text| {
+        let (ty, bounds) = text.split_at(where_at(text).unwrap_or(text.len()));
+        (Some(ty.trim()), bounds)
+    });
+    let ret = match returns {
+        // It has a name of its own only where a contract speaks of it.
+        Some(ty) if ensures.iter().any(|one| names(&one.expr, "result")) => {
+            format!(" -> (result: {ty})")
+        }
+        Some(ty) => format!(" -> {ty}"),
+        None => String::new(),
+    };
+    let at = |line: usize, in_contract: bool| Source {
+        file: file.map(str::to_string),
+        line,
+        in_contract,
+    };
+    let head = func.head_line();
+    let visibility = &func.visibility;
+    let is_seen = !func.contracts.is_empty();
+    if !is_seen {
+        out.push("#[verifier::external_body]\n");
+    }
+    // Verus does not read `mut self`, which is nothing to who calls it.
+    let params = match func
+        .params
+        .trim_start_matches(['(', ' ', '\n'])
+        .strip_prefix("mut self")
+    {
+        Some(rest) if !is_seen => format!("(self{rest}"),
+        _ => func.params.clone(),
+    };
+    out.from(
+        &format!(
+            "{visibility}fn {}{}{params}{ret}\n",
+            func.name, func.generics
+        ),
+        at(head, false),
+    );
+    if !bounds.is_empty() {
+        out.from(&format!("{}\n", bounds.trim_end()), at(head, false));
+    }
+    for (word, contracts) in [("requires", requires), ("ensures", ensures)] {
+        if !contracts.is_empty() {
+            out.push(&format!("    {word}\n"));
+            for one in contracts {
+                out.from(
+                    &format!("        {},\n", one.expr.trim_end_matches(',')),
+                    at(one.span.line, true),
+                );
+            }
+        }
+    }
+    if is_seen {
+        out.from(&func.body, at(func.body_span.line, false));
+    } else {
+        out.push("{ unimplemented!() }");
+    }
+    out.push("\n");
+}
+
+/// Where a line of the generated code comes from.
+#[derive(Debug, Clone)]
+pub struct Source {
+    pub file: Option<String>,
+    pub line: usize,
+    pub in_contract: bool,
+}
+
+/// The generated code, with what each line of it is.
+#[derive(Debug, Clone, Default)]
+struct Text {
+    code: String,
+    line: usize,
+    sources: BTreeMap<usize, Source>,
+    /// The lines of each function and item.
+    parts: Vec<(Range<usize>, Part)>,
+}
+
+impl Text {
+    fn push(&mut self, text: &str) {
+        self.line += text.matches('\n').count();
+        self.code.push_str(text);
+    }
+
+    /// Text whose first line comes from there, and the others from the lines after it.
+    fn from(&mut self, text: &str, first: Source) {
+        for offset in 0..text.lines().count() {
+            self.sources.insert(
+                self.line + offset,
+                Source {
+                    line: first.line + offset,
+                    ..first.clone()
+                },
+            );
+        }
+        self.push(text);
+    }
+
+    fn part(&mut self, part: Part, write: impl FnOnce(&mut Self)) {
+        let start = self.line;
+        write(self);
+        self.parts.push((start..self.line + 1, part));
+    }
+}
+
+/// A piece of the generated code that can be left out.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Part {
+    Function(Key),
+    /// By module and name.
+    Item((String, String)),
+}
+
+/// What is left out whatever else holds, with the reason.
+#[derive(Debug, Default)]
+pub struct Refused {
+    /// What Verus could not read, with what it said.
+    unread: BTreeMap<Part, String>,
+    /// What rsfx itself says of the program: what is wrong already is not worth a proof.
+    said: Vec<Diagnostic>,
+}
+
+impl Refused {
+    pub fn by_rsfx(said: &[Diagnostic]) -> Self {
+        Self {
+            said: said.to_vec(),
+            ..Self::default()
+        }
+    }
+
+    /// What rsfx says of a function of this file.
+    fn of_function(&self, func: &FnDecl, file: Option<&str>) -> Option<String> {
+        let end = func.body_span.line + func.body.matches('\n').count();
+        let mut said = self.said.iter().filter(|said| said.file.as_deref() == file);
+        let said = said.find(|said| (func.span.line..=end).contains(&said.line))?;
+        Some(format!("rsfx says {} of line {}", said.code, said.line))
+    }
+
+    /// Leave out what stands on this line. `false`: that is nothing that could be.
+    pub fn add(&mut self, lowered: &LoweredVerus, line: usize, why: &str) -> bool {
+        let mut parts = lowered.text.parts.iter();
+        let Some((_, part)) = parts.find(|(lines, _)| lines.contains(&line)) else {
+            return false;
+        };
+        self.unread
+            .entry(part.clone())
+            .or_insert_with(|| why.to_string());
+        true
+    }
+}
+
+/// One name a `use` brings in.
+struct Use {
+    visibility: String,
+    path: Vec<String>,
+    here: Option<String>,
+    is_glob: bool,
+}
+
+impl std::fmt::Display for Use {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}use {}", self.visibility, self.path.join("::"))?;
+        match &self.here {
+            _ if self.is_glob => f.write_str("::*;"),
+            Some(here) => write!(f, " as {here};"),
+            None => f.write_str(";"),
+        }
+    }
+}
+
+fn uses_in(text: &str) -> Vec<Use> {
+    let mut all = Vec::new();
+    for item in syn::parse_str::<syn::File>(text)
+        .map(|file| file.items)
+        .unwrap_or_default()
+    {
+        let syn::Item::Use(item) = item else {
+            continue;
+        };
+        let visibility = match &item.vis {
+            syn::Visibility::Inherited => String::new(),
+            vis => format!("{} ", &text[vis.span().byte_range()]),
+        };
+        let mut imports = Imports::default();
+        imports.add(&item.tree, &mut Vec::new());
+        let mut names: Vec<_> = imports.names.into_iter().collect();
+        names.sort();
+        for (here, path) in names {
+            let here = Some(here).filter(|here| path.last() != Some(here));
+            all.push(Use {
+                visibility: visibility.clone(),
+                path,
+                here,
+                is_glob: false,
+            });
+        }
+        for path in imports.globs {
+            all.push(Use {
+                visibility: visibility.clone(),
+                path,
+                here: None,
+                is_glob: true,
+            });
+        }
+    }
+    all
+}
+
+fn name_of(item: &syn::Item) -> Option<String> {
+    match item {
+        syn::Item::Struct(item) => Some(item.ident.to_string()),
+        syn::Item::Enum(item) => Some(item.ident.to_string()),
+        syn::Item::Const(item) => Some(item.ident.to_string()),
+        syn::Item::Type(item) => Some(item.ident.to_string()),
+        _ => None,
+    }
+}
+
+fn tokens_of(text: &str) -> Result<TokenStream, String> {
+    text.parse()
+        .map_err(|error: proc_macro2::LexError| error.to_string())
+}
+
+/// The type parameters behind the name of an item, or at the start: they stand for no item.
+fn generic_names(tokens: &TokenStream, names: &mut BTreeSet<String>) {
+    let mut depth = 0usize;
+    let mut starts = false;
+    for token in tokens.clone() {
+        match token {
+            TokenTree::Punct(p) => match p.as_char() {
+                '<' => {
+                    depth += 1;
+                    starts = depth == 1;
+                }
+                '>' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return;
+                    }
+                }
+                ',' => starts = depth == 1,
+                '\'' => {}
+                '=' | ':' | ';' if depth == 0 => return,
+                _ => starts = false,
+            },
+            TokenTree::Ident(name) if starts && name != "const" => {
+                names.insert(name.to_string());
+                starts = false;
+            }
+            TokenTree::Group(body) if depth == 0 && body.delimiter() == Delimiter::Brace => return,
+            _ => {}
+        }
+    }
+}
+
+/// The names that patterns give to values.
+struct Bound<'n>(&'n mut BTreeSet<String>);
+
+impl<'ast> Visit<'ast> for Bound<'_> {
+    fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
+        let name = pat.ident.to_string();
+        // `None` and `MOST` in a pattern are no new names.
+        if name.starts_with(|ch: char| !ch.is_uppercase()) {
+            self.0.insert(name);
+        }
+        syn::visit::visit_pat_ident(self, pat);
+    }
+
+    /// The items of a body stand in it.
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        let function = match item {
+            syn::Item::Fn(item) => Some(item.sig.ident.to_string()),
+            _ => None,
+        };
+        self.0.extend(function.or_else(|| name_of(item)));
+        syn::visit::visit_item(self, item);
+    }
+}
+
+/// The names a head gives: of its type parameters, and of its arguments.
+fn own_names(given: &Given<'_>) -> Result<BTreeSet<String>, String> {
+    let mut own = BTreeSet::from(["result".to_string()]);
+    let header = given.header.as_deref().unwrap_or_default();
+    if let Some(generics) = header
+        .strip_prefix("impl")
+        .filter(|rest| rest.trim_start().starts_with('<'))
+    {
+        generic_names(&tokens_of(generics)?, &mut own);
+    }
+    let func = &given.placed.func;
+    generic_names(&tokens_of(&func.generics)?, &mut own);
+    for param in params_of(func).typed {
+        Bound(&mut own).visit_pat(&param.pat);
+    }
+    Ok(own)
+}
+
+fn has_question(tokens: &TokenStream) -> bool {
+    tokens.clone().into_iter().any(|token| match token {
+        TokenTree::Group(group) => has_question(&group.stream()),
+        TokenTree::Punct(p) => p.as_char() == '?',
+        _ => false,
+    })
+}
+
+/// Where the `where` clause behind a type begins.
+pub fn where_at(text: &str) -> Option<usize> {
+    let tokens: TokenStream = text.parse().ok()?;
+    let mut idents = tokens.into_iter().filter_map(|token| match token {
+        TokenTree::Ident(word) if word == "where" => Some(word.span().byte_range().start),
+        _ => None,
+    });
+    idents.next()
+}
+
+/// Whether an expression has this name in it.
+pub fn names(expr: &str, name: &str) -> bool {
+    fn within(tokens: TokenStream, name: &str) -> bool {
+        tokens.into_iter().any(|token| match token {
+            TokenTree::Group(group) => within(group.stream(), name),
+            TokenTree::Ident(word) => word == name,
+            _ => false,
+        })
+    }
+    expr.parse().is_ok_and(|tokens| within(tokens, name))
+}
+
+/// Whether the first name of a path that leads out of the program is a crate, and no type.
+fn is_crate(name: &str) -> bool {
+    let is_primitive = matches!(
+        name,
+        "bool"
+            | "char"
+            | "str"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "f32"
+            | "f64"
+            | "vstd"
+    );
+    !is_primitive && name.starts_with(|ch: char| ch.is_lowercase())
+}
+
+/// The names every module has.
+const PRELUDE: [&str; 38] = [
+    "Option",
+    "Some",
+    "None",
+    "Result",
+    "Ok",
+    "Err",
+    "Vec",
+    "String",
+    "Box",
+    "ToString",
+    "ToOwned",
+    "Clone",
+    "Copy",
+    "Default",
+    "PartialEq",
+    "Eq",
+    "PartialOrd",
+    "Ord",
+    "From",
+    "Into",
+    "TryFrom",
+    "TryInto",
+    "AsRef",
+    "AsMut",
+    "Iterator",
+    "IntoIterator",
+    "DoubleEndedIterator",
+    "ExactSizeIterator",
+    "Extend",
+    "FromIterator",
+    "Fn",
+    "FnMut",
+    "FnOnce",
+    "Send",
+    "Sync",
+    "Sized",
+    "Drop",
+    "Self",
+];
+
+/// The words of Rust that may stand before a `(`.
+fn is_word(name: &str) -> bool {
+    matches!(
+        name,
+        "if" | "while"
+            | "match"
+            | "return"
+            | "in"
+            | "as"
+            | "let"
+            | "mut"
+            | "ref"
+            | "move"
+            | "for"
+            | "else"
+            | "break"
+            | "fn"
+            | "pub"
+            | "impl"
+            | "dyn"
+            | "where"
+            | "const"
+            | "unsafe"
+            | "loop"
+            | "crate"
+            | "super"
+            | "self"
+    )
+}
+
+/// The derives that come with Rust.
+const DERIVES: [&str; 9] = [
+    "Clone",
+    "Copy",
+    "Debug",
+    "Default",
+    "PartialEq",
+    "Eq",
+    "PartialOrd",
+    "Ord",
+    "Hash",
+];
+
+fn without_attrs(text: &str, attrs: &[syn::Attribute]) -> String {
+    let end = attrs
+        .iter()
+        .map(|attr| attr.span().byte_range().end)
+        .max()
+        .unwrap_or(0);
+    text[end..].trim().to_string()
+}
+
+/// The text of an item with no attribute but the derives of Rust. It starts at `base`.
+fn clean(text: &str, base: usize, attrs: &[&syn::Attribute]) -> String {
+    let mut out = String::new();
+    let mut done = 0;
+    let mut attrs = attrs.to_vec();
+    attrs.sort_by_key(|attr| attr.span().byte_range().start);
+    for attr in attrs {
+        let place = attr.span().byte_range();
+        out.push_str(&text[done..place.start - base]);
+        done = place.end - base;
+        if attr.path().is_ident("default") {
+            out.push_str("#[default]");
+        } else if attr.path().is_ident("derive") {
+            let mut kept = Vec::new();
+            let _ = attr.parse_nested_meta(|meta| {
+                let name = meta.path.segments.last().map(|last| last.ident.to_string());
+                kept.extend(name.filter(|name| DERIVES.contains(&name.as_str())));
+                Ok(())
+            });
+            if !kept.is_empty() {
+                out.push_str(&format!("#[derive({})]", kept.join(", ")));
+            }
+        }
+    }
+    out.push_str(&text[done..]);
+    let lines = out
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty());
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// A constant whose references say `'static`, which Verus does not add.
+fn with_static(mut text: String) -> String {
+    struct Lent(Vec<usize>);
+    impl<'ast> Visit<'ast> for Lent {
+        fn visit_type_reference(&mut self, lent: &'ast syn::TypeReference) {
+            if lent.lifetime.is_none() {
+                self.0.push(lent.and_token.span().byte_range().end);
+            }
+            syn::visit::visit_type_reference(self, lent);
+        }
+    }
+    let mut lent = Lent(Vec::new());
+    if let Ok(item) = syn::parse_str::<syn::ItemConst>(&text) {
+        lent.visit_type(&item.ty);
+    }
+    for at in lent.0.into_iter().rev() {
+        text.insert_str(at, "'static ");
+    }
+    text
+}
+
+/// An item and its fields for all to see: a public function may not speak of a private one in its
+/// contract, and who sees what makes no difference to a proof.
+fn opened(mut text: String) -> String {
+    let Ok(item) = syn::parse_str::<syn::Item>(&text) else {
+        return text;
+    };
+    let mut places: Vec<(&syn::Visibility, usize)> = Vec::new();
+    let start = |tokens: &dyn ToTokens| tokens.span().byte_range().start;
+    match &item {
+        syn::Item::Const(item) => places.push((&item.vis, start(&item.const_token))),
+        syn::Item::Type(item) => places.push((&item.vis, start(&item.type_token))),
+        syn::Item::Enum(item) => places.push((&item.vis, start(&item.enum_token))),
+        syn::Item::Struct(item) => {
+            places.push((&item.vis, start(&item.struct_token)));
+            places.extend(item.fields.iter().map(|field| match &field.ident {
+                Some(name) => (&field.vis, start(name)),
+                None => (&field.vis, start(&field.ty)),
+            }));
+        }
+        _ => {}
+    }
+    for (visibility, name) in places.into_iter().rev() {
+        let from = if matches!(visibility, syn::Visibility::Inherited) {
+            name
+        } else {
+            start(visibility)
+        };
+        text.replace_range(from..name, "pub ");
+    }
+    text
+}
+
+/// Tokens without the attributes among them.
+fn without_attr_tokens(tokens: TokenStream) -> TokenStream {
+    let mut out = Vec::new();
+    let mut tokens = tokens.into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        if matches!(&token, TokenTree::Punct(hash) if hash.as_char() == '#')
+            && matches!(tokens.peek(), Some(TokenTree::Group(_)))
+        {
+            tokens.next();
+            continue;
+        }
+        out.push(token);
+    }
+    out.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::parser::parse_program;
+
+    fn lowered(src: &str) -> LoweredVerus {
+        lower_to_verus(&parse_program(src).unwrap(), &Refused::default())
+    }
+
+    #[test]
+    fn lowers_contracted_functions_into_verus_block_and_skips_uncontracted() {
+        let lowered = lowered(
+            r#"
+fn safe_add(a: u64, b: u64) -> u64
+    with {}
+    requires a <= 1000
+    requires b <= 1000
+    ensures result == a + b
+{
+    a + b
+}
+
+fn main() with { Console } {
+    println!("{}", safe_add(10, 20));
+}
+"#,
+        );
+        assert_eq!(lowered.verified_functions, vec!["safe_add"]);
+        assert!(lowered.uncovered.is_empty());
+        assert!(lowered.code().contains("use vstd::prelude::*;"));
+        assert!(lowered.code().contains("verus! {"));
+        assert!(
+            lowered
+                .code()
+                .contains("fn safe_add(a: u64, b: u64) -> (result: u64)")
+        );
+        assert!(
+            lowered
+                .code()
+                .contains("requires\n        a <= 1000,\n        b <= 1000,")
+        );
+        assert!(lowered.code().contains("ensures\n        result == a + b,"));
+        assert!(!lowered.code().contains("println"));
+    }
+
+    #[test]
+    fn who_cannot_be_covered_is_said_with_the_reason() {
+        let said = |body: &str| {
+            let src = format!(
+                r#"
+use serde_json::Value;
+#[effect]
+trait Clock {{ fn now(&self) -> u64; }}
+trait Size {{ fn size(&self) -> u64; }}
+struct Foreign {{ v: Value }}
+struct Own {{ n: u64 }}
+impl Own {{ fn get(&self) -> u64 {{ self.n }} }}
+impl Size for Own {{ fn size(&self) -> u64 requires self.n > 0 {{ self.n }} }}
+fn plain(n: u64) -> u64 {{ n }}
+fn proved(n: u64) -> u64 ensures result == n {{ n }}
+{body}
+"#
+            );
+            let lowered = lowered(&src);
+            let of_f = lowered
+                .uncovered
+                .into_iter()
+                .find(|one| one.function == "f");
+            of_f.map(|one| one.reason).unwrap_or_default()
+        };
+        for (body, reason) in [
+            (
+                "fn f(n: u64) -> u64 with { Clock } ensures result >= n { n + Clock::now() }",
+                "it has the effect `Clock`",
+            ),
+            ("fn f(n: u64) -> u64 ensures result == n { plain(n) }", ""),
+            ("fn f(o: &Own) -> u64 ensures result == o.n { o.get() }", ""),
+            (
+                "fn f(n: u64) requires n > 0 { loud(n) }\nfn loud(n: u64) with { Console } { println!(\"{n}\"); }",
+                "it calls `loud`: it has the effect `Console`",
+            ),
+            (
+                "fn f(n: u64) requires n > 0 { foreign(n); }\nfn foreign(n: u64) -> Foreign { loop {} }",
+                "it calls `foreign`: of `Foreign`, which it needs: it uses `serde_json::Value`, which is of another crate",
+            ),
+            (
+                "fn f(n: u64) -> u64 ensures result == proved(n) { n }",
+                "its contract calls `proved`, which is no `spec` function",
+            ),
+            (
+                "fn f(n: u64) -> String ensures result.len() > 0 { format!(\"{n}\") }",
+                "it uses `format!`",
+            ),
+            (
+                "fn f(v: &Foreign) requires true {}",
+                "of `Foreign`, which it needs: it uses `serde_json::Value`, which is of another crate",
+            ),
+            (
+                "fn f<S: Size>(s: &S) requires true {}",
+                "it uses the trait `Size`",
+            ),
+            (
+                "fn f(n: u64) -> u64 ensures result == n { g(n) }\nfn g(n: u64) -> u64 ensures result == n { format!(\"\"); n }",
+                "it calls `g`, which is not covered itself",
+            ),
+            ("fn f(n: u64) -> u64 ensures result == n { proved(n) }", ""),
+        ] {
+            assert_eq!(said(body), reason, "{body}");
+        }
+    }
+}

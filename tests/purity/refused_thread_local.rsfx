@@ -1,0 +1,5 @@
+// refused: E0101
+use std::cell::Cell;
+thread_local! { static DEPTH: Cell<u64> = const { Cell::new(0) }; }
+fn deeper() -> u64 with {} { DEPTH.set(DEPTH.get() + 1); 1 }
+fn main() {}

@@ -1,0 +1,348 @@
+//! `rsfx test` makes values of the program's own types as the program itself would: through their
+//! constructors, or from their fields where anyone may set those.
+
+use std::path::Path;
+use std::process::Command;
+
+fn tested(name: &str, program: &str) -> (bool, String) {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("own-types")
+        .join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("main.rsfx"),
+        format!("{program}\nfn main() {{}}\n"),
+    )
+    .unwrap();
+    let args = ["--work-dir", "work", "test", "main.rsfx"];
+    let out = Command::new(env!("CARGO_BIN_EXE_rsfx"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8([out.stdout, out.stderr].concat()).unwrap(),
+    )
+}
+
+const TYPES: &str = r##"
+mod ids {
+    // No `Clone` and no `Debug`: a value is made again where it is needed again.
+    pub struct Percent(u8);
+    impl Percent {
+        pub fn new(n: u8) -> Option<Self> { Self::fits(n).then(|| Self(n)) }
+        fn fits(n: u8) -> bool { n <= 100 }
+        fn raw(n: u8) -> Self { Self(n) }
+        pub fn get(&self) -> u8 ensures result <= 100 { self.0 }
+        pub fn add(&mut self, by: &Percent) ensures self.0 <= 100 { self.0 = (self.0 + by.0).min(100); }
+        pub fn into_rest(self) -> Percent ensures result.0 == 100 - self.0 { Self::raw(100 - self.0) }
+    }
+    impl Clone for Percent { fn clone(&self) -> Self { Self(self.0) } }
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct Digest(String);
+    impl Digest {
+        pub fn new(text: impl Into<String>) -> Result<Self, String> {
+            let text = text.into();
+            let is_hex = text.len() == 64 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+            if is_hex { Ok(Self(text)) } else { Err(text) }
+        }
+        pub fn short(&self) -> &str ensures result.len() == 10 { &self.0[..10] }
+    }
+    pub struct Even(u64);
+    impl Even {
+        pub fn new(n: u64) -> Self requires n % 2 == 0 { Self(n) }
+        pub fn half(&self) -> u64 requires self.0 > 9 ensures result * 2 == self.0 { self.0 / 2 }
+    }
+    macro_rules! id { ($name:ident) => {
+        pub struct $name(u64);
+        impl $name { pub fn new(n: u64) -> Self { assert!(n > 0, "from one"); Self(n) } pub fn get(&self) -> u64 { self.0 } }
+    }; }
+    id!(TaskNo);
+}
+mod tasks {
+    use std::collections::{BTreeMap, HashSet};
+    use crate::ids::{self, Digest, Percent as Done};
+    pub enum State { Open, Held { why: String, by: Option<Box<State>> }, Closed(Done) }
+    pub type All = Vec<Task>;
+    pub struct Task { pub no: ids::TaskNo, pub state: State, pub files: BTreeMap<String, Digest>, pub seen: HashSet<Digest>, pub sub: All }
+    #[derive(Default, Clone)]
+    pub struct Counts { open: usize }
+    impl Counts {
+        pub fn of(all: &[Task], most: &mut u8, name: &'static str) -> Self { let _ = (most, name); Self { open: open(all) } }
+        pub fn is_none(self) -> bool ensures result == (self.open == 0) { self.open == 0 }
+    }
+    pub fn open(all: &[Task]) -> usize ensures result <= all.len() {
+        all.iter().filter(|task| matches!(task.state, State::Open)).count()
+    }
+    fn numbered(task: &Task) -> u64 ensures result > 0 { task.no.get() }
+    fn deep(state: &State) -> u64 ensures result < 100 {
+        match state { State::Held { by: Some(by), .. } => 1 + deep(by), _ => 0 }
+    }
+    fn first<'a>(all: &'a All, (at, or): (usize, &'static str)) -> &'a str
+        requires at < all.len()
+        ensures !result.is_empty() || or.is_empty()
+    { all[at].files.keys().next().map(|name| name.as_str()).filter(|name| !name.is_empty()).unwrap_or(or) }
+}
+"##;
+
+#[test]
+fn values_of_own_types_are_made_as_the_program_makes_them() {
+    let (ok, text) = tested("made", TYPES);
+    for name in [
+        "ids::Percent::get",
+        "ids::Percent::add",
+        "ids::Percent::into_rest",
+        "ids::Digest::short",
+        "ids::Even::half",
+        "tasks::Counts::is_none",
+        "tasks::open",
+        "tasks::numbered",
+        "tasks::deep",
+        "tasks::first",
+    ] {
+        assert!(
+            text.contains(&format!("PASS {name} (1000 cases")),
+            "{name}: {text}"
+        );
+    }
+    assert!(
+        ok && text.contains("ALL 10 PROPERTY TEST(S) PASSED"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_counterexample_says_how_its_values_are_made() {
+    for (name, function, shown) in [
+        (
+            "ctor",
+            "fn f(p: &ids::Percent) -> u8 ensures result < 40 { p.get() }",
+            "p=Percent::new(40)",
+        ),
+        (
+            "macro",
+            "fn f(no: ids::TaskNo) -> u64 ensures result != 1 { no.get() }",
+            "no=TaskNo::new(1)",
+        ),
+        (
+            "enum",
+            "fn f(s: tasks::State) -> bool ensures result { !matches!(s, tasks::State::Held { by: Some(_), .. }) }",
+            "s=State::Held { why: \"\", by: Some(State::Open) }",
+        ),
+        (
+            "same",
+            "fn f(a: ids::Digest, all: Vec<ids::Digest>) -> bool ensures !result { all.contains(&a) }",
+            "\")]): rsfx ensures failed: !result",
+        ),
+        (
+            "method",
+            "struct A { n: u64 }\nimpl A { fn f(&mut self, by: u8) ensures self.n < 1000 { self.n = self.n.saturating_add(by.into()); } }",
+            "self=A { n: ",
+        ),
+        (
+            "list",
+            "struct A(u64, bool);\nfn f(all: &[A]) -> usize ensures result < 2 { all.iter().filter(|a| a.1).count() }",
+            "all=[A(0, true), A(0, true)]",
+        ),
+    ] {
+        let (ok, text) = tested(name, &format!("{TYPES}\n{function}"));
+        assert!(
+            !ok && text.contains("minimal counterexample") && text.contains(shown),
+            "{name}: {text}"
+        );
+    }
+}
+
+#[test]
+fn what_only_a_method_gives_is_made_too() {
+    let bag = r#"
+pub struct Bag { all: Vec<u64>, name: Option<String> }
+impl Bag {
+    pub fn new() -> Self { Self { all: Vec::new(), name: None } }
+    pub fn put(&mut self, n: u64) -> usize { assert!(n < 1000); self.all.push(n); self.all.len() }
+    pub fn named(self, name: &str) -> Option<Self> { (name.len() > 2).then(|| Self { name: Some(name.to_string()), ..self }) }
+    fn spoil(&mut self) { self.all = vec![5000]; }
+    pub fn most(&self) -> u64 ensures result < 1000 { self.all.iter().copied().max().unwrap_or(0) }
+"#;
+    let (ok, text) = tested("steps", &format!("{bag}}}"));
+    assert!(ok && text.contains("PASS Bag::most (1000 cases"), "{text}");
+    for (name, method, shown) in [
+        (
+            "put",
+            "fn few(&self) -> usize ensures result < 2 { self.all.len() }",
+            "self=Bag::put(Bag::put(Bag::new(), 0), 0))",
+        ),
+        (
+            "named",
+            "fn none(&self) -> bool ensures result { self.name.is_none() }",
+            "self=Bag::named(Bag::new(), \"aaa\"))",
+        ),
+        (
+            "lines",
+            "fn lines(text: &str) -> usize ensures result < 2 { text.lines().count() }",
+            "text=\"\\na\")",
+        ),
+    ] {
+        let (ok, text) = tested(name, &format!("{bag}{method} }}"));
+        assert!(
+            !ok && text.contains(&format!("minimal counterexample: {shown}")),
+            "{name}: {text}"
+        );
+    }
+}
+
+#[test]
+fn a_function_is_given_where_one_is_asked_for() {
+    let program = r#"
+pub struct Opaque(pub u64);
+pub struct Page { id: u64, text: String }
+impl Page {
+    pub fn new(text: &str, hash: impl Fn(&[u8]) -> u64) -> Self { Self { id: hash(text.as_bytes()), text: text.to_string() } }
+    pub fn same(&self, hash: &dyn Fn(&[u8]) -> u64) -> bool ensures result == (self.id == hash(self.text.as_bytes())) { self.id == hash(self.text.as_bytes()) }
+}
+fn twice(n: u8, f: impl Fn(u8, &str) -> Option<u8> + Sync) -> bool ensures result { f(n, "a") == f(n, "a") }
+fn bounded(n: u8, f: impl Fn(u8) -> u8) -> u8 requires f(n) < 9 ensures result < 9 { f(n) }
+fn kept(all: Vec<u8>, mut keep: impl FnMut(&u8) -> bool) -> usize ensures result <= all.len() { all.into_iter().filter(|n| keep(n)).count() }
+fn hidden(one: Opaque, once: impl FnOnce(&Opaque, &mut Vec<u8>)) -> u8 ensures result == 0 { once(&one, &mut Vec::new()); 0 }
+fn lends(f: impl Fn(&str) -> &str) ensures true { f("a"); }
+"#;
+    let (ok, text) = tested("functions", program);
+    for name in ["Page::same", "twice", "bounded", "kept", "hidden"] {
+        assert!(
+            text.contains(&format!("PASS {name} (1000 cases")),
+            "{name}: {text}"
+        );
+    }
+    assert!(
+        ok && text.contains("SKIPPED lends: there is no way to make a `&str`"),
+        "{text}"
+    );
+    // It does not always give the same, and is said as simply as it can be.
+    for (name, function, shown) in [
+        (
+            "differs",
+            "fn differs(f: impl Fn(u8) -> u8) -> bool ensures result { f(1) == f(2) }",
+            "f=|..| /* another for other arguments */",
+        ),
+        (
+            "small",
+            "fn small(f: impl Fn(u8) -> u8) -> u8 ensures result < 9 { f(1) }",
+            "f=|..| 9",
+        ),
+        (
+            "page",
+            "fn page(p: Page) -> u64 ensures result != 1 { p.id }",
+            "p=Page::new(\"\", |..| 1)",
+        ),
+    ] {
+        let (ok, text) = tested(name, &format!("{program}{function}"));
+        assert!(
+            !ok && text.contains(&format!("minimal counterexample: {shown}")),
+            "{name}: {text}"
+        );
+    }
+}
+
+#[test]
+fn a_type_is_put_for_each_parameter() {
+    let program = r#"
+use std::collections::BTreeMap;
+use std::fmt::{Debug, Display};
+#[derive(Clone, Debug)]
+pub struct Page<T> { items: Vec<T>, total: usize }
+impl<U> Page<U> {
+    pub fn whole(items: Vec<U>) -> Page<U> { Page { total: items.len(), items } }
+    pub fn first(&self) -> Option<&U> ensures result.is_some() == (self.total > 0) { self.items.first() }
+}
+impl<T: Ord> Page<T> { pub fn sorted(mut items: Vec<T>) -> Self { items.sort(); Self { total: 99, items } } }
+impl Page<bool> { pub fn odd() -> Self { Self { total: 77, items: Vec::new() } } }
+#[derive(Clone, Copy)]
+pub struct Line<'a> { pub text: &'a str, pub marks: &'a [u8], pub of: Option<&'a Name> }
+#[derive(Clone)]
+pub struct Name(String);
+impl Name { pub fn new<E>(text: &str, ask: impl FnOnce(&str) -> Result<bool, E>) -> Result<Self, E> { ask(text)?; Ok(Self(format!("n{text}"))) } }
+pub struct Reader<'a, K> { line: Line<'a>, key: K, more: BTreeMap<K, Line<'a>> }
+impl<'a, K: Ord> Reader<'a, K> {
+    pub fn new(line: Line<'a>, key: K) -> Self { Self { line, key, more: BTreeMap::new() } }
+    pub fn name(&self) -> Option<&'a str> ensures result.is_none_or(|name| name.starts_with('n')) { self.line.of.map(|name| name.0.as_str()) }
+}
+pub struct Secret<'a>(&'a [u8]);
+impl<'a> Secret<'a> {
+    pub fn new(bytes: &'a [u8]) -> Result<Self, usize> { if bytes.len() < 8 { Err(bytes.len()) } else { Ok(Self(bytes)) } }
+    pub fn ends(&self) -> (u8, u8) ensures result.0 == self.0[0] { (self.0[0], self.0[7]) }
+}
+pub enum Tree<T> { Leaf, Node(Box<Tree<T>>, T, Box<Tree<T>>) }
+pub struct Grid<const N: usize>(pub [u8; N]);
+fn depth<T>(tree: &Tree<T>) -> usize ensures result < 50 { match tree { Tree::Leaf => 0, Tree::Node(a, _, b) => 1 + depth(a).max(depth(b)) } }
+fn page(page: Page<Name>, line: &Line) -> usize ensures result == page.total { let _ = line; page.items.len() }
+fn picked<T: Clone + Debug, F>(all: &[T], keep: F) -> Vec<T> where F: Fn(&T) -> bool, T: PartialEq ensures result.len() <= all.len() { all.iter().filter(|one| keep(one)).cloned().collect() }
+fn made<T: Default + PartialEq>(n: u64) -> T requires T::default() == T::default() ensures result == T::default() { let _ = n; T::default() }
+fn long<'a>(a: Option<&'a str>, b: Option<&Name>) -> usize ensures result <= 100 { a.map_or(0, str::len) + b.map_or(0, |b| b.0.len()) }
+fn grid<const N: usize>(all: Grid<N>, some: [u8; N]) -> usize requires N > 2 ensures result == N { let _ = some; all.0.len() }
+fn said(a: impl Display + Clone, b: &impl Into<String>) -> String ensures !result.is_empty() { let _ = b; format!("{a}!") }
+"#;
+    let (ok, text) = tested("generic", program);
+    for name in [
+        "Page::first",
+        "Reader::name",
+        "Secret::ends",
+        "depth",
+        "page",
+        "picked",
+        "made",
+        "long",
+        "grid",
+        "said",
+    ] {
+        assert!(
+            text.contains(&format!("PASS {name} (1000 cases")),
+            "{name}: {text}"
+        );
+    }
+    assert!(ok, "{text}");
+    let last = "fn last(r: &Reader<'_, u8>, p: Page<char>) -> bool ensures result { r.line.marks.len() + p.total < 2 }";
+    let (ok, text) = tested("generic-fails", &format!("{program}{last}"));
+    let shown =
+        "r=Reader::new(Line { text: \"\", marks: [0], of: None }, 0), p=Page::whole(['a']))";
+    assert!(
+        !ok && text.contains(&format!("minimal counterexample: {shown}")),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_type_there_is_no_way_to_is_said() {
+    let program = r#"
+pub struct Closed(u64);
+pub struct Holds { pub closed: Closed }
+pub struct Endless { pub next: Box<Endless> }
+pub struct Lent<'a>(pub &'a mut u64);
+pub struct Never(u64);
+impl Never { pub fn new(n: u64) -> Option<Self> { let _ = n; None } }
+pub enum Any { Plain(u64), Closed(Closed) }
+fn a(_: &Holds) ensures true {}
+fn b(_: Endless) ensures true {}
+fn c(_: Lent<'_>) ensures true {}
+fn d(_: Never) ensures true {}
+fn e(_: Box<dyn Send>) ensures true {}
+fn f(_: Any) ensures true {}
+unsafe fn g(_: u64) ensures true {}
+fn h(n: u64) -> bool ensures result == (n > 5) { n > 5 }
+"#;
+    let (ok, text) = tested("none", program);
+    for said in [
+        "SKIPPED a: there is no way to make a `Holds`: it needs a `Closed`",
+        "SKIPPED b: there is no way to make a `Endless`: to make one takes another",
+        "SKIPPED c: there is no way to make a `Lent`: `Lent` takes a `&'static mut u64`",
+        "SKIPPED d: the constructors of `Never` refused all they were given",
+        "SKIPPED e: there is no way to make a `dyn Send`",
+        "PASS f (1000 cases",
+        "SKIPPED g: it is `unsafe`",
+        // What a function gives is no verdict, where nobody called it a property.
+        "PASS h (1000 cases",
+    ] {
+        assert!(text.contains(said), "{said}: {text}");
+    }
+    assert!(ok, "{text}");
+}

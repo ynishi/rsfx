@@ -1,0 +1,7 @@
+// refused: E0101
+#[effect]
+trait Read { fn get(&self) -> u8; }
+#[effect]
+trait Store: Read {}
+fn pure(s: &dyn Store) -> u8 with {} { s.get() }
+fn main() {}

@@ -1,0 +1,27 @@
+#[effect]
+trait Clock {
+    fn now(&self) -> u64;
+}
+
+struct FixedClock {
+    epoch: u64,
+}
+
+impl Clock for FixedClock {
+    fn now(&self) -> u64 {
+        self.epoch
+    }
+}
+
+fn format_timestamp(prefix: &str) -> String with { Clock } {
+    let ts = Clock::now();
+    format!("{}: {}", prefix, ts)
+}
+
+fn main() with { Console } {
+    using Clock = FixedClock { epoch: 1_700_000_000 };
+    println!("{}", format_timestamp("fixed"));
+
+    using Clock = FixedClock { epoch: 2_000_000_000 };
+    println!("{}", format_timestamp("mocked"));
+}

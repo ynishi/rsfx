@@ -1,0 +1,12 @@
+// accepted
+#[effect]
+trait PassStore { fn head(&self) -> u32; fn write(&mut self, n: u32); }
+#[effect]
+trait MergeStore: PassStore { fn merges(&mut self) -> u32; }
+#[effect]
+trait Clock { fn pause(&self); }
+#[effect]
+trait Hasher { fn id(&self) -> u32; }
+fn moving(mut once: impl FnMut(u32) -> u32) -> u32 with { mut PassStore } { once(PassStore::head()) }
+fn go() -> u32 with { mut MergeStore } { moving(with |n| { PassStore::write(n); n }) }
+fn main() {}

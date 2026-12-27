@@ -1,0 +1,3 @@
+// refused: E0101
+fn pure() with {} { let go = std::fs::read_to_string::<&str>; let _ = go("/dev/null"); }
+fn main() {}

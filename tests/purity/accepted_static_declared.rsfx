@@ -1,0 +1,10 @@
+// accepted
+use std::sync::atomic::{AtomicU64, Ordering};
+static COUNT: AtomicU64 = AtomicU64::new(0);
+fn next() -> u64 with { Static } { COUNT.fetch_add(1, Ordering::SeqCst) }
+#[effect]
+trait Ids { fn next(&self) -> u64; }
+struct Counted;
+impl Ids for Counted { fn next(&self) -> u64 { COUNT.fetch_add(1, Ordering::SeqCst) } }
+fn two() -> u64 with { Ids } { Ids::next() + Ids::next() }
+fn main() {}

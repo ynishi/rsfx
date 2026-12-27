@@ -1,0 +1,8 @@
+// refused: E0101
+#[effect]
+trait Audit { fn record(&self); }
+struct W<T> { o: T }
+impl<T: Audit> W<T> {
+    fn go(&self) with {} { self.o.record(); }
+}
+fn main() {}

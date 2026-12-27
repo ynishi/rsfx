@@ -1,0 +1,15 @@
+// refused: E0401
+#[effect]
+trait PassStore { fn head(&self) -> u32; fn write(&mut self, n: u32); }
+#[effect]
+trait MergeStore: PassStore { fn merges(&mut self) -> u32; }
+#[effect]
+trait Clock { fn pause(&self); }
+#[effect]
+trait Hasher { fn id(&self) -> u32; }
+#[allow_effects(PassStore)]
+mod query {
+    use crate::PassStore;
+    pub fn go<S: PassStore + ?Sized>() with { mut S } { PassStore::write(1); }
+}
+fn main() {}

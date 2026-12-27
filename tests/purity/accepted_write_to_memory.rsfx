@@ -1,0 +1,13 @@
+// accepted
+use std::io::{BufWriter, Write};
+use std::process::Command;
+struct Receipt { n: u64 }
+impl Receipt { fn send(&self) -> u64 { self.n } }
+fn text(out: &mut dyn Write, more: &mut Vec<u8>, last: &mut BufWriter<Vec<u8>>) -> bool with {} {
+    out.write_all(b"x").is_ok() && writeln!(more, "x").is_ok() && last.flush().is_ok()
+}
+fn built(command: &mut Command, receipt: &Receipt) -> u64 with {} {
+    command.arg("x").arg("y");
+    receipt.send()
+}
+fn main() {}

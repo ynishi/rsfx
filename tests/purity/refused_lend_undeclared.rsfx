@@ -1,0 +1,6 @@
+// refused: E0101
+#[effect]
+trait Audit { fn record(&self); fn wipe(&mut self); }
+fn plain(o: &dyn Audit) { o.record(); }
+fn pure() with {} { plain(&Audit); }
+fn main() {}

@@ -1,0 +1,4 @@
+// refused: E0101
+use std::io::{Write, stdout};
+fn pure() with {} { stdout().write_all(b"x").unwrap(); }
+fn main() {}

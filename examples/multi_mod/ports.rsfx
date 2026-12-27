@@ -1,0 +1,16 @@
+#[linear]
+pub struct ApprovalToken {
+    pub doc_id: u64,
+}
+
+#[effect]
+pub trait Clock {
+    fn now(&self) -> u64;
+}
+
+#[effect]
+pub trait AuditLog {
+    fn append(&mut self, channel: &str, token: ApprovalToken, at: u64) -> u64;
+}
+
+pub type PublishWrite = { Clock, mut AuditLog[1] };

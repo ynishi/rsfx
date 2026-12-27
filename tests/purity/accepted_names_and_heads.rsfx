@@ -1,0 +1,36 @@
+// accepted
+/* a comment /* in a comment */ still one */
+use std::fmt;
+struct 点数 { 値: u64 }
+impl 点数 {
+    fn r#type(&self) -> u64 with {} { self.値 }
+    fn 点の数は1以上(&self) -> bool with {} { self.r#type() >= 1 }
+}
+struct Held<T> { it: T }
+// The `{` below is in a comment.
+impl<T> Held<T>
+where
+    // not `{ T }`
+    T: fmt::Debug,
+{
+    fn show(&self) -> String with {} { format!("{:?}", self.it) }
+}
+fn each<T, F>(all: &[T], mut f: F)
+where
+    F: FnMut(&T) -> Option<u64>,
+    T: fmt::Debug, // and that is all
+{
+    #![allow(unused)]
+    for one in all { f(one); }
+}
+#[effect]
+trait Log { fn add(&mut self, n: u64); }
+fn note<T>(n: T) with { mut Log } where T: Into<u64> { Log::add(n.into()); }
+fn note_too<T>(n: T)
+where
+    T: Into<u64>,
+with { mut Log }
+{
+    note(n);
+}
+fn main() {}

@@ -1,0 +1,8 @@
+// refused: E0101
+#[effect]
+trait Audit { fn record(&self); fn wipe(&mut self); }
+#[effect]
+trait Clock { fn now(&self) -> u8; }
+struct Held { o: Box<dyn Audit> }
+fn hides(h: &Held, c: &dyn Clock) { c.now(); h.o.record(); }
+fn main() {}

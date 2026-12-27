@@ -1,0 +1,4 @@
+// refused: E0101
+use std::process::Command;
+fn run(command: &mut Command) -> bool with {} { command.arg("x").status().is_ok() }
+fn main() {}

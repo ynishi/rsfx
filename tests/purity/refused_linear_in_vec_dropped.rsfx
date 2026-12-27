@@ -1,0 +1,13 @@
+// refused: E0201
+#[linear(or_error)]
+#[derive(Debug)]
+struct Proof { n: u64 }
+impl Proof { fn spend(self) -> u64 { let Proof { n } = self; n } }
+fn ask(n: u64) -> Result<Proof, String> { if n > 0 { Ok(Proof { n }) } else { Err("no".to_string()) } }
+fn write(steps: Vec<(Option<Proof>, u64)>) -> u64 {
+    let mut sum = 0;
+    for (proof, n) in steps { sum += n + match proof { Some(proof) => proof.spend(), None => 0 }; }
+    sum
+}
+fn f(n: u64) -> Result<u64, String> { let proofs = vec![ask(n)?]; Ok(1) }
+fn main() {}

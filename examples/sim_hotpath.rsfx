@@ -1,0 +1,25 @@
+// Zero-allocation hot-path computation contract (`#[no_alloc]`) for simulation loops.
+
+#[allow_effects()]
+#[no_alloc]
+mod hot_path {
+    pub fn weighted_energy(masses: &[f64; 4], densities: &[f64; 4]) -> f64
+        with {}
+        requires masses.len() == densities.len()
+    {
+        let mut total = 0.0;
+        let mut i = 0;
+        while i < 4 {
+            total += masses[i] * densities[i];
+            i += 1;
+        }
+        total
+    }
+}
+
+fn main() with { Console } {
+    let masses = [100.0, 50.0, 20.0, 10.0];
+    let densities = [1.2, 4.0, 0.5, 9.0];
+    let kcal = hot_path::weighted_energy(&masses, &densities);
+    println!("hot-path energy = {:.1}", kcal);
+}

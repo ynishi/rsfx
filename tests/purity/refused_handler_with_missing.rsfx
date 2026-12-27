@@ -1,0 +1,18 @@
+// refused: E0109
+#[effect]
+trait Store { fn get(&self) -> u8; fn put(&mut self, n: u8); }
+#[effect]
+trait Clock { fn now(&self) -> u8; }
+type Ask = { mut Store, Clock };
+#[effect]
+trait Gate {
+    fn pass(&mut self, n: u8) -> u8
+    with Ask;
+    fn quiet(&self);
+}
+struct Real;
+impl Gate for Real {
+    fn pass(&mut self, n: u8) -> u8 { n }
+    fn quiet(&self) {}
+}
+fn main() {}

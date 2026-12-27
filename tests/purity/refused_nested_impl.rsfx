@@ -1,0 +1,7 @@
+// refused: E0101
+fn pure() with {} {
+    struct A;
+    impl Drop for A { fn drop(&mut self) { println!("x"); } }
+    let _a = A;
+}
+fn main() {}

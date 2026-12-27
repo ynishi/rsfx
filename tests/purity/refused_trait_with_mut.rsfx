@@ -1,0 +1,14 @@
+// refused: E0104
+#[effect]
+trait Store { fn get(&self) -> u8; fn put(&mut self, n: u8); }
+#[effect]
+trait Clock { fn now(&self) -> u8; }
+type Ask = { mut Store, Clock };
+#[effect]
+trait Gate {
+    fn pass(&mut self, n: u8) -> u8
+    with Ask;
+    fn quiet(&self);
+}
+fn go() -> u8 with { mut Gate, Store, Clock } { Gate::pass(1) }
+fn main() {}

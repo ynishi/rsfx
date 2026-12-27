@@ -1,0 +1,10 @@
+// accepted
+#[effect]
+trait Read { fn get(&self) -> u8; }
+#[effect]
+trait Look { fn see(&self) -> u8; }
+#[effect]
+trait Store: Read + Look {}
+fn both() -> u8 with { Look, Read } { Look::see() + Read::get() }
+fn go() -> u8 with { mut Store } { both() }
+fn main() {}

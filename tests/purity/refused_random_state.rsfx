@@ -1,0 +1,4 @@
+// refused: E0101
+use std::hash::{BuildHasher, RandomState};
+fn seed() -> u64 with {} { RandomState::new().hash_one(1) }
+fn main() {}

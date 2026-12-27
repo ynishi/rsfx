@@ -1,0 +1,5 @@
+// refused: E0204
+use std::time::Duration;
+fn slow() with { Blocking } { std::thread::sleep(Duration::from_millis(1)); }
+fn go() with { Blocking } { let _task = async move { for _ in 0..2 { slow(); } }; }
+fn main() {}

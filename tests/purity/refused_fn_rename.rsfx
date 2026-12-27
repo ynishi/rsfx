@@ -1,0 +1,5 @@
+// refused: E0101
+fn say() with { Console } { println!("x"); }
+use say as quiet;
+fn pure() with {} { quiet(); }
+fn main() {}

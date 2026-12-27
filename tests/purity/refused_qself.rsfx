@@ -1,0 +1,3 @@
+// refused: E0101
+fn pure() with {} { let _ = <std::fs::File>::open("/dev/null"); }
+fn main() {}

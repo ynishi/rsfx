@@ -1,0 +1,5 @@
+// refused: E0101
+use std::sync::{LazyLock, Mutex};
+static LOG: LazyLock<Mutex<Vec<u64>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+fn note(n: u64) with {} { LOG.lock().unwrap().push(n); }
+fn main() {}

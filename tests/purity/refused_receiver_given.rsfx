@@ -1,0 +1,4 @@
+// refused: E0101
+use std::sync::mpsc::Receiver;
+fn sum(all: Receiver<u64>) -> u64 with {} { let mut sum = 0; for n in all { sum += n; } sum }
+fn main() {}

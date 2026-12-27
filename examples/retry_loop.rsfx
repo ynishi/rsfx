@@ -1,0 +1,82 @@
+// Demonstrates `impl` method effect propagation + higher-order retry closure (`with ||`)
+// with mutable capabilities, modeling an optimistic retry loop.
+
+#[effect]
+trait Clock {
+    fn now(&self) -> u64;
+}
+
+#[effect]
+trait Journal {
+    fn try_append(&mut self, stream: &str, at: u64) -> Result<u64, &'static str>;
+}
+
+fn retry_on_conflict<T>(
+    max_tries: usize,
+    mut step: impl FnMut() -> Result<T, &'static str>,
+) -> Result<T, &'static str>
+    with { Clock, mut Journal }
+{
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match step() {
+            Ok(v) => return Ok(v),
+            Err(e) if tries >= max_tries => return Err(e),
+            Err(_) => {}
+        }
+    }
+}
+
+struct Worker {
+    stream: String,
+}
+
+impl Worker {
+    pub fn write_once(&self) -> Result<u64, &'static str>
+        with { Clock, mut Journal }
+    {
+        let at = Clock::now();
+        Journal::try_append(&self.stream, at)
+    }
+
+    pub fn write_with_retry(&self) -> Result<u64, &'static str>
+        with { Clock, mut Journal }
+    {
+        retry_on_conflict(3, with || {
+            self.write_once()
+        })
+    }
+}
+
+struct FixedClock(u64);
+impl Clock for FixedClock {
+    fn now(&self) -> u64 {
+        self.0
+    }
+}
+
+struct FlakyJournal {
+    attempts: usize,
+}
+impl Journal for FlakyJournal {
+    fn try_append(&mut self, _stream: &str, _at: u64) -> Result<u64, &'static str> {
+        self.attempts += 1;
+        if self.attempts < 2 {
+            Err("conflict")
+        } else {
+            Ok(self.attempts as u64)
+        }
+    }
+}
+
+fn main() with { Console } {
+    using Clock = FixedClock(1_700_000_555);
+    using mut Journal = FlakyJournal { attempts: 0 };
+
+    let worker = Worker {
+        stream: "events".to_string(),
+    };
+    let seq = worker.write_with_retry().unwrap();
+    println!("worker retried and appended on attempt #{}", seq);
+}

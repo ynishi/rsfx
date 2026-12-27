@@ -1,0 +1,6 @@
+// refused: E0101
+#[effect]
+trait Audit { fn record(&self); }
+struct Held { o: Box<dyn Audit> }
+fn pure(h: &Held) with {} { h.o.record(); }
+fn main() {}

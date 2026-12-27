@@ -1,0 +1,12 @@
+// refused: E0109
+#[effect]
+trait Store { fn get(&self) -> u8; fn put(&mut self, n: u8); }
+#[effect]
+trait Clock { fn now(&self) -> u8; }
+type Ask = { mut Store, Clock };
+struct Real;
+trait Plain { fn go(&self); }
+impl Plain for Real {
+    fn go(&self) with { mut Store } { Store::put(1); }
+}
+fn main() {}

@@ -1,0 +1,4 @@
+// refused: E0101
+use std::sync::LazyLock;
+static S: LazyLock<String> = LazyLock::new(|| { std::fs::read_to_string("/dev/null").unwrap() });
+fn main() {}

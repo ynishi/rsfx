@@ -1,0 +1,9 @@
+// refused: E0101
+#[effect]
+trait Audit { fn record(&self); }
+struct Out;
+impl Audit for Out {
+    fn record(&self) { println!("x"); }
+}
+fn pure(o: &Out) with {} { o.record(); }
+fn main() {}

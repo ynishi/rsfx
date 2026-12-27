@@ -1,0 +1,9 @@
+// accepted
+#[effect]
+trait Log { fn record(&self, n: u64) -> u64; }
+struct Plain { n: u64 }
+impl Plain { fn record(&self, n: u64) -> u64 { self.n + n } }
+fn handed(logs: &[Box<dyn Log>]) -> u64 { logs.iter().map(|log| log.record(1)).sum() }
+fn bound<L: Log>(logs: &[L]) -> u64 { logs[0].record(1) }
+fn no_port(all: &[Plain]) -> u64 with {} { all.iter().map(|one| one.record(1)).sum() }
+fn main() {}

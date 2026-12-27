@@ -1,0 +1,10 @@
+// refused: E0110
+#[effect]
+trait Read { fn get(&self) -> u8; }
+#[effect]
+trait Write { fn put(&mut self, n: u8); }
+#[effect]
+trait Store: Read + Write {}
+fn copy() with { mut Write, Read } { Write::put(Read::get()); }
+fn go() with { mut Store } { copy(); }
+fn main() {}

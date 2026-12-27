@@ -1,0 +1,10 @@
+// refused: E0201
+#[linear]
+struct P { h: u64 }
+#[effect]
+trait Log { fn add(&self, p: P) -> u64; }
+struct Out;
+impl Log for Out {
+    fn add(&self, _p: P) -> u64 { 1 }
+}
+fn main() {}

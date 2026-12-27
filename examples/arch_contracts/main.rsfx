@@ -1,0 +1,29 @@
+#[allow_effects()]
+#[deps()]
+#[require_contracts]
+mod domain;
+
+mod ports;
+
+#[allow_effects(OrderWrite)]
+#[deps(domain, ports)]
+mod app;
+
+use ports::OrderRepo;
+
+struct MemRepo {
+    saved: u64,
+}
+
+impl OrderRepo for MemRepo {
+    fn save(&mut self, id: u64, amount: u64) -> u64 {
+        self.saved += amount;
+        id
+    }
+}
+
+fn main() with { Console } {
+    using mut OrderRepo = MemRepo { saved: 0 };
+    let id = app::place_order(7, 1500);
+    println!("arch-contract order #{} saved", id);
+}

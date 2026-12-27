@@ -1,0 +1,9 @@
+// refused: E0401
+#[effect]
+trait Store { fn get(&self) -> u64; fn put(&mut self); }
+#[allow_effects(Store)]
+mod query {
+    use crate::Store;
+    pub fn put<S>(s: &mut S) -> u64 where S: Store + ?Sized { s.put(); s.get() }
+}
+fn main() {}

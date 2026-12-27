@@ -1,0 +1,26 @@
+// accepted
+#[linear(or_error)]
+#[derive(Debug)]
+struct Proof { n: u64 }
+impl Proof { fn spend(self) -> u64 { let Proof { n } = self; n } fn look(&self) -> u64 { self.n } }
+fn ask(n: u64) -> Result<Proof, String> { if n > 0 { Ok(Proof { n }) } else { Err("no".to_string()) } }
+fn may(n: u64) -> Result<u64, String> { if n > 0 { Ok(n) } else { Err("zero".to_string()) } }
+enum Grounds<'a> { Green { proof: Proof, on: &'a str }, Plain, Other(u64) }
+fn write(grounds: Grounds<'_>) -> u64 {
+    match grounds { Grounds::Green { proof, .. } => proof.spend(), Grounds::Plain => 0, Grounds::Other(n) => n }
+}
+fn early(n: u64) -> Result<u64, String> {
+    let proof = ask(n)?;
+    let more = may(n)?;
+    if more > 9 { return Err("much".to_string()); }
+    Ok(proof.spend() + more)
+}
+fn tail(n: u64) -> Result<u64, String> {
+    let proof = ask(n)?;
+    match may(n) { Ok(more) => Ok(proof.spend() + more), Err(error) => Err(error) }
+}
+fn tail_if(n: u64) -> Result<u64, String> {
+    let proof = ask(n)?;
+    if n > 9 { Err("much".to_string()) } else { Ok(proof.spend()) }
+}
+fn main() {}

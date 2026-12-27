@@ -1,0 +1,7 @@
+// accepted
+#[effect]
+trait Audit { fn record(&self); fn wipe(&mut self); }
+fn plain(o: &dyn Audit, n: u8) -> u8 { o.record(); n }
+fn plain_mut(o: &mut dyn Audit) { o.wipe(); }
+fn go() -> u8 with { mut Audit } { plain_mut(&mut Audit); plain(&Audit, 1) }
+fn main() {}

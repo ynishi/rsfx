@@ -1,0 +1,72 @@
+// Minimal model of a gated approval workflow:
+// multiple capability params collapse into `with PublishWrite`
+// (mut effects + linear ApprovalToken + grade[1]).
+
+#[linear]
+struct ApprovalToken {
+    doc_id: u64,
+}
+
+#[effect]
+trait Clock {
+    fn now(&self) -> u64;
+}
+
+#[effect]
+trait Reviewer {
+    fn approve(&mut self, doc_id: u64) -> ApprovalToken;
+}
+
+#[effect]
+trait AuditLog {
+    fn append(&mut self, channel: &str, token: ApprovalToken, at: u64) -> u64;
+}
+
+type PublishWrite = { Clock, mut Reviewer[1], mut AuditLog[1] };
+
+fn publish_once(channel: &str, doc_id: u64) -> Result<u64, String>
+    with PublishWrite
+    requires !channel.is_empty()
+{
+    let at = Clock::now();
+    let token = Reviewer::approve(doc_id);
+    let seq = AuditLog::append(channel, token, at);
+    Ok(seq)
+}
+
+struct FixedClock(u64);
+impl Clock for FixedClock {
+    fn now(&self) -> u64 {
+        self.0
+    }
+}
+
+struct AutoReviewer {
+    runs: usize,
+}
+impl Reviewer for AutoReviewer {
+    fn approve(&mut self, doc_id: u64) -> ApprovalToken {
+        self.runs += 1;
+        ApprovalToken { doc_id }
+    }
+}
+
+struct MemAuditLog {
+    events: Vec<(String, u64, u64)>,
+}
+impl AuditLog for MemAuditLog {
+    fn append(&mut self, channel: &str, token: ApprovalToken, at: u64) -> u64 {
+        let ApprovalToken { doc_id } = token;
+        self.events.push((channel.to_string(), doc_id, at));
+        self.events.len() as u64
+    }
+}
+
+fn main() with { Console } {
+    using Clock = FixedClock(1_700_000_123);
+    using mut Reviewer = AutoReviewer { runs: 0 };
+    using mut AuditLog = MemAuditLog { events: Vec::new() };
+
+    let seq = publish_once("release", 0xABCD).unwrap();
+    println!("approval-workflow recorded event #{}", seq);
+}

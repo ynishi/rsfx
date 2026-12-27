@@ -1,0 +1,4 @@
+// refused: E0101
+use std::{fs::File, io};
+fn save(file: &mut File) -> bool with {} { io::copy(&mut io::empty(), file).is_ok() }
+fn main() {}

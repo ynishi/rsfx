@@ -1,0 +1,13 @@
+// accepted
+#[effect]
+trait Clock { fn now(&self) -> u64; }
+#[effect]
+trait Store { fn get(&self) -> u64; fn put(&mut self); }
+#[allow_effects(Clock, mut Store)]
+mod app {
+    use crate::{Clock, Store};
+    pub fn at(c: &dyn Clock, s: &mut dyn Store) -> u64 { s.put(); c.now() }
+    pub fn owned(c: impl Clock) -> u64 { c.now() }
+    pub fn pure(n: u64) -> u64 { n }
+}
+fn main() {}

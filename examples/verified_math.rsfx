@@ -1,0 +1,15 @@
+// Pure domain function with Layer 2 Verus contracts (requires / ensures)
+fn safe_add(a: u64, b: u64) -> u64
+    with {}
+    requires a <= 1_000_000
+    requires b <= 1_000_000
+    ensures result == a + b
+{
+    a + b
+}
+
+// Adapter/entry function stays outside `verus!` (gradual verification)
+fn main() with { Console } {
+    let total = safe_add(400, 20);
+    println!("verified sum = {}", total);
+}

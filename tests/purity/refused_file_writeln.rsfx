@@ -1,0 +1,4 @@
+// refused: E0101
+use std::{fs::File, io::Write};
+fn save(file: &mut File) -> bool with {} { writeln!(file, "x").is_ok() }
+fn main() {}

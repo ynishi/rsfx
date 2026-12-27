@@ -1,0 +1,11 @@
+fn greet(name: &str) -> String
+    with {}
+    requires !name.is_empty()
+{
+    format!("Hello, {} from rsfx!", name)
+}
+
+fn main() with { Console } {
+    let msg = greet("World");
+    println!("{}", msg);
+}

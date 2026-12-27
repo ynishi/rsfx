@@ -1,0 +1,3 @@
+// refused: E0101
+fn pure() with {} { std::fs::write("/dev/null", "x").unwrap(); }
+fn main() {}

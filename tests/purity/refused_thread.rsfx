@@ -1,0 +1,3 @@
+// refused: E0101
+fn pure() with {} { std::thread::sleep(std::time::Duration::ZERO); }
+fn main() {}

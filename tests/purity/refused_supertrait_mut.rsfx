@@ -1,0 +1,7 @@
+// refused: E0104
+#[effect]
+trait Write { fn put(&mut self); }
+#[effect]
+trait Store: Write {}
+fn go() with { Store } { Store::put(); }
+fn main() {}

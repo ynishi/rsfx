@@ -1,0 +1,3 @@
+// refused: E0101
+fn quiet() with {} { std::panic::set_hook(Box::new(|_| {})); }
+fn main() {}

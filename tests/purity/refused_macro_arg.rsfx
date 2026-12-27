@@ -1,0 +1,6 @@
+// refused: E0101
+macro_rules! run {
+    (go => $e:expr) => { $e };
+}
+fn pure() with {} { run!(go => println!("x")); }
+fn main() {}

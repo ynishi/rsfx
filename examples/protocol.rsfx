@@ -1,0 +1,70 @@
+#[linear]
+struct TxToken {
+    id: u64,
+}
+
+#[effect]
+trait Tx {
+    fn begin(&self) -> TxToken;
+    fn commit(&self, tok: TxToken) -> u64;
+}
+
+#[effect]
+trait Audit {
+    fn record(&self, msg: &str);
+}
+
+#[effect]
+trait Conn {
+    #[transition(Disconnected -> Connected)]
+    fn connect(&self);
+    #[transition(Connected -> Authenticated)]
+    fn auth(&self);
+}
+
+struct MemTx;
+impl Tx for MemTx {
+    fn begin(&self) -> TxToken {
+        TxToken { id: 7 }
+    }
+    fn commit(&self, tok: TxToken) -> u64 {
+        let TxToken { id } = tok;
+        id
+    }
+}
+
+struct PrintAudit;
+impl Audit for PrintAudit {
+    fn record(&self, msg: &str) {
+        println!("[audit] {}", msg);
+    }
+}
+
+struct MockConn;
+impl Conn for MockConn {
+    fn connect(&self) {
+        println!("[conn] connected");
+    }
+    fn auth(&self) {
+        println!("[conn] authenticated");
+    }
+}
+
+fn run_session() -> u64
+    with { Conn(Disconnected -> Authenticated), Tx, Audit[1] }
+{
+    Conn::connect();
+    Conn::auth();
+    let tok = Tx::begin();
+    let committed = Tx::commit(tok);
+    Audit::record("session committed");
+    committed
+}
+
+fn main() with { Console } {
+    using Conn = MockConn;
+    using Tx = MemTx;
+    using Audit = PrintAudit;
+    let id = run_session();
+    println!("committed tx #{}", id);
+}

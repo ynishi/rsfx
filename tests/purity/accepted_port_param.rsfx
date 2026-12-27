@@ -1,0 +1,11 @@
+// accepted
+#[effect]
+trait Audit { fn record(&self); fn wipe(&mut self); }
+use Audit as Log;
+fn by_ref(o: &dyn Audit) { o.record(); }
+fn by_mut(o: &mut dyn Audit) { o.wipe(); by_ref(&*o); }
+fn by_impl(o: &(impl Audit + ?Sized)) { o.record(); }
+fn by_bound<T: Audit>(o: &T) { o.record(); by_impl(o); }
+fn by_where<T>(o: &T) -> u8 where T: Audit + ?Sized { o.record(); 0 }
+fn renamed(o: &dyn Log) { o.record(); }
+fn main() {}

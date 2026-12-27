@@ -1,0 +1,10 @@
+use crate::ports::{ApprovalToken, AuditLog, Clock};
+
+pub fn publish_entry(channel: &str, doc_id: u64) -> u64
+    with PublishWrite
+    requires !channel.is_empty()
+{
+    let at = Clock::now();
+    let token = ApprovalToken { doc_id };
+    AuditLog::append(channel, token, at)
+}

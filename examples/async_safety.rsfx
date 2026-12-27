@@ -1,0 +1,64 @@
+// Structured concurrency (`#[linear] JoinHandle`), lock-release before `.await`,
+// and `Async` / `Blocking` separation — runnable with zero external async crates.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+#[linear]
+struct LockGuard {
+    resource: u64,
+}
+
+#[linear]
+struct JoinHandle {
+    task_id: u64,
+}
+
+fn acquire_lock(resource: u64) -> LockGuard {
+    LockGuard { resource }
+}
+
+fn release_lock(g: LockGuard) -> u64 {
+    let LockGuard { resource } = g;
+    resource
+}
+
+fn spawn_task(task_id: u64) -> JoinHandle {
+    JoinHandle { task_id }
+}
+
+async fn join_task(h: JoinHandle) -> u64 {
+    let JoinHandle { task_id } = h;
+    task_id * 10
+}
+
+async fn run_workflow() -> u64 with { Async } {
+    // Lock is released before any `.await` (holding it across `.await` triggers E0203).
+    let guard = acquire_lock(4);
+    let base = release_lock(guard);
+
+    // Structured concurrency: `JoinHandle` is `#[linear]`, so dropping it triggers E0201.
+    let handle = spawn_task(base);
+    join_task(handle).await
+}
+
+fn block_on_ready<F: Future>(fut: F) -> F::Output {
+    fn clone(_: *const ()) -> RawWaker {
+        RawWaker::new(std::ptr::null(), &VTABLE)
+    }
+    fn noop(_: *const ()) {}
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+    let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = Box::pin(fut);
+    match Pin::as_mut(&mut fut).poll(&mut cx) {
+        Poll::Ready(val) => val,
+        Poll::Pending => panic!("demo future must be immediately ready"),
+    }
+}
+
+fn main() with { Console, Async } {
+    let out = block_on_ready(run_workflow());
+    println!("async-safety result = {}", out);
+}

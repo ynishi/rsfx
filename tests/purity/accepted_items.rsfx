@@ -1,0 +1,11 @@
+// accepted
+#![allow(dead_code)]
+use std::{fmt::{self, Debug}, rc::Rc};
+const N: [u8; 3] = [1, 2, 3];
+static NAMES: &[&str] = &["{", "}"];
+const S: Duration = Duration { n: 1 };
+struct Duration { n: u64 }
+struct Arr([u8; 3]);
+macro_rules! two { ($e:expr) => { $e + $e }; }
+fn pure() -> u64 with {} { two!(1) }
+fn main() {}

@@ -1,0 +1,6 @@
+// refused: E0101
+mod a {
+    pub fn go() { println!("x"); }
+}
+fn pure() with {} { a::go(); }
+fn main() {}

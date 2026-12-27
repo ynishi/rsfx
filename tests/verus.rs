@@ -1,0 +1,308 @@
+//! What `rsfx emit-verus` writes is a whole program: without the contracts, `rustc` takes it.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Stands in for Verus: `verus! { .. }` is what is in it.
+const VSTD: &str = "pub mod prelude { pub use crate::verus; }
+#[macro_export] macro_rules! verus { ($($all:tt)*) => { $($all)* }; }";
+
+const FILES: [(&str, &str); 5] = [
+    (
+        "main.rsfx",
+        "mod math;\nmod shop;\n#[derive(Clone, Debug)]\nstruct Unused { v: std::cell::Cell<u64> }\n\
+         fn main() with { Console } { println!(\"{}\", shop::total(1, 2)); }\n",
+    ),
+    (
+        "math.rsfx",
+        "mod low;\npub use low::{Bounded as Bound, MOST};\npub type Count = u64;\n\
+         pub fn half(n: Count) -> Count ensures result <= n { n / 2 }\n\
+         pub fn plain(mut n: Count) -> Count { n += 1; let _ = format!(\"{n}\"); n }\n\
+         pub fn printed(n: u64) requires n > 0 { let _ = format!(\"{n}\"); }\n",
+    ),
+    (
+        "math/low.rsfx",
+        "use std::fmt;\nuse super::Count;\npub const MOST: Count = LEAST * 100;\nconst LEAST: Count = 1;\n\
+         /// Said of it.\n#[derive(Clone, Copy, PartialEq, Eq, Debug)]\n#[repr(C)]\n\
+         pub struct Bounded { /// How much.\n    #[doc(hidden)]\n    pub n: Count, pub kind: Kind }\n\
+         #[derive(Clone, Copy, PartialEq, Eq, Debug)]\npub enum Kind { #[doc = \"a\"] Few, Many(u64) }\n\
+         impl fmt::Display for Bounded { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, \"{}\", self.n) } }\n\
+         impl Bounded {\n    pub fn new(n: Count) -> Option<Self>\n        ensures n > MOST || result.is_some()\n    {\n\
+         if n > MOST { return None; }\n let kind = if n > 9 { Kind::Many(n) } else { Kind::Few };\n Some(Self { n, kind })\n }\n\
+         pub fn add(self, more: u64) -> Self\n requires self.n + more <= MOST\n { Self { n: self.n + more, ..self } }\n\
+         pub fn loud(&self) { let _ = format!(\"{self}\"); }\n}\n",
+    ),
+    (
+        "shop/mod.rsfx",
+        "use crate::math::{self, Bound};\nmod shelf;\nuse shelf::*;\nuse std::collections::BTreeMap;\n\
+         pub fn total(a: u64, b: u64) -> u64\n    requires a <= 10\n    requires b <= 10\n    ensures result <= math::MOST\n\
+         {\n    let kept = keep(Held { it: math::half(a) });\n    let more = crate::math::plain(kept.it);\n    let kept = kept.put(more);\n    match Bound::new(kept.it) { Some(bound) => bound.add(b).n, None => 0 }\n}\n",
+    ),
+    (
+        "shop/shelf.rsfx",
+        "pub struct Held<T> { pub it: T }\n\
+         impl<T> Held<T> where T: Copy {\n    pub fn get(&self) -> T ensures result == self.it { self.it }\n    pub fn put(mut self, it: T) -> Self { self.it = it; self }\n}\n\
+         pub fn keep<T>(held: Held<T>) -> Held<T>\nwhere\n    T: Copy, // as it is read\n    ensures result.it == held.it\n\
+         { Held { it: held.get() } }\n",
+    ),
+];
+
+fn run(dir: &Path, program: &str, args: &[&str]) -> (bool, String, String) {
+    let out = Command::new(program)
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    (out.status.success(), text(out.stdout), text(out.stderr))
+}
+
+fn write(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("verus")
+        .join(name);
+    for (file, text) in files {
+        std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(file), text).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn what_is_emitted_is_whole() {
+    let dir = write("whole", &FILES);
+    let rsfx = env!("CARGO_BIN_EXE_rsfx");
+    let (ok, code, said) = run(&dir, rsfx, &["emit-verus", "main.rsfx"]);
+    assert!(ok, "{said}");
+    assert_eq!(
+        said,
+        "NOT COVERED math::printed math.rsfx:6: it uses `format!`\n"
+    );
+    for function in ["half", "new", "add", "total", "get", "keep"] {
+        assert!(
+            code.contains(&format!("fn {function}")),
+            "{function}: {code}"
+        );
+    }
+    assert!(
+        !code.contains("Unused") && !code.contains("fn loud") && !code.contains("fmt::Display"),
+        "{code}"
+    );
+
+    let mut in_contract = false;
+    let plain = code.lines().filter(|line| {
+        in_contract = matches!(*line, "    requires" | "    ensures")
+            || (in_contract && line.starts_with("        ") && line.ends_with(','));
+        !in_contract && !line.starts_with("#[verifier::")
+    });
+    // `-> (result: T)`
+    let plain = plain.map(|line| match line.split_once("-> (result: ") {
+        Some((head, ty)) => format!("{head}-> {}", ty.strip_suffix(')').unwrap()),
+        None => line.to_string(),
+    });
+    let plain = plain.collect::<Vec<_>>().join("\n");
+    std::fs::write(dir.join("vstd.rs"), VSTD).unwrap();
+    std::fs::write(dir.join("plain.rs"), &plain).unwrap();
+    let lib = ["--edition", "2021", "--crate-type", "rlib", "vstd.rs"];
+    assert!(run(&dir, "rustc", &lib).0);
+    let check = [
+        "--edition",
+        "2021",
+        "-Awarnings",
+        "--extern",
+        "vstd=libvstd.rlib",
+        "plain.rs",
+    ];
+    let (ok, _, said) = run(&dir, "rustc", &check);
+    assert!(ok, "{said}\n{code}");
+}
+
+/// Verus as far as `rsfx` asks it: it cannot read a line with `odd`, finds no `lost` in a contract,
+/// and proves all but what says `result == 3`. Each is said of the first such line.
+#[cfg(unix)]
+const VERUS: &str = r#"#!/bin/sh
+for last; do case "$last" in *.rs) file=$last;; esac; done
+say() {
+    at=$(grep -n "$1" "$file" | head -1 | cut -d: -f1)
+    [ -z "$at" ] && return
+    echo "{\"level\":\"error\",\"message\":\"$2\",\"code\":$3,\"spans\":[{\"is_primary\":true,\"line_start\":$at}],\"rendered\":\"\"}" >&2
+    exit 1
+}
+case "$*" in
+    *--no-verify*) say "lost" "cannot find value" '{"code":"E0425"}'; say "odd" "odd is not supported (note: teach it)" null;;
+    *) say "result == 3" "postcondition not satisfied" null;;
+esac
+exit 0
+"#;
+
+fn verify(dir: &Path, verus: Option<&Path>, file: &str) -> (bool, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rsfx"));
+    if let Some(verus) = verus {
+        command.env(
+            "PATH",
+            format!("{}:{}", verus.display(), std::env::var("PATH").unwrap()),
+        );
+    }
+    let out = command
+        .current_dir(dir)
+        .args(["--work-dir", "work", "verify", file])
+        .output()
+        .unwrap();
+    (out.status.success(), String::from_utf8(out.stdout).unwrap())
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_says_what_was_proved_and_what_was_not() {
+    use std::os::unix::fs::PermissionsExt;
+    let a = "fn a(n: u64) -> u64 ensures result == n { n }\n";
+    let loud = "fn b(n: u64) with { Console } requires n > 0 { println!(\"{n}\"); }\n";
+    let main = "fn main() {}\n";
+    let files = [
+        ("both.rsfx", format!("{a}{loud}{main}")),
+        ("proved.rsfx", format!("{a}{main}")),
+        ("none.rsfx", format!("{loud}{main}")),
+        ("empty.rsfx", main.to_string()),
+        // What cannot be read is left out, and who calls it: the rest is proved.
+        (
+            "odd.rsfx",
+            format!(
+                "{a}fn b(n: u64) requires n > 0\n{{\n    let odd = n;\n}}\nfn c() requires true {{ b(1); }}\n{main}"
+            ),
+        ),
+        (
+            "odd_type.rsfx",
+            format!("{a}struct T {{ odd: u64 }}\nfn b(t: &T) requires t.odd > 0 {{}}\n{main}"),
+        ),
+        (
+            "wrong.rsfx",
+            format!(
+                "{a}\nfn b(n: u64) -> u64\n    requires n > 0\n    ensures result == 3\n{{\n    n\n}}\n{main}"
+            ),
+        ),
+        (
+            "lost.rsfx",
+            format!("{a}fn b(n: u64)\n    requires lost > 0\n{{}}\n{main}"),
+        ),
+        // What rsfx says of one function leaves the proof of the others.
+        (
+            "said.rsfx",
+            format!(
+                "{a}fn b(n: u64) requires n > 0\n{{\n    std::process::exit(1);\n}}\nfn c() requires true {{ b(1); }}\nfn d() {{ println!(); }}\n{main}"
+            ),
+        ),
+        ("bin/verus", VERUS.to_string()),
+    ];
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(file, text)| (*file, text.as_str()))
+        .collect();
+    let dir = write("report", &files);
+    let bin = dir.join("bin");
+    std::fs::set_permissions(bin.join("verus"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    for (file, ok, said) in [
+        (
+            "both.rsfx",
+            true,
+            "NOT COVERED b both.rsfx:2: it has the effect `Console`\nVERIFIED (1 function(s): a), 1 NOT COVERED\n",
+        ),
+        ("proved.rsfx", true, "VERIFIED (1 function(s): a)\n"),
+        (
+            "none.rsfx",
+            false,
+            "NOT COVERED b none.rsfx:1: it has the effect `Console`\nNOTHING VERIFIED\n",
+        ),
+        ("empty.rsfx", true, "NO CONTRACTS\n"),
+        (
+            "odd.rsfx",
+            true,
+            "NOT COVERED b odd.rsfx:2: Verus says: odd is not supported\n\
+             NOT COVERED c odd.rsfx:6: it calls `b`, which is not covered itself\n\
+             VERIFIED (1 function(s): a), 2 NOT COVERED\n",
+        ),
+        (
+            "odd_type.rsfx",
+            true,
+            "NOT COVERED b odd_type.rsfx:3: of `T`, which it needs: Verus says: odd is not supported\n\
+             VERIFIED (1 function(s): a), 1 NOT COVERED\n",
+        ),
+        (
+            "wrong.rsfx",
+            false,
+            "error[VERUS] wrong.rsfx:5: postcondition not satisfied\n",
+        ),
+        (
+            "said.rsfx",
+            false,
+            "error[E0101] said.rsfx:4: function `b` calls function `std::process::exit` requiring effect `Process`, which is neither declared in `with { ... }` nor provided by `using Process = ...`\n\
+             error[E0101] said.rsfx:7: function `d` calls macro `println` requiring effect `Console`, which is neither declared in `with { ... }` nor provided by `using Console = ...`\n\
+             NOT COVERED b said.rsfx:2: rsfx says E0101 of line 4\n\
+             NOT COVERED c said.rsfx:6: it calls `b`, which is not covered itself\n\
+             VERIFIED (1 function(s): a), 2 NOT COVERED, 2 error(s) of rsfx\n",
+        ),
+        (
+            "lost.rsfx",
+            false,
+            "error[E0425] lost.rsfx:3: cannot find value\n",
+        ),
+    ] {
+        assert_eq!(
+            verify(&dir, Some(&bin), file),
+            (ok, said.to_string()),
+            "{file}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs `verus` in PATH"]
+fn verus_proves_what_holds_and_refuses_what_does_not() {
+    let holds = "const MOST: &str = \"most\";\n\
+         fn wait(tries: u64, seed: u64) -> u64\n    with {}\n    requires tries >= 1\n    ensures result <= 200\n\
+         {\n    let most = (4u64 << tries.min(6)).min(200);\n    let half = most / 2;\n    half + seed % (most - half + 1)\n}\n\
+         fn named() -> &'static str\n    requires true\n{ MOST }\n\
+         fn unknown(n: u64) -> u64 { println_free(n) }\nfn println_free(n: u64) -> u64 { n + 1 }\n\
+         fn asks(n: u64) -> u64\n    ensures result <= 9\n{ let m = unknown(n); if m > 9 { 9 } else { m } }\n\
+         fn odd(n: f64) -> f64\n    ensures result.abs() >= n\n{ n }\nfn main() {}\n";
+    let tighter = holds.replace("result <= 200", "result <= 199");
+    // Nothing is assumed of what a function without a contract gives.
+    let assumes = holds.replace("if m > 9 { 9 } else { m }", "m");
+    let overflows = holds.replace("(most - half + 1)", "(most - half + 1) + seed");
+    let mut files = FILES.to_vec();
+    files.extend([
+        ("holds.rsfx", holds),
+        ("tighter.rsfx", &tighter),
+        ("overflows.rsfx", &overflows),
+        ("assumes.rsfx", &assumes),
+    ]);
+    let dir = write("real", &files);
+    let (ok, said) = verify(&dir, None, "holds.rsfx");
+    assert!(
+        said.contains("NOT LOOKED INTO, for want of a contract: unknown\n"),
+        "{said}"
+    );
+    assert!(
+        ok && said.ends_with("VERIFIED (3 function(s): wait, named, asks), 1 NOT COVERED\n"),
+        "{said}"
+    );
+    for (file, error) in [
+        (
+            "tighter.rsfx",
+            "error[VERUS] tighter.rsfx:5: postcondition not satisfied",
+        ),
+        (
+            "assumes.rsfx",
+            "error[VERUS] assumes.rsfx:17: postcondition not satisfied",
+        ),
+        (
+            "overflows.rsfx",
+            "error[VERUS] overflows.rsfx:9: possible arithmetic underflow/overflow",
+        ),
+    ] {
+        let (ok, said) = verify(&dir, None, file);
+        assert!(!ok && said.contains(error), "{file}: {said}");
+    }
+    // A program of many modules is read as a whole.
+    let (_, said) = verify(&dir, None, "main.rsfx");
+    assert!(!said.contains("error[E"), "{said}");
+}

@@ -1,0 +1,364 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// Source location (1-based line number) for diagnostics and span mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Span {
+    pub line: usize,
+}
+
+impl Span {
+    pub fn new(line: usize) -> Self {
+        Self { line }
+    }
+}
+
+/// First-class effect tracked in function signatures (`with { Console, FS, ... }`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Effect {
+    Console,
+    Fs,
+    Clock,
+    Net,
+    Stm,
+    Async,
+    Blocking,
+    Alloc,
+    Custom(String),
+}
+
+impl Effect {
+    pub fn parse(name: &str) -> Self {
+        match name {
+            "Console" => Self::Console,
+            "FS" | "Fs" => Self::Fs,
+            "Clock" => Self::Clock,
+            "Net" => Self::Net,
+            "STM" | "Stm" => Self::Stm,
+            "Async" => Self::Async,
+            "Blocking" => Self::Blocking,
+            "Alloc" => Self::Alloc,
+            other => Self::Custom(other.to_string()),
+        }
+    }
+
+    pub fn is_external_io(&self) -> bool {
+        match self {
+            Self::Console | Self::Fs | Self::Net | Self::Blocking => true,
+            Self::Custom(name) => matches!(name.as_str(), "Env" | "Process" | "Thread"),
+            Self::Clock | Self::Stm | Self::Async | Self::Alloc => false,
+        }
+    }
+
+    pub fn capability_param_name(&self) -> String {
+        format!("__eff_{self}")
+    }
+}
+
+impl fmt::Display for Effect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Console => write!(f, "Console"),
+            Self::Fs => write!(f, "FS"),
+            Self::Clock => write!(f, "Clock"),
+            Self::Net => write!(f, "Net"),
+            Self::Stm => write!(f, "STM"),
+            Self::Async => write!(f, "Async"),
+            Self::Blocking => write!(f, "Blocking"),
+            Self::Alloc => write!(f, "Alloc"),
+            Self::Custom(name) => write!(f, "{name}"),
+        }
+    }
+}
+
+/// Usage count grade for an effect (`Effect[1]` vs `Effect` / `Effect[*]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EffectGrade {
+    Any,
+    Exact(usize),
+}
+
+/// State transition index for an effect (`Effect(Pre -> Post)`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateTransition {
+    pub from: String,
+    pub to: String,
+}
+
+/// Effect requirement entry in a `with { ... }` clause.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectSpec {
+    pub effect: Effect,
+    pub is_mut: bool,
+    pub grade: EffectGrade,
+    pub transition: Option<StateTransition>,
+}
+
+/// Ordered set of effect specifications declared on a function or effect alias.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectSet {
+    specs: BTreeMap<Effect, EffectSpec>,
+}
+
+impl EffectSet {
+    pub fn empty() -> Self {
+        Self {
+            specs: BTreeMap::new(),
+        }
+    }
+
+    pub fn insert_mut(&mut self, effect: Effect, is_mut: bool) {
+        if let Some(existing) = self.specs.get_mut(&effect) {
+            existing.is_mut |= is_mut;
+            return;
+        }
+        self.insert_spec(EffectSpec {
+            effect,
+            is_mut,
+            grade: EffectGrade::Any,
+            transition: None,
+        });
+    }
+
+    pub fn insert_spec(&mut self, spec: EffectSpec) {
+        if let Some(existing) = self.specs.get_mut(&spec.effect) {
+            existing.is_mut |= spec.is_mut;
+            if spec.grade != EffectGrade::Any {
+                existing.grade = spec.grade;
+            }
+            if spec.transition.is_some() {
+                existing.transition = spec.transition;
+            }
+            return;
+        }
+        self.specs.insert(spec.effect.clone(), spec);
+    }
+
+    pub fn remove(&mut self, effect: &Effect) {
+        self.specs.remove(effect);
+    }
+
+    pub fn extend_from(&mut self, other: &EffectSet) {
+        for spec in other.specs() {
+            self.insert_spec(spec.clone());
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.specs.is_empty()
+    }
+
+    pub fn contains(&self, effect: &Effect) -> bool {
+        self.specs.contains_key(effect)
+    }
+
+    pub fn get(&self, effect: &Effect) -> Option<&EffectSpec> {
+        self.specs.get(effect)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Effect> {
+        self.specs.keys()
+    }
+
+    pub fn specs(&self) -> impl Iterator<Item = &EffectSpec> {
+        self.specs.values()
+    }
+}
+
+/// Named effect boundary policy declared as `type OrderWrite = { OrderTx(Open -> Committed), Audit[1] };`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectAliasDecl {
+    pub name: String,
+    pub effects: EffectSet,
+    pub span: Span,
+}
+
+/// Contract clause attached to a function (`requires` / `ensures`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Contract {
+    pub kind: ContractKind,
+    pub expr: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContractKind {
+    Requires,
+    Ensures,
+}
+
+/// Method metadata on an `#[effect] trait`, including optional `#[transition(A -> B)]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectMethod {
+    pub name: String,
+    pub takes_mut: bool,
+    pub return_type: Option<String>,
+    pub transition: Option<StateTransition>,
+    /// What its handlers are given beside their arguments (`with { .. }`).
+    pub effects: EffectSet,
+    pub effect_aliases: Vec<String>,
+    /// Where in `raw_trait` the capabilities go: the `)` of its parameters.
+    pub params_end: usize,
+    pub span: Span,
+}
+
+/// User-defined effect trait declared with `#[effect] trait Name { ... }`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectTraitDecl {
+    pub effect: Effect,
+    pub name: String,
+    /// The trait as Rust, with blanks in place of what only rsfx reads.
+    pub raw_trait: String,
+    pub methods: Vec<EffectMethod>,
+    pub span: Span,
+}
+
+/// A struct rsfx knows more of: a linear resource (`#[linear] struct Name { ... }`), or one that
+/// holds ports (`#[effect] struct Name { ... }`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructDecl {
+    pub name: String,
+    pub raw_struct: String,
+    /// `#[linear(or_error)]`: a proof, which may be dropped where the function leaves by an error.
+    pub or_error: bool,
+    pub span: Span,
+}
+
+/// Parsed top-level function declaration in `.rsfx`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FnDecl {
+    /// Outer attributes (`#[must_use]`, ...), one per line, passed through to Rust.
+    pub attrs: String,
+    /// Visibility and qualifiers before `fn` (`pub(crate) const `), with a trailing space.
+    pub visibility: String,
+    pub name: String,
+    pub generics: String,
+    pub params: String,
+    pub return_type: Option<String>,
+    pub effects: EffectSet,
+    /// Whether it has a `with`: without one, the ports among its parameters say its effects.
+    pub declares: bool,
+    pub effect_aliases: Vec<String>,
+    pub contracts: Vec<Contract>,
+    pub body: String,
+    /// The line the body's `{` is on (a header may take several lines).
+    pub body_span: Span,
+    pub span: Span,
+}
+
+/// `impl Type { ... }` whose methods may declare effects and contracts, or an
+/// `impl Trait for Type { ... }` that uses what only rsfx reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImplBlock {
+    pub header: String,
+    pub methods: Vec<FnDecl>,
+    /// Items that are not methods (`const`, `type`, macros), passed through to Rust.
+    pub raw_items: Vec<(String, Span)>,
+    pub span: Span,
+}
+
+/// Architecture-level contract attached to a `mod` declaration:
+/// `#[allow_effects(...)]`, `#[deps(...)]`, and `#[require_contracts]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModuleContract {
+    pub allow_effects: Option<EffectSet>,
+    pub allow_effect_aliases: Vec<String>,
+    pub allowed_deps: Option<BTreeSet<String>>,
+    pub owns: Option<BTreeSet<String>>,
+    pub require_contracts: bool,
+    pub no_alloc: bool,
+}
+
+/// Top-level item in an `.rsfx` source file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Item {
+    ModDecl {
+        attrs: String,
+        visibility: String,
+        name: String,
+        contract: ModuleContract,
+        /// Why the file it names was not read, where it was looked for.
+        missing: Option<String>,
+        span: Span,
+    },
+    ModInline {
+        attrs: String,
+        visibility: String,
+        name: String,
+        contract: ModuleContract,
+        program: Program,
+        span: Span,
+    },
+    EffectAlias(EffectAliasDecl),
+    EffectTrait(EffectTraitDecl),
+    LinearStruct(StructDecl),
+    EffectStruct(StructDecl),
+    ImplBlock(ImplBlock),
+    Function(FnDecl),
+    RawRust {
+        text: String,
+        span: Span,
+    },
+}
+
+/// Parsed `.rsfx` compilation unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Program {
+    /// The file it was read from (`None`: the one of the module it stands in).
+    pub file: Option<String>,
+    pub items: Vec<Item>,
+}
+
+impl FnDecl {
+    /// The lines of its doc comment, which stand before the line of its span.
+    pub fn doc_lines(&self) -> usize {
+        self.attrs
+            .lines()
+            .take_while(|line| line.starts_with("///"))
+            .count()
+    }
+
+    /// The line its `fn` is on.
+    pub fn head_line(&self) -> usize {
+        self.span.line + self.attrs.lines().count() - self.doc_lines()
+    }
+}
+
+/// Structured compiler diagnostic suitable for both humans and AI agents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diagnostic {
+    pub code: String,
+    pub message: String,
+    /// The `.rsfx` file the line is in (`None`: the program was not read from one).
+    pub file: Option<String>,
+    pub line: usize,
+}
+
+impl Diagnostic {
+    pub fn new(code: impl Into<String>, message: impl Into<String>, line: usize) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            file: None,
+            line,
+        }
+    }
+
+    pub fn in_file(mut self, file: Option<&str>) -> Self {
+        self.file = file.map(str::to_string);
+        self
+    }
+}
+
+impl fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "error[{}] ", self.code)?;
+        match &self.file {
+            Some(file) => write!(f, "{file}:{}", self.line)?,
+            None => write!(f, "(line {})", self.line)?,
+        }
+        write!(f, ": {}", self.message)
+    }
+}

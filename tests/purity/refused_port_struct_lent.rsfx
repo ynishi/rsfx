@@ -1,0 +1,22 @@
+// refused: E0101
+#[effect]
+trait Mixer { fn mix(&self, n: u8) -> u8; }
+#[effect]
+trait Store { fn get(&self) -> u8; fn put(&mut self, n: u8); }
+/// The ways there are.
+#[derive(Clone, Copy)]
+#[effect]
+pub struct Ways<'a> { pub line: &'a dyn Mixer, pub other: Option<&'a dyn Mixer> }
+impl<'a> Ways<'a> {
+    pub fn new(line: &'a dyn Mixer) -> Self { Ways { line, other: None } }
+    pub fn pick(&self, n: u8) -> (&'a dyn Mixer, bool) {
+        match self.other { Some(way) if n > 0 => (way, true), _ => (self.line, false) }
+    }
+    pub fn run(&self, n: u8) -> u8 { self.line.mix(n) }
+}
+struct Real;
+impl Mixer for Real { fn mix(&self, n: u8) -> u8 { n } }
+fn plain(m: &dyn Mixer) -> u8 { m.mix(1) }
+fn whole(w: Ways<'_>) -> u8 { w.run(2) }
+fn pure() -> u8 with {} { whole(*Ways) }
+fn main() {}

@@ -1,0 +1,10 @@
+use crate::domain::create_order;
+use crate::ports::OrderRepo;
+
+pub fn place_order(id: u64, amount: u64) -> u64
+    with OrderWrite
+    requires amount > 0
+{
+    let order = create_order(id, amount);
+    OrderRepo::save(order.id, order.amount)
+}

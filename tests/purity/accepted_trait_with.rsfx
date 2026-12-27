@@ -1,0 +1,32 @@
+// accepted
+#[effect]
+trait Store { fn get(&self) -> u8; fn put(&mut self, n: u8); }
+#[effect]
+trait Clock { fn now(&self) -> u8; }
+type Ask = { mut Store, Clock };
+#[effect]
+trait Gate {
+    fn pass(&mut self, n: u8) -> u8
+    with Ask;
+    fn quiet(&self);
+}
+struct Real { seen: u8 }
+impl Gate for Real {
+    fn pass(&mut self, n: u8) -> u8 with { mut Store, Clock } {
+        self.seen += 1;
+        Store::put(Store::get() + n + Clock::now());
+        plain(&mut Store, &Clock);
+        keep(n)
+    }
+    fn quiet(&self) {}
+}
+fn plain(s: &mut dyn Store, c: &dyn Clock) { s.put(c.now()); }
+fn keep(n: u8) -> u8 with { mut Store } { Store::put(n); n }
+fn go() -> u8 with Ask with { mut Gate[1] } { Gate::pass(1) }
+fn by_value(gate: &mut dyn Gate) -> u8 with Ask with { mut Gate } { gate.pass(2) }
+fn bridge(gate: &mut dyn Gate, s: &mut dyn Store, c: &dyn Clock) -> u8 {
+    using mut Store = *s;
+    using Clock = *c;
+    gate.pass(3)
+}
+fn main() {}

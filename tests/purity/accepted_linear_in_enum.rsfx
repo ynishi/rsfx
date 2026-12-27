@@ -1,0 +1,34 @@
+// accepted
+#[linear(or_error)]
+#[derive(Debug)]
+struct Proof { n: u64 }
+impl Proof { fn spend(self) -> u64 { let Proof { n } = self; n } fn look(&self) -> u64 { self.n } }
+fn ask(n: u64) -> Result<Proof, String> { if n > 0 { Ok(Proof { n }) } else { Err("no".to_string()) } }
+fn may(n: u64) -> Result<u64, String> { if n > 0 { Ok(n) } else { Err("zero".to_string()) } }
+enum Grounds<'a> { Green { proof: Proof, on: &'a str }, Plain, Other(u64) }
+fn write(grounds: Grounds<'_>) -> u64 {
+    match grounds { Grounds::Green { proof, .. } => proof.spend(), Grounds::Plain => 0, Grounds::Other(n) => n }
+}
+fn green(n: u64) -> Result<u64, String> {
+    let proof = ask(n)?;
+    let on = format!("{n}");
+    let grounds = Grounds::Green { proof, on: &on };
+    may(n)?;
+    Ok(write(grounds))
+}
+fn plain() -> u64 { write(Grounds::Plain) + write(Grounds::Other(2)) }
+fn rest(grounds: Grounds<'_>) -> u64 { match grounds { Grounds::Green { proof, .. } => proof.spend(), _ => 0 } }
+fn guard(grounds: Grounds<'_>) -> u64 { if let Grounds::Green { proof, .. } = grounds { proof.spend() } else { 0 } }
+fn guard_else(grounds: Grounds<'_>) -> u64 { let Grounds::Green { proof, .. } = grounds else { return 0; }; proof.spend() }
+fn either(n: u64) -> Result<u64, String> {
+    let passed = ask(n);
+    let grounds = match passed { Ok(proof) => Grounds::Green { proof, on: "it" }, Err(_) => Grounds::Plain };
+    Ok(write(grounds))
+}
+enum Attempt<T> { Done(T), Moved }
+fn go(n: u64) -> Result<Attempt<Proof>, String> { Ok(Attempt::Done(ask(n)?)) }
+fn gone(n: u64) -> Result<u64, String> { Ok(match go(n)? { Attempt::Done(proof) => proof.spend(), Attempt::Moved => 0 }) }
+struct Held { proof: Proof, more: u64 }
+fn held(n: u64) -> Result<u64, String> { let held = Held { proof: ask(n)?, more: 1 }; let Held { proof, more } = held; Ok(proof.spend() + more) }
+fn peek(grounds: &Grounds<'_>) -> u64 { match grounds { Grounds::Green { proof, .. } => proof.look(), _ => 0 } }
+fn main() {}

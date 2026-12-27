@@ -1,0 +1,12 @@
+// refused: E0101
+mod domain {
+    pub mod shared { pub mod files { pub mod low {
+        pub fn save() with { FS } { let _ = std::fs::write("a", "b"); }
+    } } }
+    pub mod identity { pub mod access { pub use crate::domain::shared::files::low::save; } }
+}
+mod app { pub mod forge { pub mod accounts {
+    use crate::domain::identity::access::save;
+    pub fn pure() with {} { save(); }
+} } }
+fn main() { app::forge::accounts::pure(); }

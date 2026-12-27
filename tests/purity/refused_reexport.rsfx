@@ -1,0 +1,7 @@
+// refused: E0101
+mod a {
+    pub use std::fs as disk;
+}
+use a::disk;
+fn pure() with {} { disk::write("/dev/null", "x").unwrap(); }
+fn main() {}

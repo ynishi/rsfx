@@ -1,0 +1,12 @@
+// accepted
+use std::time::Duration;
+fn slow() with { Blocking } { std::thread::sleep(Duration::from_millis(1)); }
+async fn tick() {}
+fn go() with { Blocking } {
+    slow();
+    let _task = async { tick().await; };
+    slow();
+    let again = || slow();
+    again();
+}
+fn main() {}

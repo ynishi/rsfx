@@ -1,0 +1,5 @@
+// refused: E0101
+use std::sync::atomic::{AtomicU64, Ordering};
+static COUNT: AtomicU64 = AtomicU64::new(0);
+fn text() -> String with {} { format!("{COUNT:?}") }
+fn main() {}

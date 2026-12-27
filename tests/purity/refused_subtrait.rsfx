@@ -1,0 +1,8 @@
+// refused: E0101
+#[effect]
+trait Read { fn get(&self) -> u8; }
+#[effect]
+trait Store: Read {}
+fn whole() with { Store } {}
+fn go() with { Read } { whole(); }
+fn main() {}

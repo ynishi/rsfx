@@ -1,0 +1,4 @@
+// refused: E0101
+unsafe extern "C" { fn getpid() -> i32; }
+fn pure() -> i32 with {} { unsafe { getpid() } }
+fn main() {}

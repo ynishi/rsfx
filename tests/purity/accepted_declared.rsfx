@@ -1,0 +1,4 @@
+// accepted
+use std::fs;
+fn save() with { FS } { fs::write("/dev/null", "x").unwrap(); }
+fn main() {}

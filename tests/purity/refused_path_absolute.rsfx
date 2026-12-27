@@ -1,0 +1,3 @@
+// refused: E0101
+fn whole(path: &str) -> bool with {} { std::path::absolute(path).is_ok() }
+fn main() {}

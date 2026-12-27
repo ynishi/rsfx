@@ -1,0 +1,31 @@
+// accepted
+#[effect]
+trait PassStore { fn head(&self) -> u32; fn write(&mut self, n: u32); }
+#[effect]
+trait MergeStore: PassStore { fn merges(&mut self) -> u32; }
+#[effect]
+trait Clock { fn pause(&self); }
+#[effect]
+trait Hasher { fn id(&self) -> u32; }
+fn look(s: &(impl PassStore + ?Sized)) -> u32 { s.head() }
+fn moving<S: PassStore + ?Sized>(mut once: impl FnMut(u32) -> Option<u32>) -> u32
+with { mut S, Clock }
+{
+    loop {
+        let n = look(&S) + look(&PassStore) + PassStore::head() + S::head();
+        PassStore::write(n);
+        if let Some(done) = once(n) { return done; }
+        Clock::pause();
+    }
+}
+fn merge_once(n: u32) -> Option<u32> with { mut MergeStore, Hasher } { Some(MergeStore::merges() + n + Hasher::id()) }
+fn merge() -> u32 with { mut MergeStore, Clock, Hasher } { moving(with |n| merge_once(n)) }
+fn direct() -> u32 with { mut MergeStore, Clock } { moving(with |n| { MergeStore::write(n); Some(MergeStore::merges()) }) }
+fn commit() -> u32 with { mut PassStore, Clock } { moving(with |n| { PassStore::write(n); Some(n) }) }
+fn both<R>() -> u32 where R: MergeStore + ?Sized with { mut R, Clock } { moving(with |n| Some(R::merges() + n)) }
+fn using_it(s: &mut dyn MergeStore, c: &dyn Clock) -> u32 {
+    using mut MergeStore = *s;
+    using Clock = *c;
+    moving(with |n| Some(MergeStore::merges() + n))
+}
+fn main() {}

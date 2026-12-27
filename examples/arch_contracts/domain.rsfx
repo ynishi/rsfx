@@ -1,0 +1,11 @@
+pub struct Order {
+    pub id: u64,
+    pub amount: u64,
+}
+
+pub fn create_order(id: u64, amount: u64) -> Order
+    with {}
+    requires amount > 0
+{
+    Order { id, amount }
+}

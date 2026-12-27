@@ -1,0 +1,11 @@
+// accepted
+#[effect]
+trait Store { fn get(&self) -> u8; }
+#[effect]
+struct Origins<'a, S: Store + ?Sized> { store: &'a S, seen: u8 }
+fn look(s: &(impl Store + ?Sized)) -> u8 { s.get() }
+impl<S: Store + ?Sized> Origins<'_, S> {
+    fn at(&mut self) -> u8 { self.seen += 1; look(self.store) + self.store.get() }
+}
+fn go(s: &dyn Store) -> u8 { let mut o = Origins { store: s, seen: 0 }; o.at() }
+fn main() {}

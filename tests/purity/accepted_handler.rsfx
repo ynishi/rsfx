@@ -1,0 +1,13 @@
+// accepted
+#[effect]
+trait Audit { fn record(&self); }
+struct Out;
+impl Audit for Out {
+    fn record(&self) { println!("x"); std::fs::write("/dev/null", "x").unwrap(); }
+}
+fn log() with { Audit } { Audit::record(); }
+fn go() with {} {
+    using Audit = Out;
+    log();
+}
+fn main() {}

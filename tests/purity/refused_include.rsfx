@@ -1,0 +1,3 @@
+// refused: E0107
+fn pure() with {} { include!("nowhere.rs"); }
+fn main() {}

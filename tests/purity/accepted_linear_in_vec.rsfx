@@ -1,0 +1,19 @@
+// accepted
+#[linear(or_error)]
+#[derive(Debug)]
+struct Proof { n: u64 }
+impl Proof { fn spend(self) -> u64 { let Proof { n } = self; n } }
+fn ask(n: u64) -> Result<Proof, String> { if n > 0 { Ok(Proof { n }) } else { Err("no".to_string()) } }
+fn write(steps: Vec<(Option<Proof>, u64)>) -> u64 {
+    let mut sum = 0;
+    for (proof, n) in steps { sum += n + match proof { Some(proof) => proof.spend(), None => 0 }; }
+    sum
+}
+fn f(ns: &[u64]) -> Result<u64, String> {
+    let mut proofs: Vec<Option<Proof>> = Vec::new();
+    for n in ns { proofs.push(if *n > 9 { None } else { Some(ask(*n)?) }); }
+    if proofs.is_empty() { return Ok(0); }
+    let steps = proofs.into_iter().zip(ns).map(|(proof, n)| (proof, *n)).collect();
+    Ok(write(steps))
+}
+fn main() {}

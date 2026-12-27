@@ -1,0 +1,23 @@
+// refused: E0101
+#[effect]
+trait PassStore { fn head(&self) -> u32; fn write(&mut self, n: u32); }
+#[effect]
+trait MergeStore: PassStore { fn merges(&mut self) -> u32; }
+#[effect]
+trait Clock { fn pause(&self); }
+#[effect]
+trait Hasher { fn id(&self) -> u32; }
+fn look(s: &(impl PassStore + ?Sized)) -> u32 { s.head() }
+fn moving<S: PassStore + ?Sized>(mut once: impl FnMut(u32) -> Option<u32>) -> u32
+with { mut S, Clock }
+{
+    loop {
+        let n = look(&S) + look(&PassStore) + PassStore::head() + S::head();
+        PassStore::write(n);
+        if let Some(done) = once(n) { return done; }
+        Clock::pause();
+    }
+}
+fn merge_once(n: u32) -> Option<u32> with { mut MergeStore, Hasher } { Some(MergeStore::merges() + n + Hasher::id()) }
+fn go() -> u32 with { Clock } { moving(with |n| Some(n)) }
+fn main() {}

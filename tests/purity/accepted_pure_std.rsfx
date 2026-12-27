@@ -1,0 +1,15 @@
+// accepted
+use std::{fmt, collections::BTreeMap, time::Duration, process::ExitCode, io, path::PathBuf};
+struct A;
+impl fmt::Display for A {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "a") }
+}
+fn pure() -> ExitCode with {} {
+    let mut m: BTreeMap<u8, u8> = BTreeMap::new();
+    m.insert(1, 2);
+    let _d = Duration::from_secs(1);
+    let _e = io::Error::new(io::ErrorKind::Other, "x");
+    let _p = PathBuf::from("a").join("b");
+    ExitCode::SUCCESS
+}
+fn main() {}

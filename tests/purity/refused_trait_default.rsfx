@@ -1,0 +1,5 @@
+// refused: E0101
+trait T {
+    fn go(&self) { println!("x"); }
+}
+fn main() {}

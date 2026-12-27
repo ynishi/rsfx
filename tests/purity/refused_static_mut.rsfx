@@ -1,0 +1,4 @@
+// refused: E0101
+static mut COUNT: u64 = 0;
+fn next() -> u64 with {} { unsafe { COUNT += 1; COUNT } }
+fn main() {}
