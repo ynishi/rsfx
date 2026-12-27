@@ -172,7 +172,12 @@ fn lower_items(
                     }
                 }
                 for (offset, line) in apply_edits(&decl.raw_trait, &edits).lines().enumerate() {
-                    span_map.insert(*out_line, decl.span.line + offset);
+                    let gap = if offset >= decl.doc_lines {
+                        decl.doc_gap
+                    } else {
+                        0
+                    };
+                    span_map.insert(*out_line, decl.span.line + offset + gap);
                     out.push_str(line);
                     out.push('\n');
                     *out_line += 1;
@@ -182,7 +187,12 @@ fn lower_items(
             }
             Item::LinearStruct(decl) | Item::EffectStruct(decl) => {
                 for (offset, line) in decl.raw_struct.lines().enumerate() {
-                    span_map.insert(*out_line, decl.span.line + offset);
+                    let gap = if offset >= decl.doc_lines {
+                        decl.doc_gap
+                    } else {
+                        0
+                    };
+                    span_map.insert(*out_line, decl.span.line + offset + gap);
                     out.push_str(line);
                     out.push('\n');
                     *out_line += 1;

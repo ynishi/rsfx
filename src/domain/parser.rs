@@ -722,6 +722,8 @@ impl<'a> Parser<'a> {
             name,
             raw_trait,
             methods,
+            doc_lines: 0,
+            doc_gap: 0,
             span: Span::new(trait_line),
         })
     }
@@ -790,6 +792,8 @@ impl<'a> Parser<'a> {
             name,
             raw_struct,
             or_error,
+            doc_lines: 0,
+            doc_gap: 0,
             span: Span::new(start_line),
         })
     }
@@ -1294,6 +1298,23 @@ fn attach_outer_doc(item: &mut Item, docs: &str, doc_line: usize) {
         span.line = doc_line;
         before.len()
     };
+    let tight =
+        |target: &mut String, span: &mut Span, doc_lines: &mut usize, doc_gap: &mut usize| {
+            let trimmed_leading = target.trim_start_matches([' ', '\t', '\r', '\n']);
+            let removed = target.len() - trimmed_leading.len();
+            let removed_newlines = target[..removed].matches('\n').count();
+            if removed > 0 {
+                target.drain(..removed);
+            }
+            let dlines = docs.lines().count();
+            let between = (span.line - doc_line).saturating_sub(dlines);
+            *doc_lines = dlines;
+            *doc_gap = between + removed_newlines;
+            let before = format!("{docs}\n");
+            target.insert_str(0, &before);
+            span.line = doc_line;
+            (before.len(), removed)
+        };
     let prepend = |target: &mut String| {
         if target.is_empty() {
             *target = docs.to_string();
@@ -1305,13 +1326,27 @@ fn attach_outer_doc(item: &mut Item, docs: &str, doc_line: usize) {
         Item::Function(func) => prepend(&mut func.attrs),
         Item::ModDecl { attrs, .. } | Item::ModInline { attrs, .. } => prepend(attrs),
         Item::EffectTrait(decl) => {
-            let moved = whole(&mut decl.raw_trait, &mut decl.span);
-            decl.methods
-                .iter_mut()
-                .for_each(|method| method.params_end += moved);
+            let (added, removed) = tight(
+                &mut decl.raw_trait,
+                &mut decl.span,
+                &mut decl.doc_lines,
+                &mut decl.doc_gap,
+            );
+            decl.methods.iter_mut().for_each(|method| {
+                method.params_end = method.params_end + added - removed;
+                if let Some(range) = &mut method.body_range {
+                    range.start = range.start + added - removed;
+                    range.end = range.end + added - removed;
+                }
+            });
         }
         Item::LinearStruct(decl) | Item::EffectStruct(decl) => {
-            whole(&mut decl.raw_struct, &mut decl.span);
+            tight(
+                &mut decl.raw_struct,
+                &mut decl.span,
+                &mut decl.doc_lines,
+                &mut decl.doc_gap,
+            );
         }
         Item::ImplBlock(block) => prepend(&mut block.header),
         Item::RawRust { text, span } => {

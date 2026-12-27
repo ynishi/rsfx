@@ -138,6 +138,20 @@ pub trait Clock {
     fn now(&self) -> u64;
 }
 
+/// A documented linear token.
+#[linear]
+pub struct Token(pub u64);
+
+/// A documented effect trait with default method.
+#[effect]
+pub trait Store {
+    fn put(&mut self, value: u64) -> usize;
+    fn put_now(&mut self) -> usize with { Clock } {
+        let at = Clock::now();
+        self.put(at)
+    }
+}
+
 /// A documented function.
 pub fn greet(tag: &Tag) -> usize with {} {
     tag.0.len()
@@ -183,6 +197,22 @@ pub mod inner {
             "missing doc comment `{expected}` in:\n{code}"
         );
     }
+    assert!(
+        code.contains("/// A documented effect trait.\npub trait Clock"),
+        "unexpected blank line after doc comment on #[effect] trait:\n{code}"
+    );
+    assert!(
+        code.contains("/// A documented linear token.\npub struct Token"),
+        "unexpected blank line after doc comment on #[linear] struct:\n{code}"
+    );
+    assert!(
+        code.contains("/// A documented effect trait with default method.\npub trait Store"),
+        "unexpected blank line after doc comment on #[effect] trait with default method:\n{code}"
+    );
+    assert!(
+        code.contains("__eff_Clock.now()"),
+        "default method body inside documented #[effect] trait was not lowered:\n{code}"
+    );
 }
 
 #[test]
