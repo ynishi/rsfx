@@ -32,6 +32,20 @@ pub enum Handed {
     LentMut,
 }
 
+/// How a generated function argument transforms the sampled value before returning it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FnReturn {
+    Direct,
+    /// Single-type-argument `Result<T>` alias (e.g. `anyhow::Result<T>`, `io::Result<T>`).
+    OkWrap,
+    /// Shared reference `&T` -> `&*Box::leak(Box::new(val))`.
+    LeakRef,
+    /// Shared string slice `&str` -> `&*Box::leak(val.into_boxed_str())`.
+    LeakStr,
+    /// Shared slice `&[T]` -> `&*Box::leak(val.into_boxed_slice())`.
+    LeakSlice,
+}
+
 /// What is made for an argument: `Vec<T>` for `&[T]`, `T` for `impl Into<T>`.
 #[derive(Clone)]
 pub struct Given {
@@ -41,6 +55,8 @@ pub struct Given {
     pub seen_as: String,
     /// How many arguments it takes, if it is a function.
     takes: Option<usize>,
+    /// Return-value adaptation for generated function arguments.
+    fn_return: FnReturn,
 }
 
 impl Given {
@@ -50,6 +66,7 @@ impl Given {
             made,
             handed: Handed::Value,
             takes: None,
+            fn_return: FnReturn::Direct,
         };
         let (behind, handed) = match ty {
             syn::Type::Reference(lent) if lent.mutability.is_some() => {
@@ -58,12 +75,13 @@ impl Given {
             syn::Type::Reference(lent) => (&*lent.elem, Handed::Lent),
             _ => (ty, Handed::Value),
         };
-        if let Some((made, takes, seen_as)) = function(behind, handed) {
+        if let Some((made, takes, seen_as, fn_return)) = function(behind, handed) {
             return Self {
                 made,
                 handed,
                 seen_as,
                 takes: Some(takes),
+                fn_return,
             };
         }
         match ty {
@@ -96,6 +114,7 @@ impl Given {
                     },
                     seen_as: seen_as.to_token_stream().to_string(),
                     takes: None,
+                    fn_return: FnReturn::Direct,
                 }
             }
             syn::Type::ImplTrait(ty) => {
@@ -116,8 +135,22 @@ impl Given {
                     .iter()
                     .map(|arg| format!("(&&crate::__RsfxKey(&{arg})).key(), "))
                     .collect();
+                let call = format!("{name}.give(&[{keys}])");
+                let body = match self.fn_return {
+                    FnReturn::Direct => call,
+                    FnReturn::OkWrap => format!("::std::result::Result::Ok({call})"),
+                    FnReturn::LeakRef => {
+                        format!("&*::std::boxed::Box::leak(::std::boxed::Box::new({call}))")
+                    }
+                    FnReturn::LeakStr => {
+                        format!("&*::std::boxed::Box::leak(({call}).into_boxed_str())")
+                    }
+                    FnReturn::LeakSlice => {
+                        format!("&*::std::boxed::Box::leak(({call}).into_boxed_slice())")
+                    }
+                };
                 format!(
-                    "(|{}| {{ use crate::{{__RsfxPlainKey, __RsfxDebugKey}}; {name}.give(&[{keys}]) }})",
+                    "(|{}| {{ use crate::{{__RsfxPlainKey, __RsfxDebugKey}}; {body} }})",
                     args.join(", ")
                 )
             }
@@ -141,9 +174,9 @@ impl Given {
     }
 }
 
-/// Of `impl Fn(A) -> R` or `dyn Fn(A) -> R`: what is made for it, how many arguments it takes, and
-/// the type of a reference to it.
-fn function(ty: &syn::Type, handed: Handed) -> Option<(syn::Type, usize, String)> {
+/// Of `impl Fn(A) -> R` or `dyn Fn(A) -> R`: what is made for it, how many arguments it takes,
+/// the type of a reference to it, and how its return value is adapted.
+fn function(ty: &syn::Type, handed: Handed) -> Option<(syn::Type, usize, String, FnReturn)> {
     let bounds = match ty {
         syn::Type::Paren(inner) => return function(&inner.elem, handed),
         syn::Type::ImplTrait(ty) => &ty.bounds,
@@ -171,17 +204,67 @@ fn function(ty: &syn::Type, handed: Handed) -> Option<(syn::Type, usize, String)
         syn::ReturnType::Default => syn::parse_quote!(()),
         syn::ReturnType::Type(_, ty) => (**ty).clone(),
     };
+    let (made_inner, fn_return, seen_gives) = adapt_fn_return(&gives);
     let inputs = &of.inputs;
     let seen_as = match handed {
-        Handed::Lent => quote::quote!(&dyn Fn(#inputs) -> #gives),
-        _ => quote::quote!(&mut dyn FnMut(#inputs) -> #gives),
+        Handed::Lent => quote::quote!(&dyn Fn(#inputs) -> #seen_gives),
+        _ => quote::quote!(&mut dyn FnMut(#inputs) -> #seen_gives),
     }
     .to_string();
     Some((
-        syn::parse_quote!(crate::__RsfxFn<#gives>),
+        syn::parse_quote!(crate::__RsfxFn<#made_inner>),
         of.inputs.len(),
         seen_as,
+        fn_return,
     ))
+}
+
+/// Adapt reference-returning and single-type-parameter `Result<T>` alias return types for `__RsfxFn`.
+fn adapt_fn_return(ty: &syn::Type) -> (syn::Type, FnReturn, syn::Type) {
+    match ty {
+        syn::Type::Paren(inner) => adapt_fn_return(&inner.elem),
+        syn::Type::Group(inner) => adapt_fn_return(&inner.elem),
+        syn::Type::Reference(lent) if lent.mutability.is_none() => match &*lent.elem {
+            syn::Type::Path(path) if path.path.is_ident("str") => (
+                syn::parse_quote!(String),
+                FnReturn::LeakStr,
+                syn::parse_quote!(&'static str),
+            ),
+            syn::Type::Slice(row) => {
+                let elem = &row.elem;
+                (
+                    syn::parse_quote!(::std::vec::Vec<#elem>),
+                    FnReturn::LeakSlice,
+                    syn::parse_quote!(&'static [#elem]),
+                )
+            }
+            elem => (
+                elem.clone(),
+                FnReturn::LeakRef,
+                syn::parse_quote!(&'static #elem),
+            ),
+        },
+        syn::Type::Path(path) => {
+            if let Some(last) = path.path.segments.last()
+                && last.ident == "Result"
+                && let syn::PathArguments::AngleBracketed(args) = &last.arguments
+            {
+                let type_args: Vec<&syn::Type> = args
+                    .args
+                    .iter()
+                    .filter_map(|arg| match arg {
+                        syn::GenericArgument::Type(t) => Some(t),
+                        _ => None,
+                    })
+                    .collect();
+                if type_args.len() == 1 {
+                    return (type_args[0].clone(), FnReturn::OkWrap, ty.clone());
+                }
+            }
+            (ty.clone(), FnReturn::Direct, ty.clone())
+        }
+        _ => (ty.clone(), FnReturn::Direct, ty.clone()),
+    }
 }
 
 /// Whether it is lent for good: such a value is made and never given back.
@@ -450,10 +533,16 @@ impl<'a> OwnTypes<'a> {
                     [first, .., name] if ["std", "core", "alloc"].contains(&first.as_str()) => name,
                     _ => return none(),
                 };
+                let is_io_result = in_std == "Result"
+                    && args.len() == 1
+                    && found
+                        .first()
+                        .is_some_and(|f| f.path.iter().any(|s| s == "io"));
                 let may_lack = match (in_std.as_str(), args.len()) {
                     ("Option" | "Vec" | "VecDeque" | "BTreeSet" | "HashSet", 1)
                     | ("BTreeMap" | "HashMap", 2) => true,
                     ("Box" | "Rc" | "Arc", 1) | ("Result", 2) => may_lack,
+                    ("Result", 1) if is_io_result => may_lack,
                     ("Duration" | "PathBuf", 0) => return Ok(()),
                     ("u128" | "i128", _) => return none(),
                     (name, 0) if PRELUDE.contains(&name) => return Ok(()),
@@ -735,6 +824,7 @@ impl Declared {
                 handed: Handed::Value,
                 seen_as: String::new(),
                 takes: None,
+                fn_return: FnReturn::Direct,
             };
             own.ways.push(Way {
                 path,
