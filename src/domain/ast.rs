@@ -28,22 +28,100 @@ pub struct DocComment {
 pub struct Attr {
     pub text: String,
     pub span: Span,
+    /// Written as `#![...]` at the start of a function body.
+    pub is_inner: bool,
 }
 
 impl Attr {
     /// `#[property]`, with options or without: `rsfx test` tries the function.
     pub fn is_property(&self) -> bool {
-        self.text.trim().starts_with("#[property")
+        !self.is_inner && self.text.trim().starts_with("#[property")
     }
 
     /// `#[no_alloc]`: what it marks allocates nothing on the heap.
     pub fn is_no_alloc(&self) -> bool {
-        self.text.trim() == "#[no_alloc]"
+        !self.is_inner && self.text.trim() == "#[no_alloc]"
     }
 
     /// `#[test]`: the function is there for `cargo test`.
     pub fn is_test(&self) -> bool {
         self.text.trim() == "#[test]"
+    }
+}
+
+/// The names of the values of an enum, for reading and for writing. The first name of a value is
+/// the one it is written with. A value that is not in the table does not compile.
+macro_rules! names {
+    ($of:ident { $($value:ident => $name:literal $(| $also:literal)*,)* } $(or $other:ident)?) => {
+        impl $of {
+            fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    $($name $(| $also)* => Some(Self::$value),)*
+                    _ => None,
+                }
+            }
+
+            pub fn name(&self) -> &str {
+                match self {
+                    $(Self::$value => $name,)*
+                    $(Self::$other(name) => name,)?
+                }
+            }
+        }
+    };
+}
+
+names! {
+    Effect {
+        Console => "Console",
+        Fs => "FS" | "Fs",
+        Clock => "Clock",
+        Net => "Net",
+        Stm => "STM" | "Stm",
+        Async => "Async",
+        Blocking => "Blocking",
+        Alloc => "Alloc",
+    } or Custom
+}
+
+names! {
+    Given {
+        Env => "Env",
+        Process => "Process",
+        Thread => "Thread",
+        Random => "Random",
+        Static => "Static",
+        Ffi => "Ffi",
+    }
+}
+
+/// An effect that is not built in, but that rsfx itself says something has: a call of the standard
+/// library, the use of a shared `static`, a foreign function. In a program it is an
+/// [`Effect::Custom`] like one that the program declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Given {
+    Env,
+    Process,
+    Thread,
+    Random,
+    Static,
+    Ffi,
+}
+
+impl Given {
+    /// See [`Effect::is_external_io`]. `Random` and `Static` read and write nothing outside of the
+    /// program. What is behind an `Ffi` is not known, and may as well be a pure function.
+    fn is_external_io(self) -> bool {
+        match self {
+            Self::Env | Self::Process | Self::Thread => true,
+            Self::Random | Self::Static | Self::Ffi => false,
+        }
+    }
+}
+
+impl From<Given> for Effect {
+    fn from(given: Given) -> Self {
+        Self::Custom(given.name().to_string())
     }
 }
 
@@ -62,24 +140,17 @@ pub enum Effect {
 }
 
 impl Effect {
+    /// The built-in effect of this name, or else a custom one.
     pub fn parse(name: &str) -> Self {
-        match name {
-            "Console" => Self::Console,
-            "FS" | "Fs" => Self::Fs,
-            "Clock" => Self::Clock,
-            "Net" => Self::Net,
-            "STM" | "Stm" => Self::Stm,
-            "Async" => Self::Async,
-            "Blocking" => Self::Blocking,
-            "Alloc" => Self::Alloc,
-            other => Self::Custom(other.to_string()),
-        }
+        Self::from_name(name).unwrap_or_else(|| Self::Custom(name.to_string()))
     }
 
+    /// Whether it is known to reach outside of the program, which a transaction (`STM`) cannot
+    /// take back.
     pub fn is_external_io(&self) -> bool {
         match self {
             Self::Console | Self::Fs | Self::Net | Self::Blocking => true,
-            Self::Custom(name) => matches!(name.as_str(), "Env" | "Process" | "Thread"),
+            Self::Custom(name) => Given::from_name(name).is_some_and(Given::is_external_io),
             Self::Clock | Self::Stm | Self::Async | Self::Alloc => false,
         }
     }
@@ -91,17 +162,7 @@ impl Effect {
 
 impl fmt::Display for Effect {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Console => write!(f, "Console"),
-            Self::Fs => write!(f, "FS"),
-            Self::Clock => write!(f, "Clock"),
-            Self::Net => write!(f, "Net"),
-            Self::Stm => write!(f, "STM"),
-            Self::Async => write!(f, "Async"),
-            Self::Blocking => write!(f, "Blocking"),
-            Self::Alloc => write!(f, "Alloc"),
-            Self::Custom(name) => write!(f, "{name}"),
-        }
+        f.write_str(self.name())
     }
 }
 
@@ -275,7 +336,8 @@ pub struct FnDecl {
     pub docs: Vec<DocComment>,
     /// The inner doc comments at the start of the body, which has blanks in their place.
     pub inner_docs: Vec<DocComment>,
-    /// Outer attributes (`#[must_use]`, ...), passed through to Rust.
+    /// Its attributes (`#[must_use]`, ...), passed through to Rust. Behind the outer ones are the
+    /// inner ones of the body, which has blanks in their place, as outer ones.
     pub attrs: Vec<Attr>,
     /// Visibility and qualifiers before `fn` (`pub(crate) const `), with a trailing space.
     pub visibility: String,
@@ -430,5 +492,41 @@ impl fmt::Display for Diagnostic {
             None => write!(f, "(line {})", self.line)?,
         }
         write!(f, ": {}", self.message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_effect_is_read_by_the_name_it_is_written_with() {
+        for name in [
+            "Console", "FS", "Clock", "Net", "STM", "Async", "Blocking", "Alloc",
+        ] {
+            let effect = Effect::parse(name);
+            assert!(!matches!(effect, Effect::Custom(_)), "{name}");
+            assert_eq!(effect.to_string(), name);
+        }
+        assert_eq!(Effect::parse("Fs"), Effect::Fs);
+        assert_eq!(Effect::parse("Stm"), Effect::Stm);
+        assert_eq!(Effect::parse("Mine").to_string(), "Mine");
+    }
+
+    #[test]
+    fn what_rsfx_gives_is_a_custom_effect() {
+        for (given, name, is_external_io) in [
+            (Given::Env, "Env", true),
+            (Given::Process, "Process", true),
+            (Given::Thread, "Thread", true),
+            (Given::Random, "Random", false),
+            (Given::Static, "Static", false),
+            (Given::Ffi, "Ffi", false),
+        ] {
+            let effect = Effect::from(given);
+            assert_eq!(effect, Effect::Custom(name.to_string()));
+            assert_eq!(effect, Effect::parse(name));
+            assert_eq!(effect.is_external_io(), is_external_io, "{name}");
+        }
     }
 }

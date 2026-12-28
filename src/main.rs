@@ -27,7 +27,8 @@ struct Cli {
     /// Directory for intermediate generated Rust and binaries.
     #[arg(long, global = true, default_value = "target/rsfx-work")]
     work_dir: PathBuf,
-    /// Optional Cargo.toml whose `[dependencies]` are linked via `cargo` during check/build/run/test.
+    /// Optional Cargo.toml whose `[dependencies]` are linked via `cargo` during check/build/run/test,
+    /// also those inherited from its workspace; `test` links its `[dev-dependencies]`, too.
     #[arg(long, global = true)]
     manifest_path: Option<PathBuf>,
     #[command(subcommand)]

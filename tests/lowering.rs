@@ -763,3 +763,174 @@ fn main() {}
         assert!(text.contains(&said), "{said}: {text}");
     }
 }
+
+const BODY_INNER_ATTRS_PROGRAM: &str = r##"
+pub fn plain() {
+    #![allow(unused_variables)]
+    let spare = 1;
+}
+
+pub fn half(n: u64) -> u64
+    requires n > 1
+{
+    //! Before.
+    #![allow(
+        unused_variables
+    )]
+    //! Between.
+    # ! [must_use]
+    /*! Behind. */
+    let spare = 1;
+    n / 2
+}
+
+#[inline]
+pub fn promised(n: u64) -> u64
+    requires n > 1
+    ensures result <= n
+{
+    #![deny(unused_variables)]
+    #![cfg_attr(all(), expect(unused_mut, reason = "a, b"), inline)]
+    #![must_use]
+    let mut one = n;
+    one
+}
+
+pub fn _spare(n: u64) -> u64
+    ensures result == n
+{
+    #![deny(non_snake_case)]
+    n
+}
+
+pub fn spare(n: u64) -> u64
+    ensures result == n
+{
+    n
+}
+
+#[deny(missing_docs)]
+/// Known.
+pub const fn known() -> u8
+    ensures result == 1
+{
+    #![allow(unused_variables)]
+    let spare = 0;
+    1
+}
+
+pub struct Pair(u64);
+pub trait First {
+    fn first(&self) -> u64;
+}
+impl First for Pair {
+    fn first(&self) -> u64
+        ensures result == self.0
+    {
+        #![allow(unused_variables)]
+        let spare = 1;
+        self.0
+    }
+}
+"##;
+
+#[test]
+fn inner_attributes_of_a_body_are_of_the_function() {
+    let out = rsfx("body_inner_attrs_check", "check", BODY_INNER_ATTRS_PROGRAM);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    insta::assert_snapshot!(emitted("body_inner_attrs", BODY_INNER_ATTRS_PROGRAM));
+}
+
+#[test]
+fn an_attribute_holds_for_the_code_of_a_body_with_a_contract() {
+    let program = r##"
+fn line(n: u32) -> u32
+    requires n > 0
+    ensures result > 0
+{
+    #![track_caller]
+    std::panic::Location::caller().line()
+}
+
+fn main() with { Console } {
+    let (one, two) = (line(1), line(1)); let three =
+        line(1);
+    println!("{} {}", two - one, three - two);
+}
+"##;
+    let out = rsfx("caller", "run", program);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert_eq!(text, "0 1\n");
+
+    let denied = "fn f(n: u64) -> u64\n    ensures result == n\n{\n    #![deny(\n        unused_variables\n    )]\n    let spare = 1;\n    n\n}\nfn main() { f(1); }\n";
+    let out = rsfx("denied", "check", denied);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "{text}");
+    assert!(
+        text.contains("main.rsfx:7: unused variable: `spare`"),
+        "{text}"
+    );
+
+    // `expect` must stay active on the body (not downgraded to `allow`), for both fn and const fn.
+    for (name, head) in [
+        ("fn", "fn f(n: u64) -> u64"),
+        ("const", "const fn f(n: u64) -> u64"),
+    ] {
+        let unfulfilled = format!(
+            "#[deny(unfulfilled_lint_expectations)]\n{head}\n    ensures result == n\n{{\n    #![expect(unused_variables)]\n    n\n}}\nfn main() {{ let _ = f(1); }}\n"
+        );
+        let out = rsfx(&format!("expect_unfulfilled_{name}"), "check", &unfulfilled);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(!out.status.success(), "{name}: {text}");
+        assert!(
+            text.contains("unfulfilled_lint_expectations"),
+            "{name}: {text}"
+        );
+
+        let fulfilled = format!(
+            "#[deny(unfulfilled_lint_expectations)]\n{head}\n    ensures result == n\n{{\n    #![expect(unused_variables)]\n    let spare = 1;\n    n\n}}\nfn main() {{ let _ = f(1); }}\n"
+        );
+        let out = rsfx(&format!("expect_fulfilled_{name}"), "check", &fulfilled);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{name}: {text}");
+    }
+
+    // Inner `#![no_alloc]` is not a valid rsfx outer attribute and must not be silently accepted.
+    let inner_no_alloc = "pub fn f() -> u64 {\n    #![no_alloc]\n    1\n}\nfn main() {}\n";
+    let out = rsfx("inner_no_alloc", "check", inner_no_alloc);
+    assert!(
+        !out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // `#![doc = "..."]` stays ordered with `//!` inner doc comments.
+    let doc_order =
+        "pub fn f() {\n    //! first\n    #![doc = \"second\"]\n    //! third\n}\nfn main() {}\n";
+    let generated = emitted("inner_doc_attr_order", doc_order);
+    let first = generated.find("//! first").unwrap();
+    let second = generated.find("#![doc = \"second\"]").unwrap();
+    let third = generated.find("//! third").unwrap();
+    assert!(first < second && second < third, "{generated}");
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_target_feature_holds_for_the_code_of_a_body_with_a_contract() {
+    let program = r##"
+use std::arch::x86_64::{__m256i, _mm256_add_epi32};
+pub fn twice(a: __m256i) -> __m256i
+    requires true
+    ensures true
+{
+    #![target_feature(enable = "avx2")]
+    _mm256_add_epi32(a, a)
+}
+fn main() {}
+"##;
+    let out = rsfx("target_feature", "check", program);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+}

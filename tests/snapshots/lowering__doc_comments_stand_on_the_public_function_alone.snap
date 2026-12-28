@@ -42,6 +42,7 @@ pub const fn one() -> u64 {
         1
     
 }
+#[doc(hidden)]
 #[allow(dead_code, clippy::all)]
 pub fn __rsfx_checked_one() -> u64 {
     #[allow(clippy::let_unit_value)]

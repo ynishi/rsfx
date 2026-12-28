@@ -430,11 +430,17 @@ pub fn verify_source(
     let mut refused = Refused::by_rsfx(&said);
     let mut lowered = lower_to_verus(&program, &refused);
     let verus_rs = work_dir.join(verus_rs_name(input));
+    // What Verus said when it was last run, but for what is reported as left out.
+    let mut unsaid = String::new();
     loop {
         // With nothing to prove there is nothing to run; that is no proof of what was left out.
         if lowered.verified_functions.is_empty() {
             let ok = lowered.uncovered.is_empty();
-            return Ok(report(lowered, ok, Vec::new(), nothing()));
+            let out = ExecOutput {
+                stderr: unsaid,
+                ..nothing()
+            };
+            return Ok(report(lowered, ok, Vec::new(), out));
         }
         store.write_generated(&verus_rs, lowered.code())?;
         let read = verifier.verify(&verus_rs, false)?;
@@ -442,13 +448,18 @@ pub fn verify_source(
             break;
         }
         // What Verus cannot read keeps it from proving the rest: it is left out, and said.
-        let errors = verus_errors(&read.stderr);
+        let lines = verus_lines(&read.stderr);
+        let errors = verus_errors(&lines);
         let wrong = errors
             .iter()
             .filter(|error| error.is_wrong() && error.is_in_contract(&lowered));
         let wrong: Vec<Diagnostic> = wrong.map(|error| error.of_source(&lowered)).collect();
         if !wrong.is_empty() {
-            return Ok(report(lowered, false, wrong, nothing()));
+            let out = ExecOutput {
+                stderr: verus_text(&lines, true),
+                ..nothing()
+            };
+            return Ok(report(lowered, false, wrong, out));
         }
         let mut left_out = false;
         for error in &errors {
@@ -460,22 +471,24 @@ pub fn verify_source(
         }
         if !left_out {
             let out = ExecOutput {
-                stderr: verus_text(&read.stderr),
+                stderr: verus_text(&lines, false),
                 ..read
             };
             return Ok(report(lowered, false, Vec::new(), out));
         }
+        unsaid = verus_text(&lines, true);
         lowered = lower_to_verus(&program, &refused);
     }
     let out = verifier.verify(&verus_rs, true)?;
-    let failed: Vec<Diagnostic> = verus_errors(&out.stderr)
+    let lines = verus_lines(&out.stderr);
+    let failed: Vec<Diagnostic> = verus_errors(&lines)
         .iter()
         .map(|error| error.of_source(&lowered))
         .collect();
-    let stderr = if failed.is_empty() && !out.success {
-        verus_text(&out.stderr)
-    } else {
+    let stderr = if out.success {
         String::new()
+    } else {
+        verus_text(&lines, !failed.is_empty())
     };
     let ok = out.success;
     Ok(report(lowered, ok, failed, ExecOutput { stderr, ..out }))
@@ -490,6 +503,27 @@ struct VerusError {
 }
 
 impl VerusError {
+    /// `None`: the message is no error, or about no line.
+    fn read(said: &serde_json::Value) -> Option<Self> {
+        if said["level"] != "error" {
+            return None;
+        }
+        let mut spans = said["spans"].as_array()?.clone();
+        spans.sort_by_key(|span| span["is_primary"] != true);
+        let lines: Vec<usize> = spans
+            .iter()
+            .filter_map(|span| Some(span["line_start"].as_u64()? as usize))
+            .collect();
+        // Behind the first note it says how Verus could be taught.
+        let message = said["message"].as_str()?.split(" (note: ").next()?;
+        let code = said["code"]["code"].as_str().unwrap_or("VERUS");
+        (!lines.is_empty()).then(|| Self {
+            message: message.to_string(),
+            code: code.to_string(),
+            lines,
+        })
+    }
+
     /// A name that is wrong in any reading. Others may be fine as Rust: numbers are of other types
     /// in a contract of Verus, and it has two kinds of functions.
     fn is_wrong(&self) -> bool {
@@ -514,48 +548,64 @@ impl VerusError {
     }
 }
 
-fn verus_messages(stderr: &str) -> impl Iterator<Item = serde_json::Value> {
-    stderr
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+/// A line of the error output of Verus.
+enum VerusLine<'a> {
+    /// A message in JSON, as `rustc` writes them.
+    Message(serde_json::Value),
+    /// Anything else: what a crash says, or a solver that cannot run.
+    Plain(&'a str),
 }
 
-fn verus_errors(stderr: &str) -> Vec<VerusError> {
-    let errors = verus_messages(stderr).filter(|said| said["level"] == "error");
-    errors
-        .filter_map(|said| {
-            let mut spans = said["spans"].as_array()?.clone();
-            spans.sort_by_key(|span| span["is_primary"] != true);
-            let lines: Vec<usize> = spans
-                .iter()
-                .filter_map(|span| Some(span["line_start"].as_u64()? as usize))
-                .collect();
-            let code = said["code"]["code"].as_str();
-            // Behind the first note it says how Verus could be taught.
-            let message = said["message"]
-                .as_str()?
-                .split(" (note: ")
-                .next()?
-                .to_string();
-            (!lines.is_empty()).then(|| VerusError {
-                message,
-                code: code.unwrap_or("VERUS").to_string(),
-                lines,
-            })
+fn verus_lines(stderr: &str) -> Vec<VerusLine<'_>> {
+    let lines = stderr.lines().filter(|line| !line.trim().is_empty());
+    lines
+        .map(|line| match serde_json::from_str(line) {
+            Ok(said) if is_message(&said) => VerusLine::Message(said),
+            _ => VerusLine::Plain(line),
         })
         .collect()
 }
 
-/// What it wrote, as a person reads it.
-fn verus_text(stderr: &str) -> String {
-    let said: Vec<String> = verus_messages(stderr)
-        .filter_map(|said| said["rendered"].as_str().map(str::to_string))
-        .collect();
-    if said.is_empty() {
-        stderr.to_string()
-    } else {
-        said.concat()
+fn is_message(said: &serde_json::Value) -> bool {
+    said["level"].is_string() && said["message"].is_string()
+}
+
+/// The errors that are about a line.
+fn verus_errors(lines: &[VerusLine<'_>]) -> Vec<VerusError> {
+    lines
+        .iter()
+        .filter_map(|line| match line {
+            VerusLine::Message(said) => VerusError::read(said),
+            VerusLine::Plain(_) => None,
+        })
+        .collect()
+}
+
+/// What it wrote, as a person reads it and in the order it was written. `is_reported`: rsfx says
+/// itself what the errors about a line are; left is what has no other place, without the count of
+/// the errors and without the warnings, which are about the generated code.
+fn verus_text(lines: &[VerusLine<'_>], is_reported: bool) -> String {
+    let mut text = String::new();
+    for line in lines {
+        let said = match line {
+            VerusLine::Plain(line) => *line,
+            VerusLine::Message(said) => {
+                let message = said["message"].as_str().unwrap_or_default();
+                let has_no_other_place = said["level"] == "error"
+                    && VerusError::read(said).is_none()
+                    && !message.starts_with("aborting due to");
+                if is_reported && !has_no_other_place {
+                    continue;
+                }
+                said["rendered"].as_str().unwrap_or(message)
+            }
+        };
+        text.push_str(said);
+        if !said.ends_with('\n') {
+            text.push('\n');
+        }
     }
+    text
 }
 
 fn verus_rs_name(input: &Path) -> String {

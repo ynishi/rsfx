@@ -11,8 +11,8 @@ use syn::parse::{ParseStream, Parser};
 use syn::spanned::Spanned;
 
 use crate::domain::ast::{
-    Diagnostic, Effect, EffectMethod, EffectSet, EffectTraitDecl, FnDecl, ImplBlock, Item, Program,
-    Span, StateTransition,
+    Diagnostic, Effect, EffectMethod, EffectSet, EffectTraitDecl, FnDecl, Given, ImplBlock, Item,
+    Program, Span, StateTransition,
 };
 use crate::domain::std_effects::{
     is_cell, outside_effect, static_effect, std_effect, std_method_effect,
@@ -632,7 +632,7 @@ impl Symbols {
         // What is behind a foreign function is not known; its call says so.
         for (module, name) in &symbols.foreign {
             let mut effects = EffectSet::empty();
-            effects.insert_mut(Effect::Custom("Ffi".to_string()), false);
+            effects.insert_mut(Given::Ffi.into(), false);
             fns.push(FnSig {
                 module: module.clone(),
                 owner: None,
