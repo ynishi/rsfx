@@ -872,6 +872,48 @@ fn main() with { Console } {
         text.contains("main.rsfx:7: unused variable: `spare`"),
         "{text}"
     );
+
+    // `expect` must stay active on the body (not downgraded to `allow`), for both fn and const fn.
+    for (name, head) in [
+        ("fn", "fn f(n: u64) -> u64"),
+        ("const", "const fn f(n: u64) -> u64"),
+    ] {
+        let unfulfilled = format!(
+            "#[deny(unfulfilled_lint_expectations)]\n{head}\n    ensures result == n\n{{\n    #![expect(unused_variables)]\n    n\n}}\nfn main() {{ let _ = f(1); }}\n"
+        );
+        let out = rsfx(&format!("expect_unfulfilled_{name}"), "check", &unfulfilled);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(!out.status.success(), "{name}: {text}");
+        assert!(
+            text.contains("unfulfilled_lint_expectations"),
+            "{name}: {text}"
+        );
+
+        let fulfilled = format!(
+            "#[deny(unfulfilled_lint_expectations)]\n{head}\n    ensures result == n\n{{\n    #![expect(unused_variables)]\n    let spare = 1;\n    n\n}}\nfn main() {{ let _ = f(1); }}\n"
+        );
+        let out = rsfx(&format!("expect_fulfilled_{name}"), "check", &fulfilled);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{name}: {text}");
+    }
+
+    // Inner `#![no_alloc]` is not a valid rsfx outer attribute and must not be silently accepted.
+    let inner_no_alloc = "pub fn f() -> u64 {\n    #![no_alloc]\n    1\n}\nfn main() {}\n";
+    let out = rsfx("inner_no_alloc", "check", inner_no_alloc);
+    assert!(
+        !out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // `#![doc = "..."]` stays ordered with `//!` inner doc comments.
+    let doc_order =
+        "pub fn f() {\n    //! first\n    #![doc = \"second\"]\n    //! third\n}\nfn main() {}\n";
+    let generated = emitted("inner_doc_attr_order", doc_order);
+    let first = generated.find("//! first").unwrap();
+    let second = generated.find("#![doc = \"second\"]").unwrap();
+    let third = generated.find("//! third").unwrap();
+    assert!(first < second && second < third, "{generated}");
 }
 
 #[cfg(target_arch = "x86_64")]

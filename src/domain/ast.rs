@@ -28,17 +28,19 @@ pub struct DocComment {
 pub struct Attr {
     pub text: String,
     pub span: Span,
+    /// Written as `#![...]` at the start of a function body.
+    pub is_inner: bool,
 }
 
 impl Attr {
     /// `#[property]`, with options or without: `rsfx test` tries the function.
     pub fn is_property(&self) -> bool {
-        self.text.trim().starts_with("#[property")
+        !self.is_inner && self.text.trim().starts_with("#[property")
     }
 
     /// `#[no_alloc]`: what it marks allocates nothing on the heap.
     pub fn is_no_alloc(&self) -> bool {
-        self.text.trim() == "#[no_alloc]"
+        !self.is_inner && self.text.trim() == "#[no_alloc]"
     }
 
     /// `#[test]`: the function is there for `cargo test`.

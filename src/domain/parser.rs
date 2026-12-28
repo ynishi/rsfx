@@ -426,6 +426,7 @@ impl<'a> Parser<'a> {
 
     /// The inner attribute that starts here, as the outer one.
     fn consume_inner_attr(&mut self) -> Option<Attr> {
+        let start_line = self.line;
         let mut ahead = self.lookahead();
         for mark in ['#', '!'] {
             if ahead.peek_char() != Some(mark) {
@@ -437,13 +438,14 @@ impl<'a> Parser<'a> {
         if ahead.peek_char() != Some('[') {
             return None;
         }
-        let span = Span::new(ahead.line);
+        let span = Span::new(start_line);
         // One that is not closed is left for who reads the body.
         let said = ahead.consume_balanced('[', ']').ok()?;
         (self.pos, self.line) = (ahead.pos, ahead.line);
         Some(Attr {
             text: format!("#{said}"),
             span,
+            is_inner: true,
         })
     }
 
@@ -704,6 +706,7 @@ impl<'a> Parser<'a> {
         Ok(Some(Attr {
             text,
             span: Span::new(line),
+            is_inner: false,
         }))
     }
 
@@ -1472,7 +1475,14 @@ fn take_inner(body: &mut String, line: usize) -> (Vec<DocComment>, Vec<Attr>) {
             if parser.doc_style() == Some(DocStyle::Inner) {
                 docs.push(parser.consume_doc());
             } else if let Some(attr) = parser.consume_inner_attr() {
-                attrs.push(attr);
+                if is_doc_attr(&attr.text) {
+                    docs.push(DocComment {
+                        text: format!("#!{}", &attr.text[1..]),
+                        span: attr.span,
+                    });
+                } else {
+                    attrs.push(attr);
+                }
             } else {
                 break;
             }
@@ -1483,6 +1493,19 @@ fn take_inner(body: &mut String, line: usize) -> (Vec<DocComment>, Vec<Attr>) {
         blank_out(body, place);
     }
     (docs, attrs)
+}
+
+fn is_doc_attr(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("#[") else {
+        return false;
+    };
+    let Some(after) = rest.trim_start().strip_prefix("doc") else {
+        return false;
+    };
+    after
+        .chars()
+        .next()
+        .is_some_and(|ch| !unicode_ident::is_xid_continue(ch))
 }
 
 fn parse_effect_set_inner(inner: &str, line: usize) -> Result<EffectSet> {

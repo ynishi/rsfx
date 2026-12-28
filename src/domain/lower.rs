@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use proc_macro2::{Ident, TokenStream, TokenTree};
+use proc_macro2::{TokenStream, TokenTree};
 use quote::{ToTokens, quote};
 use syn::parse::Parser;
 use syn::spanned::Spanned;
@@ -317,11 +317,36 @@ fn lower_function(
         .iter()
         .filter(|contract| contract.kind == ContractKind::Ensures);
     let ensures: Vec<&Contract> = ensures.collect();
+    let words: Vec<&str> = func.visibility.split_whitespace().collect();
+    let is_const = words.contains(&"const");
     let is_split = !ensures.is_empty() && !placed.of_trait;
+    // For a split non-const fn, the public function is a wrapper and the body stands in
+    // `__rsfx_body_*`: omit `expect` on the wrapper so it checks the body alone without misfiring.
+    // For a `const fn`, the public function holds the body and `__rsfx_checked_*` is the wrapper.
+    let omit_expect_on_public = is_split && !is_const;
     for attr in func.attrs.iter().filter(is_of_rust) {
-        let of_split = is_split.then(|| without_expect(&attr.text)).flatten();
-        let (text, first) = (of_split.as_ref().unwrap_or(&attr.text), attr.span.line);
-        lower_lines(text, first, &BTreeSet::new(), out, span_map, out_line);
+        if omit_expect_on_public {
+            let Some(text) = without_expect(&attr.text) else {
+                continue;
+            };
+            lower_lines(
+                &text,
+                attr.span.line,
+                &BTreeSet::new(),
+                out,
+                span_map,
+                out_line,
+            );
+        } else {
+            lower_lines(
+                &attr.text,
+                attr.span.line,
+                &BTreeSet::new(),
+                out,
+                span_map,
+                out_line,
+            );
+        }
     }
     let head_line = func.head_span.line;
     let mut code = Code {
@@ -330,15 +355,15 @@ fn lower_function(
         out_line,
         last: func.body_span.line,
     };
-    let words: Vec<&str> = func.visibility.split_whitespace().collect();
     let head = |visibility: &str, name: &str, params: &str| {
         format!("{visibility}fn {name}{generics}{params}{ret} {{\n")
     };
     // What can run without the check is there still when the check is not. What the program says
-    // of a lint comes last, and holds.
+    // of a lint comes last, and holds. Keep `expect` only when this generated function holds the
+    // body (non-const); omit it on `__rsfx_checked_*` wrappers.
     let beside = format!(
         "#[allow(dead_code, clippy::all)]\n{}",
-        kept_attrs(&func.attr_text())
+        kept_attrs(&func.attr_text(), !is_const)
     );
     if ensures.is_empty() {
         code.put(&head(&func.visibility, &func.name, &params), head_line);
@@ -375,7 +400,6 @@ fn lower_function(
         return;
     }
     // A `const fn` cannot check itself: a function that is no `const` does, for `rsfx test`.
-    let is_const = words.contains(&"const");
     let (body_name, outer_name) = if is_const {
         (func.name.clone(), checked_name(&func.name))
     } else {
@@ -400,9 +424,11 @@ fn lower_function(
         code.docs(&func.inner_docs);
         code.requires(func);
         code.body(placed, symbols);
-        // It is as public as the function, where a lint may ask for a doc comment.
-        let doc = format!("/// `{}`, with a check of what it ensures.\n", func.name);
-        code.put(&format!("}}\n{doc}{beside}"), func.body_span.line);
+        // It is as public as the function: hide it from rustdoc and satisfy `missing_docs`.
+        code.put(
+            &format!("}}\n#[doc(hidden)]\n{beside}"),
+            func.body_span.line,
+        );
     }
     code.put(&head(&outer, &outer_name, &called.params), head_line);
     if !is_const {
@@ -466,49 +492,51 @@ fn made_name(kind: &str, name: &str) -> String {
 /// The attributes that hold for what is made beside a function, too: whether it is there, and what
 /// is about the code of the body. The others are about its name and its callers, or are macros,
 /// which are expanded once. In a trait `impl` the body is a closure, which has none of them.
-fn kept_attrs(attrs: &str) -> String {
+fn kept_attrs(attrs: &str, keep_expect: bool) -> String {
     let is_kept = |name: &str| {
         matches!(
             name,
-            "cfg"
-                | "allow"
-                | "expect"
-                | "warn"
-                | "deny"
-                | "forbid"
-                | "target_feature"
-                | "track_caller"
-        )
+            "cfg" | "allow" | "warn" | "deny" | "forbid" | "target_feature" | "track_caller"
+        ) || (keep_expect && name == "expect")
     };
     let read = syn::Attribute::parse_outer
         .parse_str(attrs)
         .unwrap_or_default();
     read.iter()
-        .filter_map(|attr| for_split(attr.meta.to_token_stream(), &is_kept))
+        .filter_map(|attr| filter_attr(attr.meta.to_token_stream(), &is_kept))
         .map(|said| format!("{}\n", quote!(#[#said])))
         .collect()
 }
 
-/// The attribute of a function that is written as two, if that changes it.
+/// The attribute for a generated wrapper that does not hold the body: `expect` is omitted so it
+/// stays on the body function alone. `None` if nothing remains.
 fn without_expect(attr: &str) -> Option<String> {
-    let read = syn::Attribute::parse_outer.parse_str(attr).ok()?;
+    let Ok(read) = syn::Attribute::parse_outer.parse_str(attr) else {
+        return Some(attr.to_string());
+    };
     let [read] = read.as_slice() else {
-        return None;
+        return Some(attr.to_string());
     };
     let own = read.meta.to_token_stream();
-    let said = for_split(own.clone(), &|_| true)?;
-    (said.to_string() != own.to_string()).then(|| quote!(#[#said]).to_string())
+    let said = filter_attr(own.clone(), &|name| name != "expect")?;
+    if said.to_string() == own.to_string() {
+        Some(attr.to_string())
+    } else {
+        Some(quote!(#[#said]).to_string())
+    }
 }
 
-/// What an attribute (without its `#[ ]`) says of one of the two functions that a function is
-/// written as; of a `cfg_attr`, only the parts that are kept. What one of them is expected to
-/// warn of may be in the other, so an `expect` is an `allow`.
-fn for_split(attr: TokenStream, is_kept: &impl Fn(&str) -> bool) -> Option<TokenStream> {
-    let mut tokens: Vec<TokenTree> = attr.into_iter().collect();
+/// Filter an attribute (without its `#[ ]`) by `is_kept`; of a `cfg_attr`, only the parts that
+/// match. Never rewrites one attribute into another.
+fn filter_attr(attr: TokenStream, is_kept: &impl Fn(&str) -> bool) -> Option<TokenStream> {
+    let tokens: Vec<TokenTree> = attr.into_iter().collect();
     let Some(TokenTree::Ident(name)) = tokens.first() else {
         return is_kept("").then(|| tokens.into_iter().collect());
     };
-    let (name, span) = (name.to_string(), name.span());
+    if matches!(tokens.get(1), Some(TokenTree::Punct(p)) if p.as_char() == ':') {
+        return is_kept("").then(|| tokens.into_iter().collect());
+    }
+    let name = name.to_string();
     if name == "cfg_attr"
         && let [_, TokenTree::Group(said)] = tokens.as_slice()
     {
@@ -521,17 +549,11 @@ fn for_split(attr: TokenStream, is_kept: &impl Fn(&str) -> bool) -> Option<Token
         let when = parts.next()?;
         let kept: Vec<TokenStream> = parts
             .filter(|part| !part.is_empty())
-            .filter_map(|part| for_split(part, is_kept))
+            .filter_map(|part| filter_attr(part, is_kept))
             .collect();
         return (!kept.is_empty()).then(|| quote!(cfg_attr(#when, #(#kept),*)));
     }
-    if !is_kept(&name) {
-        return None;
-    }
-    if name == "expect" {
-        tokens[0] = TokenTree::Ident(Ident::new("allow", span));
-    }
-    Some(tokens.into_iter().collect())
+    is_kept(&name).then(|| tokens.into_iter().collect())
 }
 
 /// Where the generated Rust is written, with the line each of its lines comes from.

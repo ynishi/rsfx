@@ -32,7 +32,7 @@ pub fn half(n: u64) -> u64 {
 
 #[inline]
 #[deny(unused_variables)]
-# [cfg_attr (all () , allow (unused_mut , reason = "a, b") , inline)]
+# [cfg_attr (all () , inline)]
 #[must_use]
 pub fn promised(n: u64) -> u64 {
     assert!(n > 1, "{}", "rsfx requires failed: n > 1");
@@ -46,7 +46,7 @@ pub fn promised(n: u64) -> u64 {
 }
 #[allow(dead_code, clippy::all)]
 # [deny (unused_variables)]
-# [cfg_attr (all () , allow (unused_mut , reason = "a, b"))]
+# [cfg_attr (all () , expect (unused_mut , reason = "a, b"))]
 fn __rsfx_body_promised(n: u64) -> u64 {
                               
                                                                     
@@ -94,7 +94,7 @@ pub const fn known() -> u8 {
     let spare = 0;
     1
 }
-/// `known`, with a check of what it ensures.
+#[doc(hidden)]
 #[allow(dead_code, clippy::all)]
 # [deny (missing_docs)]
 # [allow (unused_variables)]
