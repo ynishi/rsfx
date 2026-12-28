@@ -1,13 +1,42 @@
+//! The program of `rsfx test`: it makes inputs, the same each time, for every `#[property]` and for
+//! every function that says what it `ensures` or `covers`, and calls it with them.
+//!
+//! # What a function `covers`
+//!
+//! A `covers` is looked at in the function itself, behind what it `ensures` and with the same
+//! names: `result`, and the arguments as an `ensures` sees them (one that is given by value has to
+//! be `Clone`). Each has to be met by at least one case:
+//!
+//! ```text
+//! a case that passes     counted once for each `covers` that was met in it
+//! no case that passes    NOT TESTED, a failure, also where nobody asked for the test
+//! a `covers` met by none UNCOVERED, a failure
+//! all met                PASS or SMOKE as without them, and how many cases met each
+//! ```
+//!
+//! - Not counted are inputs that do not meet the `requires`, those a `#[property]` says nothing of
+//!   (`None`), and what runs to make a counterexample smaller.
+//! - An expression that panics is not met in that case; how often it did is said beside it.
+//! - A call from another function, or from the function itself, counts, too. Of a `const fn` only
+//!   the calls of the test count: what checks it stands beside it.
+//! - The inputs are the same each time. A condition that is rarely met needs more of them:
+//!   `#[property(cases = N)]` or `--cases`.
+//! - A function that cannot be tried is `SKIPPED` as any other.
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail};
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
 
-use crate::domain::ast::{Attr, ContractKind, Effect, EffectTraitDecl, FnDecl, Item, Program};
-use crate::domain::contract_check::{ContractSubstance, body_has_assertion, classify_contract};
+use crate::domain::ast::{
+    Attr, Contract, ContractKind, Effect, EffectTraitDecl, FnDecl, Item, Program,
+};
+use crate::domain::contract_check::{
+    ContractSubstance, Verdict, body_has_assertion, classify_contract, verdict_of,
+};
 use crate::domain::fitted::Fitted;
-use crate::domain::lower::{LoweredRust, checked_name, lower_with, renamed};
+use crate::domain::lower::{CoversIn, LoweredRust, checking_name, cover_id, lower_with, renamed};
 use crate::domain::own_types::{Given, OwnTypes, cfg_of, cfgs};
 use crate::domain::reach::{Site, Sites, marked};
 use crate::domain::symbols::{Open, Placed, Symbols, head_of, submodule};
@@ -25,25 +54,6 @@ impl PropertyKind {
             Self::Verified => "crate::__RsfxKind::Verified",
             Self::Smoke => "crate::__RsfxKind::Smoke",
         }
-    }
-}
-
-/// How a `#[property]` function's return value is interpreted as a pass/fail verdict.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Verdict {
-    Bool,
-    OptionBool,
-}
-
-fn verdict_of(func: &FnDecl, is_asked: bool) -> Option<Verdict> {
-    if !is_asked {
-        return None;
-    }
-    let returns: String = func.return_type.as_ref()?.split_whitespace().collect();
-    match returns.as_str() {
-        "bool" => Some(Verdict::Bool),
-        "Option<bool>" => Some(Verdict::OptionBool),
-        _ => None,
     }
 }
 
@@ -141,7 +151,7 @@ pub fn lower_to_pbt(program: &Program, asked: &Asked) -> Result<LoweredPbt> {
         .map(|(name, why)| format!("({name:?}, {why:?}.to_string()), "))
         .collect();
 
-    let base = lower_with(program, &at_end);
+    let base = lower_with(program, CoversIn::Counted, &at_end);
     // Rename any user `fn main(` so the PBT runner provides the executable entry point.
     let base_renamed = base.code.replace("fn main(", "fn __rsfx_user_main(");
 
@@ -509,13 +519,7 @@ impl Walk<'_> {
         let (cfg, is_asked) = match parse_property_attr(&func.attrs)? {
             Some(cfg) => (cfg, true),
             // What a function says of itself is tried unasked, where that can be done.
-            None if func
-                .contracts
-                .iter()
-                .any(|one| one.kind == ContractKind::Ensures) =>
-            {
-                (PropertyConfig::default(), false)
-            }
+            None if func.is_tried() => (PropertyConfig::default(), false),
             None => return Ok(None),
         };
         let name = [
@@ -590,27 +594,22 @@ impl Walk<'_> {
         }
         let runner = format!("__rsfx_pbt_{}_{}", self.properties.len(), func.name);
         let kind = classify_property(func, is_asked);
+        let covers = func
+            .contracts
+            .iter()
+            .filter(|one| one.kind == ContractKind::Covers)
+            .enumerate()
+            .map(|(index, one)| (cover_id(placed, index), one));
         let property = Property {
             func,
+            covers: covers.collect(),
             args,
             fitted: fitted.clone(),
             mocks,
             sites: self.sites.get(&func.body).map_or(&[], Vec::as_slice),
             name: &name,
             call: {
-                // A `const fn` does not check what it `ensures`; what checks it stands beside it.
-                let is_const = func
-                    .visibility
-                    .split_whitespace()
-                    .any(|word| word == "const");
-                let ensures = func
-                    .contracts
-                    .iter()
-                    .any(|one| one.kind == ContractKind::Ensures);
-                let own = match is_const && ensures {
-                    true => checked_name(&func.name),
-                    false => func.name.clone(),
-                };
+                let own = checking_name(func, CoversIn::Counted);
                 let own = format!("{own}{}", fitted.given);
                 if within.is_some() {
                     format!("Self::{own}")
@@ -683,6 +682,8 @@ fn args_of(func: &FnDecl, fitted: &Fitted) -> Option<Vec<Arg>> {
 
 struct Property<'a> {
     func: &'a FnDecl,
+    /// What it `covers`, each with its name in the runner.
+    covers: Vec<(String, &'a Contract)>,
     args: Vec<Arg>,
     fitted: Fitted,
     mocks: Vec<UsedMock>,
@@ -708,6 +709,7 @@ fn emit_property_runner(
 ) -> Result<()> {
     let &Property {
         func,
+        ref covers,
         ref args,
         ref fitted,
         ref mocks,
@@ -796,6 +798,14 @@ fn emit_property_runner(
         .iter()
         .map(|site| format!("({:?}, {}, {:?}), ", site.id, site.line, site.after))
         .collect();
+    let covers: String = covers
+        .iter()
+        .map(|(id, one)| {
+            let (expr, line) = (&one.expr, one.span.line);
+            let clause = format!("{} {expr}", one.kind.word());
+            format!("crate::__RsfxCover {{ id: {id:?}, clause: {clause:?}, expr: {expr:?}, line: {line} }}, ")
+        })
+        .collect();
     let types: Vec<String> = args
         .iter()
         .map(|arg| arg.given.made.to_token_stream().to_string())
@@ -872,6 +882,7 @@ fn emit_property_runner(
         kind: {kind_expr},
         args: &[{descriptions}{mocked}],
         sites: &[{sites}],
+        covers: &[{covers}],
         meets: &__rsfx_meets,
         holds: &__rsfx_holds,
     }})

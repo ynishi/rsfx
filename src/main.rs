@@ -77,7 +77,8 @@ enum Command {
         #[arg(long)]
         only: Option<String>,
     },
-    /// Try what has a `#[property]` or an `ensures` with inputs that are made, the same each time.
+    /// Try what has a `#[property]`, an `ensures` or a `covers` with inputs that are made, the same
+    /// each time; what it `covers` has to be met by at least one of them.
     Test {
         file: PathBuf,
         #[arg(long)]

@@ -1,6 +1,7 @@
 use crate::domain::ast::{ContractKind, Diagnostic, Effect, EffectGrade, EffectSet, Item, Program};
 use crate::domain::contract_check::{ContractSubstance, VacuousReason, classify_contract};
 use crate::domain::flow::analyze;
+use crate::domain::lower::{CoversIn, checked_after};
 use crate::domain::module_contract::{check_handed_ports, check_module_contracts, effect_ceilings};
 use crate::domain::no_alloc::check_no_alloc;
 use crate::domain::no_swallow::check_no_swallow;
@@ -12,8 +13,9 @@ use crate::domain::symbols::{Placed, Symbols};
 /// the static contract attributes ([`no_alloc`](crate::domain::no_alloc),
 /// [`no_swallow`](crate::domain::no_swallow),
 /// [`no_wildcard_match`](crate::domain::no_wildcard_match)),
-/// and vacuous contract warnings (`W0401`: `requires`/`ensures` that are always `true`,
-/// `requires false`, or reference no parameter, `self`, `const` generic, or `result`).
+/// and vacuous contract warnings (`W0401`: `requires`/`ensures`/`covers` that are always `true`,
+/// `requires false` and `covers false`, those that reference no parameter, `self`, `const` generic,
+/// or `result`, and a `covers` that references only the verdict of a `#[property]`).
 pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
     let symbols = Symbols::of(program);
     let mut diagnostics = Vec::new();
@@ -278,25 +280,24 @@ fn check_linear_not_copied(
 /// place to look at it on the way.
 fn check_ensures(placed: &Placed<'_>, diagnostics: &mut Vec<Diagnostic>) {
     let func = &*placed.func;
-    let ensures = func
-        .contracts
-        .iter()
-        .find(|contract| contract.kind == ContractKind::Ensures);
+    let looked_at = checked_after(func, CoversIn::Counted);
     let returns = func
         .return_type
         .as_deref()
         .and_then(|ty| syn::parse_str::<syn::Type>(ty).ok());
     let lends = matches!(returns, Some(syn::Type::Reference(lent)) if lent.mutability.is_some());
-    if let Some(ensures) = ensures.filter(|_| placed.of_trait && lends) {
+    if let Some(contract) = looked_at.first().filter(|_| placed.of_trait && lends) {
+        let clause = contract.kind.word();
         let message = format!(
-            "`{}` lends something to be changed from an `impl Trait for ..`, where its `ensures` cannot be held to; let a method of the type's own `impl` do it, with the `ensures` there",
+            "`{}` lends something to be changed from an `impl Trait for ..`, where its `{clause}` cannot be held to; let a method of the type's own `impl` do it, with the `{clause}` there",
             func.name
         );
-        diagnostics.push(Diagnostic::new("E0113", message, ensures.span.line));
+        diagnostics.push(Diagnostic::new("E0113", message, contract.span.line));
     }
 }
 
-/// Warn (`W0401`) on vacuous `requires` / `ensures` contracts across all functions and methods.
+/// Warn (`W0401`) on vacuous `requires` / `ensures` / `covers` contracts across all functions and
+/// methods.
 fn check_vacuous_contracts(placed: &Placed<'_>, diagnostics: &mut Vec<Diagnostic>) {
     if placed.is_contract || placed.nameless {
         return;
@@ -306,19 +307,24 @@ fn check_vacuous_contracts(placed: &Placed<'_>, diagnostics: &mut Vec<Diagnostic
         let ContractSubstance::Vacuous(reason) = classify_contract(func, contract) else {
             continue;
         };
-        let clause = match contract.kind {
-            ContractKind::Requires => "requires",
-            ContractKind::Ensures => "ensures",
-        };
+        let clause = contract.kind.word();
         let why = match reason {
             VacuousReason::AlwaysTrue => "it is always `true`",
-            VacuousReason::AlwaysFalseRequires => {
-                "it is always `false`, making the contract vacuously satisfied"
-            }
+            VacuousReason::AlwaysFalse => match contract.kind {
+                ContractKind::Requires | ContractKind::Ensures => {
+                    "it is always `false`, making the contract vacuously satisfied"
+                }
+                ContractKind::Covers => "it is always `false`, so no case can meet it",
+            },
             VacuousReason::Unbound => match contract.kind {
                 ContractKind::Requires => "it does not reference any parameter or `self`",
-                ContractKind::Ensures => "it does not reference any parameter, `self`, or `result`",
+                ContractKind::Ensures | ContractKind::Covers => {
+                    "it does not reference any parameter, `self`, or `result`"
+                }
             },
+            VacuousReason::PassingVerdict => {
+                "it only references `result`, which says `true` in each case that passes"
+            }
         };
         diagnostics.push(Diagnostic::warning(
             "W0401",

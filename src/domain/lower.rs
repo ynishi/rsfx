@@ -50,13 +50,72 @@ impl LoweredRust {
 }
 
 /// Lower a checked `.rsfx` program to standard Rust compilable by `rustc`,
-/// expanding `#[effect] trait` capabilities into explicit `&dyn Trait` parameters.
+/// expanding `#[effect] trait` capabilities into explicit `&dyn Trait` parameters. It is what the
+/// program runs as: nothing is in it of a `covers`.
 pub fn lower_to_rust(program: &Program) -> LoweredRust {
-    lower_with(program, &BTreeMap::new())
+    lower_with(program, CoversIn::LeftOut, &BTreeMap::new())
 }
 
-/// The same, with a text of the caller at the end of each module it names.
-pub fn lower_with(program: &Program, at_end: &BTreeMap<String, String>) -> LoweredRust {
+/// What becomes of the `covers` of a function in the Rust it is lowered to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoversIn {
+    /// It is as if they were not written.
+    LeftOut,
+    /// rustc looks at their types; they do not run.
+    Typed,
+    /// They run behind what the function `ensures`, and what they give is told to the runner of
+    /// `rsfx test`, which has to be there.
+    Counted,
+}
+
+/// The clauses that are looked at when a function gives back: first what it `ensures`, then what it
+/// `covers`. One that has any is split into its body and who calls it.
+pub fn checked_after(func: &FnDecl, covers: CoversIn) -> Vec<&Contract> {
+    let kinds: &[ContractKind] = match covers {
+        CoversIn::LeftOut => &[ContractKind::Ensures],
+        CoversIn::Typed | CoversIn::Counted => &[ContractKind::Ensures, ContractKind::Covers],
+    };
+    let mut all = Vec::new();
+    for kind in kinds {
+        all.extend(func.contracts.iter().filter(|one| one.kind == *kind));
+    }
+    all
+}
+
+/// The name of a `covers` in the runner: `index` counts those of the function, from 0. The line
+/// tells apart what one module has twice (two `impl` blocks of a generic type).
+pub fn cover_id(placed: &Placed<'_>, index: usize) -> String {
+    let (func, module) = (&*placed.func, &placed.module);
+    let owner = placed.owner.as_deref().unwrap_or_default();
+    let of_trait = placed.trait_name.as_deref().unwrap_or_default();
+    let line = func.head_span.line;
+    format!(
+        "{module}::{owner}::{of_trait}::{}:{line}:{index}",
+        func.name
+    )
+}
+
+/// The name of the function that checks what is promised of this one. A `const fn` cannot check
+/// itself: a function that is no `const` stands beside it.
+pub fn checking_name(func: &FnDecl, covers: CoversIn) -> String {
+    let is_const = func
+        .visibility
+        .split_whitespace()
+        .any(|word| word == "const");
+    if is_const && !checked_after(func, covers).is_empty() {
+        made_name("checked", &func.name)
+    } else {
+        func.name.clone()
+    }
+}
+
+/// The same as [`lower_to_rust`], with the `covers` as they are asked for, and with a text of the
+/// caller at the end of each module it names.
+pub fn lower_with(
+    program: &Program,
+    covers: CoversIn,
+    at_end: &BTreeMap<String, String>,
+) -> LoweredRust {
     let symbols = Symbols::of(program);
     let mut out = String::new();
     let mut span_map = BTreeMap::new();
@@ -72,6 +131,7 @@ pub fn lower_with(program: &Program, at_end: &BTreeMap<String, String>) -> Lower
         program,
         "",
         &symbols,
+        covers,
         at_end,
         &mut out,
         &mut span_map,
@@ -91,6 +151,7 @@ fn lower_items(
     program: &Program,
     module: &str,
     symbols: &Symbols,
+    covers: CoversIn,
     at_end: &BTreeMap<String, String>,
     out: &mut String,
     span_map: &mut BTreeMap<usize, usize>,
@@ -141,7 +202,7 @@ fn lower_items(
                 let inner = submodule(module, name);
                 file_map.insert(*out_line, symbols.file_of(&inner).map(str::to_string));
                 lower_items(
-                    sub, &inner, symbols, at_end, out, span_map, file_map, out_line,
+                    sub, &inner, symbols, covers, at_end, out, span_map, file_map, out_line,
                 );
                 file_map.insert(*out_line, symbols.file_of(module).map(str::to_string));
                 out.push_str("}\n\n");
@@ -215,7 +276,7 @@ fn lower_items(
                     lower_lines(text, first, &BTreeSet::new(), out, span_map, out_line);
                 }
                 for placed in symbols.methods_of(block, module) {
-                    lower_function(&placed, symbols, out, span_map, out_line);
+                    lower_function(&placed, symbols, covers, out, span_map, out_line);
                     out.push('\n');
                     *out_line += 1;
                 }
@@ -226,6 +287,7 @@ fn lower_items(
                 lower_function(
                     &Placed::function(func, module),
                     symbols,
+                    covers,
                     out,
                     span_map,
                     out_line,
@@ -281,6 +343,7 @@ fn lower_lines(
 fn lower_function(
     placed: &Placed<'_>,
     symbols: &Symbols,
+    covers: CoversIn,
     out: &mut String,
     span_map: &mut BTreeMap<usize, usize>,
     out_line: &mut usize,
@@ -323,14 +386,14 @@ fn lower_function(
             && parse_allow_swallow(attr).is_none()
             && parse_allow_wildcard_match(attr).is_none()
     };
-    let ensures = func
-        .contracts
-        .iter()
-        .filter(|contract| contract.kind == ContractKind::Ensures);
-    let ensures: Vec<&Contract> = ensures.collect();
+    let after = After {
+        contracts: checked_after(func, covers),
+        covers,
+        placed,
+    };
     let words: Vec<&str> = func.visibility.split_whitespace().collect();
     let is_const = words.contains(&"const");
-    let is_split = !ensures.is_empty() && !placed.of_trait;
+    let is_split = !after.contracts.is_empty() && !placed.of_trait;
     // For a split non-const fn, the public function is a wrapper and the body stands in
     // `__rsfx_body_*`: omit `expect` on the wrapper so it checks the body alone without misfiring.
     // For a `const fn`, the public function holds the body and `__rsfx_checked_*` is the wrapper.
@@ -376,7 +439,7 @@ fn lower_function(
         "#[allow(dead_code, clippy::all)]\n{}",
         kept_attrs(&func.attr_text(), !is_const)
     );
-    if ensures.is_empty() {
+    if after.contracts.is_empty() {
         code.put(&head(&func.visibility, &func.name, &params), head_line);
         code.docs(&func.inner_docs);
         code.requires(func);
@@ -384,7 +447,7 @@ fn lower_function(
         code.put("}\n", func.body_span.line);
         return;
     }
-    let called = Called::of(func, &params, &ensures);
+    let called = Called::of(func, &params, &after.contracts);
     if placed.of_trait {
         // Nothing may stand beside it in its `impl`: the body is a closure in it.
         code.put(&head(&func.visibility, &func.name, &params), head_line);
@@ -406,15 +469,15 @@ fn lower_function(
         code.put(&format!("    #[allow(clippy::redundant_closure_call)]\n    let result = ({is_async}||{returns} {{\n"), head_line);
         code.body(placed, symbols);
         code.put(&format!("    }})(){wait};\n"), func.body_span.line);
-        called.check(&mut code, func, &ensures, &again);
+        called.check(&mut code, func, &after, &again);
         code.put("    result\n}\n", func.body_span.line);
         return;
     }
-    // A `const fn` cannot check itself: a function that is no `const` does, for `rsfx test`.
-    let (body_name, outer_name) = if is_const {
-        (func.name.clone(), checked_name(&func.name))
+    let outer_name = checking_name(func, covers);
+    let body_name = if is_const {
+        func.name.clone()
     } else {
-        (made_name("body", &func.name), func.name.clone())
+        made_name("body", &func.name)
     };
     let outer = if is_const {
         func.visibility.replace("const ", "")
@@ -471,7 +534,7 @@ fn lower_function(
         &format!("    #[allow(clippy::let_unit_value)]\n    let result = {call};\n"),
         head_line,
     );
-    called.check(&mut code, func, &ensures, &again);
+    called.check(&mut code, func, &after, &again);
     code.put("    result\n}\n", func.body_span.line);
     if !is_const {
         code.put(&beside, head_line);
@@ -482,11 +545,6 @@ fn lower_function(
         code.body(placed, symbols);
         code.put("}\n", func.body_span.line);
     }
-}
-
-/// The function that checks a `const fn` of this name.
-pub fn checked_name(name: &str) -> String {
-    made_name("checked", name)
 }
 
 /// The name of what is made beside a function. The `_`s its own name starts with are counted: a
@@ -601,13 +659,27 @@ impl Code<'_> {
             .iter()
             .filter(|contract| contract.kind == ContractKind::Requires)
         {
-            self.assert(contract, &contract.expr, "requires");
+            self.assert(contract, &contract.expr);
         }
     }
 
-    fn assert(&mut self, contract: &Contract, expr: &str, kind: &str) {
-        let said = format!("rsfx {kind} failed: {}", contract.expr);
+    fn assert(&mut self, contract: &Contract, expr: &str) {
+        let said = format!("rsfx {} failed: {}", contract.kind.word(), contract.expr);
         let check = format!("    assert!({expr}, \"{{}}\", {said:?});\n");
+        self.lines(&check, |offset, _| contract.span.line + offset);
+    }
+
+    /// What a function `covers`, by its name in the runner. Parentheses around it are the
+    /// program's own, and no lint of it is to speak of the braces that stand here.
+    fn cover(&mut self, contract: &Contract, expr: &str, covers: CoversIn, id: &str) {
+        let seen = format!("|| -> bool {{ {expr} }}");
+        let check = match covers {
+            CoversIn::LeftOut => return,
+            CoversIn::Typed => format!("    #[allow(unused_parens)] let _ = {seen};\n"),
+            CoversIn::Counted => {
+                format!("    #[allow(unused_parens)] crate::__rsfx_cover({id:?}, {seen});\n")
+            }
+        };
         self.lines(&check, |offset, _| contract.span.line + offset);
     }
 
@@ -638,9 +710,17 @@ impl Code<'_> {
     }
 }
 
-/// How a function with an `ensures` calls its own body, and what it keeps for the check: its
-/// contract speaks of the arguments as they came in (or of what is behind a `&mut`, as it is
-/// then).
+/// What is looked at when a function gives back.
+struct After<'a> {
+    /// See [`checked_after`].
+    contracts: Vec<&'a Contract>,
+    covers: CoversIn,
+    placed: &'a Placed<'a>,
+}
+
+/// How a function with an `ensures` or a `covers` calls its own body, and what it keeps for the
+/// check: its contract speaks of the arguments as they came in (or of what is behind a `&mut`, as
+/// it is then).
 struct Called {
     has_self: bool,
     /// The head of who calls: every argument has a name there.
@@ -663,8 +743,8 @@ struct Kept {
 }
 
 impl Called {
-    fn of(func: &FnDecl, params: &str, ensures: &[&Contract]) -> Self {
-        let speaks_of = |name: &str| ensures.iter().any(|contract| names(&contract.expr, name));
+    fn of(func: &FnDecl, params: &str, after: &[&Contract]) -> Self {
+        let speaks_of = |name: &str| after.iter().any(|contract| names(&contract.expr, name));
         let inner = params
             .strip_prefix('(')
             .and_then(|s| s.strip_suffix(')'))
@@ -768,19 +848,26 @@ impl Called {
     }
 
     /// After it.
-    fn check(&self, code: &mut Code<'_>, func: &FnDecl, ensures: &[&Contract], again: &[String]) {
+    fn check(&self, code: &mut Code<'_>, func: &FnDecl, after: &After<'_>, again: &[String]) {
         code.put(
             &format!("    #[cfg(debug_assertions)]\n    {{ {}\n", again.join(" ")),
             func.head_span.line,
         );
         let takes_self = self.kept.iter().any(|kept| kept.arg == "self");
-        for contract in ensures {
+        let mut covered = 0;
+        for contract in &after.contracts {
             let expr = if takes_self {
                 renamed(&contract.expr, "self", "__rsfx_self")
             } else {
                 contract.expr.clone()
             };
-            code.assert(contract, &expr, "ensures");
+            if contract.kind == ContractKind::Covers {
+                let id = cover_id(after.placed, covered);
+                covered += 1;
+                code.cover(contract, &expr, after.covers, &id);
+            } else {
+                code.assert(contract, &expr);
+            }
         }
         code.put("    }\n", func.body_span.line);
     }

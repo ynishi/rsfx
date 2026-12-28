@@ -26,6 +26,8 @@ thread_local! {
     static __RSFX_LINES: std::cell::RefCell<Vec<(bool, String)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The places this case came to, and how many of all came to each.
     static __RSFX_HIT: std::cell::RefCell<std::collections::BTreeSet<&'static str>> = const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+    /// The `covers` this case met, by name; `false`: the expression panicked.
+    static __RSFX_COVERED: std::cell::RefCell<std::collections::BTreeMap<&'static str, bool>> = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
     static __RSFX_OUTCOME: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
     static __RSFX_SAID: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
@@ -883,8 +885,60 @@ struct __RsfxAsk<'a> {
     meets: &'a dyn Fn(&[__RsfxTree]) -> bool,
     /// The places in it, each with its line and the place before it.
     sites: &'a [(&'static str, usize, Option<&'static str>)],
+    covers: &'a [__RsfxCover],
     /// `None`: it says nothing of these.
     holds: &'a dyn Fn(u64, &[__RsfxTree]) -> Option<bool>,
+}
+
+/// What at least one case has to meet.
+struct __RsfxCover {
+    id: &'static str,
+    /// As it is written, with its word and without.
+    clause: &'static str,
+    expr: &'static str,
+    line: usize,
+}
+
+/// Looks at what a function `covers` when it gives back.
+fn __rsfx_cover(id: &'static str, seen: impl FnOnce() -> bool) {
+    // It may call what has a `covers` of its own: nothing is held while it runs.
+    let seen = __rsfx_caught(seen);
+    __RSFX_COVERED.with(|covered| {
+        let mut covered = covered.borrow_mut();
+        match seen {
+            Some(true) => { covered.entry(id).or_insert(true); }
+            Some(false) => {}
+            // In a case it panicked in it is not met, whatever another call says.
+            None => { covered.insert(id, false); }
+        }
+    });
+}
+
+/// How many cases met each `covers`, and in how many it panicked.
+type __RsfxCovered = std::collections::BTreeMap<&'static str, (usize, usize)>;
+
+/// What is said behind a `covers` that panicked.
+fn __rsfx_broke(cases: usize) -> String {
+    if cases == 0 { String::new() } else { format!(" (it panicked in {cases})") }
+}
+
+/// The `covers` that no case met; empty where each was met.
+fn __rsfx_uncovered(ask: &__RsfxAsk<'_>, covered: &__RsfxCovered) -> String {
+    let of = |cover: &__RsfxCover| covered.get(cover.id).copied().unwrap_or((0, 0));
+    let never = ask.covers.iter().filter(|cover| of(cover).0 == 0);
+    let never = never.map(|cover| format!("`{}` (line {}){}", cover.clause, cover.line, __rsfx_broke(of(cover).1)));
+    never.collect::<Vec<_>>().join(", ")
+}
+
+/// How many cases met each `covers`, for the end of a line; empty where there is none.
+fn __rsfx_covered(ask: &__RsfxAsk<'_>, covered: &__RsfxCovered) -> String {
+    if ask.covers.is_empty() { return String::new(); }
+    let said = ask.covers.iter().enumerate().map(|(at, cover)| {
+        let (met, broke) = covered.get(cover.id).copied().unwrap_or((0, 0));
+        let unit = if at == 0 { " cases" } else { "" };
+        format!("`{}` in {met}{unit}{}", cover.expr, __rsfx_broke(broke))
+    });
+    format!("; covered {}", said.collect::<Vec<_>>().join(", "))
 }
 
 fn __rsfx_hit(place: &'static str) {
@@ -935,6 +989,7 @@ fn __rsfx_try(ask: &__RsfxAsk<'_>) -> Result<bool, String> {
     let mut hits = std::collections::BTreeMap::new();
     // The cases in which it refused, and with what.
     let mut declined = (0usize, "");
+    let mut covered = __RsfxCovered::new();
     for attempt in 0..cases.saturating_mul(50) {
         if passed >= cases || (had == 0 && attempt >= 100) { break; }
         let case = rng.next_u64();
@@ -947,6 +1002,7 @@ fn __rsfx_try(ask: &__RsfxAsk<'_>) -> Result<bool, String> {
         had += 1;
         if !(ask.meets)(&made) { continue; }
         __RSFX_HIT.with(|hit| hit.borrow_mut().clear());
+        __RSFX_COVERED.with(|met| met.borrow_mut().clear());
         __RSFX_OUTCOME.with(|outcome| outcome.set(None));
         let held = (ask.holds)(case, &made);
         __RSFX_HIT.with(|hit| hit.borrow().iter().for_each(|place| *hits.entry(*place).or_insert(0) += 1));
@@ -954,6 +1010,12 @@ fn __rsfx_try(ask: &__RsfxAsk<'_>) -> Result<bool, String> {
             Some(true) => {
                 passed += 1;
                 if let Some(refusal) = __RSFX_OUTCOME.with(|outcome| outcome.get()) { declined = (declined.0 + 1, refusal); }
+                __RSFX_COVERED.with(|met| {
+                    for (id, is_met) in met.borrow().iter() {
+                        let (met, broke) = covered.entry(*id).or_insert((0, 0));
+                        if *is_met { *met += 1 } else { *broke += 1 }
+                    }
+                });
                 continue;
             }
             None => { unsaid += 1; continue; }
@@ -978,7 +1040,8 @@ fn __rsfx_try(ask: &__RsfxAsk<'_>) -> Result<bool, String> {
         } else {
             format!("none of the inputs generated meets its `requires` ({})", ask.requires)
         };
-        if !ask.is_asked { return Err(why); }
+        // What it `covers` was to be met.
+        if !ask.is_asked && ask.covers.is_empty() { return Err(why); }
         __rsfx_say(true, format!("NOT TESTED {name}: {why}"));
         return Ok(false);
     }
@@ -990,12 +1053,19 @@ fn __rsfx_try(ask: &__RsfxAsk<'_>) -> Result<bool, String> {
         __RsfxKind::Verified => ("PASS", ""),
         __RsfxKind::Smoke => ("SMOKE", "; no contract asserted"),
     };
-    if passed < cases {
+    let ran = if passed < cases {
         let what = if unsaid > 0 { "were such that it says something" } else { "met its `requires`" };
-        __rsfx_say(false, format!("{label} {name} (only {passed} of {cases} cases {what}, base_seed={seed}{smoke_note}){missed}"));
+        format!("only {passed} of {cases} cases {what}, base_seed={seed}")
     } else {
-        __rsfx_say(false, format!("{label} {name} ({passed} cases, base_seed={seed}{smoke_note}){missed}"));
+        format!("{passed} cases, base_seed={seed}")
+    };
+    let uncovered = __rsfx_uncovered(ask, &covered);
+    if !uncovered.is_empty() {
+        __rsfx_say(true, format!("UNCOVERED {name} ({ran}): no case met {uncovered}{missed}"));
+        return Ok(false);
     }
+    let covered = __rsfx_covered(ask, &covered);
+    __rsfx_say(false, format!("{label} {name} ({ran}{smoke_note}){missed}{covered}"));
     Ok(true)
 }
 

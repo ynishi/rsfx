@@ -1,5 +1,6 @@
 pub mod port;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
@@ -8,7 +9,7 @@ use serde::Serialize;
 use crate::app::port::{ExecOutput, RustCompiler, SourceStore, VerusVerifier};
 use crate::domain::ast::{Diagnostic, Item, Program};
 use crate::domain::effect_check::check_effects;
-use crate::domain::lower::{LoweredRust, lower_to_rust};
+use crate::domain::lower::{CoversIn, LoweredRust, lower_to_rust, lower_with};
 use crate::domain::parser::{parse_program, resolve_program_symbols};
 use crate::domain::pbt_lower::{Asked, LoweredPbt, lower_to_pbt};
 use crate::domain::symbols::{Lines, lines_of_functions};
@@ -210,7 +211,7 @@ pub fn check_source(
         });
     };
 
-    let lowered = lower_to_rust(&program);
+    let lowered = lower_with(&program, CoversIn::Typed, &BTreeMap::new());
     let gen_rs = work_dir.join(generated_rs_name(input));
     store.write_generated(&gen_rs, &lowered.code)?;
     let is_lib = !program

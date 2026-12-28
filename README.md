@@ -27,8 +27,8 @@ Pure Rust-based language with typed effects, linear resources, and verifiable co
 3. **Module & Resource Contracts (`#[allow_effects]`, `#[deps]`, `#[owns]`, `#[no_alloc]`)**
    Module attributes enforce dependency direction, aggregate ownership roots, effect ceilings, contract coverage (`#[require_contracts]`), and allocation-free hot paths statically.
 
-4. **Gradual Verification (`requires` / `ensures`, `#[property]`, Verus)**
-   Contracts are plain Rust expressions: checked at runtime (`requires` / debug `ensures`), exercised automatically by deterministic property-based testing (`rsfx test`), and selectively lowered to `verus!` for SMT proofs (`rsfx emit-verus` / `rsfx verify`).
+4. **Gradual Verification (`requires` / `ensures` / `covers`, `#[property]`, Verus)**
+   Contracts are plain Rust expressions: checked at runtime (`requires` / debug `ensures`), exercised automatically by deterministic property-based testing (`rsfx test`), and selectively lowered to `verus!` for SMT proofs (`rsfx emit-verus` / `rsfx verify`). A `covers` clause is for `rsfx test` alone: it fails when no passing case meets the condition.
 
 ## Minimal Example
 
