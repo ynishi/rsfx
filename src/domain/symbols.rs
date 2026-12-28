@@ -370,8 +370,9 @@ pub struct Symbols {
     /// The types a value of which must be consumed, with whether it may be dropped where a
     /// function leaves by an error (`#[linear(or_error)]`).
     linear: BTreeMap<String, bool>,
-    /// The structs marked `#[linear(ghost)]`. What holds one is linear, and no ghost by that.
-    pub ghosts: BTreeSet<String>,
+    /// The structs marked `#[linear(ghost)]`, by module and name. What holds one is linear, and
+    /// no ghost by that.
+    ghosts: BTreeSet<(String, String)>,
     /// The fields of each struct, and of each variant (`Enum::Variant`), in order.
     shapes: BTreeMap<String, Vec<String>>,
     variants: HashMap<String, Vec<String>>,
@@ -455,6 +456,18 @@ impl Imports {
 pub struct Found {
     pub module: String,
     pub path: Vec<String>,
+}
+
+/// What a type is, as far as a `#[linear(ghost)]` asks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeAt {
+    /// Of the standard library, by its path there (`marker::PhantomData`).
+    Std(String),
+    /// A `#[linear(ghost)]` struct of this name.
+    Ghost(String),
+    /// `()`.
+    Unit,
+    Other,
 }
 
 /// A variant of an enum of the program, written `Enum::Variant`.
@@ -716,7 +729,7 @@ impl Symbols {
                 Item::LinearStruct(decl, mark) => {
                     self.linear.insert(decl.name.clone(), mark.or_error);
                     if mark.ghost {
-                        self.ghosts.insert(decl.name.clone());
+                        self.ghosts.insert((module.to_string(), decl.name.clone()));
                     }
                     self.collect_raw_names(&decl.raw_struct, module);
                 }
@@ -950,6 +963,46 @@ impl Symbols {
     /// Whether it is a struct of the program (and no enum or variant).
     pub fn is_struct(&self, name: &str) -> bool {
         self.shapes.contains_key(name) && !name.contains("::")
+    }
+
+    /// What a path to a type leads to, through `use` and `type`.
+    pub fn type_at(&self, path: &[String], module: &str) -> TypeAt {
+        let mut path = path.to_vec();
+        let mut module = module.to_string();
+        for _ in 0..MOST_STEPS {
+            let found = self.expand(&path, &module);
+            let Some(first) = found.first() else { break };
+            let is_std = first.path.first().is_some_and(|first| is_std(first));
+            if let [_, inside @ ..] = first.path.as_slice()
+                && is_std
+            {
+                return TypeAt::Std(inside.join("::"));
+            }
+            let own = found.iter().find_map(|found| match found.path.as_slice() {
+                [name] => Some((found.module.clone(), name.clone())),
+                _ => None,
+            });
+            let Some(own) = own else { break };
+            let Some(target) = self.aliases.get(&own) else {
+                return if self.ghosts.contains(&own) {
+                    TypeAt::Ghost(own.1)
+                } else {
+                    TypeAt::Other
+                };
+            };
+            if target.by_ref {
+                break;
+            }
+            if target.is_tuple() && target.args.is_empty() {
+                return TypeAt::Unit;
+            }
+            (path, module) = (vec![target.name.clone()], own.0);
+        }
+        TypeAt::Other
+    }
+
+    pub fn has_ghosts(&self) -> bool {
+        !self.ghosts.is_empty()
     }
 
     /// Whether a name leads to a `struct Name;` of the program: as a pattern it binds nothing, and
@@ -2152,7 +2205,10 @@ impl RawCode<'_> {
 
     fn value(&self, name: &impl Spanned, value: &impl Spanned) -> Placed<'static> {
         let body = format!("{{ {} }}", self.slice(value.span()));
-        self.code(self.slice(name.span()), body, value.span())
+        let mut placed = self.code(self.slice(name.span()), body, value.span());
+        // It has a `{ ` that the text has not.
+        placed.raw_at = value.span().byte_range().start.checked_sub(2);
+        placed
     }
 
     fn method(&self, sig: &syn::Signature, block: &syn::Block) -> Placed<'static> {

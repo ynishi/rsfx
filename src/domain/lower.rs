@@ -273,7 +273,11 @@ fn lower_items(
                 lower_docs(&block.inner_docs, out, span_map, out_line);
                 for member in &block.raw_items {
                     lower_docs(&member.docs, out, span_map, out_line);
-                    let (text, first) = (&member.text, member.span.line);
+                    // It is read as what it is in its `impl`.
+                    let (head, first) = ("impl T {", member.span.line);
+                    let whole = format!("{head}{}}}", member.text);
+                    let text = apply_edits(&whole, &moves_in(&whole, first, module, symbols));
+                    let text = &text[head.len()..text.len() - 1];
                     lower_lines(text, first, &BTreeSet::new(), out, span_map, out_line);
                 }
                 for placed in symbols.methods_of(block, module) {

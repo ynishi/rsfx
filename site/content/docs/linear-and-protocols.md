@@ -7,6 +7,8 @@ Rust's affine type system prevents double-use, while `#[linear]` in `rsfx` also 
 
 Taking a `#[linear]` struct apart (`let Token { id } = token;`) consumes it, too: `token` cannot be used after that, also where Rust alone would only copy what is bound. To read a field and keep the value, write `token.id`.
 
+One second use is not refused yet: of a value that a pattern may leave where it is, such as in a `match` with a `_` arm, or of one that is taken apart inside of a tuple or an `Option` (`Some(Token { id })`).
+
 ## 1-to-1 linear consumption, grades, and state transitions
 
 Linear values must be consumed along every control-flow path, including `if`/`match` branches and `?` early returns. Combined with graded effects (`Audit[1]`) and indexed state transitions (`Conn(Disconnected -> Authenticated)`), protocols are checked statically:

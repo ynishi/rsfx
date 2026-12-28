@@ -19,7 +19,7 @@ and this project adheres to
 
 ### Changed
 
-- A `#[linear]` struct is used up where a pattern takes it apart (`let Token { id } = token;`), which the generated Rust writes as `{ token }`: rustc refuses to use `token` again (`E0382`), where it only copied what is bound. Write `token.id` to read a field and keep the value (#35).
+- A `#[linear]` struct is used up where a pattern takes it apart (`let Token { id } = token;`), which the generated Rust moves to a variable first: rustc refuses to use `token` again (`E0382`), where it only copied what is bound. Write `token.id` to read a field and keep the value. This holds where the pattern cannot fail and names the struct itself, not in a `match` with a `_` arm or inside of a tuple or an `Option` (#35).
 - `rsfx test` says `SMOKE` rather than `PASS` of a function that ran without a panic but has nothing of substance to hold to, and counts the two apart (#30).
 - Hold the names of the built-in effects, and of those `rsfx` gives to the standard library, in one place (#24).
 - A name in `with { .. }`, in an effect alias or in `#[allow_effects(..)]` that is no effect and no alias is `E0103`, where it was taken for an effect of that name; declare it, as with `#[effect] trait Marked {}` (#42).

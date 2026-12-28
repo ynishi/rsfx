@@ -104,7 +104,7 @@ fn another_name_binds_a_linear_value_and_does_not_take_it_apart() {
 }
 
 /// A linear struct whose field is `Copy`, one with nothing to bind, and one that holds another.
-const TWICE: &str = "#[linear]\npub struct T { id: u64 }\n#[linear]\npub struct G(std::marker::PhantomData<u8>);\npub struct H { g: G }\nfn eat(t: T) -> u64 { let T { id } = t; id }\nfn done(g: G) { let G(_) = g; }\npub trait Go { fn go(&self, t: T) -> u64; }\npub struct A;\n";
+const TWICE: &str = "#[linear]\npub struct T { id: u64 }\n#[linear]\npub struct G(std::marker::PhantomData<u8>);\npub struct H { g: G }\nfn eat(t: T) -> u64 { let T { id } = t; id }\nfn done(g: G) { let G(_) = g; }\npub trait Go { const N: fn(T) -> u64 = eat; fn go(&self, t: T) -> u64; }\npub struct A;\n#[linear]\npub struct U;\nfn end(u: U) { let U = u; }\n";
 
 /// Rust moves nothing where a pattern binds only what is `Copy`, and would let each of these pass.
 #[test]
@@ -121,10 +121,21 @@ fn a_linear_struct_taken_apart_is_used_up() {
         "fn f(g: G) { (0..3).for_each(|_| { let G(_) = g; }); }",
         "fn f(h: H) { let G(_) = h.g; let G(_) = h.g; let H { g } = h; done(g); }",
         "impl T { fn f(self) -> u64 { let T { id } = self; eat(self) + id } }",
+        "fn f(u: U) { let U = u; let U = u; }",
+        "fn f(u: U) { let U = u; end(u); }",
+        "fn f(u: U) { match u { U => end(u) } }",
+        "fn f(b: Box<T>) -> u64 { let T { id } = *b; eat(*b) + id }",
+        "fn f(t: T) -> u64 { let T { id } = t else { return 0 }; eat(t) + id }",
+        // No statement starts with these.
+        "fn f(t: T) -> u64 { 1 + match t { T { id } => eat(t) + id } }",
+        "fn f(t: T) -> u64 { if false { 0 } else if let T { id } = t { eat(t) + id } else { 1 } }",
         // Rust that rsfx passes on.
         "impl Go for A { fn go(&self, t: T) -> u64 { let T { id } = t; eat(t) + id } }",
         "pub trait Has { fn has(&self, t: T) -> u64 { let T { id } = t; eat(t) + id } }",
         "#[effect]\npub trait Port { fn port(&self, t: T) -> u64 { let T { id } = t; eat(t) + id } }",
+        "static F: fn(T) -> u64 = |t| { let T { id } = t; eat(t) + id };",
+        "impl Go for A { const N: fn(T) -> u64 = |t| { let T { id } = t; eat(t) + id }; fn go(&self, t: T) -> u64 { eat(t) } }",
+        "impl Go for A { const N: fn(T) -> u64 = |t| { let T { id } = t; eat(t) + id }; fn go(&self, t: T) -> u64 with {} { eat(t) } }",
         "fn f() { fn inner(t: T) -> u64 { let T { id } = t; eat(t) + id } }",
     ]
     .iter()
@@ -135,7 +146,7 @@ fn a_linear_struct_taken_apart_is_used_up() {
         assert!(
             ["error[E0382] main.rsfx:1", "error[E0507] main.rsfx:1"]
                 .iter()
-                .any(|start| said.starts_with(start)),
+                .any(|start| said.contains(start)),
             "{code}: {said}"
         );
     }
@@ -146,6 +157,12 @@ fn a_linear_struct_that_is_used_once_on_each_way_is_fine() {
     for (at, code) in [
         "fn f(t: T) -> u64 { let T { ref id } = t; *id }",
         "fn f(t: T) -> u64 { match t { T { ref id } => *id } }",
+        "fn f(t: T) -> u64 { let id = match t { T { ref id } => id }; *id }",
+        "fn f(mut t: T) -> u64 { t.id += 1; let T { ref mut id } = t; *id += 1; *id }",
+        "fn f(t: T, u: U) -> u64 { let U = u; let T { id } = t; id }",
+        "fn f(b: Box<T>) -> u64 { let T { id } = *b; id }",
+        "#[allow(irrefutable_let_patterns)]\nfn f(t: T) -> u64 { let T { id } = t else { return 0 }; id }",
+        "fn f(t: T) -> u64 { 1 + match t { T { id } => id } }",
         "fn f(t: T, b: bool) -> u64 { if b { let T { id } = t; id } else { eat(t) } }",
         "fn f(mut t: T) -> u64 { let T { id } = t; t = T { id }; eat(t) }",
         "fn f(t: T) -> u64 { loop { let T { id } = t; return id; } }",
@@ -170,6 +187,28 @@ fn a_linear_struct_that_is_used_once_on_each_way_is_fine() {
     }
 }
 
+/// It is let go at the end of the block, as if it still stood where it was.
+#[test]
+fn a_struct_that_is_taken_apart_is_dropped_no_sooner() {
+    let program = r#"use std::cell::Cell;
+#[linear]
+struct Locked<'a> { id: u64, held: &'a Cell<bool> }
+impl Drop for Locked<'_> { fn drop(&mut self) { self.held.set(false); } }
+fn by_let(l: Locked, held: &Cell<bool>) -> (u64, bool) { let Locked { id, .. } = l; (id, held.get()) }
+fn by_match(l: Locked, held: &Cell<bool>) -> (u64, bool) { let id = match l { Locked { id, .. } => id }; (id, held.get()) }
+fn main() with { Console } {
+    let held = Cell::new(true);
+    println!("{:?}", by_let(Locked { id: 1, held: &held }, &held));
+    held.set(true);
+    println!("{:?} {}", by_match(Locked { id: 2, held: &held }, &held), held.get());
+}
+"#;
+    assert_eq!(
+        said_by("run", "drop", program),
+        "(1, true)\n(2, true) false\n"
+    );
+}
+
 #[test]
 fn what_is_taken_apart_is_moved_in_the_rust_that_is_made() {
     let program = "#[linear]\nstruct T { id: u64 }\nstruct P { id: u64 }\nfn f(t: T, p: P) -> u64 {\n    let T { id } = t;\n    let P { id: n } = p;\n    id + n\n}\n";
@@ -181,7 +220,7 @@ fn what_is_taken_apart_is_moved_in_the_rust_that_is_made() {
     struct P { id: u64 }
 
     fn f(t: T, p: P) -> u64 {
-        let T { id } = { t };
+        let __rsfx_taken = t; let T { id } = __rsfx_taken;
         let P { id: n } = p;
         id + n
     }
@@ -255,22 +294,54 @@ fn a_ghost_holds_nothing_at_run_time() {
         let said = said_by("check", &format!("nothing-{at}"), &program);
         assert_eq!(said, "OK\n", "{held}");
     }
-    for (at, (held, ty)) in [
-        ("pub struct G { n: u64 }", "holds `u64` in `n`"),
-        ("pub struct G((), String);", "holds `String` in `1`"),
-        ("pub struct G<T>(T);", "holds `T` in `0`"),
-        ("pub struct G<P>(P);", "holds `P` in `0`"),
-        ("pub struct G([u8; 0]);", "holds `[u8; 0]` in `0`"),
-        ("pub struct G(&'static P);", "holds `&'static P` in `0`"),
-        ("pub struct G(Lent);", "holds `Lent` in `0`"),
-        ("pub struct G(Option<P>);", "holds `Option<P>` in `0`"),
-        ("pub struct G(fn() -> P);", "holds `fn() -> P` in `0`"),
-        // Neither says of itself that it is nothing at run time.
-        ("pub struct G(L);", "holds `L` in `0`"),
-        ("pub struct G(E);", "holds `E` in `0`"),
-        ("pub struct G(H);", "holds `H` in `0`"),
+    // With the line it is said on, behind the 10 lines above and the mark.
+    for (at, (held, line, what)) in [
+        ("pub struct G { n: u64 }", 12, "holds `u64` in `n`"),
+        (
+            "pub struct G {\n    p: P,\n    n: u64,\n}",
+            14,
+            "holds `u64` in `n`",
+        ),
+        ("pub struct G((), String);", 12, "holds `String` in `1`"),
+        ("pub struct G<T>(T);", 12, "holds `T` in `0`"),
+        ("pub struct G<P>(P);", 12, "holds `P` in `0`"),
+        ("pub struct G([u8; 0]);", 12, "holds `[u8; 0]` in `0`"),
+        ("pub struct G(&'static P);", 12, "holds `&'static P` in `0`"),
+        ("pub struct G(Lent);", 12, "holds `Lent` in `0`"),
+        ("pub struct G(Option<P>);", 12, "holds `Option<P>` in `0`"),
+        ("pub struct G(fn() -> P);", 12, "holds `fn() -> P` in `0`"),
+        // None says of itself that it is nothing at run time.
+        ("pub struct G(L);", 12, "holds `L` in `0`"),
+        ("pub struct G(E);", 12, "holds `E` in `0`"),
+        ("pub struct G(H);", 12, "holds `H` in `0`"),
         (
             "pub struct G;\nimpl Drop for G { fn drop(&mut self) {} }",
+            13,
+            "has an `impl Drop`",
+        ),
+        (
+            "pub struct G;\nuse std::ops::Drop as D;\nimpl D for G { fn drop(&mut self) {} }",
+            14,
+            "has an `impl Drop`",
+        ),
+        (
+            "pub struct G;\nfn f() {\n    impl Drop for G { fn drop(&mut self) {} }\n}",
+            14,
+            "has an `impl Drop`",
+        ),
+        (
+            "pub struct G;\nimpl E { fn f() {\n    impl Drop for G { fn drop(&mut self) {} }\n} }",
+            14,
+            "has an `impl Drop`",
+        ),
+        (
+            "pub struct G;\nconst _: () = { impl Drop for G { fn drop(&mut self) {} } };",
+            13,
+            "has an `impl Drop`",
+        ),
+        (
+            "pub struct G;\nimpl Drop for G { fn drop(&mut self) with {} {} }",
+            13,
             "has an `impl Drop`",
         ),
     ]
@@ -280,15 +351,42 @@ fn a_ghost_holds_nothing_at_run_time() {
         let program = format!("{start}#[linear(ghost)]\n{held}\nfn main() {{}}\n");
         let said = said_by("check", &format!("something-{at}"), &program);
         assert!(
-            said.starts_with("error[E0205] main.rsfx:12: ghost `G` ")
-                || said.starts_with("error[E0205] main.rsfx:13: ghost `G` "),
+            said.starts_with(&format!("error[E0205] main.rsfx:{line}: ghost `G` {what}")),
             "{held}: {said}"
         );
-        assert!(said.contains(ty), "{held}: {said}");
     }
+}
+
+/// A name alone does not say which struct or trait it is.
+#[test]
+fn a_ghost_is_told_from_what_has_its_name_in_another_module() {
+    let ghost = "mod a { #[linear(ghost)] pub struct Q; }\nmod b {\n    pub struct Q(pub u64);\n    #[linear(ghost)] pub struct X(pub Q);\n}\nfn main() {}\n";
+    let said = said_by("check", "own-ghost", ghost);
+    assert!(
+        said.contains("error[E0205] main.rsfx:4: ghost `X` holds `Q` in `0`"),
+        "{said}"
+    );
+
     let own = "mod m { pub struct PhantomData(pub u64); }\nuse m::PhantomData;\n#[linear(ghost)]\npub struct G(PhantomData);\nfn main() {}\n";
     let said = said_by("check", "own-phantom", own);
     assert!(said.starts_with("error[E0205] main.rsfx:4: "), "{said}");
+
+    for (name, program) in [
+        (
+            "std-phantom",
+            "mod m { pub struct PhantomData(pub u64); }\n#[linear(ghost)]\npub struct G(std::marker::PhantomData<u8>);\nfn main() {}\n",
+        ),
+        (
+            "own-drop",
+            "mod m { pub trait Drop { fn go(&self); } }\n#[linear(ghost)]\npub struct G;\nimpl m::Drop for G { fn go(&self) {} }\nfn main() {}\n",
+        ),
+        (
+            "far-ghost",
+            "mod a { #[linear(ghost)] pub struct Q; }\nmod b { use super::a::Q as R; #[linear(ghost)] pub struct X { r: R, q: crate::a::Q } }\nfn main() {}\n",
+        ),
+    ] {
+        assert_eq!(said_by("check", name, program), "OK\n", "{name}");
+    }
 }
 
 #[test]
