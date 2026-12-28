@@ -580,6 +580,11 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Whether no name goes on here: a keyword at the end of one (`starts_with`) is none.
+    fn is_at_word_start(&self) -> bool {
+        !self.src[..self.pos].ends_with(is_ident_continue)
+    }
+
     /// Detect `mod foo;` / `pub mod foo;` external module declarations, with attributes or without.
     fn looks_like_mod_decl(&self) -> bool {
         let mut ahead = self.lookahead();
@@ -1279,7 +1284,10 @@ impl<'a> Parser<'a> {
         let start = self.pos;
         let mut depth = 0usize;
         while let Some(ch) = self.peek_char() {
-            if depth == 0 && (matches!(ch, ';' | '{') || self.starts_with_keyword("with")) {
+            if depth == 0
+                && (matches!(ch, ';' | '{')
+                    || (self.is_at_word_start() && self.starts_with_keyword("with")))
+            {
                 break;
             }
             if self.consume_opaque()? {
@@ -1305,9 +1313,10 @@ impl<'a> Parser<'a> {
             if paren_depth == 0
                 && angle_depth == 0
                 && (self.peek_char() == Some('{')
-                    || self.starts_with_keyword("with")
-                    || self.starts_with_keyword("requires")
-                    || self.starts_with_keyword("ensures"))
+                    || (self.is_at_word_start()
+                        && (self.starts_with_keyword("with")
+                            || self.starts_with_keyword("requires")
+                            || self.starts_with_keyword("ensures"))))
             {
                 break;
             }

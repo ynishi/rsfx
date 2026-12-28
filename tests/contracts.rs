@@ -288,3 +288,24 @@ fn main() {}
         );
     }
 }
+
+#[test]
+fn a_name_that_ends_in_the_word_of_a_clause_stays_whole() {
+    let src = r#"
+fn it_ensures(n: usize) -> bool { n < 100 }
+
+pub fn after_a(x: &str) -> usize
+    requires x.starts_with("a") || x.is_empty()
+    ensures it_ensures(result) || x.ends_with("a")
+{
+    x.len()
+}
+
+fn main() {}
+"#;
+    let dir = write("words_of_clauses", src);
+    let (ok, said) = rsfx(&dir, "check");
+    assert!(ok && said == "OK\n", "{said}");
+    let (ok, said) = rsfx(&dir, "test");
+    assert!(ok && said.contains("PASS after_a"), "{said}");
+}
