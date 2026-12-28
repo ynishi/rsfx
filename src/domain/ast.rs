@@ -334,7 +334,8 @@ pub struct FnDecl {
     pub docs: Vec<DocComment>,
     /// The inner doc comments at the start of the body, which has blanks in their place.
     pub inner_docs: Vec<DocComment>,
-    /// Outer attributes (`#[must_use]`, ...), passed through to Rust.
+    /// Its attributes (`#[must_use]`, ...), passed through to Rust. Behind the outer ones are the
+    /// inner ones of the body, which has blanks in their place, as outer ones.
     pub attrs: Vec<Attr>,
     /// Visibility and qualifiers before `fn` (`pub(crate) const `), with a trailing space.
     pub visibility: String,

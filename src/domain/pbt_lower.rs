@@ -6,7 +6,7 @@ use quote::ToTokens;
 
 use crate::domain::ast::{Attr, ContractKind, Effect, EffectTraitDecl, FnDecl, Item, Program};
 use crate::domain::fitted::Fitted;
-use crate::domain::lower::{LoweredRust, lower_with, renamed};
+use crate::domain::lower::{LoweredRust, checked_name, lower_with, renamed};
 use crate::domain::own_types::{Given, OwnTypes, cfg_of, cfgs};
 use crate::domain::reach::{Site, Sites, marked};
 use crate::domain::symbols::{Open, Placed, Symbols, head_of, submodule};
@@ -544,7 +544,7 @@ impl Walk<'_> {
                     .iter()
                     .any(|one| one.kind == ContractKind::Ensures);
                 let own = match is_const && ensures {
-                    true => format!("__rsfx_checked_{}", func.name.trim_start_matches("r#")),
+                    true => checked_name(&func.name),
                     false => func.name.clone(),
                 };
                 let own = format!("{own}{}", fitted.given);

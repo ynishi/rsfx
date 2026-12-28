@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use proc_macro2::{TokenStream, TokenTree};
-use quote::ToTokens;
+use proc_macro2::{Ident, TokenStream, TokenTree};
+use quote::{ToTokens, quote};
 use syn::parse::Parser;
 use syn::spanned::Spanned;
 
@@ -312,8 +312,15 @@ fn lower_function(
     // Docs and attributes stand on the function that has the name, which is written first.
     lower_docs(&func.docs, out, span_map, out_line);
     let is_of_rust = |attr: &&Attr| !attr.is_property() && !attr.is_no_alloc();
+    let ensures = func
+        .contracts
+        .iter()
+        .filter(|contract| contract.kind == ContractKind::Ensures);
+    let ensures: Vec<&Contract> = ensures.collect();
+    let is_split = !ensures.is_empty() && !placed.of_trait;
     for attr in func.attrs.iter().filter(is_of_rust) {
-        let (text, first) = (&attr.text, attr.span.line);
+        let of_split = is_split.then(|| without_expect(&attr.text)).flatten();
+        let (text, first) = (of_split.as_ref().unwrap_or(&attr.text), attr.span.line);
         lower_lines(text, first, &BTreeSet::new(), out, span_map, out_line);
     }
     let head_line = func.head_span.line;
@@ -327,15 +334,10 @@ fn lower_function(
     let head = |visibility: &str, name: &str, params: &str| {
         format!("{visibility}fn {name}{generics}{params}{ret} {{\n")
     };
-    let ensures = func
-        .contracts
-        .iter()
-        .filter(|contract| contract.kind == ContractKind::Ensures);
-    let ensures: Vec<&Contract> = ensures.collect();
-    let own_name = func.name.trim_start_matches("r#");
-    // What can run without the check is there still when the check is not.
+    // What can run without the check is there still when the check is not. What the program says
+    // of a lint comes last, and holds.
     let beside = format!(
-        "{}#[allow(dead_code, clippy::all)]\n",
+        "#[allow(dead_code, clippy::all)]\n{}",
         kept_attrs(&func.attr_text())
     );
     if ensures.is_empty() {
@@ -374,10 +376,10 @@ fn lower_function(
     }
     // A `const fn` cannot check itself: a function that is no `const` does, for `rsfx test`.
     let is_const = words.contains(&"const");
-    let (body_name, checked_name) = if is_const {
-        (func.name.clone(), format!("__rsfx_checked_{own_name}"))
+    let (body_name, outer_name) = if is_const {
+        (func.name.clone(), checked_name(&func.name))
     } else {
-        (format!("__rsfx_body_{own_name}"), func.name.clone())
+        (made_name("body", &func.name), func.name.clone())
     };
     let outer = if is_const {
         func.visibility.replace("const ", "")
@@ -398,9 +400,11 @@ fn lower_function(
         code.docs(&func.inner_docs);
         code.requires(func);
         code.body(placed, symbols);
-        code.put(&format!("}}\n{beside}"), func.body_span.line);
+        // It is as public as the function, where a lint may ask for a doc comment.
+        let doc = format!("/// `{}`, with a check of what it ensures.\n", func.name);
+        code.put(&format!("}}\n{doc}{beside}"), func.body_span.line);
     }
-    code.put(&head(&outer, &checked_name, &called.params), head_line);
+    code.put(&head(&outer, &outer_name, &called.params), head_line);
     if !is_const {
         code.docs(&func.inner_docs);
     }
@@ -443,18 +447,91 @@ fn lower_function(
     }
 }
 
-/// The attributes that hold for what is made beside a function, too.
+/// The function that checks a `const fn` of this name.
+pub fn checked_name(name: &str) -> String {
+    made_name("checked", name)
+}
+
+/// The name of what is made beside a function. The `_`s its own name starts with are counted: a
+/// name with `__` inside is no snake case, which a lint of the program may deny.
+fn made_name(kind: &str, name: &str) -> String {
+    let name = name.trim_start_matches("r#");
+    let bare = name.trim_start_matches('_');
+    match name.len() - bare.len() {
+        0 => format!("__rsfx_{kind}_{name}"),
+        more => format!("__rsfx_{kind}_{more}_{bare}"),
+    }
+}
+
+/// The attributes that hold for what is made beside a function, too: whether it is there, and what
+/// is about the code of the body. The others are about its name and its callers, or are macros,
+/// which are expanded once. In a trait `impl` the body is a closure, which has none of them.
 fn kept_attrs(attrs: &str) -> String {
+    let is_kept = |name: &str| {
+        matches!(
+            name,
+            "cfg"
+                | "allow"
+                | "expect"
+                | "warn"
+                | "deny"
+                | "forbid"
+                | "target_feature"
+                | "track_caller"
+        )
+    };
     let read = syn::Attribute::parse_outer
         .parse_str(attrs)
         .unwrap_or_default();
-    let kept = read.iter().filter(|attr| {
-        ["cfg", "allow"]
-            .iter()
-            .any(|name| attr.path().is_ident(name))
-    });
-    kept.map(|attr| format!("{}\n", attr.to_token_stream()))
+    read.iter()
+        .filter_map(|attr| for_split(attr.meta.to_token_stream(), &is_kept))
+        .map(|said| format!("{}\n", quote!(#[#said])))
         .collect()
+}
+
+/// The attribute of a function that is written as two, if that changes it.
+fn without_expect(attr: &str) -> Option<String> {
+    let read = syn::Attribute::parse_outer.parse_str(attr).ok()?;
+    let [read] = read.as_slice() else {
+        return None;
+    };
+    let own = read.meta.to_token_stream();
+    let said = for_split(own.clone(), &|_| true)?;
+    (said.to_string() != own.to_string()).then(|| quote!(#[#said]).to_string())
+}
+
+/// What an attribute (without its `#[ ]`) says of one of the two functions that a function is
+/// written as; of a `cfg_attr`, only the parts that are kept. What one of them is expected to
+/// warn of may be in the other, so an `expect` is an `allow`.
+fn for_split(attr: TokenStream, is_kept: &impl Fn(&str) -> bool) -> Option<TokenStream> {
+    let mut tokens: Vec<TokenTree> = attr.into_iter().collect();
+    let Some(TokenTree::Ident(name)) = tokens.first() else {
+        return is_kept("").then(|| tokens.into_iter().collect());
+    };
+    let (name, span) = (name.to_string(), name.span());
+    if name == "cfg_attr"
+        && let [_, TokenTree::Group(said)] = tokens.as_slice()
+    {
+        let said: Vec<TokenTree> = said.stream().into_iter().collect();
+        let is_comma =
+            |token: &TokenTree| matches!(token, TokenTree::Punct(p) if p.as_char() == ',');
+        let mut parts = said
+            .split(is_comma)
+            .map(|part| part.iter().cloned().collect::<TokenStream>());
+        let when = parts.next()?;
+        let kept: Vec<TokenStream> = parts
+            .filter(|part| !part.is_empty())
+            .filter_map(|part| for_split(part, is_kept))
+            .collect();
+        return (!kept.is_empty()).then(|| quote!(cfg_attr(#when, #(#kept),*)));
+    }
+    if !is_kept(&name) {
+        return None;
+    }
+    if name == "expect" {
+        tokens[0] = TokenTree::Ident(Ident::new("allow", span));
+    }
+    Some(tokens.into_iter().collect())
 }
 
 /// Where the generated Rust is written, with the line each of its lines comes from.

@@ -38,6 +38,7 @@ pub const fn known() -> u8 {
               
     1
 }
+/// `known`, with a check of what it ensures.
 #[allow(dead_code, clippy::all)]
 pub fn __rsfx_checked_known() -> u8 {
     #[allow(clippy::let_unit_value)]

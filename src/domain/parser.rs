@@ -424,6 +424,29 @@ impl<'a> Parser<'a> {
         text
     }
 
+    /// The inner attribute that starts here, as the outer one.
+    fn consume_inner_attr(&mut self) -> Option<Attr> {
+        let mut ahead = self.lookahead();
+        for mark in ['#', '!'] {
+            if ahead.peek_char() != Some(mark) {
+                return None;
+            }
+            ahead.bump();
+            ahead.skip_ws_and_comments();
+        }
+        if ahead.peek_char() != Some('[') {
+            return None;
+        }
+        let span = Span::new(ahead.line);
+        // One that is not closed is left for who reads the body.
+        let said = ahead.consume_balanced('[', ']').ok()?;
+        (self.pos, self.line) = (ahead.pos, ahead.line);
+        Some(Attr {
+            text: format!("#{said}"),
+            span,
+        })
+    }
+
     /// Skip whitespace and the comments that are no doc comments.
     fn skip_ws_and_non_doc_comments(&mut self) {
         self.skip_ws_and(false);
@@ -1126,7 +1149,7 @@ impl<'a> Parser<'a> {
 
     fn parse_fn_decl(&mut self, start_line: usize) -> Result<FnDecl> {
         let mut docs = Vec::new();
-        let attrs = self.consume_item_attrs(&mut docs)?;
+        let mut attrs = self.consume_item_attrs(&mut docs)?;
         let head_line = self.line;
         let visibility = self.consume_fn_qualifiers()?;
         if !self.consume_keyword("fn") {
@@ -1176,7 +1199,8 @@ impl<'a> Parser<'a> {
         self.skip_ws_and_comments();
         let body_start_line = self.line;
         let mut body = self.consume_balanced('{', '}')?;
-        let inner_docs = take_inner_docs(&mut body, body_start_line);
+        let (inner_docs, inner_attrs) = take_inner(&mut body, body_start_line);
+        attrs.extend(inner_attrs);
         parse_body(&body, body_start_line)?;
 
         Ok(FnDecl {
@@ -1429,11 +1453,13 @@ fn prepend_docs(item: &mut Item, mut docs: Vec<DocComment>) {
     *own = docs;
 }
 
-/// Take the inner doc comments at the start of a body out of it: they document the function, and
-/// stand before whatever rsfx writes into it. Blanks stay in their place, so that what follows
-/// keeps its place.
-fn take_inner_docs(body: &mut String, line: usize) -> Vec<DocComment> {
+/// Take the inner doc comments and the inner attributes at the start of a body out of it: they
+/// belong to the function, and rsfx writes code of its own before the body. An attribute is given
+/// back as the outer one that says the same (`#![allow(..)]` as `#[allow(..)]`). Blanks stay in
+/// their place, so that what follows keeps its place.
+fn take_inner(body: &mut String, line: usize) -> (Vec<DocComment>, Vec<Attr>) {
     let mut docs = Vec::new();
+    let mut attrs = Vec::new();
     let mut places = Vec::new();
     {
         let mut parser = Parser::new(body);
@@ -1442,18 +1468,21 @@ fn take_inner_docs(body: &mut String, line: usize) -> Vec<DocComment> {
         parser.bump();
         loop {
             parser.skip_ws_and_non_doc_comments();
-            if parser.doc_style() != Some(DocStyle::Inner) {
+            let start = parser.pos;
+            if parser.doc_style() == Some(DocStyle::Inner) {
+                docs.push(parser.consume_doc());
+            } else if let Some(attr) = parser.consume_inner_attr() {
+                attrs.push(attr);
+            } else {
                 break;
             }
-            let start = parser.pos;
-            docs.push(parser.consume_doc());
             places.push(start..parser.pos);
         }
     }
     for place in places {
         blank_out(body, place);
     }
-    docs
+    (docs, attrs)
 }
 
 fn parse_effect_set_inner(inner: &str, line: usize) -> Result<EffectSet> {
