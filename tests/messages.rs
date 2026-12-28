@@ -88,9 +88,13 @@ fn one_mistake_is_said_once() {
         "contract",
         &counter("with Work", "ensures Clock::now() > 0", ""),
     );
-    assert_eq!(said.len(), 1, "{said:#?}");
+    assert_eq!(said.len(), 2, "{said:#?}");
     assert!(
-        said[0].contains("main.rsfx:10: ") && said[0].ends_with("uses no effect"),
+        said[0].starts_with("warning[W0401] main.rsfx:10: "),
+        "{said:#?}"
+    );
+    assert!(
+        said[1].contains("main.rsfx:10: ") && said[1].ends_with("uses no effect"),
         "{said:#?}"
     );
 

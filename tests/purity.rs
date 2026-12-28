@@ -25,7 +25,10 @@ fn what_is_not_pure_is_said_and_what_is_pure_is_left_alone() {
         let as_expected = match first_line.strip_prefix("// refused: ") {
             Some(code) => {
                 seen.0 += 1;
-                !out.status.success() && said.starts_with(&format!("error[{code}]"))
+                !out.status.success()
+                    && said
+                        .lines()
+                        .any(|line| line.starts_with(&format!("error[{code}]")))
             }
             None => {
                 seen.1 += 1;

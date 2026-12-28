@@ -16,6 +16,7 @@ use adapter::fs_store::FsStore;
 use adapter::rustc::SystemRustc;
 use adapter::verus::SystemVerus;
 use app::port::RustCompiler;
+use domain::ast::Diagnostic;
 use domain::pbt_lower::Asked;
 
 #[derive(Parser)]
@@ -117,6 +118,9 @@ fn main() -> Result<ExitCode> {
                 eprintln!("{}", render_check_report(&report.check, false));
                 return Ok(ExitCode::FAILURE);
             }
+            for d in &report.check.diagnostics {
+                eprintln!("{d}");
+            }
             if let Some(bin) = report.output_bin {
                 println!("Built {}", bin.display());
             }
@@ -127,6 +131,9 @@ fn main() -> Result<ExitCode> {
             if !report.check.ok {
                 eprintln!("{}", render_check_report(&report.check, false));
                 return Ok(ExitCode::FAILURE);
+            }
+            for d in &report.check.diagnostics {
+                eprintln!("{d}");
             }
             if let Some(exec) = report.exec {
                 print!("{}", exec.stdout);
@@ -141,7 +148,7 @@ fn main() -> Result<ExitCode> {
         }
         Command::EmitRust { file, force } => {
             let (code, diagnostics) = app::emit_rust(&store, &file)?;
-            let has_errors = !diagnostics.is_empty();
+            let has_errors = diagnostics.iter().any(Diagnostic::is_error);
             for d in diagnostics {
                 eprintln!("{d}");
             }

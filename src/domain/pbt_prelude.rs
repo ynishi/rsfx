@@ -43,15 +43,21 @@ fn __rsfx_say(is_error: bool, line: String) {
     __RSFX_LINES.with(|lines| lines.borrow_mut().push((is_error, line)));
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum __RsfxKind {
+    Verified,
+    Smoke,
+}
+
 type __RsfxDone = (Result<bool, String>, Vec<(bool, String)>);
 
 /// Tries them all, on every core there is; each is alone on its thread while it runs.
-fn __rsfx_run_all(run: &[(&'static str, fn() -> Result<bool, String>)]) -> Vec<__RsfxDone> {
+fn __rsfx_run_all(run: &[(&'static str, __RsfxKind, fn() -> Result<bool, String>)]) -> Vec<__RsfxDone> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done: std::sync::Mutex<Vec<Option<__RsfxDone>>> = std::sync::Mutex::new(run.iter().map(|_| None).collect());
     let work = || loop {
         let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let Some((name, property)) = run.get(at) else { return };
+        let Some((name, _, property)) = run.get(at) else { return };
         // What the functions do is caught where they are called.
         let said = __rsfx_caught(property).unwrap_or_else(|| {
             __rsfx_say(true, format!("FAILED {name}: `rsfx test` itself broke: {}", __rsfx_said()));
@@ -872,6 +878,7 @@ struct __RsfxAsk<'a> {
     requires: &'a str,
     /// Whether it is a `#[property]`.
     is_asked: bool,
+    kind: __RsfxKind,
     args: &'a [__RsfxArg],
     meets: &'a dyn Fn(&[__RsfxTree]) -> bool,
     /// The places in it, each with its line and the place before it.
@@ -979,11 +986,15 @@ fn __rsfx_try(ask: &__RsfxAsk<'_>) -> Result<bool, String> {
     if declined.0 == passed {
         missed.push_str(&format!("; it gave `{}` each time", declined.1));
     }
+    let (label, smoke_note) = match ask.kind {
+        __RsfxKind::Verified => ("PASS", ""),
+        __RsfxKind::Smoke => ("SMOKE", "; no contract asserted"),
+    };
     if passed < cases {
         let what = if unsaid > 0 { "were such that it says something" } else { "met its `requires`" };
-        __rsfx_say(false, format!("PASS {name} (only {passed} of {cases} cases {what}, base_seed={seed}){missed}"));
+        __rsfx_say(false, format!("{label} {name} (only {passed} of {cases} cases {what}, base_seed={seed}{smoke_note}){missed}"));
     } else {
-        __rsfx_say(false, format!("PASS {name} ({passed} cases, base_seed={seed}){missed}"));
+        __rsfx_say(false, format!("{label} {name} ({passed} cases, base_seed={seed}{smoke_note}){missed}"));
     }
     Ok(true)
 }

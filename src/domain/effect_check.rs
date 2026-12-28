@@ -1,11 +1,14 @@
 use crate::domain::ast::{ContractKind, Diagnostic, Effect, EffectGrade, EffectSet, Item, Program};
+use crate::domain::contract_check::{ContractSubstance, VacuousReason, classify_contract};
 use crate::domain::flow::analyze;
 use crate::domain::module_contract::{check_handed_ports, check_module_contracts, effect_ceilings};
 use crate::domain::no_alloc::check_no_alloc;
 use crate::domain::symbols::{Placed, Symbols};
 
 /// Verify effect containment, STM isolation, linear resource consumption (1-to-1),
-/// graded effect counts (`Effect[n]`), and indexed effect state transitions (`Effect(A -> B)`).
+/// graded effect counts (`Effect[n]`), indexed effect state transitions (`Effect(A -> B)`),
+/// and vacuous contract warnings (`W0401`: `requires`/`ensures` that are always `true`,
+/// `requires false`, or reference no parameter, `self`, `const` generic, or `result`).
 pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
     let symbols = Symbols::of(program);
     let mut diagnostics = Vec::new();
@@ -37,6 +40,7 @@ pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
 
         check_handler(&placed, &symbols, &mut diagnostics);
         check_ensures(&placed, &mut diagnostics);
+        check_vacuous_contracts(&placed, &mut diagnostics);
         check_handed_ports(&placed, &symbols, &ceilings, &mut diagnostics);
 
         // STM isolation: STM cannot mix external IO effects.
@@ -282,6 +286,41 @@ fn check_ensures(placed: &Placed<'_>, diagnostics: &mut Vec<Diagnostic>) {
             func.name
         );
         diagnostics.push(Diagnostic::new("E0113", message, ensures.span.line));
+    }
+}
+
+/// Warn (`W0401`) on vacuous `requires` / `ensures` contracts across all functions and methods.
+fn check_vacuous_contracts(placed: &Placed<'_>, diagnostics: &mut Vec<Diagnostic>) {
+    if placed.is_contract || placed.nameless {
+        return;
+    }
+    let func = &*placed.func;
+    for contract in &func.contracts {
+        let ContractSubstance::Vacuous(reason) = classify_contract(func, contract) else {
+            continue;
+        };
+        let clause = match contract.kind {
+            ContractKind::Requires => "requires",
+            ContractKind::Ensures => "ensures",
+        };
+        let why = match reason {
+            VacuousReason::AlwaysTrue => "it is always `true`",
+            VacuousReason::AlwaysFalseRequires => {
+                "it is always `false`, making the contract vacuously satisfied"
+            }
+            VacuousReason::Unbound => match contract.kind {
+                ContractKind::Requires => "it does not reference any parameter or `self`",
+                ContractKind::Ensures => "it does not reference any parameter, `self`, or `result`",
+            },
+        };
+        diagnostics.push(Diagnostic::warning(
+            "W0401",
+            format!(
+                "vacuous `{clause}` contract on function `{}`: {why}",
+                func.name
+            ),
+            contract.span.line,
+        ));
     }
 }
 

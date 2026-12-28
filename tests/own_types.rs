@@ -209,12 +209,16 @@ fn lends(f: impl Fn(&str) -> &str) ensures true { f("a"); }
 fn lends_mut(f: impl Fn(&mut u64) -> &mut u64) ensures true { let mut x = 1; f(&mut x); }
 "#;
     let (ok, text) = tested("functions", program);
-    for name in ["Page::same", "twice", "bounded", "kept", "hidden", "lends"] {
+    for name in ["Page::same", "twice", "bounded", "kept", "hidden"] {
         assert!(
             text.contains(&format!("PASS {name} (1000 cases")),
             "{name}: {text}"
         );
     }
+    assert!(
+        text.contains("SMOKE lends (1000 cases, base_seed=1; no contract asserted)"),
+        "lends: {text}"
+    );
     assert!(
         ok && text.contains("SKIPPED lends_mut: there is no way to make a `&mut u64`"),
         "{text}"
@@ -338,7 +342,7 @@ fn h(n: u64) -> bool ensures result == (n > 5) { n > 5 }
         "SKIPPED c: there is no way to make a `Lent`: `Lent` takes a `&'static mut u64`",
         "SKIPPED d: the constructors of `Never` refused all they were given",
         "SKIPPED e: there is no way to make a `dyn Send`",
-        "PASS f (1000 cases",
+        "SMOKE f (1000 cases",
         "SKIPPED g: it is `unsafe`",
         // What a function gives is no verdict, where nobody called it a property.
         "PASS h (1000 cases",

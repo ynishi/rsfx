@@ -191,11 +191,13 @@ pub fn check_source(
     let program = load_program(store, input)?;
     let mut said = check_effects(&program);
     // What is said of the body of a function leaves the rest as it is, for rustc to look at.
-    let wrong: Option<Vec<Lines>> = match said.is_empty() {
+    let errors: Vec<&Diagnostic> = said.iter().filter(|d| d.is_error()).collect();
+    let wrong: Option<Vec<Lines>> = match errors.is_empty() {
         true => Some(Vec::new()),
         false => {
             let functions = lines_of_functions(&program);
-            said.iter()
+            errors
+                .iter()
                 .map(|one| functions.iter().find(|function| function.has(one)).cloned())
                 .collect()
         }
@@ -217,12 +219,15 @@ pub fn check_source(
         .any(|item| matches!(item, Item::Function(f) if f.name == "main"));
     let rustc = compiler.check(&gen_rs, work_dir, is_lib)?;
     let mut report = rustc_report(rustc, &lowered);
-    if !said.is_empty() {
+    let has_errors = said.iter().any(Diagnostic::is_error);
+    if has_errors {
         report.ok = false;
         // A call without its capability is wrong for rustc, too, in words that help nobody.
         report
             .diagnostics
             .retain(|one| !wrong.iter().any(|function| function.has(one)));
+    }
+    if !said.is_empty() {
         said.append(&mut report.diagnostics);
         report.diagnostics = said;
     }
@@ -317,8 +322,8 @@ pub fn build_source(
     output_bin: &Path,
 ) -> Result<BuildReport> {
     let program = load_program(store, input)?;
-    let diagnostics = check_effects(&program);
-    if !diagnostics.is_empty() {
+    let mut diagnostics = check_effects(&program);
+    if diagnostics.iter().any(Diagnostic::is_error) {
         return Ok(BuildReport {
             check: CheckReport {
                 ok: false,
@@ -332,7 +337,11 @@ pub fn build_source(
     let lowered = lower_to_rust(&program);
     let gen_rs = work_dir.join(generated_rs_name(input));
     store.write_generated(&gen_rs, &lowered.code)?;
-    let check = rustc_report(compiler.build(&gen_rs, output_bin)?, &lowered);
+    let mut check = rustc_report(compiler.build(&gen_rs, output_bin)?, &lowered);
+    if !diagnostics.is_empty() {
+        diagnostics.append(&mut check.diagnostics);
+        check.diagnostics = diagnostics;
+    }
     let output_bin = check.ok.then(|| output_bin.to_path_buf());
     Ok(BuildReport { check, output_bin })
 }
@@ -413,7 +422,7 @@ pub fn verify_source(
                   went_well: bool,
                   more: Vec<Diagnostic>,
                   out: ExecOutput| VerifyReport {
-        ok: went_well && said.is_empty(),
+        ok: went_well && !said.iter().any(Diagnostic::is_error),
         proved: went_well && !lowered.verified_functions.is_empty(),
         verified_functions: lowered.verified_functions,
         unseen: lowered.unseen,
@@ -636,7 +645,7 @@ pub fn emit_test(
     // Test code has a part in it only where it holds something to try, or to try with.
     let all = tests_hold_something_to_try(&program).then(|| check_effects(&program));
     let diagnostics = match all {
-        Some(said) if said.is_empty() => said,
+        Some(said) if !said.iter().any(Diagnostic::is_error) => said,
         _ => {
             program = without_tests(&program);
             check_effects(&program)
@@ -662,7 +671,7 @@ pub fn test_source(
         },
         diagnostics,
     ) = emit_test(store, input, asked)?;
-    if !diagnostics.is_empty() {
+    if diagnostics.iter().any(Diagnostic::is_error) {
         return Ok(TestReport {
             ok: false,
             properties,
@@ -677,11 +686,13 @@ pub fn test_source(
     store.write_generated(&test_rs, &code)?;
     let build = compiler.build_test(&test_rs, &test_bin)?;
     if !build.success {
-        let mapped = rustc_report(build, &base);
+        let mut mapped = rustc_report(build, &base);
+        let mut all_diagnostics = diagnostics;
+        all_diagnostics.append(&mut mapped.diagnostics);
         return Ok(TestReport {
             ok: false,
             properties,
-            diagnostics: mapped.diagnostics,
+            diagnostics: all_diagnostics,
             stdout: String::new(),
             stderr: mapped.rustc_stderr,
         });

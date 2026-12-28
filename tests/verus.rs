@@ -216,7 +216,8 @@ fn verify_says_what_was_proved_and_what_was_not() {
         (
             "odd.rsfx",
             true,
-            "NOT COVERED b odd.rsfx:2: Verus says: odd is not supported\n\
+            "warning[W0401] odd.rsfx:6: vacuous `requires` contract on function `c`: it is always `true`\n\
+             NOT COVERED b odd.rsfx:2: Verus says: odd is not supported\n\
              NOT COVERED c odd.rsfx:6: it calls `b`, which is not covered itself\n\
              VERIFIED (1 function(s): a), 2 NOT COVERED\n",
         ),
@@ -235,6 +236,7 @@ fn verify_says_what_was_proved_and_what_was_not() {
             "said.rsfx",
             false,
             "error[E0101] said.rsfx:4: function `b` calls function `std::process::exit` requiring effect `Process`, which is neither declared in `with { ... }` nor provided by `using Process = ...`\n\
+             warning[W0401] said.rsfx:6: vacuous `requires` contract on function `c`: it is always `true`\n\
              error[E0101] said.rsfx:7: function `d` calls macro `println` requiring effect `Console`, which is neither declared in `with { ... }` nor provided by `using Console = ...`\n\
              NOT COVERED b said.rsfx:2: rsfx says E0101 of line 4\n\
              NOT COVERED c said.rsfx:6: it calls `b`, which is not covered itself\n\
@@ -243,7 +245,8 @@ fn verify_says_what_was_proved_and_what_was_not() {
         (
             "lost.rsfx",
             false,
-            "error[E0425] lost.rsfx:3: cannot find value\n",
+            "warning[W0401] lost.rsfx:3: vacuous `requires` contract on function `b`: it does not reference any parameter or `self`\n\
+             error[E0425] lost.rsfx:3: cannot find value\n",
         ),
     ] {
         assert_eq!(
@@ -374,7 +377,10 @@ fn what_verus_says_in_plain_text_is_shown_where_it_fails() {
         ),
         (
             "lost.rsfx",
-            format!("error[E0425] lost.rsfx:2: cannot find value\nreading\n{rest}"),
+            format!(
+                "warning[W0401] lost.rsfx:2: vacuous `requires` contract on function `a`: it does not reference any parameter or `self`\n\
+                 error[E0425] lost.rsfx:2: cannot find value\nreading\n{rest}"
+            ),
         ),
         (
             "odd.rsfx",

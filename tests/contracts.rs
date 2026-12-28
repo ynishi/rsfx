@@ -112,11 +112,32 @@ fn main() with { Console } {
 #[test]
 fn functions_of_every_shape_keep_their_word() {
     let dir = write("shapes", SHAPES);
-    assert_eq!(rsfx(&dir, "check"), (true, "OK\n".to_string()));
-    assert_eq!(rsfx(&dir, "run"), (true, "all kept\n".to_string()));
+    assert_eq!(
+        rsfx(&dir, "check"),
+        (
+            true,
+            "warning[W0401] main.rsfx:48: vacuous `ensures` contract on function `evens`: it is always `true`\nOK\n"
+                .to_string()
+        )
+    );
+    assert_eq!(
+        rsfx(&dir, "run"),
+        (
+            true,
+            "all kept\nwarning[W0401] main.rsfx:48: vacuous `ensures` contract on function `evens`: it is always `true`\n"
+                .to_string()
+        )
+    );
     // Without debug assertions nothing of the check is left, and nothing is asked of the types.
-    let (ok, code) = rsfx(&dir, "emit-rust");
-    assert!(ok, "{code}");
+    let emitted = Command::new(env!("CARGO_BIN_EXE_rsfx"))
+        .current_dir(&dir)
+        .args(["--work-dir", "work", "emit-rust", "main.rsfx"])
+        .output()
+        .unwrap();
+    let code = String::from_utf8(emitted.stdout).unwrap();
+    let stderr = String::from_utf8(emitted.stderr).unwrap();
+    assert!(emitted.status.success(), "{stderr}");
+    assert!(stderr.contains("warning[W0401]"), "{stderr}");
     std::fs::write(dir.join("release.rs"), &code).unwrap();
     let args = [
         "--edition=2024",
@@ -216,7 +237,12 @@ fn check_reads_an_ensures_as_rust() {
     // A type that is missing is missing once.
     let twice = "fn a() -> Missing ensures true { loop {} }\nfn main() {}\n";
     let (_, text) = rsfx(&write("twice", twice), "check");
-    assert_eq!(text.lines().count(), 1, "{text}");
+    assert_eq!(
+        text.lines().filter(|l| l.starts_with("error[")).count(),
+        1,
+        "{text}"
+    );
+    assert!(text.contains("warning[W0401] main.rsfx:1:"), "{text}");
 }
 
 #[test]

@@ -7,6 +7,7 @@ use syn::parse::Parser;
 use syn::spanned::Spanned;
 
 use crate::domain::ast::{Attr, Contract, ContractKind, DocComment, Effect, FnDecl, Item, Program};
+use crate::domain::contract_check::parse_no_contract;
 use crate::domain::flow::{Edits, analyze, capability_param};
 use crate::domain::symbols::{Open, Placed, Symbols, submodule};
 use crate::domain::verus_lower::{names, where_at};
@@ -311,7 +312,9 @@ fn lower_function(
     };
     // Docs and attributes stand on the function that has the name, which is written first.
     lower_docs(&func.docs, out, span_map, out_line);
-    let is_of_rust = |attr: &&Attr| !attr.is_property() && !attr.is_no_alloc();
+    let is_of_rust = |attr: &&Attr| {
+        !attr.is_property() && !attr.is_no_alloc() && parse_no_contract(attr).is_none()
+    };
     let ensures = func
         .contracts
         .iter()

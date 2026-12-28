@@ -1077,7 +1077,7 @@ pub struct Refused {
 impl Refused {
     pub fn by_rsfx(said: &[Diagnostic]) -> Self {
         Self {
-            said: said.to_vec(),
+            said: said.iter().filter(|d| d.is_error()).cloned().collect(),
             ..Self::default()
         }
     }
