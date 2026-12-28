@@ -1,7 +1,7 @@
 //! Which names of the standard library reach outside the program, and by which effect. What is
 //! not named here is taken to be pure.
 
-use crate::domain::ast::Effect;
+use crate::domain::ast::{Effect, Given};
 use crate::domain::symbols::{Ty, is_std};
 
 /// The effect of a path to a function (or a type's function) of the standard library, followed
@@ -17,11 +17,13 @@ pub fn std_effect(path: &[String]) -> Option<Effect> {
         ["path", "Path" | "PathBuf", method] => std_method_effect(Some(&Ty::named("Path")), method),
         // They ask for the current directory, and for `RUST_BACKTRACE`.
         ["path", "absolute"] | ["backtrace", "Backtrace", "capture" | "force_capture"] => {
-            Some(custom("Env"))
+            Some(Given::Env.into())
         }
-        ["panic", "set_hook" | "take_hook" | "update_hook"] => Some(custom("Process")),
+        ["panic", "set_hook" | "take_hook" | "update_hook"] => Some(Given::Process.into()),
         ["hash", "RandomState", "new" | "default"]
-        | ["collections", "hash_map", "RandomState", "new" | "default"] => Some(custom("Random")),
+        | ["collections", "hash_map", "RandomState", "new" | "default"] => {
+            Some(Given::Random.into())
+        }
         [
             "net",
             "TcpStream" | "TcpListener" | "UdpSocket" | "ToSocketAddrs",
@@ -29,10 +31,10 @@ pub fn std_effect(path: &[String]) -> Option<Effect> {
         ] => Some(Effect::Net),
         ["io", "stdin" | "stdout" | "stderr", ..] => Some(Effect::Console),
         ["time", "Instant" | "SystemTime", "now" | "elapsed"] => Some(Effect::Clock),
-        ["env", name, ..] if *name != "consts" => Some(custom("Env")),
-        ["process", "Command" | "exit" | "abort" | "id", ..] => Some(custom("Process")),
+        ["env", name, ..] if *name != "consts" => Some(Given::Env.into()),
+        ["process", "Command" | "exit" | "abort" | "id", ..] => Some(Given::Process.into()),
         ["thread", "sleep"] => Some(Effect::Blocking),
-        ["thread", _, ..] => Some(custom("Thread")),
+        ["thread", _, ..] => Some(Given::Thread.into()),
         _ => None,
     }
 }
@@ -71,9 +73,9 @@ pub fn outside(ty: &Ty) -> Option<Effect> {
         "Stdin" | "StdinLock" | "Stdout" | "StdoutLock" | "Stderr" | "StderrLock" => {
             Effect::Console
         }
-        "Command" | "Child" | "ChildStdin" | "ChildStdout" | "ChildStderr" => custom("Process"),
+        "Command" | "Child" | "ChildStdin" | "ChildStdout" | "ChildStderr" => Given::Process.into(),
         "Receiver" | "Sender" | "SyncSender" | "JoinHandle" | "ScopedJoinHandle" | "Condvar"
-        | "Barrier" => custom("Thread"),
+        | "Barrier" => Given::Thread.into(),
         _ => return None,
     })
 }
@@ -128,10 +130,6 @@ pub fn outside_effect(ty: &Ty, name: &str) -> Option<Effect> {
         _ => is_io(name),
     };
     outside(ty).filter(|_| reaches)
-}
-
-fn custom(name: &str) -> Effect {
-    Effect::Custom(name.to_string())
 }
 
 /// The methods of `Read`, `BufRead`, `Write` and `Seek`, and the like.
@@ -225,5 +223,5 @@ pub fn is_cell(name: &str) -> bool {
 
 /// The effect of using such a `static`.
 pub fn static_effect() -> Effect {
-    custom("Static")
+    Given::Static.into()
 }
