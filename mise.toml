@@ -7,3 +7,15 @@ just = "1.59.0"
 cargo-deny = "0.22.3"
 go = "1.23.1"        # Hugo fetches the Hextra theme module with Go
 hugo = "0.171.0"
+
+# For `just verus-test`. The Rust toolchain that Verus needs is not written
+# here: the recipe reads it from the release.
+[tools."github:verus-lang/verus"]
+version = "0.2026.12.20.7c69201"
+version_prefix = "release/"
+
+[tools."github:verus-lang/verus".platforms]
+linux-x64 = { asset_pattern = "verus-*-x86-linux.zip" }
+linux-arm64 = { asset_pattern = "verus-*-arm64-linux.zip" }
+macos-x64 = { asset_pattern = "verus-*-x86-macos.zip" }
+macos-arm64 = { asset_pattern = "verus-*-arm64-macos.zip" }

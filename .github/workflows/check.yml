@@ -32,6 +32,17 @@ jobs:
           tool: cargo-deny
       - run: just ci
 
+  # The tests that need the real Verus, which `just ci` leaves out.
+  verus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+      - uses: jdx/mise-action@v5
+      - run: just verus-test
+
   site:
     runs-on: ubuntu-latest
     timeout-minutes: 10
