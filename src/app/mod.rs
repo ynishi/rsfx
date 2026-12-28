@@ -38,9 +38,17 @@ pub struct RunReport {
 
 /// Load an `.rsfx` entry file and put the file of every `mod foo;` in its place.
 pub fn load_program(store: &dyn SourceStore, entry: &Path) -> Result<Program> {
-    let mut program = read_file(store, entry, dir_of(entry), &mut Vec::new())?;
+    read_program(store, entry).map(settled)
+}
+
+/// The same before the names of its effects are settled.
+fn read_program(store: &dyn SourceStore, entry: &Path) -> Result<Program> {
+    read_file(store, entry, dir_of(entry), &mut Vec::new())
+}
+
+fn settled(mut program: Program) -> Program {
     effect_names::resolve(&mut program);
-    Ok(program)
+    program
 }
 
 /// Read a file whose child modules are in `below`. `open` are the files that led here.
@@ -643,15 +651,18 @@ pub fn emit_test(
     input: &Path,
     asked: &Asked,
 ) -> Result<(LoweredPbt, Vec<Diagnostic>)> {
-    let mut program = load_program(store, input)?;
-    // Test code has a part in it only where it holds something to try, or to try with.
-    let all = tests_hold_something_to_try(&program).then(|| check_effects(&program));
-    let diagnostics = match all {
-        Some(said) if !said.iter().any(Diagnostic::is_error) => said,
-        _ => {
-            program = without_tests(&program);
-            check_effects(&program)
-        }
+    let read = read_program(store, input)?;
+    let checked = |program: Program| {
+        let program = settled(program);
+        let said = check_effects(&program);
+        (program, said)
+    };
+    // Test code has a part in it only where it holds something to try, or to try with. Where it
+    // has none, no name may stand for what it declares: what is wrong there is not said.
+    let all = tests_hold_something_to_try(&read).then(|| checked(read.clone()));
+    let (program, diagnostics) = match all {
+        Some((program, said)) if !said.iter().any(Diagnostic::is_error) => (program, said),
+        _ => checked(without_tests(&read)),
     };
     let lowered = lower_to_pbt(&program, asked)?;
     Ok((lowered, diagnostics))

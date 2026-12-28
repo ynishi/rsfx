@@ -306,6 +306,8 @@ pub enum Why {
     PathToEffect(String),
     /// A type parameter of the `impl` or the trait: only one of the function can be an effect.
     ParamOfBlock,
+    /// `with { Store<u64> }`.
+    TypeArguments,
     /// Said at another place: at the alias, or at a module that could not be read.
     SaidElsewhere,
 }
@@ -341,6 +343,9 @@ impl Why {
             Self::ParamOfBlock => {
                 "which is a type parameter of the `impl` or trait it is in: only one of the function can be an effect"
                     .to_string()
+            }
+            Self::TypeArguments => {
+                "which has type arguments: neither an effect nor an alias takes any".to_string()
             }
             Self::SaidElsewhere => return None,
         })

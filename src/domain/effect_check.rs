@@ -83,13 +83,13 @@ pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
 
         match analyze(&placed, &symbols) {
             Ok(analysis) => {
-                // What a `with` that is not known would give is not known, too.
+                // What a `with` that is not known would give, or give as `mut`, is not known, too.
                 let known = func.unresolved.is_empty();
                 diagnostics.extend(
                     analysis
                         .diagnostics
                         .into_iter()
-                        .filter(|said| known || said.code != "E0101"),
+                        .filter(|said| known || !matches!(said.code.as_str(), "E0101" | "E0104")),
                 );
             }
             Err(error) => {

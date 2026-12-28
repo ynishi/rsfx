@@ -27,7 +27,8 @@
 //!
 //! A name that stands for nothing, or for more than one thing, is left out of its
 //! [`EffectSet`] and kept with the [`Why`] of it, which says how to mend it. What a set would hold
-//! is not all known then, so what follows from it is not said on top.
+//! is not all known then, so that something is lacking in it is not said on top (`E0101`, `E0104`,
+//! `E0109`), and an `#[allow_effects(..)]` with such a name is no ceiling (`E0401`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -102,10 +103,12 @@ struct Read {
 
 impl Read {
     fn refuse(&mut self, name: &str, why: Why) {
-        self.unresolved.push(UnresolvedEffect {
-            name: name.to_string(),
-            why,
-        });
+        let name = name.to_string();
+        let one = UnresolvedEffect { name, why };
+        // It may be written in more than one `with` of a head.
+        if !self.unresolved.contains(&one) {
+            self.unresolved.push(one);
+        }
     }
 }
 
@@ -324,6 +327,9 @@ impl Names {
 
     /// The one place that says what a name is.
     fn named(&self, name: &str, scope: &Scope<'_>, form: Form) -> Named<'_> {
+        if name.contains('<') {
+            return Named::Unresolved(Why::TypeArguments);
+        }
         if let Form::InBraces = form {
             if scope.of_fn.iter().any(|param| param == name) {
                 return Named::Effect;
@@ -335,6 +341,9 @@ impl Names {
         if let Some(found) = self.found(name, scope, form) {
             return found;
         }
+        if self.unread {
+            return Named::Unresolved(Why::SaidElsewhere);
+        }
         // Nothing but the alias itself has the name (`type A = { A };`).
         let anywhere = Scope {
             within: None,
@@ -343,8 +352,6 @@ impl Names {
         let is_itself = scope.within.is_some() && self.found(name, &anywhere, form).is_some();
         Named::Unresolved(if is_itself {
             Why::Circular
-        } else if self.unread {
-            Why::SaidElsewhere
         } else {
             Why::Unknown
         })
@@ -408,6 +415,9 @@ impl Names {
                 let modules = many.iter().map(|alias| alias.key.0.clone()).collect();
                 return Some(Named::Unresolved(Why::Ambiguous(modules)));
             }
+        }
+        if self.unread {
+            return None;
         }
         let is_built_in = !matches!(Effect::parse(name), Effect::Custom(_));
         let is_param = scope.of_fn.iter().any(|param| param == name);
@@ -592,6 +602,12 @@ mod tests {
         accepted(
             "mod a {\n    pub type P = { Console };\n    mod b {\n        fn f() with super::P { println!(\"x\"); }\n        fn g() with { self::Q } { println!(\"x\"); }\n        type Q = { Console };\n    }\n}\n",
         );
+        // Nothing is above the root.
+        one(
+            "type Root = { Console };\nmod a { fn f() with super::super::Root {} }\n",
+            "E0103 2: ",
+            "which is no effect and no alias",
+        );
         // The path from the root is taken first.
         accepted(
             "mod a { pub type P = { Console }; }\nmod b {\n    mod a { pub type P = { Clock }; }\n    pub fn f() with a::P { println!(\"x\"); }\n}\n",
@@ -639,6 +655,12 @@ mod tests {
             ]
         );
         one("type A = { A };\n", "E0103 1: ", circle);
+        let four =
+            self::said("type A = { B };\ntype B = { C };\ntype C = { D };\ntype D = { A };\n");
+        assert!(
+            four.len() == 4 && four.iter().all(|said| said.ends_with(circle)),
+            "{four:#?}"
+        );
         one(
             "mod a { pub type P = { crate::a::P }; }\n",
             "E0103 1: ",
@@ -682,6 +704,17 @@ mod tests {
     #[test]
     fn what_rsfx_gives_and_type_parameters_are_effects() {
         accepted("fn f() with { Env, Process, Thread, Random, Static, Ffi } {}\n");
+        // They come before an alias of another module, too.
+        one(
+            "mod a { pub type Process = { Console }; }\nfn f() with { Process } { println!(\"x\"); }\n",
+            "E0101 2: ",
+            "requiring effect `Console`",
+        );
+        one(
+            "#[effect]\ntrait Tx { fn go(&self); }\nfn run<E: Tx>(e: &E) with E {}\n",
+            "E0103 3: ",
+            "which is an effect, and no alias: write it as `with { E }`",
+        );
         accepted("#[effect]\ntrait Tx { fn go(&self); }\nfn run<E: Tx>(e: &E) with { E } {}\n");
         accepted(
             "#[effect]\ntrait Tx { fn go(&self) -> u64; }\n#[effect]\ntrait Runner {\n    fn run<E: Tx>(&self, e: &E) -> u64 with { E } { e.go() }\n    fn ask<E: Tx>(&self, e: &E) -> u64 with { E };\n}\n",
@@ -725,7 +758,22 @@ mod tests {
     }
 
     #[test]
+    fn neither_an_effect_nor_an_alias_takes_type_arguments() {
+        one(
+            "#[effect]\ntrait Store<T> { fn put(&self, t: T); }\nfn f() with { Store<u64> } {}\n",
+            "E0103 3: ",
+            "names `Store<u64>` in its `with`, which has type arguments: neither an effect nor an alias takes any",
+        );
+    }
+
+    #[test]
     fn a_with_that_is_not_all_known_is_not_said_twice() {
+        one("fn f() with { Clokc } with Clokc {}\n", "E0103 1: ", "");
+        one(
+            "#[effect]\ntrait Store { fn put(&mut self); }\nmod a { pub type Io = { mut Store }; }\nmod b { pub type Io = { Console }; }\nfn f() with { Store, Io } { Store::put(); }\n",
+            "E0103 5: ",
+            "`Io`",
+        );
         one(
             "fn f() with { Clokc } { println!(\"x\"); }\n",
             "E0103 1: ",
@@ -762,5 +810,9 @@ mod tests {
     #[test]
     fn a_module_that_was_not_read_may_have_the_name() {
         accepted("mod gone;\nfn f() with { Clokc } { println!(\"x\"); }\n");
+        accepted("mod gone;\ntype Store = { mut Store };\nfn f() with Store {}\n");
+        accepted(
+            "mod gone;\n#[effect]\ntrait Store { fn put(&mut self); }\nfn f() with Store { Store::put(); }\n",
+        );
     }
 }

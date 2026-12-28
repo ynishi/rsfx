@@ -5,6 +5,10 @@ use std::process::Command;
 
 /// What `rsfx check` says of a program of these files (the first is its entry).
 fn checked(name: &str, files: &[(&str, &str)]) -> Vec<String> {
+    said_by("check", name, files)
+}
+
+fn said_by(command: &str, name: &str, files: &[(&str, &str)]) -> Vec<String> {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("effect_names")
         .join(name);
@@ -14,7 +18,7 @@ fn checked(name: &str, files: &[(&str, &str)]) -> Vec<String> {
     }
     let out = Command::new(env!("CARGO_BIN_EXE_rsfx"))
         .current_dir(&dir)
-        .args(["--work-dir", "work", "check", files[0].0])
+        .args(["--work-dir", "work", command, files[0].0])
         .output()
         .unwrap();
     let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
@@ -63,4 +67,26 @@ fn a_module_that_cannot_be_read_is_all_that_is_said() {
     let main = "mod gone;\nfn f() with { Clokc } { println!(\"x\"); }\nfn main() {}\n";
     let said = checked("unread", &[("main.rsfx", main)]);
     assert!(said.len() == 1 && said[0].contains("E0583"), "{said:#?}");
+}
+
+/// `rsfx test` leaves out test code that holds nothing to try, and what is wrong in it with it.
+#[test]
+fn a_name_that_only_left_out_test_code_has_is_said_by_rsfx_test() {
+    let rest = "#[property]\nfn p(n: u64) -> bool { n == n }\nfn main() {}\n";
+    for (name, main) in [
+        (
+            "test-unread",
+            "#[cfg(test)]\nmod gone;\nfn f() with { Clokc } { println!(\"x\"); }\n",
+        ),
+        (
+            "test-alias",
+            "#[cfg(test)]\nmod t { pub type P = { Clokc }; }\nfn f() with P { println!(\"x\"); }\n",
+        ),
+    ] {
+        let said = said_by("test", name, &[("main.rsfx", &format!("{main}{rest}"))]);
+        assert!(
+            said.len() == 1 && said[0].contains("[E0103] main.rsfx:3: function `f` names "),
+            "{name}: {said:#?}"
+        );
+    }
 }
