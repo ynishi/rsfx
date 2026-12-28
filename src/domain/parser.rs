@@ -1421,6 +1421,8 @@ fn extract_module_contract(attrs: &[Attr], line: usize) -> Result<(String, Modul
             contract.require_contracts = true;
         } else if attr.is_no_alloc() {
             contract.no_alloc = true;
+        } else if attr.is_no_swallow() {
+            contract.no_swallow = true;
         } else {
             pass_through.push(attr.text.clone());
         }

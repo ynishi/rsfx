@@ -1158,6 +1158,18 @@ impl Reader<'_> {
             }
             "len" => Some(Ty::named("usize")),
             "is_empty" | "contains" | "starts_with" | "ends_with" => Some(Ty::named("bool")),
+            "parse" => {
+                let target = call
+                    .turbofish
+                    .as_ref()
+                    .and_then(|fish| fish.args.first())
+                    .and_then(|arg| match arg {
+                        syn::GenericArgument::Type(ty) => self.written(ty),
+                        _ => None,
+                    })
+                    .unwrap_or_else(Ty::unknown);
+                Some(Ty::with("Result", vec![target, Ty::unknown()]))
+            }
             _ => return None,
         };
         for arg in &call.args {

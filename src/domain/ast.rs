@@ -43,6 +43,11 @@ impl Attr {
         !self.is_inner && self.text.trim() == "#[no_alloc]"
     }
 
+    /// `#[no_swallow]`: silent error-discarding patterns on `Result` are rejected statically.
+    pub fn is_no_swallow(&self) -> bool {
+        !self.is_inner && self.text.trim() == "#[no_swallow]"
+    }
+
     /// `#[test]`: the function is there for `cargo test`.
     pub fn is_test(&self) -> bool {
         self.text.trim() == "#[test]"
@@ -391,6 +396,7 @@ pub struct ModuleContract {
     pub owns: Option<BTreeSet<String>>,
     pub require_contracts: bool,
     pub no_alloc: bool,
+    pub no_swallow: bool,
 }
 
 /// Top-level item in an `.rsfx` source file.

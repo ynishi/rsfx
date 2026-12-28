@@ -27,19 +27,22 @@ pub fn check_no_alloc(program: &Program, symbols: &Symbols, diagnostics: &mut Ve
     let program = &expanded(program, symbols);
     let symbols = &Symbols::of(program);
     let (code, _) = symbols.code_of(program);
-    let nodes: Vec<Node<'_>> = code
-        .into_iter()
-        .filter(|placed| !placed.nameless)
-        .map(|placed| Node {
-            marked: modules.contains(&placed.module) || is_marked(&placed.func),
-            is_method: params_of(&placed.func).receiver != Receiver::None,
-            placed,
-            facts: OnceCell::new(),
-        })
+    let returns = ProgramReturns::new(code, symbols);
+    let marked: Vec<bool> = returns
+        .iter_placed()
+        .map(|placed| modules.contains(&placed.module) || is_marked(&placed.func))
         .collect();
-    let program = Bodies { nodes, symbols };
-    for node in program.nodes.iter().filter(|node| node.marked) {
-        program.check(node, diagnostics);
+    let facts = (0..returns.len()).map(|_| OnceCell::new()).collect();
+    let program = Bodies {
+        returns,
+        marked,
+        facts,
+        symbols,
+    };
+    for (at, is_marked) in program.marked.iter().enumerate() {
+        if *is_marked {
+            program.check(at, diagnostics);
+        }
     }
 }
 
@@ -78,26 +81,136 @@ fn marked_modules(program: &Program, module: &str, marked: bool, out: &mut BTree
     }
 }
 
-struct Bodies<'a> {
-    nodes: Vec<Node<'a>>,
+/// Shared [`Returns`] implementation resolving function and method return types across a
+/// program's collected [`Placed`] items.
+pub struct ProgramReturns<'a> {
+    entries: Vec<ReturnEntry<'a>>,
     symbols: &'a Symbols,
 }
 
-struct Node<'a> {
+struct ReturnEntry<'a> {
     placed: Placed<'a>,
-    /// It is checked itself, so who calls it need not look into it.
-    marked: bool,
     is_method: bool,
-    facts: OnceCell<Facts>,
 }
 
-impl Node<'_> {
-    fn name(&self) -> String {
-        match &self.placed.owner {
-            Some(owner) => format!("{owner}::{}", self.placed.func.name),
-            None => self.placed.func.name.clone(),
-        }
+impl<'a> ProgramReturns<'a> {
+    pub fn new(code: Vec<Placed<'a>>, symbols: &'a Symbols) -> Self {
+        let entries = code
+            .into_iter()
+            .filter(|placed| !placed.nameless)
+            .map(|placed| ReturnEntry {
+                is_method: params_of(&placed.func).receiver != Receiver::None,
+                placed,
+            })
+            .collect();
+        Self { entries, symbols }
     }
+
+    pub(crate) fn placed(&self, index: usize) -> &Placed<'a> {
+        &self.entries[index].placed
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn iter_placed(&self) -> impl Iterator<Item = &Placed<'a>> {
+        self.entries.iter().map(|entry| &entry.placed)
+    }
+
+    /// The functions a path may name: those of the first place it leads to that has any.
+    pub(crate) fn functions(
+        &self,
+        found: &[Found],
+        owner: Option<&str>,
+        bounds: &HashMap<String, Ty>,
+    ) -> Vec<usize> {
+        for place in found {
+            let Some((name, qualifiers)) = place.path.split_last() else {
+                continue;
+            };
+            let owners: Option<Vec<String>> = qualifiers.last().map(|qualifier| {
+                let ty = match (qualifier.as_str(), owner) {
+                    ("Self", Some(owner)) => Ty::named(owner),
+                    _ => bounds
+                        .get(qualifier)
+                        .cloned()
+                        .unwrap_or_else(|| Ty::named(qualifier)),
+                };
+                let ty = self.symbols.settle(ty, &place.module);
+                std::iter::once(ty.name).chain(ty.also).collect()
+            });
+            let all = self.named(name, |entry| match &owners {
+                None => entry.placed.owner.is_none() && entry.placed.module == place.module,
+                Some(owners) => owners.iter().any(|owner| of_placed(&entry.placed, owner)),
+            });
+            if !all.is_empty() {
+                return all;
+            }
+        }
+        Vec::new()
+    }
+
+    /// The methods a call on a value may mean.
+    pub(crate) fn methods(&self, ty: Option<&Ty>, name: &str) -> Vec<usize> {
+        self.named(name, |entry| {
+            entry.is_method
+                && match ty {
+                    Some(ty) => std::iter::once(&ty.name)
+                        .chain(&ty.also)
+                        .any(|owner| of_placed(&entry.placed, owner)),
+                    None => entry.placed.handles.is_none(),
+                }
+        })
+    }
+
+    pub(crate) fn own_methods(&self, name: &str, owner: &str) -> Vec<usize> {
+        self.named(name, |entry| {
+            entry.is_method && entry.placed.owner.as_deref() == Some(owner)
+        })
+    }
+
+    fn named(&self, name: &str, fits: impl Fn(&ReturnEntry<'_>) -> bool) -> Vec<usize> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.placed.func.name == name && fits(entry))
+            .map(|(at, _)| at)
+            .collect()
+    }
+
+    /// What all of these functions give back, where it is the same.
+    fn what_they_give(&self, all: &[usize], on: Option<&Ty>) -> Option<Ty> {
+        let mut each = all
+            .iter()
+            .map(|at| self.symbols.full_return(&self.entries[*at].placed, on));
+        let first = each.next()??;
+        each.all(|other| other.as_ref() == Some(&first))
+            .then_some(first)
+    }
+}
+
+impl Returns for ProgramReturns<'_> {
+    fn of_path(
+        &self,
+        found: &[Found],
+        owner: Option<&str>,
+        bounds: &HashMap<String, Ty>,
+    ) -> Option<Ty> {
+        self.what_they_give(&self.functions(found, owner, bounds), None)
+    }
+
+    fn of_method(&self, on: &Ty, name: &str) -> Option<Ty> {
+        self.what_they_give(&self.methods(Some(on), name), Some(on))
+    }
+}
+
+struct Bodies<'a> {
+    returns: ProgramReturns<'a>,
+    /// It is checked itself, so who calls it need not look into it.
+    marked: Vec<bool>,
+    facts: Vec<OnceCell<Facts>>,
+    symbols: &'a Symbols,
 }
 
 /// What a body does, by itself and through others.
@@ -117,9 +230,18 @@ struct Call {
 }
 
 impl Bodies<'_> {
-    fn check(&self, node: &Node<'_>, diagnostics: &mut Vec<Diagnostic>) {
-        let func = &*node.placed.func;
-        let file = self.symbols.file_of(&node.placed.module);
+    fn name(&self, at: usize) -> String {
+        let placed = self.returns.placed(at);
+        match &placed.owner {
+            Some(owner) => format!("{owner}::{}", placed.func.name),
+            None => placed.func.name.clone(),
+        }
+    }
+
+    fn check(&self, at: usize, diagnostics: &mut Vec<Diagnostic>) {
+        let placed = self.returns.placed(at);
+        let func = &*placed.func;
+        let file = self.symbols.file_of(&placed.module);
         let mut say = |what: String, line: usize| {
             let message = format!("function `{}` is marked `#[no_alloc]` {what}", func.name);
             diagnostics.push(Diagnostic::new("E0404", message, line).in_file(file));
@@ -127,7 +249,7 @@ impl Bodies<'_> {
         if func.effects.contains(&Effect::Alloc) {
             say("but declares `Alloc` effect".to_string(), func.span.line);
         }
-        let facts = self.facts(node);
+        let facts = self.facts(at);
         for (what, line) in &facts.allocates {
             say(
                 format!("and cannot perform heap allocation `{what}`"),
@@ -158,20 +280,20 @@ impl Bodies<'_> {
             from.iter().map(|at| (*at, None)).collect();
         let mut next: VecDeque<usize> = from.iter().copied().collect();
         while let Some(at) = next.pop_front() {
-            let node = &self.nodes[at];
-            if node.marked {
+            if self.marked[at] {
                 continue;
             }
-            let file = self.symbols.file_of(&node.placed.module);
+            let placed = self.returns.placed(at);
+            let file = self.symbols.file_of(&placed.module);
             let place = |line: usize| match file {
                 Some(file) => format!("{file}:{line}"),
                 None => format!("line {line}"),
             };
-            let facts = self.facts(node);
-            let end = if node.placed.func.effects.contains(&Effect::Alloc) {
+            let facts = self.facts(at);
+            let end = if placed.func.effects.contains(&Effect::Alloc) {
                 Some(format!(
                     "declares `Alloc` ({})",
-                    place(node.placed.func.span.line)
+                    place(placed.func.span.line)
                 ))
             } else {
                 facts
@@ -183,7 +305,7 @@ impl Bodies<'_> {
                 let mut way = vec![end];
                 let mut step = Some(at);
                 while let Some(at) = step {
-                    way.push(format!("`{}`", self.nodes[at].name()));
+                    way.push(format!("`{}`", self.name(at)));
                     step = before[&at];
                 }
                 way.reverse();
@@ -199,12 +321,13 @@ impl Bodies<'_> {
         None
     }
 
-    fn facts<'n>(&self, node: &'n Node<'_>) -> &'n Facts {
-        node.facts.get_or_init(|| self.read(node))
+    fn facts(&self, at: usize) -> &Facts {
+        self.facts[at].get_or_init(|| self.read(at))
     }
 
-    fn read(&self, node: &Node<'_>) -> Facts {
-        let func = &*node.placed.func;
+    fn read(&self, at: usize) -> Facts {
+        let placed = self.returns.placed(at);
+        let func = &*placed.func;
         let Ok(tokens) = func.body.parse::<TokenStream>() else {
             return Facts::default();
         };
@@ -215,20 +338,20 @@ impl Bodies<'_> {
         for param in &params.typed {
             pattern_names(quote::ToTokens::to_token_stream(&param.pat), &mut names);
         }
-        let mut bounds = node.placed.bounds.clone();
+        let mut bounds = placed.bounds.clone();
         bounds.extend(params.bounds);
         let place = Place {
             func,
-            module: &node.placed.module,
-            owner: node.placed.owner.as_deref(),
+            module: &placed.module,
+            owner: placed.owner.as_deref(),
             uses: &uses,
             bounds: &bounds,
         };
-        let receivers = read(place, self.symbols, self).receivers;
+        let receivers = read(place, self.symbols, &self.returns).receivers;
         let mut scan = Scan {
             bodies: self,
-            module: &node.placed.module,
-            owner: node.placed.owner.as_deref(),
+            module: &placed.module,
+            owner: placed.owner.as_deref(),
             uses,
             names,
             bounds,
@@ -258,43 +381,12 @@ impl Bodies<'_> {
         owner: Option<&str>,
         bounds: &HashMap<String, Ty>,
     ) -> Vec<usize> {
-        for place in found {
-            let Some((name, qualifiers)) = place.path.split_last() else {
-                continue;
-            };
-            let owners: Option<Vec<String>> = qualifiers.last().map(|qualifier| {
-                let ty = match (qualifier.as_str(), owner) {
-                    ("Self", Some(owner)) => Ty::named(owner),
-                    _ => bounds
-                        .get(qualifier)
-                        .cloned()
-                        .unwrap_or_else(|| Ty::named(qualifier)),
-                };
-                let ty = self.symbols.settle(ty, &place.module);
-                std::iter::once(ty.name).chain(ty.also).collect()
-            });
-            let all = self.named(name, |node| match &owners {
-                None => node.placed.owner.is_none() && node.placed.module == place.module,
-                Some(owners) => owners.iter().any(|owner| of(node, owner)),
-            });
-            if !all.is_empty() {
-                return all;
-            }
-        }
-        Vec::new()
+        self.returns.functions(found, owner, bounds)
     }
 
     /// The methods a call on a value may mean.
     fn methods(&self, ty: Option<&Ty>, name: &str) -> Vec<usize> {
-        self.named(name, |node| {
-            node.is_method
-                && match ty {
-                    Some(ty) => std::iter::once(&ty.name)
-                        .chain(&ty.also)
-                        .any(|owner| of(node, owner)),
-                    None => node.placed.handles.is_none(),
-                }
-        })
+        self.returns.methods(ty, name)
     }
 
     /// What a clone of a value of this type allocates for: the type itself, or the field that
@@ -317,9 +409,7 @@ impl Bodies<'_> {
                 owns_heap(name).then(|| ty.to_string())
             };
         }
-        let own = self.named("clone", |node| {
-            node.is_method && node.placed.owner.as_deref() == Some(name)
-        });
+        let own = self.returns.own_methods("clone", name);
         if !own.is_empty() {
             calls.extend(own);
             return None;
@@ -344,47 +434,11 @@ impl Bodies<'_> {
         }
         None
     }
-
-    fn named(&self, name: &str, fits: impl Fn(&Node<'_>) -> bool) -> Vec<usize> {
-        let nodes = self.nodes.iter().enumerate();
-        nodes
-            .filter(|(_, node)| node.placed.func.name == name && fits(node))
-            .map(|(at, _)| at)
-            .collect()
-    }
-}
-
-impl Returns for Bodies<'_> {
-    fn of_path(
-        &self,
-        found: &[Found],
-        owner: Option<&str>,
-        bounds: &HashMap<String, Ty>,
-    ) -> Option<Ty> {
-        self.what_they_give(&self.functions(found, owner, bounds), None)
-    }
-
-    fn of_method(&self, on: &Ty, name: &str) -> Option<Ty> {
-        self.what_they_give(&self.methods(Some(on), name), Some(on))
-    }
-}
-
-impl Bodies<'_> {
-    /// What all of these functions give back, where it is the same.
-    fn what_they_give(&self, all: &[usize], on: Option<&Ty>) -> Option<Ty> {
-        let mut each = all
-            .iter()
-            .map(|at| self.symbols.full_return(&self.nodes[*at].placed, on));
-        let first = each.next()??;
-        each.all(|other| other.as_ref() == Some(&first))
-            .then_some(first)
-    }
 }
 
 /// Whether it is a function of this type, or of an `impl` of this trait. What stands behind an
 /// effect is not looked at: which handler it is, is said elsewhere.
-fn of(node: &Node<'_>, owner: &str) -> bool {
-    let placed = &node.placed;
+fn of_placed(placed: &Placed<'_>, owner: &str) -> bool {
     placed.owner.as_deref() == Some(owner)
         || (placed.handles.is_none() && placed.trait_name.as_deref() == Some(owner))
 }

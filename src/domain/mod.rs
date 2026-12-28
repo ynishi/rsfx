@@ -8,6 +8,7 @@ pub mod lower;
 pub mod macros;
 pub mod module_contract;
 pub mod no_alloc;
+pub mod no_swallow;
 pub mod own_types;
 pub mod parser;
 pub mod pbt_lower;

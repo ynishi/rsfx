@@ -4,8 +4,8 @@
 //! This module is the single decision owner for:
 //! - [`classify_contract`]: whether a `requires` / `ensures` clause is substantive or vacuous
 //!   (used for `W0401`, `E0403`, and PBT `PASS` / `SMOKE` classification).
-//! - [`parse_no_contract`]: parsing `#[no_contract = "<non-empty reason>"]`
-//!   (used for `E0403` exemption, `E0407`, `W0402`, and Rust lowering attribute stripping).
+//! - [`parse_reason_attr`] / [`parse_no_contract`]: parsing reason-bearing outer attributes
+//!   (`#[no_contract = "<non-empty reason>"]`, `#[allow_swallow = "<non-empty reason>"]`).
 //! - [`body_has_assertion`]: whether a `#[property]` function body contains a non-trivial
 //!   `assert!` / `assert_eq!` / `assert_ne!` invocation.
 //!
@@ -41,16 +41,20 @@ pub enum ContractSubstance {
     Vacuous(VacuousReason),
 }
 
-/// Parsed form of a `#[no_contract ...]` outer attribute.
+/// Parsed form of a reason-bearing outer attribute (`#[<name> = "<non-empty reason>"]`),
+/// such as `#[no_contract = "..."]` or `#[allow_swallow = "..."]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NoContractAttr {
-    /// `#[no_contract = "<non-empty reason>"]`.
+pub enum ReasonAttr {
+    /// `#[<name> = "<non-empty reason>"]`.
     Valid(String),
-    /// `#[no_contract = ""]` or whitespace-only string.
+    /// `#[<name> = ""]` or whitespace-only string.
     EmptyReason,
-    /// `#[no_contract]`, `#[no_contract(...)]`, or non-string value.
+    /// `#[<name>]`, `#[<name>(...)]`, or non-string value.
     Malformed,
 }
+
+/// Parsed form of a `#[no_contract ...]` outer attribute.
+pub type NoContractAttr = ReasonAttr;
 
 /// Classify whether `contract` on `func` is substantive or vacuous.
 ///
@@ -93,11 +97,11 @@ pub fn classify_contract(func: &FnDecl, contract: &Contract) -> ContractSubstanc
     }
 }
 
-/// Parse an outer `#[no_contract ...]` attribute.
+/// Parse an outer reason-bearing attribute `#[<attr_name> = "<non-empty reason>"]`.
 ///
-/// Returns `None` for inner attributes, non-`no_contract` attributes, or syntactically invalid
-/// attributes (which remain in the lowered Rust so `rustc` rejects them).
-pub fn parse_no_contract(attr: &Attr) -> Option<NoContractAttr> {
+/// Returns `None` for inner attributes, attributes with a different name, or syntactically
+/// invalid attributes (which remain in the lowered Rust so `rustc` rejects them).
+pub fn parse_reason_attr(attr: &Attr, attr_name: &str) -> Option<ReasonAttr> {
     if attr.is_inner {
         return None;
     }
@@ -105,7 +109,7 @@ pub fn parse_no_contract(attr: &Attr) -> Option<NoContractAttr> {
     let [single] = parsed.as_slice() else {
         return None;
     };
-    if !single.meta.path().is_ident("no_contract") {
+    if !single.meta.path().is_ident(attr_name) {
         return None;
     }
     match &single.meta {
@@ -116,15 +120,23 @@ pub fn parse_no_contract(attr: &Attr) -> Option<NoContractAttr> {
             }) => {
                 let reason = lit_str.value();
                 if reason.trim().is_empty() {
-                    Some(NoContractAttr::EmptyReason)
+                    Some(ReasonAttr::EmptyReason)
                 } else {
-                    Some(NoContractAttr::Valid(reason))
+                    Some(ReasonAttr::Valid(reason))
                 }
             }
-            _ => Some(NoContractAttr::Malformed),
+            _ => Some(ReasonAttr::Malformed),
         },
-        syn::Meta::Path(_) | syn::Meta::List(_) => Some(NoContractAttr::Malformed),
+        syn::Meta::Path(_) | syn::Meta::List(_) => Some(ReasonAttr::Malformed),
     }
+}
+
+/// Parse an outer `#[no_contract ...]` attribute.
+///
+/// Returns `None` for inner attributes, non-`no_contract` attributes, or syntactically invalid
+/// attributes (which remain in the lowered Rust so `rustc` rejects them).
+pub fn parse_no_contract(attr: &Attr) -> Option<NoContractAttr> {
+    parse_reason_attr(attr, "no_contract")
 }
 
 /// Return `true` if `func.body` contains at least one non-trivial `assert!`, `assert_eq!`, or

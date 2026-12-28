@@ -3,10 +3,12 @@ use crate::domain::contract_check::{ContractSubstance, VacuousReason, classify_c
 use crate::domain::flow::analyze;
 use crate::domain::module_contract::{check_handed_ports, check_module_contracts, effect_ceilings};
 use crate::domain::no_alloc::check_no_alloc;
+use crate::domain::no_swallow::check_no_swallow;
 use crate::domain::symbols::{Placed, Symbols};
 
 /// Verify effect containment, STM isolation, linear resource consumption (1-to-1),
 /// graded effect counts (`Effect[n]`), indexed effect state transitions (`Effect(A -> B)`),
+/// `#[no_alloc]` (`E0404`), `#[no_swallow]` (`E0408` / `E0409` / `W0403`),
 /// and vacuous contract warnings (`W0401`: `requires`/`ensures` that are always `true`,
 /// `requires false`, or reference no parameter, `self`, `const` generic, or `result`).
 pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
@@ -17,6 +19,7 @@ pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
     check_mocks(program, None, &symbols, &mut diagnostics);
     check_module_contracts(program, &symbols, &mut diagnostics);
     check_no_alloc(program, &symbols, &mut diagnostics);
+    check_no_swallow(program, &symbols, &mut diagnostics);
     check_port_structs(program, None, &symbols, &mut diagnostics);
     let (all_code, unreadable) = symbols.code_of(program);
     diagnostics.extend(unreadable);
