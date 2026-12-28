@@ -23,6 +23,8 @@ proc-macro2 = { version = "1.0", features = ["span-locations"] }
 quote = "1.0"
 # What a name may be made of, as rustc has it.
 unicode-ident = "1"
+# The manifest of `--manifest-path`, and that of its workspace.
+toml = "1.2"
 
 # The test tools are here from the start, so that nobody writes a snapshot
 # comparison or a timing loop by hand: insta for snapshots, Criterion for

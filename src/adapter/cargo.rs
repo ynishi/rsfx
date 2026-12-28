@@ -4,6 +4,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, anyhow};
 
+use crate::adapter::cargo_manifest::{UNIT, Unit, UnitManifest};
 use crate::app::port::{ExecOutput, RustCompiler};
 
 /// `RustCompiler` adapter that delegates compilation to `cargo` using dependencies
@@ -21,8 +22,7 @@ impl CargoRustc {
         &self,
         rust_file: &Path,
         work_dir: &Path,
-        is_lib: bool,
-        include_dev: bool,
+        unit: Unit,
     ) -> Result<(PathBuf, PathBuf)> {
         let manifest_abs = fs::canonicalize(&self.manifest_path).with_context(|| {
             format!(
@@ -30,49 +30,20 @@ impl CargoRustc {
                 self.manifest_path.display()
             )
         })?;
-        let orig_dir = manifest_abs
-            .parent()
-            .ok_or_else(|| anyhow!("manifest path has no parent directory"))?;
-        let orig_toml = fs::read_to_string(&manifest_abs)
-            .with_context(|| format!("failed to read {}", manifest_abs.display()))?;
-
         let rust_abs = fs::canonicalize(rust_file)
             .with_context(|| format!("failed to resolve {}", rust_file.display()))?;
         let pkg_dir = work_dir.join("rsfx_cargo_pkg");
         fs::create_dir_all(&pkg_dir)?;
 
-        let mut deps_body = extract_section(&orig_toml, "dependencies", orig_dir);
-        if include_dev {
-            let dev_body = extract_section(&orig_toml, "dev-dependencies", orig_dir);
-            if !dev_body.is_empty() {
-                if !deps_body.is_empty() {
-                    deps_body.push('\n');
-                }
-                deps_body.push_str(&dev_body);
-            }
-        }
-
-        // What a `#[cfg(feature = "..")]` asks for, with the ones that are on by default.
-        let features = extract_section(&orig_toml, "features", orig_dir);
-
-        let target_section = if is_lib {
-            format!("[lib]\nname = \"rsfx_unit\"\npath = {:?}\n", rust_abs)
-        } else {
-            format!("[[bin]]\nname = \"rsfx_unit\"\npath = {:?}\n", rust_abs)
-        };
-
-        let generated_toml = format!(
-            "[package]\nname = \"rsfx_unit\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n\n{target_section}\n[dependencies]\n{deps_body}\n\n[features]\n{features}\n"
-        );
+        let made = UnitManifest::new(&manifest_abs, &rust_abs, unit)?;
         let gen_manifest = pkg_dir.join("Cargo.toml");
-        fs::write(&gen_manifest, generated_toml)?;
+        fs::write(&gen_manifest, made.text)?;
 
         // Reuse the project's Cargo.lock if present so dependency resolution stays offline/pinned.
-        if let Some(lock_src) = find_cargo_lock(orig_dir) {
-            let lock_dst = pkg_dir.join("Cargo.lock");
-            if !lock_dst.exists() {
-                let _ = fs::copy(lock_src, lock_dst);
-            }
+        let lock_dst = pkg_dir.join("Cargo.lock");
+        if made.lock_file.is_file() && !lock_dst.exists() {
+            fs::copy(&made.lock_file, &lock_dst)
+                .with_context(|| format!("failed to copy {}", made.lock_file.display()))?;
         }
 
         let target_dir = work_dir.join("cargo-target");
@@ -84,18 +55,19 @@ impl CargoRustc {
         subcommand: &str,
         rust_file: &Path,
         work_dir: &Path,
-        is_lib: bool,
-        include_dev: bool,
+        unit: Unit,
         extra_rustc_args: &[&str],
     ) -> Result<(bool, String, Option<PathBuf>, String)> {
-        let (gen_manifest, target_dir) =
-            self.prepare_package(rust_file, work_dir, is_lib, include_dev)?;
+        let (gen_manifest, target_dir) = self.prepare_package(rust_file, work_dir, unit)?;
         let mut cmd = Command::new("cargo");
         cmd.arg(subcommand)
             .arg("--manifest-path")
             .arg(&gen_manifest)
             .arg("--message-format=json")
             .env("CARGO_TARGET_DIR", &target_dir);
+        if unit == Unit::Test {
+            cmd.args(["--example", UNIT]);
+        }
         if !extra_rustc_args.is_empty() {
             cmd.arg("--").args(extra_rustc_args);
         }
@@ -123,7 +95,7 @@ impl CargoRustc {
                         .get("target")
                         .and_then(|t| t.get("name"))
                         .and_then(|n| n.as_str())
-                        == Some("rsfx_unit");
+                        == Some(UNIT);
                     if is_unit && let Some(exe) = val.get("executable").and_then(|e| e.as_str()) {
                         executable = Some(PathBuf::from(exe));
                     }
@@ -149,8 +121,8 @@ impl CargoRustc {
 
 impl RustCompiler for CargoRustc {
     fn check(&self, rust_file: &Path, work_dir: &Path, is_lib: bool) -> Result<ExecOutput> {
-        let (success, stderr, _, _) =
-            self.run_cargo("check", rust_file, work_dir, is_lib, false, &[])?;
+        let unit = if is_lib { Unit::Lib } else { Unit::Bin };
+        let (success, stderr, _, _) = self.run_cargo("check", rust_file, work_dir, unit, &[])?;
         Ok(ExecOutput {
             success,
             stdout: String::new(),
@@ -159,7 +131,7 @@ impl RustCompiler for CargoRustc {
     }
 
     fn build(&self, rust_file: &Path, output_bin: &Path) -> Result<ExecOutput> {
-        self.build_internal("build", rust_file, output_bin, false, &[])
+        self.build_internal("build", rust_file, output_bin, Unit::Bin, &[])
     }
 
     fn build_test(&self, rust_file: &Path, output_bin: &Path) -> Result<ExecOutput> {
@@ -167,7 +139,7 @@ impl RustCompiler for CargoRustc {
             "rustc",
             rust_file,
             output_bin,
-            true,
+            Unit::Test,
             &["--cfg=test", "-Aexplicit_builtin_cfgs_in_flags"],
         )
     }
@@ -190,7 +162,7 @@ impl CargoRustc {
         subcommand: &str,
         rust_file: &Path,
         output_bin: &Path,
-        include_dev: bool,
+        unit: Unit,
         extra_rustc_args: &[&str],
     ) -> Result<ExecOutput> {
         let work_dir = output_bin
@@ -198,14 +170,8 @@ impl CargoRustc {
             .unwrap_or_else(|| Path::new("target/rsfx-work"));
         fs::create_dir_all(work_dir)?;
 
-        let (success, stderr, executable, raw_stderr) = self.run_cargo(
-            subcommand,
-            rust_file,
-            work_dir,
-            false,
-            include_dev,
-            extra_rustc_args,
-        )?;
+        let (success, stderr, executable, raw_stderr) =
+            self.run_cargo(subcommand, rust_file, work_dir, unit, extra_rustc_args)?;
         if !success {
             return Ok(ExecOutput {
                 success: false,
@@ -229,69 +195,4 @@ impl CargoRustc {
             stderr: String::new(),
         })
     }
-}
-
-fn find_cargo_lock(start: &Path) -> Option<PathBuf> {
-    let mut cur = Some(start);
-    while let Some(dir) = cur {
-        let candidate = dir.join("Cargo.lock");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-        cur = dir.parent();
-    }
-    None
-}
-
-/// Extract lines under `[section]` from a Cargo.toml, rewriting relative `path = "..."`
-/// entries into absolute paths anchored at `orig_dir`.
-fn extract_section(toml: &str, section: &str, orig_dir: &Path) -> String {
-    let target_header = format!("[{section}]");
-    let mut in_section = false;
-    let mut lines = Vec::new();
-
-    for line in toml.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
-            in_section = trimmed == target_header;
-            continue;
-        }
-        if trimmed.starts_with("[[") {
-            in_section = false;
-            continue;
-        }
-        if in_section {
-            lines.push(rewrite_relative_path(line, orig_dir));
-        }
-    }
-
-    lines.join("\n")
-}
-
-fn rewrite_relative_path(line: &str, orig_dir: &Path) -> String {
-    let Some(idx) = line.find("path") else {
-        return line.to_string();
-    };
-    let after_key = &line[idx + 4..];
-    let Some(eq_off) = after_key.find('=') else {
-        return line.to_string();
-    };
-    let after_eq = &after_key[eq_off + 1..];
-    let Some(q1) = after_eq.find('"') else {
-        return line.to_string();
-    };
-    let after_q1 = &after_eq[q1 + 1..];
-    let Some(q2) = after_q1.find('"') else {
-        return line.to_string();
-    };
-    let raw_path = &after_q1[..q2];
-    let p = Path::new(raw_path);
-    if p.is_absolute() {
-        return line.to_string();
-    }
-    let resolved = orig_dir.join(p);
-    let abs = fs::canonicalize(&resolved).unwrap_or(resolved);
-    let prefix_end = idx + 4 + eq_off + 1 + q1;
-    let suffix_start = prefix_end + 1 + q2 + 1;
-    format!("{}{:?}{}", &line[..prefix_end], abs, &line[suffix_start..])
 }
