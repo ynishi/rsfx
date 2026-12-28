@@ -32,6 +32,10 @@ pub type Edits = BTreeMap<(usize, usize), String>;
 pub struct Analysis {
     pub diagnostics: Vec<Diagnostic>,
     pub edits: Edits,
+    /// Where a linear struct is taken apart where it stands, with the braces that move it out:
+    /// `let T { id } = { t };`. For Rust, a pattern that binds only what is `Copy` moves nothing,
+    /// and the value could be used again. These hold for the Rust that is passed on, too.
+    pub moves: Edits,
 }
 
 pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
@@ -69,6 +73,7 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
         diagnostics: Vec::new(),
         lacks: Vec::new(),
         edits: Edits::new(),
+        moves: Edits::new(),
         reading: read(placed, symbols),
         behind_ref: false,
     };
@@ -78,6 +83,7 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
     Ok(Analysis {
         diagnostics,
         edits: walk.edits,
+        moves: walk.moves,
     })
 }
 
@@ -352,6 +358,8 @@ struct Walk<'a> {
     diagnostics: Vec<Diagnostic>,
     lacks: Vec<(Diagnostic, Effect)>,
     edits: Edits,
+    /// See [`Analysis::moves`].
+    moves: Edits,
     reading: Reading,
     /// In a pattern that starts with `&`: nothing is moved there.
     behind_ref: bool,
@@ -490,6 +498,34 @@ impl Walk<'_> {
 
     fn edit(&mut self, range: Range<usize>, text: String) {
         self.edits.insert((range.start, range.end), text);
+    }
+
+    /// The value of `expr` is taken apart by `pat`, which cannot fail: it is moved out, if it is
+    /// a linear struct that stands in a variable or a field.
+    fn move_out(&mut self, pats: &[&Pat], expr: &Expr, ty: Option<&Ty>) {
+        let read = self.reading.expr(expr.span());
+        let read = read.filter(|_| ty.is_none_or(|ty| !ty.by_ref));
+        let ty = self.or_linear(ty.cloned(), read);
+        let is_struct = ty.is_some_and(|ty| {
+            self.symbols.is_linear(&ty) && !ty.by_ref && self.symbols.is_struct(&ty.name)
+        });
+        if is_struct && is_place(expr) && pats.iter().any(|pat| self.takes_apart(pat)) {
+            let at = expr.span().byte_range();
+            self.moves.insert((at.start, at.start), "{ ".to_string());
+            self.moves.insert((at.end, at.end), " }".to_string());
+        }
+    }
+
+    /// Whether a pattern of a struct names the struct, and not only the value or nothing.
+    fn takes_apart(&self, pat: &Pat) -> bool {
+        match pat {
+            Pat::Struct(_) | Pat::TupleStruct(_) | Pat::Path(_) => true,
+            Pat::Ident(name) => self.is_unit_struct(name),
+            Pat::Paren(inner) => self.takes_apart(&inner.pat),
+            Pat::Type(inner) => self.takes_apart(&inner.pat),
+            Pat::Or(cases) => cases.cases.iter().any(|case| self.takes_apart(case)),
+            _ => false,
+        }
     }
 
     // ---- names ----
@@ -1382,6 +1418,9 @@ impl Walk<'_> {
             self.value(otherwise, false);
             self.state = bound;
         }
+        if init.diverge.is_none() || self.cannot_fail(&local.pat) {
+            self.move_out(&[&local.pat], &init.expr, ty.as_ref());
+        }
         self.bind_pat_at(&local.pat, ty.as_ref(), place, line);
         if makes_empty(&init.expr) {
             for idx in base..self.state.vars.len() {
@@ -1689,6 +1728,9 @@ impl Walk<'_> {
             Expr::Let(guard) => {
                 let (ty, place) = self.place(&guard.expr);
                 let before = self.state.clone();
+                if self.cannot_fail(&guard.pat) {
+                    self.move_out(&[&guard.pat], &guard.expr, ty.as_ref());
+                }
                 self.not_matched(&guard.pat, ty.as_ref(), place, line);
                 self.none_left(&guard.pat, &guard.expr);
                 let not = std::mem::replace(&mut self.state, before);
@@ -1845,6 +1887,12 @@ impl Walk<'_> {
     fn choice(&mut self, choice: &syn::ExprMatch, tail: bool) -> Option<Ty> {
         let base = self.state.vars.len();
         let (scrutinee, place) = self.place(&choice.expr);
+        // Where an arm takes nothing (`_`), the value is still there.
+        let arms: Vec<&Pat> = choice.arms.iter().map(|arm| &arm.pat).collect();
+        let takes = |pat: &&Pat| self.takes_apart(pat) || binds_by_value(pat);
+        if arms.iter().all(takes) {
+            self.move_out(&arms, &choice.expr, scrutinee.as_ref());
+        }
         let mut before = self.state.clone();
         let mut after = Vec::new();
         let mut ty = None;
@@ -3287,6 +3335,25 @@ fn is_error(expr: &Expr) -> bool {
             &*call.func,
             Expr::Path(path) if path.path.segments.last().is_some_and(|last| last.ident == "Err")
         ),
+        _ => false,
+    }
+}
+
+/// Whether an expression is a value where it stands: a variable, or a field of one.
+fn is_place(expr: &Expr) -> bool {
+    match expr {
+        Expr::Path(_) => true,
+        Expr::Field(field) => is_place(&field.base),
+        Expr::Paren(inner) => is_place(&inner.expr),
+        _ => false,
+    }
+}
+
+/// Whether a pattern is a name for the whole value, which is moved to it.
+fn binds_by_value(pat: &Pat) -> bool {
+    match pat {
+        Pat::Ident(name) => name.by_ref.is_none(),
+        Pat::Paren(inner) => binds_by_value(&inner.pat),
         _ => false,
     }
 }

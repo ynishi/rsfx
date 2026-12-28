@@ -499,6 +499,8 @@ pub struct Placed<'a> {
     pub nameless: bool,
     /// A contract of a function: its name is that of the function.
     pub is_contract: bool,
+    /// Where its body starts in the Rust it was found in, which rsfx passes on.
+    pub raw_at: Option<usize>,
 }
 
 impl Placed<'_> {
@@ -562,6 +564,7 @@ impl<'a> Placed<'a> {
             lowered: true,
             nameless: false,
             is_contract: false,
+            raw_at: None,
         }
     }
 }
@@ -1741,6 +1744,14 @@ impl Symbols {
             .collect()
     }
 
+    /// The functions in the Rust that rsfx passes on.
+    pub fn functions_in_raw(&self, text: &str, line: usize, module: &str) -> Vec<Placed<'_>> {
+        let mut code = Vec::new();
+        // What cannot be read is said by the check.
+        self.collect_raw_code(text, line, module, &mut code, &mut Vec::new());
+        code
+    }
+
     /// The effects the head of a function hands it by its parameters: it has no `with`, and
     /// takes ports as ordinary arguments.
     /// Build a `Placed` for a default method with `with { .. }` inside an `#[effect] trait`.
@@ -2130,6 +2141,7 @@ impl RawCode<'_> {
             lowered: false,
             nameless: true,
             is_contract: false,
+            raw_at: None,
         }
     }
 
@@ -2142,6 +2154,7 @@ impl RawCode<'_> {
         let body = block.brace_token.span.join();
         let mut placed = self.code(sig.ident.to_string(), self.slice(body), body);
         placed.nameless = false;
+        placed.raw_at = Some(body.byte_range().start);
         let func = placed.func.to_mut();
         func.span = Span::new(self.line + sig.ident.span().start().line - 1);
         func.head_span = func.span;
