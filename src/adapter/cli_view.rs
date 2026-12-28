@@ -5,7 +5,12 @@ pub fn render_check_report(report: &CheckReport, json: bool) -> String {
         return serde_json::to_string_pretty(report).unwrap_or_else(|_| "{}".to_string());
     }
     if report.ok {
-        return "OK".to_string();
+        if report.diagnostics.is_empty() {
+            return "OK".to_string();
+        }
+        let mut lines: Vec<String> = report.diagnostics.iter().map(|d| d.to_string()).collect();
+        lines.push("OK".to_string());
+        return lines.join("\n");
     }
     let mut lines = Vec::new();
     for d in &report.diagnostics {
@@ -36,8 +41,9 @@ pub fn render_verify_report(report: &VerifyReport, json: bool) -> String {
         if left_out > 0 {
             said.push_str(&format!(", {left_out} NOT COVERED"));
         }
-        if !report.diagnostics.is_empty() {
-            said.push_str(&format!(", {} error(s) of rsfx", report.diagnostics.len()));
+        let errors = report.diagnostics.iter().filter(|d| d.is_error()).count();
+        if errors > 0 {
+            said.push_str(&format!(", {errors} error(s) of rsfx"));
         }
         if !report.unseen.is_empty() {
             lines.push(format!(

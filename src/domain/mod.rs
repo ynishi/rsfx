@@ -1,5 +1,6 @@
 pub mod ast;
 pub mod body;
+pub mod contract_check;
 pub mod effect_check;
 pub mod fitted;
 pub mod flow;

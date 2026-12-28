@@ -5,11 +5,62 @@ use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
 
 use crate::domain::ast::{Attr, ContractKind, Effect, EffectTraitDecl, FnDecl, Item, Program};
+use crate::domain::contract_check::{ContractSubstance, body_has_assertion, classify_contract};
 use crate::domain::fitted::Fitted;
 use crate::domain::lower::{LoweredRust, checked_name, lower_with, renamed};
 use crate::domain::own_types::{Given, OwnTypes, cfg_of, cfgs};
 use crate::domain::reach::{Site, Sites, marked};
 use crate::domain::symbols::{Open, Placed, Symbols, head_of, submodule};
+
+/// Whether a PBT target verifies a substantive property or only checks for absence of panics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PropertyKind {
+    Verified,
+    Smoke,
+}
+
+impl PropertyKind {
+    fn prelude_expr(self) -> &'static str {
+        match self {
+            Self::Verified => "crate::__RsfxKind::Verified",
+            Self::Smoke => "crate::__RsfxKind::Smoke",
+        }
+    }
+}
+
+/// How a `#[property]` function's return value is interpreted as a pass/fail verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Bool,
+    OptionBool,
+}
+
+fn verdict_of(func: &FnDecl, is_asked: bool) -> Option<Verdict> {
+    if !is_asked {
+        return None;
+    }
+    let returns: String = func.return_type.as_ref()?.split_whitespace().collect();
+    match returns.as_str() {
+        "bool" => Some(Verdict::Bool),
+        "Option<bool>" => Some(Verdict::OptionBool),
+        _ => None,
+    }
+}
+
+/// Classify whether a PBT target verifies a substantive property or is a no-panic smoke check.
+pub fn classify_property(func: &FnDecl, is_asked: bool) -> PropertyKind {
+    let has_substantive_ensures = func.contracts.iter().any(|c| {
+        c.kind == ContractKind::Ensures
+            && matches!(classify_contract(func, c), ContractSubstance::Substantive)
+    });
+    if has_substantive_ensures {
+        return PropertyKind::Verified;
+    }
+    if is_asked && (verdict_of(func, true).is_some() || body_has_assertion(func)) {
+        return PropertyKind::Verified;
+    }
+    PropertyKind::Smoke
+}
 
 /// Configuration parsed from `#[property]` or `#[property(cases = N, seed = S)]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,18 +159,22 @@ fn main() {{
     let mut mocks = Vec::new();
     __rsfx_mocks(&mut mocks);
     let _ = __RSFX_MOCKS.set(mocks);
-    let mut run: Vec<(&'static str, fn() -> Result<bool, String>)> = Vec::new();
+    let mut run: Vec<(&'static str, __RsfxKind, fn() -> Result<bool, String>)> = Vec::new();
     __rsfx_tests(&mut run);
-    let left_out = all.iter().filter(|name| run.iter().all(|(ran, _)| ran != *name));
+    let left_out = all.iter().filter(|name| run.iter().all(|(ran, _, _)| ran != *name));
     skipped.extend(left_out.map(|name| (*name, "its `cfg` leaves it out".to_string())));
     let mut failed = 0usize;
     let mut tried = 0usize;
-    for ((name, _), (said, lines)) in run.iter().zip(__rsfx_run_all(&run)) {{
+    let mut smoked = 0usize;
+    for ((name, kind, _), (said, lines)) in run.iter().zip(__rsfx_run_all(&run)) {{
         for (is_error, line) in lines {{
             if is_error {{ eprintln!("{{line}}") }} else {{ println!("{{line}}") }}
         }}
         match said {{
-            Ok(true) => tried += 1,
+            Ok(true) => match kind {{
+                __RsfxKind::Verified => tried += 1,
+                __RsfxKind::Smoke => smoked += 1,
+            }},
             Ok(false) => {{ failed += 1; eprintln!("FAIL {{name}}"); }}
             Err(why) => skipped.push((*name, why)),
         }}
@@ -128,12 +183,14 @@ fn main() {{
         eprintln!("SKIPPED {{name}}: {{why}}");
     }}
     if failed > 0 {{ std::process::exit(1); }}
-    match (tried, skipped.len()) {{
-        (0, 0) => println!("NO PROPERTY TESTS"),
+    match (tried, smoked, skipped.len()) {{
+        (0, 0, 0) => println!("NO PROPERTY TESTS"),
         // Nothing was tested, though something was to be.
-        (0, _) => std::process::exit(1),
-        (ran, 0) => println!("ALL {{ran}} PROPERTY TEST(S) PASSED"),
-        (ran, not) => println!("{{ran}} PROPERTY TEST(S) PASSED, {{not}} SKIPPED"),
+        (0, 0, _) => std::process::exit(1),
+        (ran, 0, 0) => println!("ALL {{ran}} PROPERTY TEST(S) PASSED"),
+        (ran, 0, not) => println!("{{ran}} PROPERTY TEST(S) PASSED, {{not}} SKIPPED"),
+        (ran, smk, 0) => println!("{{ran}} PROPERTY TEST(S) PASSED, {{smk}} SMOKE CHECK(S) PASSED"),
+        (ran, smk, not) => println!("{{ran}} PROPERTY TEST(S) PASSED, {{smk}} SMOKE CHECK(S) PASSED, {{not}} SKIPPED"),
     }}
 }}
 "#
@@ -386,9 +443,14 @@ impl Walk<'_> {
                 Item::EffectTrait(decl) => end.push_str(mock_of(decl).unwrap_or_default()),
                 Item::Function(func) => {
                     let placed = Placed::function(func, module);
-                    if let Some((runner, name)) = self.property(&placed, None, program, &mut end)? {
+                    if let Some((runner, name, kind)) =
+                        self.property(&placed, None, program, &mut end)?
+                    {
                         let cfg = cfg_of(&func.attr_text());
-                        calls.push_str(&format!("    {cfg}run.push(({name:?}, {runner}));\n"));
+                        calls.push_str(&format!(
+                            "    {cfg}run.push(({name:?}, {}, {runner}));\n",
+                            kind.prelude_expr()
+                        ));
                     }
                 }
                 Item::ImplBlock(block) => {
@@ -399,7 +461,7 @@ impl Walk<'_> {
                     for placed in self.symbols.methods_of(block, module) {
                         let mut runners = String::new();
                         let made = self.property(&placed, Some(&within), program, &mut runners)?;
-                        if let Some((runner, name)) = made
+                        if let Some((runner, name, kind)) = made
                             && let Ok(within) = within.as_ref()
                         {
                             let ty = within.held(&header.self_ty).to_token_stream();
@@ -407,7 +469,8 @@ impl Walk<'_> {
                             let cfg = format!("{of_block}{}", cfg_of(&placed.func.attr_text()));
                             end.push_str(&format!("\n{of_block}impl {ty} {{{runners}}}\n"));
                             calls.push_str(&format!(
-                                "    {cfg}run.push(({name:?}, <{ty}>::{runner}));\n"
+                                "    {cfg}run.push(({name:?}, {}, <{ty}>::{runner}));\n",
+                                kind.prelude_expr()
                             ));
                         }
                     }
@@ -427,21 +490,21 @@ impl Walk<'_> {
         let any = !calls.is_empty();
         if any || module.is_empty() {
             end.push_str(&format!(
-                "\npub(crate) fn __rsfx_tests(run: &mut Vec<(&'static str, fn() -> Result<bool, String>)>) {{\n{calls}}}\n"
+                "\npub(crate) fn __rsfx_tests(run: &mut Vec<(&'static str, crate::__RsfxKind, fn() -> Result<bool, String>)>) {{\n{calls}}}\n"
             ));
         }
         self.at_end.insert(module.to_string(), end);
         Ok(any)
     }
 
-    /// The name of the runner of a property and of the property, if it is one that can be run.
+    /// The name of the runner of a property, its name, and its kind, if it is one that can be run.
     fn property(
         &mut self,
         placed: &Placed<'_>,
         within: Option<&Result<Fitted, String>>,
         program: &Program,
         out: &mut String,
-    ) -> Result<Option<(String, String)>> {
+    ) -> Result<Option<(String, String, PropertyKind)>> {
         let func = &*placed.func;
         let (cfg, is_asked) = match parse_property_attr(&func.attrs)? {
             Some(cfg) => (cfg, true),
@@ -526,6 +589,7 @@ impl Walk<'_> {
             return Ok(None);
         }
         let runner = format!("__rsfx_pbt_{}_{}", self.properties.len(), func.name);
+        let kind = classify_property(func, is_asked);
         let property = Property {
             func,
             args,
@@ -555,6 +619,7 @@ impl Walk<'_> {
                 }
             },
             is_asked,
+            kind,
             runner: &runner,
             cases: self.asked.cases.unwrap_or(cfg.cases),
             seed: self.asked.seed.unwrap_or(cfg.seed),
@@ -563,7 +628,7 @@ impl Walk<'_> {
         out.push_str(&cfg_of(&func.attr_text()));
         emit_property_runner(&property, program, self.symbols, &self.mocked, out)?;
         self.properties.push(name.clone());
-        Ok(Some((runner, name)))
+        Ok(Some((runner, name, kind)))
     }
 
     /// Why a function that nobody asked to be tested is not: it would reach outside.
@@ -628,6 +693,7 @@ struct Property<'a> {
     call: String,
     /// Whether it is a `#[property]`.
     is_asked: bool,
+    kind: PropertyKind,
     runner: &'a str,
     cases: usize,
     seed: u64,
@@ -649,6 +715,7 @@ fn emit_property_runner(
         name,
         ref call,
         is_asked,
+        kind,
         runner,
         cases,
         seed: base_seed,
@@ -660,13 +727,9 @@ fn emit_property_runner(
         .map(|c| c.expr.as_str())
         .collect();
     // A `bool` says whether the property holds; of any other function it is what it gives.
-    let returns: Option<String> = func
-        .return_type
-        .as_ref()
-        .map(|ty| ty.split_whitespace().collect());
-    let verdict = returns.filter(|_| is_asked);
-    let may_say_nothing = verdict.as_deref() == Some("Option<bool>");
-    let returns_bool = verdict.as_deref() == Some("bool");
+    let verdict = verdict_of(func, is_asked);
+    let may_say_nothing = verdict == Some(Verdict::OptionBool);
+    let returns_bool = verdict == Some(Verdict::Bool);
 
     // Capabilities required by this property function that match declared effect traits.
     let mut cap_setup = String::new();
@@ -779,6 +842,7 @@ fn emit_property_runner(
         .map(|r| format!("`{r}`"))
         .collect::<Vec<_>>()
         .join(", ");
+    let kind_expr = kind.prelude_expr();
     // A condition that ends in a panic (a sum that does not fit) is not met.
     out.push_str(&format!(
         r#"pub(crate) fn {runner}() -> Result<bool, String> {{
@@ -805,6 +869,7 @@ fn emit_property_runner(
         floats: &{floats:?},
         requires: {requires:?},
         is_asked: {is_asked},
+        kind: {kind_expr},
         args: &[{descriptions}{mocked}],
         sites: &[{sites}],
         meets: &__rsfx_meets,

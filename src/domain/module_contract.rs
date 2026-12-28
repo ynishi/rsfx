@@ -2,15 +2,22 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::domain::ast::{Diagnostic, Effect, EffectSet, FnDecl, Item, ModuleContract, Program};
 use crate::domain::body::parse_body;
+use crate::domain::contract_check::{
+    ContractSubstance, NoContractAttr, classify_contract, parse_no_contract,
+};
 use crate::domain::parser::is_ident_continue;
 use crate::domain::symbols::{Placed, Symbols, submodule};
 
 /// Enforce module-level architecture contracts:
 /// - `E0401`: function/method exceeds the module's `#[allow_effects(...)]` ceiling
 /// - `E0402`: module depends on a sibling module not listed in `#[deps(...)]`
-/// - `E0403`: public function/method in a `#[require_contracts]` module lacks `requires`/`ensures`
+/// - `E0403`: public function/method in a `#[require_contracts]` module lacks a substantive
+///   `requires`/`ensures` contract and has no valid `#[no_contract = "..."]`
 /// - `E0405`: external module directly constructs an owned child type of another module
 /// - `E0406`: `#[owns(...)]` ownership graph has a cycle or ambiguous root (multiple / zero roots)
+/// - `E0407`: `#[no_contract]` is malformed or has an empty reason string
+/// - `W0402`: `#[no_contract = "..."]` is unnecessary (outside `#[require_contracts]`, private,
+///   redundant with a substantive contract) or duplicated
 pub fn check_module_contracts(
     program: &Program,
     symbols: &Symbols,
@@ -554,22 +561,98 @@ fn check_fn_against_module_contract(
         );
     }
 
-    // 3. Layer 2 contract obligation (`#[require_contracts]` -> E0403)
-    if require_contracts
-        && func.visibility.trim_start().starts_with("pub")
-        && func.contracts.is_empty()
-    {
-        diagnostics.push(
-            Diagnostic::new(
-                "E0403",
-                format!(
-                    "public function `{}` in `#[require_contracts]` module `{mod_name}` must declare at least one `requires` or `ensures` contract",
-                    func.name
-                ),
-                func.span.line,
+    // 3. Layer 2 contract obligation (`#[require_contracts]` -> E0403) and `#[no_contract]` (E0407, W0402)
+    let is_e0403_target = require_contracts && func.visibility.trim_start().starts_with("pub");
+    let has_substantive_contract = func
+        .contracts
+        .iter()
+        .any(|c| matches!(classify_contract(func, c), ContractSubstance::Substantive));
+
+    let mut has_valid_no_contract = false;
+    for attr in &func.attrs {
+        match parse_no_contract(attr) {
+            None => {}
+            Some(NoContractAttr::EmptyReason) => {
+                diagnostics.push(
+                    Diagnostic::new(
+                        "E0407",
+                        format!(
+                            "`#[no_contract]` on function `{}` requires a non-empty reason string, e.g. `#[no_contract = \"reason\"]`",
+                            func.name
+                        ),
+                        attr.span.line,
+                    )
+                    .in_file(file),
+                );
+            }
+            Some(NoContractAttr::Malformed) => {
+                diagnostics.push(
+                    Diagnostic::new(
+                        "E0407",
+                        format!(
+                            "malformed `#[no_contract]` on function `{}`; write `#[no_contract = \"<reason>\"]`",
+                            func.name
+                        ),
+                        attr.span.line,
+                    )
+                    .in_file(file),
+                );
+            }
+            Some(NoContractAttr::Valid(_)) => {
+                if has_valid_no_contract {
+                    diagnostics.push(
+                        Diagnostic::warning(
+                            "W0402",
+                            format!("duplicate `#[no_contract]` on function `{}`", func.name),
+                            attr.span.line,
+                        )
+                        .in_file(file),
+                    );
+                } else {
+                    has_valid_no_contract = true;
+                    if !is_e0403_target {
+                        diagnostics.push(
+                            Diagnostic::warning(
+                                "W0402",
+                                format!(
+                                    "unnecessary `#[no_contract]` on function `{}`: not subject to `#[require_contracts]`",
+                                    func.name
+                                ),
+                                attr.span.line,
+                            )
+                            .in_file(file),
+                        );
+                    } else if has_substantive_contract {
+                        diagnostics.push(
+                            Diagnostic::warning(
+                                "W0402",
+                                format!(
+                                    "unnecessary `#[no_contract]` on function `{}`: function already has a substantive contract",
+                                    func.name
+                                ),
+                                attr.span.line,
+                            )
+                            .in_file(file),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if is_e0403_target && !has_substantive_contract && !has_valid_no_contract {
+        let message = if func.contracts.is_empty() {
+            format!(
+                "public function `{}` in `#[require_contracts]` module `{mod_name}` must declare at least one `requires` or `ensures` contract",
+                func.name
             )
-            .in_file(file),
-        );
+        } else {
+            format!(
+                "public function `{}` in `#[require_contracts]` module `{mod_name}` has only vacuous contracts; vacuous contracts do not satisfy `#[require_contracts]`",
+                func.name
+            )
+        };
+        diagnostics.push(Diagnostic::new("E0403", message, func.span.line).in_file(file));
     }
     // 4. External construction of owned child entities (`#[owns(...)]` -> E0405)
     if !owned_children.is_empty() {

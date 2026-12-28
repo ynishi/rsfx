@@ -458,9 +458,20 @@ impl FnDecl {
     }
 }
 
+/// Diagnostic severity level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    #[default]
+    Error,
+    Warning,
+}
+
 /// Structured compiler diagnostic suitable for both humans and AI agents.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostic {
+    #[serde(default)]
+    pub severity: Severity,
     pub code: String,
     pub message: String,
     /// The `.rsfx` file the line is in (`None`: the program was not read from one).
@@ -471,11 +482,26 @@ pub struct Diagnostic {
 impl Diagnostic {
     pub fn new(code: impl Into<String>, message: impl Into<String>, line: usize) -> Self {
         Self {
+            severity: Severity::Error,
             code: code.into(),
             message: message.into(),
             file: None,
             line,
         }
+    }
+
+    pub fn warning(code: impl Into<String>, message: impl Into<String>, line: usize) -> Self {
+        Self {
+            severity: Severity::Warning,
+            code: code.into(),
+            message: message.into(),
+            file: None,
+            line,
+        }
+    }
+
+    pub fn is_error(&self) -> bool {
+        self.severity == Severity::Error
     }
 
     pub fn in_file(mut self, file: Option<&str>) -> Self {
@@ -486,7 +512,11 @@ impl Diagnostic {
 
 impl fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "error[{}] ", self.code)?;
+        let level = match self.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+        };
+        write!(f, "{level}[{}] ", self.code)?;
         match &self.file {
             Some(file) => write!(f, "{file}:{}", self.line)?,
             None => write!(f, "(line {})", self.line)?,
