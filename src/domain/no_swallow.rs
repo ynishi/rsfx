@@ -88,7 +88,7 @@ pub struct SwallowHit {
 /// Returns `None` for inner attributes, non-`allow_swallow` attributes, or syntactically invalid
 /// attributes (which remain in the lowered Rust so `rustc` rejects them).
 pub fn parse_allow_swallow(attr: &Attr) -> Option<ReasonAttr> {
-    parse_reason_attr(attr, "allow_swallow")
+    parse_reason_attr(attr, ALLOW_SWALLOW.attr)
 }
 
 /// Enforce `#[no_swallow]` (`E0408`) and validate `#[allow_swallow]` (`E0409`, `W0403`) across

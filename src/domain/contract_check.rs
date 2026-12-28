@@ -131,12 +131,15 @@ pub fn parse_reason_attr(attr: &Attr, attr_name: &str) -> Option<ReasonAttr> {
     }
 }
 
+/// The name of the attribute that opts a function out of `#[require_contracts]`.
+pub const NO_CONTRACT_ATTR: &str = "no_contract";
+
 /// Parse an outer `#[no_contract ...]` attribute.
 ///
 /// Returns `None` for inner attributes, non-`no_contract` attributes, or syntactically invalid
 /// attributes (which remain in the lowered Rust so `rustc` rejects them).
 pub fn parse_no_contract(attr: &Attr) -> Option<NoContractAttr> {
-    parse_reason_attr(attr, "no_contract")
+    parse_reason_attr(attr, NO_CONTRACT_ATTR)
 }
 
 /// Return `true` if `func.body` contains at least one non-trivial `assert!`, `assert_eq!`, or

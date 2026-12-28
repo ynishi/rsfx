@@ -2,14 +2,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::domain::ast::{Diagnostic, Effect, EffectSet, FnDecl, Item, ModuleContract, Program};
 use crate::domain::body::parse_body;
-use crate::domain::contract_check::{ContractSubstance, classify_contract};
+use crate::domain::contract_check::{ContractSubstance, NO_CONTRACT_ATTR, classify_contract};
 use crate::domain::opt_out::{self, OptOut, OptOutRule};
 use crate::domain::parser::is_ident_continue;
 use crate::domain::symbols::{Placed, Symbols, submodule};
 
 /// `#[no_contract = "..."]`, the opt-out of `#[require_contracts]`.
 const NO_CONTRACT: OptOutRule = OptOutRule {
-    attr: "no_contract",
+    attr: NO_CONTRACT_ATTR,
     invalid_code: "E0407",
     unneeded_code: "W0402",
 };
