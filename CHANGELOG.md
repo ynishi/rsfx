@@ -8,6 +8,18 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- Hold the names of the built-in effects, and of those `rsfx` gives to the standard library, in one place (#24).
+- With `--manifest-path`, take the `Cargo.lock` that stands beside the manifest of the workspace, or of a package in no workspace, rather than the nearest one above, and report it when it cannot be copied.
+
+### Fixed
+
+- Accept inner attributes (`#![allow(..)]`) at the start of the body of a function with `requires`, or of a trait method with `ensures`, and keep the inner doc comments behind them (#22).
+- Let lint attributes, `#[target_feature]` and `#[track_caller]` hold for the body of a function with `ensures`, too, which stands in a generated function (#22).
+- Show what Verus says in plain text, and its errors about no line, when `rsfx verify` fails (#23).
+- With `--manifest-path`, accept dependencies and an edition that a package inherits from its workspace, a crate listed in both `[dependencies]` and `[dev-dependencies]`, `[dependencies.<name>]` tables, and names that contain `path` (#25).
+
 ## [0.2.1] - 2026-12-27
 
 ### Fixed
