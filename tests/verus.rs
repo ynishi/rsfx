@@ -306,3 +306,83 @@ fn verus_proves_what_holds_and_refuses_what_does_not() {
     let (_, said) = verify(&dir, None, "main.rsfx");
     assert!(!said.contains("error[E"), "{said}");
 }
+
+/// Verus that stops for a reason it says in plain text, beside what the program makes it say.
+#[cfg(unix)]
+const STOPPED_VERUS: &str = r#"#!/bin/sh
+for last; do case "$last" in *.rs) file=$last;; esac; done
+say() {
+    at=$(grep -n "$1" "$file" | head -1 | cut -d: -f1)
+    [ -z "$at" ] && return
+    echo "{\"level\":\"error\",\"message\":\"$2\",\"code\":$3,\"spans\":[{\"is_primary\":true,\"line_start\":$at}],\"rendered\":\"error: $2\"}" >&2
+}
+case "$*" in
+    *--no-verify*)
+        grep -q "lost\|odd" "$file" || exit 0
+        echo "reading" >&2
+        say "lost" "cannot find value" '{"code":"E0425"}'
+        say "odd" "odd is not supported" null;;
+    *)
+        echo '{"level":"warning","message":"a warning","code":null,"spans":[],"rendered":"warning: a warning"}' >&2
+        say "result == 3" "postcondition not satisfied" null;;
+esac
+echo "error: the solver stopped: out of memory" >&2
+echo '{"level":"error","message":"no line","code":null,"spans":[],"rendered":"error: no line"}' >&2
+echo '{"level":"error","message":"aborting due to 2 previous errors","code":null,"spans":[],"rendered":"error: aborting due to 2 previous errors"}' >&2
+echo 42 >&2
+exit 1
+"#;
+
+#[cfg(unix)]
+#[test]
+fn what_verus_says_in_plain_text_is_shown_where_it_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let files = [
+        ("bin/verus", STOPPED_VERUS),
+        (
+            "stopped.rsfx",
+            "fn a(n: u64) -> u64 ensures result == n { n }\nfn main() {}\n",
+        ),
+        (
+            "wrong.rsfx",
+            "fn a(n: u64) -> u64\n    ensures result == 3\n{ n }\nfn main() {}\n",
+        ),
+        (
+            "lost.rsfx",
+            "fn a(n: u64)\n    requires lost > 0\n{}\nfn main() {}\n",
+        ),
+        // The only one is left out: there is nothing to run Verus with again.
+        (
+            "odd.rsfx",
+            "fn a(n: u64) requires n > 0\n{\n    let odd = n;\n}\nfn main() {}\n",
+        ),
+    ];
+    let dir = write("stopped", &files);
+    let bin = dir.join("bin");
+    std::fs::set_permissions(bin.join("verus"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let rest = "error: the solver stopped: out of memory\nerror: no line\n42\n";
+    for (file, said) in [
+        (
+            "stopped.rsfx",
+            "warning: a warning\nerror: the solver stopped: out of memory\nerror: no line\n\
+             error: aborting due to 2 previous errors\n42\n"
+                .to_string(),
+        ),
+        (
+            "wrong.rsfx",
+            format!("error[VERUS] wrong.rsfx:2: postcondition not satisfied\n{rest}"),
+        ),
+        (
+            "lost.rsfx",
+            format!("error[E0425] lost.rsfx:2: cannot find value\nreading\n{rest}"),
+        ),
+        (
+            "odd.rsfx",
+            format!(
+                "NOT COVERED a odd.rsfx:1: Verus says: odd is not supported\nNOTHING VERIFIED\nreading\n{rest}"
+            ),
+        ),
+    ] {
+        assert_eq!(verify(&dir, Some(&bin), file), (false, said), "{file}");
+    }
+}
