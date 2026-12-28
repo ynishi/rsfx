@@ -1,0 +1,6 @@
+---
+source: tests/scoped_rules.rs
+expression: "check(\"opt_out_alone\", &[(\"main.rsfx\", src)])"
+---
+warning[W0403] main.rsfx:2: unnecessary `#[allow_swallow]` on function `out_of_scope`: not in a `#[no_swallow]` scope
+OK

@@ -10,17 +10,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 
-use crate::domain::ast::{Attr, ContractKind, Diagnostic, Effect, FnDecl, Item, Program};
+use crate::domain::ast::{Attr, ContractKind, Diagnostic, Effect, Program};
 use crate::domain::macros::expanded;
+use crate::domain::rule_scope::RuleScope;
 use crate::domain::symbols::{
-    ARRAY, Found, Imports, Placed, Receiver, SLICE, Symbols, Ty, params_of, submodule,
+    ARRAY, Found, Imports, Placed, Receiver, SLICE, Symbols, Ty, params_of,
 };
 use crate::domain::types::{Place, Returns, read};
 
 pub fn check_no_alloc(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
-    let mut modules = BTreeSet::new();
-    marked_modules(program, "", false, &mut modules);
-    if modules.is_empty() && !has_marked(program) {
+    let scope = RuleScope::of(program, |module| module.no_alloc, Attr::is_no_alloc);
+    if scope.is_empty() {
         return;
     }
     // What macros make is read here only: the other checks say where they cannot follow one.
@@ -30,7 +30,7 @@ pub fn check_no_alloc(program: &Program, symbols: &Symbols, diagnostics: &mut Ve
     let returns = ProgramReturns::new(code, symbols);
     let marked: Vec<bool> = returns
         .iter_placed()
-        .map(|placed| modules.contains(&placed.module) || is_marked(&placed.func))
+        .map(|placed| scope.covers(placed))
         .collect();
     let facts = (0..returns.len()).map(|_| OnceCell::new()).collect();
     let program = Bodies {
@@ -42,41 +42,6 @@ pub fn check_no_alloc(program: &Program, symbols: &Symbols, diagnostics: &mut Ve
     for (at, is_marked) in program.marked.iter().enumerate() {
         if *is_marked {
             program.check(at, diagnostics);
-        }
-    }
-}
-
-fn is_marked(func: &FnDecl) -> bool {
-    func.attrs.iter().any(Attr::is_no_alloc)
-}
-
-fn has_marked(program: &Program) -> bool {
-    program.items.iter().any(|item| match item {
-        Item::Function(func) => is_marked(func),
-        Item::ImplBlock(block) => block.methods.iter().any(is_marked),
-        Item::ModInline { program, .. } => has_marked(program),
-        _ => false,
-    })
-}
-
-fn marked_modules(program: &Program, module: &str, marked: bool, out: &mut BTreeSet<String>) {
-    if marked {
-        out.insert(module.to_string());
-    }
-    for item in &program.items {
-        if let Item::ModInline {
-            name,
-            contract,
-            program,
-            ..
-        } = item
-        {
-            marked_modules(
-                program,
-                &submodule(module, name),
-                marked || contract.no_alloc,
-                out,
-            );
         }
     }
 }

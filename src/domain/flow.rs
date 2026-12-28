@@ -18,6 +18,7 @@ use crate::domain::ast::{
 };
 use crate::domain::body::{Body, parse_body};
 use crate::domain::no_alloc::uses_and_names;
+use crate::domain::pattern::takes_any;
 use crate::domain::std_effects::{io_function, outside, outside_effect, static_effect};
 use crate::domain::symbols::{
     ARRAY, Callee, FnSig, Found, Hidden, Imports, Open, Placed, Receiver, Symbols, Ty,
@@ -1574,15 +1575,8 @@ impl Walk<'_> {
 
     /// The variant a path names (`Enum::Variant`).
     fn variant_named(&self, found: &[Found]) -> Option<String> {
-        found.iter().find_map(|found| {
-            let [.., name, variant] = found.path.as_slice() else {
-                return None;
-            };
-            let name = self.owner.filter(|_| name == "Self").unwrap_or(name);
-            self.symbols
-                .has_variant(name, variant)
-                .then(|| format!("{name}::{variant}"))
-        })
+        let variant = self.symbols.variant_among(found, self.owner);
+        variant.map(|variant| variant.to_string())
     }
 
     /// Whether a value of `ty` that none of these patterns took holds nothing linear.
@@ -3236,20 +3230,6 @@ fn is_error(expr: &Expr) -> bool {
     }
 }
 
-/// Whether every value matches `pat`, as far as it shows.
-fn takes_any(pat: &Pat) -> bool {
-    match pat {
-        // A name with a capital is a unit variant.
-        Pat::Ident(ident) => {
-            ident.subpat.is_none() && !ident.ident.to_string().starts_with(char::is_uppercase)
-        }
-        Pat::Wild(_) | Pat::Rest(_) => true,
-        Pat::Paren(inner) => takes_any(&inner.pat),
-        Pat::Type(inner) => takes_any(&inner.pat),
-        _ => false,
-    }
-}
-
 /// Whether every value that is this variant matches `pat`.
 fn takes_way(pat: &Pat, way: &str) -> bool {
     let is_way = |path: &syn::Path| path.segments.last().is_some_and(|last| last.ident == way);
@@ -3387,6 +3367,45 @@ fn f(k: bool, n: u8, p: Pass) {header}
         for (body, expected) in cases {
             assert_eq!(codes(header, body), *expected, "{header}\n{body}");
         }
+    }
+
+    #[test]
+    fn a_tuple_of_names_takes_the_whole_payload() {
+        all(
+            "-> u64",
+            &[
+                (
+                    "let o = if k { Some((p, 1)) } else { spend(p); None }; \
+                     match o { Some((q, m)) => spend(q) + m, _ => 0 }",
+                    &[],
+                ),
+                (
+                    "let o = if k { Some((p, 1)) } else { spend(p); None }; \
+                     if let Some((q, m)) = o { spend(q) + m } else { 0 }",
+                    &[],
+                ),
+                (
+                    "let o = if k { Some((p, 1)) } else { spend(p); None }; \
+                     match o { Some((q, m @ _)) => spend(q) + m, _ => 0 }",
+                    &[],
+                ),
+                (
+                    "let o = if k { Some((p, 1)) } else { spend(p); None }; \
+                     match o { Some((q, 0 | _)) => spend(q), _ => 0 }",
+                    &[],
+                ),
+                (
+                    "let o = if k { Some((p, &n)) } else { spend(p); None }; \
+                     match o { Some((q, &m)) => spend(q) + m, _ => 0 }",
+                    &[],
+                ),
+                (
+                    "let o = if k { Some((p, 1)) } else { spend(p); None }; \
+                     match o { Some((q, 0)) => spend(q), _ => 0 }",
+                    &["E0201"],
+                ),
+            ],
+        );
     }
 
     #[test]

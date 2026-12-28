@@ -1,0 +1,14 @@
+---
+source: tests/scoped_rules.rs
+expression: "check(\"no_contract\", &[(\"main.rsfx\", src)])"
+---
+error[E0407] main.rsfx:7: `#[no_contract]` on function `empty` requires a non-empty reason string, e.g. `#[no_contract = "reason"]`
+error[E0403] main.rsfx:7: public function `empty` in `#[require_contracts]` module `strict` must declare at least one `requires` or `ensures` contract
+error[E0407] main.rsfx:10: malformed `#[no_contract]` on function `malformed`; write `#[no_contract = "<reason>"]`
+error[E0403] main.rsfx:10: public function `malformed` in `#[require_contracts]` module `strict` must declare at least one `requires` or `ensures` contract
+warning[W0402] main.rsfx:14: duplicate `#[no_contract]` on function `duplicate`
+warning[W0402] main.rsfx:17: unnecessary `#[no_contract]` on function `contracted`: function already has a substantive contract
+warning[W0402] main.rsfx:18: duplicate `#[no_contract]` on function `contracted`
+warning[W0402] main.rsfx:25: unnecessary `#[no_contract]` on function `private`: not subject to `#[require_contracts]`
+warning[W0402] main.rsfx:29: unnecessary `#[no_contract]` on function `out_of_scope`: not subject to `#[require_contracts]`
+warning[W0402] main.rsfx:30: duplicate `#[no_contract]` on function `out_of_scope`
