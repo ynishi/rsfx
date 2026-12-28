@@ -907,6 +907,12 @@ impl Symbols {
             .is_some_and(|all| all.iter().any(|one| one == variant))
     }
 
+    /// The variants of an enum of the program, in the order they are written (`None`: the name
+    /// is that of no enum of it).
+    pub fn variants_of(&self, name: &str) -> Option<&[String]> {
+        self.variants.get(name).map(Vec::as_slice)
+    }
+
     /// The variant the first of these paths that names one does. `owner` is the type `Self`
     /// stands for there.
     pub fn variant_among(&self, found: &[Found], owner: Option<&str>) -> Option<Variant> {

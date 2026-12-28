@@ -10,6 +10,7 @@ use crate::domain::ast::{Attr, Contract, ContractKind, DocComment, Effect, FnDec
 use crate::domain::contract_check::parse_no_contract;
 use crate::domain::flow::{Edits, analyze, capability_param};
 use crate::domain::no_swallow::parse_allow_swallow;
+use crate::domain::no_wildcard_match::parse_allow_wildcard_match;
 use crate::domain::symbols::{Open, Placed, Symbols, submodule};
 use crate::domain::verus_lower::{names, where_at};
 
@@ -317,8 +318,10 @@ fn lower_function(
         !attr.is_property()
             && !attr.is_no_alloc()
             && !attr.is_no_swallow()
+            && !attr.is_no_wildcard_match()
             && parse_no_contract(attr).is_none()
             && parse_allow_swallow(attr).is_none()
+            && parse_allow_wildcard_match(attr).is_none()
     };
     let ensures = func
         .contracts

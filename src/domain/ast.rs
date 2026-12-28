@@ -48,6 +48,12 @@ impl Attr {
         !self.is_inner && self.text.trim() == "#[no_swallow]"
     }
 
+    /// `#[no_wildcard_match]`: a catch-all `match` arm that hides variants of an enum of the
+    /// program is rejected statically.
+    pub fn is_no_wildcard_match(&self) -> bool {
+        !self.is_inner && self.text.trim() == "#[no_wildcard_match]"
+    }
+
     /// `#[test]`: the function is there for `cargo test`.
     pub fn is_test(&self) -> bool {
         self.text.trim() == "#[test]"
@@ -397,6 +403,7 @@ pub struct ModuleContract {
     pub require_contracts: bool,
     pub no_alloc: bool,
     pub no_swallow: bool,
+    pub no_wildcard_match: bool,
 }
 
 /// Top-level item in an `.rsfx` source file.
