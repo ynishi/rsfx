@@ -3,6 +3,7 @@ use crate::domain::ast::{
 };
 use crate::domain::contract_check::{ContractSubstance, VacuousReason, classify_contract};
 use crate::domain::flow::analyze;
+use crate::domain::ghost::check_ghosts;
 use crate::domain::lower::{CoversIn, checked_after};
 use crate::domain::module_contract::{check_handed_ports, check_module_contracts, effect_ceilings};
 use crate::domain::no_alloc::check_no_alloc;
@@ -10,7 +11,8 @@ use crate::domain::no_swallow::check_no_swallow;
 use crate::domain::no_wildcard_match::check_no_wildcard_match;
 use crate::domain::symbols::{Placed, Symbols};
 
-/// Verify effect containment, STM isolation, linear resource consumption (1-to-1),
+/// Verify effect containment, STM isolation, linear resource consumption (1-to-1), that a
+/// `#[linear(ghost)]` holds nothing at run time ([`ghost`](crate::domain::ghost)),
 /// graded effect counts (`Effect[n]`), indexed effect state transitions (`Effect(A -> B)`),
 /// the static contract attributes ([`no_alloc`](crate::domain::no_alloc),
 /// [`no_swallow`](crate::domain::no_swallow),
@@ -22,6 +24,7 @@ pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
     let symbols = Symbols::of(program);
     let mut diagnostics = Vec::new();
     check_linear_not_copied(program, None, &mut diagnostics);
+    check_ghosts(program, &symbols, &mut diagnostics);
     check_declared_names(program, None, &mut diagnostics);
     check_mocks(program, None, &symbols, &mut diagnostics);
     check_module_contracts(program, &symbols, &mut diagnostics);
@@ -269,7 +272,7 @@ fn check_linear_not_copied(
     let file = program.file.as_deref().or(within);
     for item in &program.items {
         match item {
-            Item::LinearStruct(decl) => {
+            Item::LinearStruct(decl, _) => {
                 // One that cannot be read is said by rustc.
                 let derived = syn::parse_str::<syn::ItemStruct>(&decl.raw_struct)
                     .is_ok_and(|read| read.attrs.iter().any(|attr| derives_copy(&attr.meta)));

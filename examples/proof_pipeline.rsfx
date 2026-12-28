@@ -1,0 +1,50 @@
+// Proof tokens: `#[linear(ghost)]` structs that hold nothing at run time. `lower` can only follow
+// `check`, and what `check` found cannot be forgotten.
+
+mod check {
+    /// The source was checked. Its field is private: only this module can make one.
+    #[linear(ghost)]
+    pub struct Checked(());
+
+    /// There are warnings nobody has been told of yet.
+    #[linear(ghost)]
+    pub struct Unreported(());
+
+    impl Checked {
+        pub fn used(self) {
+            let Checked(()) = self;
+        }
+    }
+
+    impl Unreported {
+        pub fn reported(self) {
+            let Unreported(()) = self;
+        }
+    }
+
+    pub fn check(source: &str) -> (usize, Checked, Unreported) {
+        let warnings = source.lines().filter(|line| line.ends_with('=')).count();
+        (warnings, Checked(()), Unreported(()))
+    }
+}
+
+use check::{Checked, Unreported};
+
+fn flush(warnings: usize, found: Unreported) with { Console } {
+    if warnings > 0 {
+        println!("warning: {warnings} line(s) without a value");
+    }
+    found.reported();
+}
+
+fn lower(source: &str, proof: Checked) -> String {
+    proof.used();
+    source.replace('=', ":=")
+}
+
+fn main() with { Console } {
+    let source = "a = 1\nb =";
+    let (warnings, checked, found) = check::check(source);
+    flush(warnings, found);
+    println!("{}", lower(source, checked));
+}

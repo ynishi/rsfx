@@ -246,7 +246,7 @@ fn lower_items(
                 out.push('\n');
                 *out_line += 1;
             }
-            Item::LinearStruct(decl) | Item::EffectStruct(decl) => {
+            Item::LinearStruct(decl, _) | Item::EffectStruct(decl) => {
                 lower_docs(&decl.docs, out, span_map, out_line);
                 let (text, first) = (&decl.raw_struct, decl.span.line);
                 lower_lines(text, first, &decl.blanked, out, span_map, out_line);

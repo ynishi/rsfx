@@ -426,11 +426,18 @@ pub struct StructDecl {
     pub docs: Vec<DocComment>,
     pub name: String,
     pub raw_struct: String,
-    /// `#[linear(or_error)]`: a proof, which may be dropped where the function leaves by an error.
-    pub or_error: bool,
     /// As in [`EffectTraitDecl`], for the lines of `raw_struct`.
     pub blanked: BTreeSet<usize>,
     pub span: Span,
+}
+
+/// What a `#[linear(..)]` says of its struct, beside that each value is used once.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinearMark {
+    /// `or_error`: a proof, which may be dropped where the function leaves by an error.
+    pub or_error: bool,
+    /// `ghost`: a value of it holds nothing at run time (see [`ghost`](crate::domain::ghost)).
+    pub ghost: bool,
 }
 
 impl EffectMethod {
@@ -546,7 +553,7 @@ pub enum Item {
     },
     EffectAlias(EffectAliasDecl),
     EffectTrait(EffectTraitDecl),
-    LinearStruct(StructDecl),
+    LinearStruct(StructDecl, LinearMark),
     EffectStruct(StructDecl),
     ImplBlock(ImplBlock),
     Function(FnDecl),

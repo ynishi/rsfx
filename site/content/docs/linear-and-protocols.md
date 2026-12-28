@@ -19,6 +19,14 @@ Linear tokens pair naturally with Rust newtypes and phantom state types:
 
 {{< file-example "order_domain.rsfx" >}}
 
+## Proof tokens that cost nothing
+
+`#[linear(ghost)]` marks a linear struct that holds nothing at run time: the proof that a step was taken, or that something is still to be done. It is consumed once, as any `#[linear]` value, and `rsfx check` reports (`E0205`) a field that is something at run time, or an `impl Drop`. It may hold `()`, `PhantomData<..>` and other `#[linear(ghost)]` structs.
+
+A private field, as in `pub struct Checked(());`, keeps other modules from making the proof themselves. With `#[linear(ghost, or_error)]`, it may be dropped where the function leaves by an error.
+
+{{< file-example "proof_pipeline.rsfx" >}}
+
 ## Structured concurrency and `.await` safety
 
 `rsfx` prevents holding `#[linear]` values (such as lock guards or `JoinHandle` tokens) across `.await` points and rejects `Blocking` effects inside `async` contexts:

@@ -22,7 +22,7 @@ Pure Rust-based language with typed effects, linear resources, and verifiable co
    Side effects are declared on function signatures (`with { Clock, mut Store }`) and discharged by scoped handlers (`using`). Pure functions (`with {}`) cannot perform undeclared I/O, mutate globals, or call effectful operations.
 
 2. **Linear Resources & Protocols (`#[linear]`, grades, transitions)**
-   Linear values must be consumed exactly once across every branch, `?` early return, and `.await` boundary. Graded effects (`Effect[n]`) and indexed transitions (`Effect(A -> B)`) enforce protocol discipline at compile time.
+   Linear values must be consumed exactly once across every branch, `?` early return, and `.await` boundary. Graded effects (`Effect[n]`) and indexed transitions (`Effect(A -> B)`) enforce protocol discipline at compile time. `#[linear(ghost)]` marks a proof token that holds nothing at run time.
 
 3. **Module & Resource Contracts (`#[allow_effects]`, `#[deps]`, `#[owns]`, `#[no_alloc]`)**
    Module attributes enforce dependency direction, aggregate ownership roots, effect ceilings, contract coverage (`#[require_contracts]`), and allocation-free hot paths statically.

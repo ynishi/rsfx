@@ -370,6 +370,8 @@ pub struct Symbols {
     /// The types a value of which must be consumed, with whether it may be dropped where a
     /// function leaves by an error (`#[linear(or_error)]`).
     linear: BTreeMap<String, bool>,
+    /// The structs marked `#[linear(ghost)]`. What holds one is linear, and no ghost by that.
+    pub ghosts: BTreeSet<String>,
     /// The fields of each struct, and of each variant (`Enum::Variant`), in order.
     shapes: BTreeMap<String, Vec<String>>,
     variants: HashMap<String, Vec<String>>,
@@ -711,8 +713,11 @@ impl Symbols {
                         );
                     }
                 }
-                Item::LinearStruct(decl) => {
-                    self.linear.insert(decl.name.clone(), decl.or_error);
+                Item::LinearStruct(decl, mark) => {
+                    self.linear.insert(decl.name.clone(), mark.or_error);
+                    if mark.ghost {
+                        self.ghosts.insert(decl.name.clone());
+                    }
                     self.collect_raw_names(&decl.raw_struct, module);
                 }
                 Item::EffectStruct(decl) => {

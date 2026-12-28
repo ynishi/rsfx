@@ -187,3 +187,112 @@ fn what_is_taken_apart_is_moved_in_the_rust_that_is_made() {
     }
     ");
 }
+
+/// Two steps that have to be followed by another, as proofs.
+const STEPS: &str = include_str!("../examples/proof_pipeline.rsfx");
+
+#[test]
+fn a_ghost_is_a_proof_that_is_used_once() {
+    assert_eq!(said_by("check", "steps", STEPS), "OK\n");
+    let ran = said_by("run", "steps-run", STEPS);
+    assert!(
+        ran.starts_with("warning: 1 line(s) without a value\n"),
+        "{ran}"
+    );
+    let rust = said_by("emit-rust", "steps-emitted", STEPS);
+    assert!(
+        !rust.contains("ghost)") && rust.contains("pub struct Checked(());"),
+        "{rust}"
+    );
+
+    let lost = STEPS.replace("    flush(warnings, found);\n", "");
+    let said = said_by("check", "steps-lost", &lost);
+    assert!(
+        said.contains("error[E0201]") && said.contains("`found: Unreported`"),
+        "{said}"
+    );
+
+    let twice = STEPS.replace(
+        "    flush(warnings, found);\n",
+        "    flush(warnings, found);\n    flush(warnings, found);\n",
+    );
+    let said = said_by("check", "steps-twice", &twice);
+    assert!(said.starts_with("error[E0382]"), "{said}");
+}
+
+#[test]
+fn a_ghost_may_be_dropped_on_an_error_where_it_says_so() {
+    let code = |mark: &str| {
+        format!(
+            "{mark}\nstruct P;\nfn read(n: u64) -> Result<u64, u64> {{ if n > 1 {{ Err(n) }} else {{ Ok(n) }} }}\nfn f(p: P, n: u64) -> Result<u64, u64> {{ let n = read(n)?; let P = p; Ok(n) }}\nfn main() {{}}\n"
+        )
+    };
+    let said = said_by("check", "error-kept", &code("#[linear(ghost)]"));
+    assert!(said.starts_with("error[E0201] main.rsfx:4: "), "{said}");
+    let said = said_by(
+        "check",
+        "error-dropped",
+        &code("#[linear(ghost, or_error)]"),
+    );
+    assert_eq!(said, "OK\n");
+}
+
+#[test]
+fn a_ghost_holds_nothing_at_run_time() {
+    let start = "use std::marker::PhantomData;\nuse std::marker::PhantomData as Of;\n#[linear(ghost)]\npub struct P;\n#[linear]\npub struct L;\npub struct E;\npub struct H { p: P }\ntype Alias = P;\ntype Lent = &'static P;\n";
+    for (at, held) in [
+        "pub struct G;",
+        "pub struct G {}",
+        "pub struct G(());",
+        "pub struct G<T>(PhantomData<T>);",
+        "pub struct G<T> { a: Of<fn() -> T>, b: core::marker::PhantomData<T> }",
+        "pub struct G { p: P, q: Alias }",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let program = format!("{start}#[linear(ghost)]\n{held}\nfn main() {{}}\n");
+        let said = said_by("check", &format!("nothing-{at}"), &program);
+        assert_eq!(said, "OK\n", "{held}");
+    }
+    for (at, (held, ty)) in [
+        ("pub struct G { n: u64 }", "holds `u64` in `n`"),
+        ("pub struct G((), String);", "holds `String` in `1`"),
+        ("pub struct G<T>(T);", "holds `T` in `0`"),
+        ("pub struct G<P>(P);", "holds `P` in `0`"),
+        ("pub struct G([u8; 0]);", "holds `[u8; 0]` in `0`"),
+        ("pub struct G(&'static P);", "holds `&'static P` in `0`"),
+        ("pub struct G(Lent);", "holds `Lent` in `0`"),
+        ("pub struct G(Option<P>);", "holds `Option<P>` in `0`"),
+        ("pub struct G(fn() -> P);", "holds `fn() -> P` in `0`"),
+        // Neither says of itself that it is nothing at run time.
+        ("pub struct G(L);", "holds `L` in `0`"),
+        ("pub struct G(E);", "holds `E` in `0`"),
+        ("pub struct G(H);", "holds `H` in `0`"),
+        (
+            "pub struct G;\nimpl Drop for G { fn drop(&mut self) {} }",
+            "has an `impl Drop`",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let program = format!("{start}#[linear(ghost)]\n{held}\nfn main() {{}}\n");
+        let said = said_by("check", &format!("something-{at}"), &program);
+        assert!(
+            said.starts_with("error[E0205] main.rsfx:12: ghost `G` ")
+                || said.starts_with("error[E0205] main.rsfx:13: ghost `G` "),
+            "{held}: {said}"
+        );
+        assert!(said.contains(ty), "{held}: {said}");
+    }
+    let own = "mod m { pub struct PhantomData(pub u64); }\nuse m::PhantomData;\n#[linear(ghost)]\npub struct G(PhantomData);\nfn main() {}\n";
+    let said = said_by("check", "own-phantom", own);
+    assert!(said.starts_with("error[E0205] main.rsfx:4: "), "{said}");
+}
+
+#[test]
+fn a_ghost_struct_is_taken_apart_by_its_name_and_has_no_size() {
+    let program = "#[linear(ghost)]\npub struct Checked;\n#[linear(ghost)]\npub struct WarningsEmitted;\npub fn check(src: &str) -> (Checked, WarningsEmitted) { let _ = src; (Checked, WarningsEmitted) }\npub fn lower(src: &str, proof: Checked) -> String { let Checked = proof; src.to_string() }\npub fn flush_warnings(done: WarningsEmitted) { let WarningsEmitted = done; }\nfn main() with { Console } {\n    let (proof, done) = check(\"a\");\n    flush_warnings(done);\n    println!(\"{} {}\", lower(\"a\", proof), std::mem::size_of::<(Checked, WarningsEmitted)>());\n}\n";
+    assert_eq!(said_by("run", "by-name", program), "a 0\n");
+}
