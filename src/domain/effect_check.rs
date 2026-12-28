@@ -1,4 +1,6 @@
-use crate::domain::ast::{ContractKind, Diagnostic, Effect, EffectGrade, EffectSet, Item, Program};
+use crate::domain::ast::{
+    ContractKind, Diagnostic, Effect, EffectGrade, EffectSet, Item, Program, UnresolvedEffect,
+};
 use crate::domain::contract_check::{ContractSubstance, VacuousReason, classify_contract};
 use crate::domain::flow::analyze;
 use crate::domain::lower::{CoversIn, checked_after};
@@ -20,7 +22,7 @@ pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
     let symbols = Symbols::of(program);
     let mut diagnostics = Vec::new();
     check_linear_not_copied(program, None, &mut diagnostics);
-    check_operations(program, None, &mut diagnostics);
+    check_declared_names(program, None, &mut diagnostics);
     check_mocks(program, None, &symbols, &mut diagnostics);
     check_module_contracts(program, &symbols, &mut diagnostics);
     check_no_alloc(program, &symbols, &mut diagnostics);
@@ -35,16 +37,15 @@ pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
         let func = &*placed.func;
         let file = symbols.file_of(&placed.module);
         let from = diagnostics.len();
-        // Unresolved effect alias (`with UnknownPolicy`).
-        for alias in &func.effect_aliases {
-            diagnostics.push(Diagnostic::new(
-                "E0103",
-                format!(
-                    "function `{}` references unknown effect alias `{alias}`",
+        // A name of its `with` that stands for no effect (`with UnknownPolicy`).
+        for UnresolvedEffect { name, why } in &func.unresolved {
+            if let Some(why) = why.said(name) {
+                let message = format!(
+                    "function `{}` names `{name}` in its `with`, {why}",
                     func.name
-                ),
-                func.span.line,
-            ));
+                );
+                diagnostics.push(Diagnostic::new("E0103", message, func.span.line));
+            }
         }
 
         check_handler(&placed, &symbols, &mut diagnostics);
@@ -82,13 +83,13 @@ pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
 
         match analyze(&placed, &symbols) {
             Ok(analysis) => {
-                // What a `with` that is not known would give is not known, too.
-                let known = func.effect_aliases.is_empty();
+                // What a `with` that is not known would give, or give as `mut`, is not known, too.
+                let known = func.unresolved.is_empty();
                 diagnostics.extend(
                     analysis
                         .diagnostics
                         .into_iter()
-                        .filter(|said| known || said.code != "E0101"),
+                        .filter(|said| known || !matches!(said.code.as_str(), "E0101" | "E0104")),
                 );
             }
             Err(error) => {
@@ -125,7 +126,8 @@ fn check_handler(placed: &Placed<'_>, symbols: &Symbols, diagnostics: &mut Vec<D
             let Some(op) = symbols.op(effect, &func.name) else {
                 return;
             };
-            if op.given == func.effects {
+            // What either `with` holds may not be all known.
+            if !func.unresolved.is_empty() || !op.given_is_whole || op.given == func.effects {
                 return;
             }
             format!(
@@ -194,24 +196,39 @@ fn check_mocks(
     }
 }
 
-/// The `with` of an operation names only what there is.
-fn check_operations(program: &Program, within: Option<&str>, diagnostics: &mut Vec<Diagnostic>) {
+/// The `with` of an operation, and an effect alias, name only what there is.
+fn check_declared_names(
+    program: &Program,
+    within: Option<&str>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     let file = program.file.as_deref().or(within);
     for item in &program.items {
         match item {
             Item::EffectTrait(decl) => {
                 for method in &decl.methods {
-                    for alias in &method.effect_aliases {
-                        let message = format!(
-                            "operation `{}::{}` references unknown effect alias `{alias}`",
-                            decl.name, method.name
-                        );
-                        let said = Diagnostic::new("E0103", message, method.span.line);
+                    for UnresolvedEffect { name, why } in &method.unresolved {
+                        if let Some(why) = why.said(name) {
+                            let message = format!(
+                                "operation `{}::{}` names `{name}` in its `with`, {why}",
+                                decl.name, method.name
+                            );
+                            let said = Diagnostic::new("E0103", message, method.span.line);
+                            diagnostics.push(said.in_file(file));
+                        }
+                    }
+                }
+            }
+            Item::EffectAlias(decl) => {
+                for UnresolvedEffect { name, why } in &decl.unresolved {
+                    if let Some(why) = why.said(name) {
+                        let message = format!("effect alias `{}` names `{name}`, {why}", decl.name);
+                        let said = Diagnostic::new("E0103", message, decl.span.line);
                         diagnostics.push(said.in_file(file));
                     }
                 }
             }
-            Item::ModInline { program, .. } => check_operations(program, file, diagnostics),
+            Item::ModInline { program, .. } => check_declared_names(program, file, diagnostics),
             _ => {}
         }
     }

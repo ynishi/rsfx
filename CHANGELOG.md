@@ -20,10 +20,15 @@ and this project adheres to
 
 - `rsfx test` says `SMOKE` rather than `PASS` of a function that ran without a panic but has nothing of substance to hold to, and counts the two apart (#30).
 - Hold the names of the built-in effects, and of those `rsfx` gives to the standard library, in one place (#24).
+- A name in `with { .. }`, in an effect alias or in `#[allow_effects(..)]` that is no effect and no alias is `E0103`, where it was taken for an effect of that name; declare it, as with `#[effect] trait Marked {}` (#42).
+- `E0103` is also said of an effect with a path (`with { ports::Store }`), which is written by its name alone, and of a type parameter of an `impl` or a trait; one of the function is still an effect (#42).
+- In `{ .. }`, an effect of the program, or one `rsfx` gives to the standard library, comes before an alias of its name in a module that is not around the place (#42).
+- A name that stands for two aliases of one path that are not written the same is `E0103`, where the later one won (#42).
 - With `--manifest-path`, take the `Cargo.lock` that stands beside the manifest of the workspace, or of a package in no workspace, rather than the nearest one above, and report it when it cannot be copied.
 
 ### Fixed
 
+- Settle the names of effects and aliases once, on the whole program: an alias of another file is found, one that more than one module has is said wherever it is written, an alias in an alias is opened to any depth from the module that declares it, one that leads back to itself is `E0103`, and `with a::Alias` is read (#42).
 - Read a contract that calls something whose name ends in the word of a clause, such as `requires s.starts_with("a")` (#33).
 - Report no `E0201` for a linear payload that is taken apart whole by a tuple, a reference, an or-pattern, or `x @ _` (`Some((a, b))`) (#34).
 - Accept inner attributes (`#![allow(..)]`) at the start of the body of a function with `requires`, or of a trait method with `ensures`, and keep the inner doc comments behind them (#22).

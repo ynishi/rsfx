@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::domain::ast::{Diagnostic, Effect, EffectSet, FnDecl, Item, ModuleContract, Program};
+use crate::domain::ast::{
+    Diagnostic, Effect, EffectSet, FnDecl, Item, ModuleContract, Program, UnresolvedEffect,
+};
 use crate::domain::body::parse_body;
 use crate::domain::contract_check::{ContractSubstance, NO_CONTRACT_ATTR, classify_contract};
 use crate::domain::opt_out::{self, OptOut, OptOutRule};
@@ -305,17 +307,14 @@ fn walk_module(
                 span,
                 ..
             } => {
-                for unresolved in &contract.allow_effect_aliases {
-                    diagnostics.push(
-                        Diagnostic::new(
-                            "E0103",
-                            format!(
-                                "module `{name}` references unknown effect alias `{unresolved}` in `#[allow_effects(...)]`"
-                            ),
-                            span.line,
-                        )
-                        .in_file(file),
-                    );
+                for UnresolvedEffect { name: said, why } in &contract.unresolved {
+                    if let Some(why) = why.said(said) {
+                        let message = format!(
+                            "module `{name}` names `{said}` in `#[allow_effects(..)]`, {why}"
+                        );
+                        let said = Diagnostic::new("E0103", message, span.line);
+                        diagnostics.push(said.in_file(file));
+                    }
                 }
 
                 let next_ceiling = narrow_effect_ceiling(effect_ceiling, contract);
@@ -493,11 +492,9 @@ fn narrow_effect_ceiling(
 }
 
 fn is_type_param(func: &FnDecl, effect: &Effect) -> bool {
-    syn::parse_str::<syn::Generics>(&func.generics).is_ok_and(|generics| {
-        generics
-            .type_params()
-            .any(|p| p.ident == effect.to_string())
-    })
+    func.type_params()
+        .iter()
+        .any(|param| param == effect.name())
 }
 
 #[allow(clippy::too_many_arguments)]

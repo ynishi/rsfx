@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 use anyhow::{Result, bail};
@@ -12,18 +12,26 @@ use crate::domain::ast::{
 };
 use crate::domain::body::parse_body;
 
-/// Parse an `.rsfx` source file into effect aliases, effect traits, linear structs,
-/// top-level functions, and pass-through Rust items.
-pub fn parse_program(source: &str) -> Result<Program> {
+/// Read an `.rsfx` source file into effect aliases, effect traits, linear structs,
+/// top-level functions, and pass-through Rust items. No name of an effect or an alias is settled:
+/// [`effect_names::resolve`](crate::domain::effect_names::resolve) does that once the whole program
+/// is there.
+pub fn read_source(source: &str) -> Result<Program> {
     let items = Parser::new(source).parse_items(false)?;
-
-    // Second pass: expand effect aliases.
     let mut program = Program {
         file: None,
         items,
         mocks: Vec::new(),
     };
-    resolve_program_symbols(&mut program);
+    note_mocks(&mut program);
+    Ok(program)
+}
+
+/// [`read_source`] of a program that is one text, with its names settled.
+#[cfg(test)]
+pub fn parse_program(source: &str) -> Result<Program> {
+    let mut program = read_source(source)?;
+    crate::domain::effect_names::resolve(&mut program);
     Ok(program)
 }
 
@@ -70,186 +78,6 @@ fn note_mocks(program: &mut Program) {
         }
     }
     program.mocks.extend(mocks);
-}
-
-/// Expand effect aliases across a single or multi-module program,
-/// scoping each alias to the module that declares it.
-pub fn resolve_program_symbols(program: &mut Program) {
-    note_mocks(program);
-    let mut alias_map: HashMap<(String, String), EffectSet> = HashMap::new();
-    collect_aliases(program, "", &mut alias_map);
-    apply_aliases(program, "", &alias_map);
-}
-
-fn collect_aliases(
-    program: &Program,
-    module: &str,
-    alias_map: &mut HashMap<(String, String), EffectSet>,
-) {
-    for item in &program.items {
-        match item {
-            Item::EffectAlias(decl) => {
-                alias_map.insert(
-                    (module.to_string(), decl.name.clone()),
-                    decl.effects.clone(),
-                );
-            }
-            Item::ModInline { name, program, .. } => {
-                let child = join_mod_path(module, name);
-                collect_aliases(program, &child, alias_map);
-            }
-            _ => {}
-        }
-    }
-}
-
-fn apply_aliases(
-    program: &mut Program,
-    module: &str,
-    alias_map: &HashMap<(String, String), EffectSet>,
-) {
-    for item in &mut program.items {
-        match item {
-            Item::Function(func) => resolve_fn_aliases(func, module, alias_map),
-            Item::ImplBlock(block) => {
-                for method in &mut block.methods {
-                    resolve_fn_aliases(method, module, alias_map);
-                }
-            }
-            Item::EffectTrait(decl) => {
-                for method in &mut decl.methods {
-                    resolve_effects(
-                        &mut method.effects,
-                        &mut method.effect_aliases,
-                        module,
-                        alias_map,
-                    );
-                }
-            }
-            Item::ModInline {
-                name,
-                contract,
-                program,
-                ..
-            } => {
-                let child = join_mod_path(module, name);
-                resolve_module_contract_aliases(contract, &child, alias_map);
-                apply_aliases(program, &child, alias_map);
-            }
-            _ => {}
-        }
-    }
-}
-
-fn join_mod_path(parent: &str, child: &str) -> String {
-    if parent.is_empty() {
-        child.to_string()
-    } else {
-        format!("{parent}::{child}")
-    }
-}
-
-/// Resolve an effect alias name in `current_mod`:
-/// 1. Qualified name (`mod::Alias` or `crate::mod::Alias`)
-/// 2. Current module, walking up to ancestor modules and root (`""`)
-/// 3. Unique match across sibling modules (for `ports.rsfx` style shared aliases)
-fn lookup_alias<'a>(
-    alias_map: &'a HashMap<(String, String), EffectSet>,
-    current_mod: &str,
-    name: &str,
-) -> Option<&'a EffectSet> {
-    if let Some((prefix, short)) = name.rsplit_once("::") {
-        let mod_path = prefix.strip_prefix("crate::").unwrap_or(prefix);
-        return alias_map.get(&(mod_path.to_string(), short.to_string()));
-    }
-
-    let mut scope = current_mod;
-    loop {
-        if let Some(found) = alias_map.get(&(scope.to_string(), name.to_string())) {
-            return Some(found);
-        }
-        if scope.is_empty() {
-            break;
-        }
-        scope = scope.rsplit_once("::").map_or("", |(parent, _)| parent);
-    }
-
-    let mut matches = alias_map
-        .iter()
-        .filter(|((_, alias), _)| alias == name)
-        .map(|(_, set)| set);
-    let first = matches.next()?;
-    if matches.next().is_none() {
-        Some(first)
-    } else {
-        None
-    }
-}
-
-fn resolve_module_contract_aliases(
-    contract: &mut ModuleContract,
-    module: &str,
-    alias_map: &HashMap<(String, String), EffectSet>,
-) {
-    let Some(allow) = &mut contract.allow_effects else {
-        return;
-    };
-    let mut rebuilt = EffectSet::empty();
-    for spec in allow.specs() {
-        if let Effect::Custom(name) = &spec.effect
-            && let Some(aliased) = lookup_alias(alias_map, module, name)
-        {
-            rebuilt.extend_from(aliased);
-            continue;
-        }
-        rebuilt.insert_spec(spec.clone());
-    }
-    *allow = rebuilt;
-}
-
-fn resolve_fn_aliases(
-    func: &mut FnDecl,
-    module: &str,
-    alias_map: &HashMap<(String, String), EffectSet>,
-) {
-    resolve_effects(
-        &mut func.effects,
-        &mut func.effect_aliases,
-        module,
-        alias_map,
-    );
-}
-
-fn resolve_effects(
-    effects: &mut EffectSet,
-    aliases: &mut Vec<String>,
-    module: &str,
-    alias_map: &HashMap<(String, String), EffectSet>,
-) {
-    aliases.retain(|name| match lookup_alias(alias_map, module, name) {
-        Some(aliased) => {
-            effects.extend_from(aliased);
-            false
-        }
-        None => true,
-    });
-    let is_alias = |effect: &Effect| matches!(effect, Effect::Custom(name) if lookup_alias(alias_map, module, name).is_some());
-    if effects.iter().any(is_alias) {
-        let mut rebuilt = EffectSet::empty();
-        for spec in effects.specs() {
-            match &spec.effect {
-                Effect::Custom(name) => {
-                    if let Some(aliased) = lookup_alias(alias_map, module, name) {
-                        rebuilt.extend_from(aliased);
-                    } else {
-                        rebuilt.insert_spec(spec.clone());
-                    }
-                }
-                _ => rebuilt.insert_spec(spec.clone()),
-            }
-        }
-        *effects = rebuilt;
-    }
 }
 
 /// Which way a doc comment documents: what follows it, or what it stands in.
@@ -666,6 +494,7 @@ impl<'a> Parser<'a> {
         Ok(EffectAliasDecl {
             name,
             effects,
+            unresolved: Vec::new(),
             span: Span::new(start_line),
         })
     }
@@ -1224,6 +1053,7 @@ impl<'a> Parser<'a> {
             effects,
             declares,
             effect_aliases,
+            unresolved: Vec::new(),
             contracts,
             body,
             body_span: Span::new(body_start_line),
@@ -1273,9 +1103,25 @@ impl<'a> Parser<'a> {
             let inner = &raw_effects[1..raw_effects.len() - 1];
             effects.extend_from(&parse_effect_set_inner(inner, self.line)?);
         } else {
-            aliases.push(self.parse_ident()?);
+            aliases.push(self.parse_path()?);
         }
         Ok(true)
+    }
+
+    /// A name, with the `::` segments in front of its last one.
+    fn parse_path(&mut self) -> Result<String> {
+        let mut path = self.parse_ident()?;
+        loop {
+            let mut ahead = self.lookahead();
+            ahead.skip_ws_and_comments();
+            if !ahead.rest().starts_with("::") {
+                return Ok(path);
+            }
+            ahead.bump_bytes(2);
+            let segment = ahead.parse_ident()?;
+            path = format!("{path}::{segment}");
+            (self.pos, self.line) = (ahead.pos, ahead.line);
+        }
     }
 
     /// The type a method of a trait returns (and its `where` clause): up to its `with`, its `;`
@@ -1662,8 +1508,9 @@ fn parse_effect_spec(raw: &str, line: usize) -> Result<EffectSpec> {
         }
     }
 
+    let segments: Vec<&str> = name.split("::").map(str::trim).collect();
     Ok(EffectSpec {
-        effect: Effect::parse(name),
+        effect: Effect::parse(&segments.join("::")),
         is_mut,
         grade,
         transition,
@@ -1788,9 +1635,11 @@ fn read_effect_trait(
         }
         let name = parser.parse_ident()?;
         parser.skip_ws_and_comments();
-        if parser.peek_char() == Some('<') {
-            parser.consume_balanced('<', '>')?;
-        }
+        let generics = if parser.peek_char() == Some('<') {
+            parser.consume_balanced('<', '>')?
+        } else {
+            String::new()
+        };
         let params = parser.consume_balanced('(', ')')?;
         let params_end = parser.pos - 1;
         parser.skip_ws_and_comments();
@@ -1826,11 +1675,13 @@ fn read_effect_trait(
         };
         methods.push(EffectMethod {
             name,
+            generics,
             takes_mut: params.contains("&mut self"),
             return_type,
             transition,
             effects,
             effect_aliases,
+            unresolved: Vec::new(),
             params_end,
             declares,
             body_range,

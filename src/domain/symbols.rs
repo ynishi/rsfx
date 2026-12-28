@@ -12,7 +12,7 @@ use syn::spanned::Spanned;
 
 use crate::domain::ast::{
     Diagnostic, Effect, EffectMethod, EffectSet, EffectTraitDecl, FnDecl, Given, ImplBlock, Item,
-    Program, Span, StateTransition,
+    Program, Span, StateTransition, UnresolvedEffect, Why,
 };
 use crate::domain::std_effects::{
     is_cell, outside_effect, static_effect, std_effect, std_method_effect,
@@ -334,6 +334,8 @@ pub struct OpSig {
     pub transition: Option<StateTransition>,
     /// Its `with`: what a call hands to the handler.
     pub given: EffectSet,
+    /// Whether every name of its `with` gave an effect.
+    pub given_is_whole: bool,
 }
 
 /// What a call may mean.
@@ -494,6 +496,23 @@ pub struct Placed<'a> {
     pub nameless: bool,
     /// A contract of a function: its name is that of the function.
     pub is_contract: bool,
+}
+
+impl Placed<'_> {
+    /// Make it the body of an operation, which has the `with` the operation declares.
+    fn take_with_of(&mut self, method: &EffectMethod) {
+        let func = self.func.to_mut();
+        func.effects = method.effects.clone();
+        // Said at the operation; here the `with` is only not all known.
+        let elsewhere = method.unresolved.iter().map(|one| UnresolvedEffect {
+            name: one.name.clone(),
+            why: Why::SaidElsewhere,
+        });
+        func.unresolved = elsewhere.collect();
+        func.declares = true;
+        self.lowered = true;
+        self.handles = None;
+    }
 }
 
 /// The lines a function stands on, in its file.
@@ -681,6 +700,7 @@ impl Symbols {
                                 module: module.to_string(),
                                 transition: method.transition.clone(),
                                 given: method.effects.clone(),
+                                given_is_whole: method.unresolved.is_empty(),
                             },
                         );
                     }
@@ -1297,11 +1317,7 @@ impl Symbols {
                         if let Some(method) = decl.methods.iter().find(|m| {
                             m.declares && m.body_range.is_some() && m.name == placed.func.name
                         }) {
-                            let func = placed.func.to_mut();
-                            func.effects = method.effects.clone();
-                            func.declares = true;
-                            placed.lowered = true;
-                            placed.handles = None;
+                            placed.take_with_of(method);
                         }
                     }
                 }
@@ -1449,9 +1465,8 @@ impl Symbols {
             return Open::new();
         };
         let bounds = bounds_of(&head.sig.generics);
-        let params = head.sig.generics.type_params();
+        let params = func.type_params().into_iter();
         params
-            .map(|param| param.ident.to_string())
             .map(|name| (Effect::parse(&name), name))
             .filter(|(effect, _)| func.effects.contains(effect))
             .map(|(effect, name)| {
@@ -1681,6 +1696,8 @@ impl Symbols {
             ret: sig.ret.clone(),
             transition: None,
             given: sig.given.clone(),
+            // A method of a struct is checked where it is declared.
+            given_is_whole: true,
         })
     }
 
@@ -1723,11 +1740,7 @@ impl Symbols {
         );
         for mut placed in code {
             if placed.func.name == method.name {
-                let func = placed.func.to_mut();
-                func.effects = method.effects.clone();
-                func.declares = true;
-                placed.lowered = true;
-                placed.handles = None;
+                placed.take_with_of(method);
                 return Some(placed);
             }
         }
@@ -2080,6 +2093,7 @@ impl RawCode<'_> {
                 effects: EffectSet::empty(),
                 declares: false,
                 effect_aliases: Vec::new(),
+                unresolved: Vec::new(),
                 contracts: Vec::new(),
                 body,
                 body_span: span,
@@ -2238,7 +2252,7 @@ pub fn submodule(module: &str, name: &str) -> String {
     }
 }
 
-fn parent(module: &str) -> &str {
+pub fn parent(module: &str) -> &str {
     module.rsplit_once("::").map_or("", |(parent, _)| parent)
 }
 
