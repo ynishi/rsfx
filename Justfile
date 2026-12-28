@@ -38,6 +38,23 @@ rust-doc:
 deny:
     cargo deny check
 
+# The tests that need the real Verus, against the release pinned in `mise.toml`.
+# Not part of `check`; CI runs it in a job of its own. Verus runs on a Rust
+# toolchain of its own, which its `version.json` names; `rsfx` is still built
+# with the one of `rust-toolchain.toml`.
+verus-test:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mise install github:verus-lang/verus
+    verus="$(mise where github:verus-lang/verus)"
+    toolchain="$(sed -nE 's/.*"toolchain": *"([^" ]+).*/\1/p' "$verus/version.json")"
+    if [ -z "$toolchain" ]; then
+        echo "verus-test: no toolchain in $verus/version.json" >&2
+        exit 1
+    fi
+    rustup toolchain install "$toolchain" --profile minimal --no-self-update
+    PATH="$verus:$PATH" cargo test --test verus -- --ignored
+
 # Benchmarks (Criterion, `benches/`). Not part of `check`: a run takes minutes.
 bench:
     cargo bench --workspace
