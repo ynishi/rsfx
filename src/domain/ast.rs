@@ -65,7 +65,7 @@ impl Attr {
 macro_rules! names {
     ($of:ident { $($value:ident => $name:literal $(| $also:literal)*,)* } $(or $other:ident)?) => {
         impl $of {
-            fn from_name(name: &str) -> Option<Self> {
+            pub(crate) fn from_name(name: &str) -> Option<Self> {
                 match name {
                     $($name $(| $also)* => Some(Self::$value),)*
                     _ => None,
@@ -276,7 +276,75 @@ impl EffectSet {
 pub struct EffectAliasDecl {
     pub name: String,
     pub effects: EffectSet,
+    /// The names in it that gave no effect.
+    pub unresolved: Vec<UnresolvedEffect>,
     pub span: Span,
+}
+
+/// A name in a `with`, an `#[allow_effects(..)]` or an alias that stands for no effect and no one
+/// alias, as [`effect_names`](crate::domain::effect_names) settled it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnresolvedEffect {
+    pub name: String,
+    pub why: Why,
+}
+
+/// Why a name gave no effect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Why {
+    /// No effect and no alias has this name.
+    Unknown,
+    /// Aliases of more than one module have it: their paths, sorted.
+    Ambiguous(Vec<String>),
+    /// One module declares the alias more than once, and not the same each time.
+    Twice(String),
+    /// The alias this name stands in is a part of what the name stands for.
+    Circular,
+    /// `with Store`, where `Store` is an effect.
+    NotAnAlias,
+    /// `with { ports::Store }`, where `Store` is an effect: it is written without its path.
+    PathToEffect(String),
+    /// A type parameter of the `impl` or the trait: only one of the function can be an effect.
+    ParamOfBlock,
+    /// Said at another place: at the alias, or at a module that could not be read.
+    SaidElsewhere,
+}
+
+impl Why {
+    /// What is wrong with `name`, to stand behind that something names it. `None`: it is said at
+    /// another place.
+    pub fn said(&self, name: &str) -> Option<String> {
+        let short = name.rsplit_once("::").map_or(name, |(_, short)| short);
+        Some(match self {
+            Self::Unknown => format!(
+                "which is no effect and no alias: declare it with `#[effect]`, or as `type {short} = {{ .. }};`"
+            ),
+            Self::Ambiguous(modules) => {
+                let listed: Vec<String> = modules.iter().map(|path| format!("`{path}`")).collect();
+                let listed = listed.join(", ");
+                let one = modules.first().map_or("", String::as_str);
+                format!("which is an alias of {listed}: write its path, such as `{one}::{short}`")
+            }
+            Self::Twice(path) => format!(
+                "which is declared more than once, as `{path}`, and not the same each time: keep one of them"
+            ),
+            Self::Circular => {
+                "which is an alias that leads back to the one it stands in: take it out of one of them"
+                    .to_string()
+            }
+            Self::NotAnAlias => {
+                format!("which is an effect, and no alias: write it as `with {{ {short} }}`")
+            }
+            Self::PathToEffect(effect) => format!(
+                "which is an effect: write it as `{effect}`, without its path (`use` brings it here)"
+            ),
+            Self::ParamOfBlock => {
+                "which is a type parameter of the `impl` or trait it is in: only one of the function can be an effect"
+                    .to_string()
+            }
+            Self::SaidElsewhere => return None,
+        })
+    }
 }
 
 /// Contract clause attached to a function (`requires` / `ensures` / `covers`).
@@ -312,12 +380,16 @@ impl ContractKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectMethod {
     pub name: String,
+    pub generics: String,
     pub takes_mut: bool,
     pub return_type: Option<String>,
     pub transition: Option<StateTransition>,
     /// What its handlers are given beside their arguments (`with { .. }`).
     pub effects: EffectSet,
+    /// The names of its `with` clauses without braces, until they are settled.
     pub effect_aliases: Vec<String>,
+    /// The names of its `with` that gave no effect.
+    pub unresolved: Vec<UnresolvedEffect>,
     /// Where in `raw_trait` the capabilities go: the `)` of its parameters.
     pub params_end: usize,
     /// Whether this method declared an explicit `with` clause.
@@ -356,6 +428,26 @@ pub struct StructDecl {
     pub span: Span,
 }
 
+impl EffectMethod {
+    /// The names of its type parameters.
+    pub fn type_params(&self) -> Vec<String> {
+        type_params_in(&self.generics)
+    }
+}
+
+/// The names of the type parameters in a `<..>`.
+fn type_params_in(generics: &str) -> Vec<String> {
+    // One that cannot be read is said by rustc.
+    syn::parse_str::<syn::Generics>(generics)
+        .map(|generics| param_names(&generics))
+        .unwrap_or_default()
+}
+
+pub fn param_names(generics: &syn::Generics) -> Vec<String> {
+    let params = generics.type_params();
+    params.map(|param| param.ident.to_string()).collect()
+}
+
 /// Parsed top-level function declaration in `.rsfx`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FnDecl {
@@ -374,7 +466,10 @@ pub struct FnDecl {
     pub effects: EffectSet,
     /// Whether it has a `with`: without one, the ports among its parameters say its effects.
     pub declares: bool,
+    /// The names of its `with` clauses without braces, until they are settled.
     pub effect_aliases: Vec<String>,
+    /// The names of its `with` that gave no effect.
+    pub unresolved: Vec<UnresolvedEffect>,
     pub contracts: Vec<Contract>,
     pub body: String,
     /// The line the body's `{` is on (a header may take several lines).
@@ -412,7 +507,8 @@ pub struct RawMember {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModuleContract {
     pub allow_effects: Option<EffectSet>,
-    pub allow_effect_aliases: Vec<String>,
+    /// The names of `#[allow_effects(..)]` that gave no effect.
+    pub unresolved: Vec<UnresolvedEffect>,
     pub allowed_deps: Option<BTreeSet<String>>,
     pub owns: Option<BTreeSet<String>>,
     pub require_contracts: bool,
@@ -483,6 +579,11 @@ impl FnDecl {
     pub fn attr_text(&self) -> String {
         let texts: Vec<&str> = self.attrs.iter().map(|attr| attr.text.as_str()).collect();
         texts.join("\n")
+    }
+
+    /// The names of its type parameters.
+    pub fn type_params(&self) -> Vec<String> {
+        type_params_in(&self.generics)
     }
 
     /// What it promises, or asks of who calls it.

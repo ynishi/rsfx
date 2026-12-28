@@ -2,6 +2,7 @@ pub mod ast;
 pub mod body;
 pub mod contract_check;
 pub mod effect_check;
+pub mod effect_names;
 pub mod fitted;
 pub mod flow;
 pub mod lower;

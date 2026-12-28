@@ -9,8 +9,9 @@ use serde::Serialize;
 use crate::app::port::{ExecOutput, RustCompiler, SourceStore, VerusVerifier};
 use crate::domain::ast::{Diagnostic, Item, Program};
 use crate::domain::effect_check::check_effects;
+use crate::domain::effect_names;
 use crate::domain::lower::{CoversIn, LoweredRust, lower_to_rust, lower_with};
-use crate::domain::parser::{parse_program, resolve_program_symbols};
+use crate::domain::parser::read_source;
 use crate::domain::pbt_lower::{Asked, LoweredPbt, lower_to_pbt};
 use crate::domain::symbols::{Lines, lines_of_functions};
 use crate::domain::test_code::{tests_hold_something_to_try, without_tests};
@@ -38,7 +39,7 @@ pub struct RunReport {
 /// Load an `.rsfx` entry file and put the file of every `mod foo;` in its place.
 pub fn load_program(store: &dyn SourceStore, entry: &Path) -> Result<Program> {
     let mut program = read_file(store, entry, dir_of(entry), &mut Vec::new())?;
-    resolve_program_symbols(&mut program);
+    effect_names::resolve(&mut program);
     Ok(program)
 }
 
@@ -51,7 +52,7 @@ fn read_file(
 ) -> Result<Program> {
     let source = store.read_source(file)?;
     let mut program =
-        parse_program(&source).map_err(|error| anyhow!("{}: {error}", file.display()))?;
+        read_source(&source).map_err(|error| anyhow!("{}: {error}", file.display()))?;
     program.file = Some(file.display().to_string());
     open.push(file.to_path_buf());
     read_modules(store, &mut program, below, dir_of(file), open)?;
@@ -731,6 +732,7 @@ fn binary_name(input: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::parser::parse_program;
 
     #[test]
     fn maps_rustc_json_error_back_to_rsfx_source_line() {

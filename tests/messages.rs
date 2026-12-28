@@ -80,7 +80,7 @@ fn one_mistake_is_said_once() {
     let said = checked("alias", &counter("with Works", "", ""));
     assert_eq!(said.len(), 1, "{said:#?}");
     assert!(
-        said[0].contains("unknown effect alias `Works`"),
+        said[0].contains("names `Works` in its `with`, which is no effect and no alias"),
         "{said:#?}"
     );
 
