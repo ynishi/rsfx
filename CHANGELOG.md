@@ -10,6 +10,7 @@ and this project adheres to
 
 ### Added
 
+- `#[linear(ghost)]`, also with `or_error`: a linear struct that holds nothing at run time, such as the proof that a step was taken. `rsfx check` reports a field of it that is something at run time, and an `impl Drop` (`E0205`) (#35).
 - `rsfx check` warns of a `requires` or `ensures` that says nothing (`W0401`): it is always `true`, is `requires false`, or references no parameter, `self`, `const` generic, or `result`. Such a contract no longer satisfies `#[require_contracts]` (`E0403`) (#30).
 - `#[no_contract = "<reason>"]` as the opt-out of a function or method from `#[require_contracts]` (`E0407`, `W0402`) (#30).
 - `covers <expr>` beside `requires` and `ensures`: `rsfx test` fails (`UNCOVERED`) unless at least one case that passes meets it, and says how many did. It is no promise, so generated Rust and Verus leave it out (#33).
@@ -18,6 +19,7 @@ and this project adheres to
 
 ### Changed
 
+- A `#[linear]` struct is used up where a pattern takes it apart (`let Token { id } = token;`), which the generated Rust writes as `{ token }`: rustc refuses to use `token` again (`E0382`), where it only copied what is bound. Write `token.id` to read a field and keep the value (#35).
 - `rsfx test` says `SMOKE` rather than `PASS` of a function that ran without a panic but has nothing of substance to hold to, and counts the two apart (#30).
 - Hold the names of the built-in effects, and of those `rsfx` gives to the standard library, in one place (#24).
 - A name in `with { .. }`, in an effect alias or in `#[allow_effects(..)]` that is no effect and no alias is `E0103`, where it was taken for an effect of that name; declare it, as with `#[effect] trait Marked {}` (#42).
@@ -28,6 +30,8 @@ and this project adheres to
 
 ### Fixed
 
+- Take the name of a `#[linear] struct Proof;` in a pattern (`let Proof = proof;`) for what takes it apart, and not for a new variable that is lost (`E0201`) (#35).
+- Report no `E0201` on the other way of a pattern that takes a struct apart in an `Option` or a `Result` (`if let Some(Token { id }) = token`) (#35).
 - Settle the names of effects and aliases once, on the whole program: an alias of another file is found, one that more than one module has is said wherever it is written, an alias in an alias is opened to any depth from the module that declares it, one that leads back to itself is `E0103`, and `with a::Alias` is read (#42).
 - Read a contract that calls something whose name ends in the word of a clause, such as `requires s.starts_with("a")` (#33).
 - Report no `E0201` for a linear payload that is taken apart whole by a tuple, a reference, an or-pattern, or `x @ _` (`Some((a, b))`) (#34).
