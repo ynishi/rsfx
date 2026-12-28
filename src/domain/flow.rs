@@ -18,7 +18,7 @@ use crate::domain::ast::{
 };
 use crate::domain::body::{Body, parse_body};
 use crate::domain::no_alloc::uses_and_names;
-use crate::domain::pattern::takes_any;
+use crate::domain::pattern::{is_plain, takes_any};
 use crate::domain::std_effects::{io_function, outside, outside_effect, static_effect};
 use crate::domain::symbols::{
     ARRAY, Callee, FnSig, Found, Hidden, Imports, Open, Placed, Receiver, Symbols, Ty,
@@ -1399,6 +1399,11 @@ impl Walk<'_> {
         self.bind_pat_at(pat, ty, place, line);
     }
 
+    fn is_unit_struct(&self, name: &syn::PatIdent) -> bool {
+        let names = [name.ident.to_string()];
+        is_plain(name) && self.symbols.is_unit_struct(&self.expand(&names))
+    }
+
     /// The names of a pattern that matched the value of type `ty` at `place`. A pattern that
     /// takes a linear value apart consumes it; `_` takes nothing.
     fn bind_pat_at(&mut self, pat: &Pat, ty: Option<&Ty>, place: Place, line: usize) {
@@ -1415,6 +1420,7 @@ impl Walk<'_> {
             {
                 self.take(place);
             }
+            Pat::Ident(ident) if self.is_unit_struct(ident) => self.take(place),
             Pat::Ident(ident) => {
                 if let Some((_, inner)) = &ident.subpat {
                     self.bind_pat_at(inner, None, Place::Inside, line);
@@ -1579,19 +1585,74 @@ impl Walk<'_> {
         variant.map(|variant| variant.to_string())
     }
 
+    /// Whether every value of its type matches `pat`: also one that takes a struct apart, which
+    /// [`takes_any`] does not know of.
+    fn cannot_fail(&self, pat: &Pat) -> bool {
+        let is_struct = |path: &syn::Path| self.symbols.is_struct(&self.owner_of(path, None));
+        match pat {
+            Pat::Ident(name) if self.is_unit_struct(name) => true,
+            Pat::Path(path) => is_struct(&path.path),
+            Pat::TupleStruct(parts) => {
+                is_struct(&parts.path) && parts.elems.iter().all(|part| self.cannot_fail(part))
+            }
+            Pat::Struct(parts) => {
+                let mut fields = parts.fields.iter();
+                is_struct(&parts.path) && fields.all(|part| self.cannot_fail(&part.pat))
+            }
+            Pat::Paren(inner) => self.cannot_fail(&inner.pat),
+            Pat::Type(inner) => self.cannot_fail(&inner.pat),
+            Pat::Reference(inner) => self.cannot_fail(&inner.pat),
+            Pat::Tuple(tuple) => tuple.elems.iter().all(|part| self.cannot_fail(part)),
+            Pat::Or(cases) => cases.cases.iter().any(|case| self.cannot_fail(case)),
+            _ => takes_any(pat),
+        }
+    }
+
+    /// Whether every value that is this variant matches `pat`.
+    fn takes_way(&self, pat: &Pat, way: &str) -> bool {
+        let is_way = |path: &syn::Path| path.segments.last().is_some_and(|last| last.ident == way);
+        match pat {
+            Pat::TupleStruct(parts) => {
+                is_way(&parts.path) && parts.elems.iter().all(|part| self.cannot_fail(part))
+            }
+            Pat::Struct(parts) => {
+                is_way(&parts.path) && parts.fields.iter().all(|part| self.cannot_fail(&part.pat))
+            }
+            Pat::Paren(inner) => self.takes_way(&inner.pat, way),
+            Pat::Or(cases) => cases.cases.iter().any(|case| self.takes_way(case, way)),
+            _ => false,
+        }
+    }
+
+    /// Whether what does not match `pat` holds no payload: `Ok(x)` leaves only the `Err`s.
+    fn takes_all_payload(&self, pat: &Pat) -> bool {
+        match pat {
+            Pat::TupleStruct(parts) => {
+                parts
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|last| last.ident == "Ok" || last.ident == "Some")
+                    && parts.elems.iter().all(|part| self.cannot_fail(part))
+            }
+            Pat::Paren(inner) => self.takes_all_payload(&inner.pat),
+            _ => self.cannot_fail(pat),
+        }
+    }
+
     /// Whether a value of `ty` that none of these patterns took holds nothing linear.
     fn rest_is_free(&self, ty: Option<&Ty>, taken: &[&Pat]) -> bool {
         let Some(ways) = ty.and_then(|ty| self.symbols.ways(ty)) else {
             return false;
         };
         let mut linear = ways.iter().filter(|(_, is_linear)| *is_linear);
-        linear.all(|(way, _)| taken.iter().any(|pat| takes_way(pat, way)))
+        linear.all(|(way, _)| taken.iter().any(|pat| self.takes_way(pat, way)))
     }
 
     /// The way on which `pat` did not match: a value that is an `Err` or a `None` there holds
     /// nothing linear any more.
     fn not_matched(&mut self, pat: &Pat, ty: Option<&Ty>, place: Place, line: usize) {
-        if takes_all_payload(pat) || self.rest_is_free(ty, &[pat]) {
+        if self.takes_all_payload(pat) || self.rest_is_free(ty, &[pat]) {
             self.take(place);
         } else {
             self.looked_at(ty, place, line);
@@ -1695,7 +1756,7 @@ impl Walk<'_> {
 
     /// `pat` took every `Some` and did not match: what `expr` (`v.pop()`) took from is empty.
     fn none_left(&mut self, pat: &Pat, expr: &Expr) {
-        if takes_all_payload(pat) {
+        if self.takes_all_payload(pat) {
             self.nothing_in(expr);
         }
     }
@@ -1803,7 +1864,7 @@ impl Walk<'_> {
                 || matches!(&arm.pat, Pat::Path(name) if name.path.is_ident("None"));
             let some_taken = taken
                 .iter()
-                .any(|pat| !takes_any(pat) && takes_all_payload(pat));
+                .any(|pat| !takes_any(pat) && self.takes_all_payload(pat));
             if is_none || (takes_any(&arm.pat) && some_taken) {
                 self.nothing_in(&choice.expr);
             }
@@ -3227,36 +3288,6 @@ fn is_error(expr: &Expr) -> bool {
             Expr::Path(path) if path.path.segments.last().is_some_and(|last| last.ident == "Err")
         ),
         _ => false,
-    }
-}
-
-/// Whether every value that is this variant matches `pat`.
-fn takes_way(pat: &Pat, way: &str) -> bool {
-    let is_way = |path: &syn::Path| path.segments.last().is_some_and(|last| last.ident == way);
-    match pat {
-        Pat::TupleStruct(parts) => is_way(&parts.path) && parts.elems.iter().all(takes_any),
-        Pat::Struct(parts) => {
-            is_way(&parts.path) && parts.fields.iter().all(|part| takes_any(&part.pat))
-        }
-        Pat::Paren(inner) => takes_way(&inner.pat, way),
-        Pat::Or(cases) => cases.cases.iter().any(|case| takes_way(case, way)),
-        _ => false,
-    }
-}
-
-/// Whether what does not match `pat` holds no payload: `Ok(x)` leaves only the `Err`s.
-fn takes_all_payload(pat: &Pat) -> bool {
-    match pat {
-        Pat::TupleStruct(parts) => {
-            parts
-                .path
-                .segments
-                .last()
-                .is_some_and(|last| last.ident == "Ok" || last.ident == "Some")
-                && parts.elems.iter().all(takes_any)
-        }
-        Pat::Paren(inner) => takes_all_payload(&inner.pat),
-        _ => takes_any(pat),
     }
 }
 

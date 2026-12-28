@@ -20,3 +20,8 @@ pub fn takes_any(pat: &Pat) -> bool {
         _ => false,
     }
 }
+
+/// Whether a name in a pattern stands alone, and so may name a value there is (`None`).
+pub fn is_plain(name: &syn::PatIdent) -> bool {
+    name.by_ref.is_none() && name.mutability.is_none() && name.subpat.is_none()
+}

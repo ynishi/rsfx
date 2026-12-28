@@ -373,6 +373,9 @@ pub struct Symbols {
     /// The fields of each struct, and of each variant (`Enum::Variant`), in order.
     shapes: BTreeMap<String, Vec<String>>,
     variants: HashMap<String, Vec<String>>,
+    /// The structs without fields that are written without braces (`struct Name;`), by module and
+    /// name: their name is a value, too, and a pattern.
+    units: BTreeSet<(String, String)>,
     /// The type parameters of each type, with those it holds a value of.
     params: HashMap<String, Vec<String>>,
     holds_params: BTreeSet<(String, usize)>,
@@ -729,6 +732,9 @@ impl Symbols {
             match item {
                 syn::Item::Struct(decl) => {
                     let name = decl.ident.to_string();
+                    if matches!(decl.fields, syn::Fields::Unit) {
+                        self.units.insert((module.to_string(), name.clone()));
+                    }
                     self.collect_fields(name.clone(), &decl.fields, module);
                     self.params
                         .insert(name.clone(), type_params(&decl.generics));
@@ -931,6 +937,21 @@ impl Symbols {
     /// is that of no enum of it).
     pub fn variants_of(&self, name: &str) -> Option<&[String]> {
         self.variants.get(name).map(Vec::as_slice)
+    }
+
+    /// Whether it is a struct of the program (and no enum or variant).
+    pub fn is_struct(&self, name: &str) -> bool {
+        self.shapes.contains_key(name) && !name.contains("::")
+    }
+
+    /// Whether a name leads to a `struct Name;` of the program: as a pattern it binds nothing, and
+    /// is what that struct is taken apart with. (`struct Name {}` is no value, and the pattern
+    /// `Name` a new variable.)
+    pub fn is_unit_struct(&self, found: &[Found]) -> bool {
+        found.iter().any(|found| match found.path.as_slice() {
+            [name] => self.units.contains(&(found.module.clone(), name.clone())),
+            _ => false,
+        })
     }
 
     /// The variant the first of these paths that names one does. `owner` is the type `Self`
