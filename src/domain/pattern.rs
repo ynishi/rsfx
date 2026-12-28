@@ -1,0 +1,22 @@
+//! What a pattern says by its syntax alone, with no types.
+
+use syn::Pat;
+
+/// Whether every value matches `pat`, as far as it shows: a struct pattern that cannot fail
+/// (`S { .. }`) does not show it.
+pub fn takes_any(pat: &Pat) -> bool {
+    match pat {
+        // A name with a capital is a unit variant or a constant.
+        Pat::Ident(ident) => {
+            !ident.ident.to_string().starts_with(char::is_uppercase)
+                && ident.subpat.as_ref().is_none_or(|(_, sub)| takes_any(sub))
+        }
+        Pat::Wild(_) | Pat::Rest(_) => true,
+        Pat::Paren(inner) => takes_any(&inner.pat),
+        Pat::Type(inner) => takes_any(&inner.pat),
+        Pat::Reference(inner) => takes_any(&inner.pat),
+        Pat::Tuple(tuple) => tuple.elems.iter().all(takes_any),
+        Pat::Or(cases) => cases.cases.iter().any(takes_any),
+        _ => false,
+    }
+}

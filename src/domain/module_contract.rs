@@ -2,11 +2,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::domain::ast::{Diagnostic, Effect, EffectSet, FnDecl, Item, ModuleContract, Program};
 use crate::domain::body::parse_body;
-use crate::domain::contract_check::{
-    ContractSubstance, NoContractAttr, classify_contract, parse_no_contract,
-};
+use crate::domain::contract_check::{ContractSubstance, NO_CONTRACT_ATTR, classify_contract};
+use crate::domain::opt_out::{self, OptOut, OptOutRule};
 use crate::domain::parser::is_ident_continue;
 use crate::domain::symbols::{Placed, Symbols, submodule};
+
+/// `#[no_contract = "..."]`, the opt-out of `#[require_contracts]`.
+const NO_CONTRACT: OptOutRule = OptOutRule {
+    attr: NO_CONTRACT_ATTR,
+    invalid_code: "E0407",
+    unneeded_code: "W0402",
+};
 
 /// Enforce module-level architecture contracts:
 /// - `E0401`: function/method exceeds the module's `#[allow_effects(...)]` ceiling
@@ -568,79 +574,16 @@ fn check_fn_against_module_contract(
         .iter()
         .any(|c| matches!(classify_contract(func, c), ContractSubstance::Substantive));
 
-    let mut has_valid_no_contract = false;
-    for attr in &func.attrs {
-        match parse_no_contract(attr) {
-            None => {}
-            Some(NoContractAttr::EmptyReason) => {
-                diagnostics.push(
-                    Diagnostic::new(
-                        "E0407",
-                        format!(
-                            "`#[no_contract]` on function `{}` requires a non-empty reason string, e.g. `#[no_contract = \"reason\"]`",
-                            func.name
-                        ),
-                        attr.span.line,
-                    )
-                    .in_file(file),
-                );
-            }
-            Some(NoContractAttr::Malformed) => {
-                diagnostics.push(
-                    Diagnostic::new(
-                        "E0407",
-                        format!(
-                            "malformed `#[no_contract]` on function `{}`; write `#[no_contract = \"<reason>\"]`",
-                            func.name
-                        ),
-                        attr.span.line,
-                    )
-                    .in_file(file),
-                );
-            }
-            Some(NoContractAttr::Valid(_)) => {
-                if has_valid_no_contract {
-                    diagnostics.push(
-                        Diagnostic::warning(
-                            "W0402",
-                            format!("duplicate `#[no_contract]` on function `{}`", func.name),
-                            attr.span.line,
-                        )
-                        .in_file(file),
-                    );
-                } else {
-                    has_valid_no_contract = true;
-                    if !is_e0403_target {
-                        diagnostics.push(
-                            Diagnostic::warning(
-                                "W0402",
-                                format!(
-                                    "unnecessary `#[no_contract]` on function `{}`: not subject to `#[require_contracts]`",
-                                    func.name
-                                ),
-                                attr.span.line,
-                            )
-                            .in_file(file),
-                        );
-                    } else if has_substantive_contract {
-                        diagnostics.push(
-                            Diagnostic::warning(
-                                "W0402",
-                                format!(
-                                    "unnecessary `#[no_contract]` on function `{}`: function already has a substantive contract",
-                                    func.name
-                                ),
-                                attr.span.line,
-                            )
-                            .in_file(file),
-                        );
-                    }
-                }
-            }
-        }
-    }
+    let unneeded = if !is_e0403_target {
+        Some("not subject to `#[require_contracts]`")
+    } else if has_substantive_contract {
+        Some("function already has a substantive contract")
+    } else {
+        None
+    };
+    let no_contract = opt_out::check(func, file, &NO_CONTRACT, unneeded, diagnostics);
 
-    if is_e0403_target && !has_substantive_contract && !has_valid_no_contract {
+    if is_e0403_target && !has_substantive_contract && no_contract == OptOut::Absent {
         let message = if func.contracts.is_empty() {
             format!(
                 "public function `{}` in `#[require_contracts]` module `{mod_name}` must declare at least one `requires` or `ensures` contract",

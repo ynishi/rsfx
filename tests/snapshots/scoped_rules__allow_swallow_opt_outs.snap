@@ -1,0 +1,17 @@
+---
+source: tests/scoped_rules.rs
+expression: "check(\"allow_swallow\", &[(\"main.rsfx\", src)])"
+---
+error[E0409] main.rsfx:11: `#[allow_swallow]` on function `empty` requires a non-empty reason string, e.g. `#[allow_swallow = "reason"]`
+error[E0408] main.rsfx:12: function `empty` is in a `#[no_swallow]` scope and cannot swallow a `Result` error via `.unwrap_or(...)` or `.unwrap_or_default()`
+error[E0409] main.rsfx:14: malformed `#[allow_swallow]` on function `malformed`; write `#[allow_swallow = "<reason>"]`
+error[E0408] main.rsfx:15: function `malformed` is in a `#[no_swallow]` scope and cannot swallow a `Result` error via `.unwrap_or(...)` or `.unwrap_or_default()`
+warning[W0403] main.rsfx:18: duplicate `#[allow_swallow]` on function `duplicate`
+warning[W0403] main.rsfx:21: unnecessary `#[allow_swallow]` on function `unused`: body contains no error-swallowing pattern
+warning[W0403] main.rsfx:24: unnecessary `#[allow_swallow]` on function `duplicate_and_unused`: body contains no error-swallowing pattern
+warning[W0403] main.rsfx:25: duplicate `#[allow_swallow]` on function `duplicate_and_unused`
+error[E0409] main.rsfx:28: `#[allow_swallow]` on function `empty_then_valid` requires a non-empty reason string, e.g. `#[allow_swallow = "reason"]`
+warning[W0403] main.rsfx:33: unnecessary `#[allow_swallow]` on function `out_of_scope`: not in a `#[no_swallow]` scope
+warning[W0403] main.rsfx:34: duplicate `#[allow_swallow]` on function `out_of_scope`
+error[E0409] main.rsfx:41: malformed `#[allow_swallow]` on function `method`; write `#[allow_swallow = "<reason>"]`
+error[E0408] main.rsfx:42: function `method` is in a `#[no_swallow]` scope and cannot swallow a `Result` error via `.unwrap_or(...)` or `.unwrap_or_default()`

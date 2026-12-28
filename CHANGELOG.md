@@ -8,6 +8,11 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- `#[no_swallow]` on a module, function, or method: `rsfx check` rejects what silently discards the error of a `Result` (`E0408`), with `#[allow_swallow = "<reason>"]` as the opt-out of a function or method (`E0409`, `W0403`) (#32).
+- `#[no_wildcard_match]` on a module, function, or method: `rsfx check` rejects a catch-all `match` arm that hides variants of an enum of the program, and names them (`E0410`), with `#[allow_wildcard_match = "<reason>"]` as the opt-out of a function or method (`E0411`, `W0404`) (#34).
+
 ### Changed
 
 - Hold the names of the built-in effects, and of those `rsfx` gives to the standard library, in one place (#24).
@@ -15,6 +20,7 @@ and this project adheres to
 
 ### Fixed
 
+- Report no `E0201` for a linear payload that is taken apart whole by a tuple, a reference, an or-pattern, or `x @ _` (`Some((a, b))`) (#34).
 - Accept inner attributes (`#![allow(..)]`) at the start of the body of a function with `requires`, or of a trait method with `ensures`, and keep the inner doc comments behind them (#22).
 - Let lint attributes, `#[target_feature]` and `#[track_caller]` hold for the body of a function with `ensures`, too, which stands in a generated function (#22).
 - Show what Verus says in plain text, and its errors about no line, when `rsfx verify` fails (#23).

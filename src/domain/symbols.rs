@@ -450,6 +450,20 @@ pub struct Found {
     pub path: Vec<String>,
 }
 
+/// A variant of an enum of the program, written `Enum::Variant`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Variant {
+    /// The enum.
+    pub of: String,
+    pub name: String,
+}
+
+impl fmt::Display for Variant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}::{}", self.of, self.name)
+    }
+}
+
 /// What a macro's text may do.
 #[derive(Default)]
 pub struct Hidden {
@@ -891,6 +905,27 @@ impl Symbols {
         self.variants
             .get(name)
             .is_some_and(|all| all.iter().any(|one| one == variant))
+    }
+
+    /// The variants of an enum of the program, in the order they are written (`None`: the name
+    /// is that of no enum of it).
+    pub fn variants_of(&self, name: &str) -> Option<&[String]> {
+        self.variants.get(name).map(Vec::as_slice)
+    }
+
+    /// The variant the first of these paths that names one does. `owner` is the type `Self`
+    /// stands for there.
+    pub fn variant_among(&self, found: &[Found], owner: Option<&str>) -> Option<Variant> {
+        found.iter().find_map(|found| {
+            let [.., name, variant] = found.path.as_slice() else {
+                return None;
+            };
+            let name = owner.filter(|_| name == "Self").unwrap_or(name);
+            self.has_variant(name, variant).then(|| Variant {
+                of: name.to_string(),
+                name: variant.clone(),
+            })
+        })
     }
 
     /// The type of a value put together from these fields: its type parameters are what they are.

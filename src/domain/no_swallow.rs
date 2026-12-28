@@ -31,12 +31,21 @@ use proc_macro2::{Span as ProcSpan, TokenStream};
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 
-use crate::domain::ast::{Attr, Diagnostic, FnDecl, Item, Program};
+use crate::domain::ast::{Attr, Diagnostic, Program};
 use crate::domain::body::parse_body;
 use crate::domain::contract_check::{ReasonAttr, parse_reason_attr};
 use crate::domain::no_alloc::{ProgramReturns, uses_and_names};
-use crate::domain::symbols::{Imports, Placed, Symbols, Ty, params_of, submodule};
+use crate::domain::opt_out::{self, OptOut, OptOutRule};
+use crate::domain::rule_scope::{RuleScope, any_function};
+use crate::domain::symbols::{Imports, Placed, Symbols, Ty, params_of};
 use crate::domain::types::{self, Place, Reading, Returns};
+
+/// `#[allow_swallow = "..."]`, the opt-out of `#[no_swallow]`.
+const ALLOW_SWALLOW: OptOutRule = OptOutRule {
+    attr: "allow_swallow",
+    invalid_code: "E0409",
+    unneeded_code: "W0403",
+};
 
 /// Category of silent `Result` error-swallowing pattern detected under `#[no_swallow]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,15 +88,19 @@ pub struct SwallowHit {
 /// Returns `None` for inner attributes, non-`allow_swallow` attributes, or syntactically invalid
 /// attributes (which remain in the lowered Rust so `rustc` rejects them).
 pub fn parse_allow_swallow(attr: &Attr) -> Option<ReasonAttr> {
-    parse_reason_attr(attr, "allow_swallow")
+    parse_reason_attr(attr, ALLOW_SWALLOW.attr)
 }
 
 /// Enforce `#[no_swallow]` (`E0408`) and validate `#[allow_swallow]` (`E0409`, `W0403`) across
 /// the program.
 pub fn check_no_swallow(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
-    let mut modules = BTreeSet::new();
-    marked_modules(program, "", false, &mut modules);
-    if modules.is_empty() && !has_relevant_attr(program) {
+    let scope = RuleScope::of(program, |module| module.no_swallow, Attr::is_no_swallow);
+    let has_opt_out = any_function(program, |func| {
+        func.attrs
+            .iter()
+            .any(|attr| parse_allow_swallow(attr).is_some())
+    });
+    if scope.is_empty() && !has_opt_out {
         return;
     }
     let (code, _) = symbols.code_of(program);
@@ -96,8 +109,7 @@ pub fn check_no_swallow(program: &Program, symbols: &Symbols, diagnostics: &mut 
         if placed.is_contract {
             continue;
         }
-        let in_scope = modules.contains(&placed.module) || is_marked(&placed.func);
-        check_fn(placed, in_scope, symbols, &returns, diagnostics);
+        check_fn(placed, scope.covers(placed), symbols, &returns, diagnostics);
     }
 }
 
@@ -146,89 +158,18 @@ fn check_fn(
     let func = &*placed.func;
     let file = symbols.file_of(&placed.module);
 
-    let mut first_valid_allow: Option<usize> = None;
-    for attr in &func.attrs {
-        match parse_allow_swallow(attr) {
-            None => {}
-            Some(ReasonAttr::EmptyReason) => {
-                diagnostics.push(
-                    Diagnostic::new(
-                        "E0409",
-                        format!(
-                            "`#[allow_swallow]` on function `{}` requires a non-empty reason string, e.g. `#[allow_swallow = \"reason\"]`",
-                            func.name
-                        ),
-                        attr.span.line,
-                    )
-                    .in_file(file),
-                );
-            }
-            Some(ReasonAttr::Malformed) => {
-                diagnostics.push(
-                    Diagnostic::new(
-                        "E0409",
-                        format!(
-                            "malformed `#[allow_swallow]` on function `{}`; write `#[allow_swallow = \"<reason>\"]`",
-                            func.name
-                        ),
-                        attr.span.line,
-                    )
-                    .in_file(file),
-                );
-            }
-            Some(ReasonAttr::Valid(_)) => {
-                if first_valid_allow.is_some() {
-                    diagnostics.push(
-                        Diagnostic::warning(
-                            "W0403",
-                            format!("duplicate `#[allow_swallow]` on function `{}`", func.name),
-                            attr.span.line,
-                        )
-                        .in_file(file),
-                    );
-                } else {
-                    first_valid_allow = Some(attr.span.line);
-                    if !in_scope {
-                        diagnostics.push(
-                            Diagnostic::warning(
-                                "W0403",
-                                format!(
-                                    "unnecessary `#[allow_swallow]` on function `{}`: not in a `#[no_swallow]` scope",
-                                    func.name
-                                ),
-                                attr.span.line,
-                            )
-                            .in_file(file),
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    if !in_scope {
+    // `None` out of scope, where the body is not read.
+    let hits = in_scope.then(|| scan_swallows(placed, symbols, returns));
+    let unneeded = match &hits {
+        None => Some("not in a `#[no_swallow]` scope"),
+        Some(hits) if hits.is_empty() => Some("body contains no error-swallowing pattern"),
+        Some(_) => None,
+    };
+    if opt_out::check(func, file, &ALLOW_SWALLOW, unneeded, diagnostics) == OptOut::Exempt {
         return;
     }
 
-    let hits = scan_swallows(placed, symbols, returns);
-    if let Some(allow_line) = first_valid_allow {
-        if hits.is_empty() {
-            diagnostics.push(
-                Diagnostic::warning(
-                    "W0403",
-                    format!(
-                        "unnecessary `#[allow_swallow]` on function `{}`: body contains no error-swallowing pattern",
-                        func.name
-                    ),
-                    allow_line,
-                )
-                .in_file(file),
-            );
-        }
-        return;
-    }
-
-    for hit in hits {
+    for hit in hits.into_iter().flatten() {
         diagnostics.push(
             Diagnostic::new(
                 "E0408",
@@ -241,47 +182,6 @@ fn check_fn(
             )
             .in_file(file),
         );
-    }
-}
-
-fn is_marked(func: &FnDecl) -> bool {
-    func.attrs.iter().any(Attr::is_no_swallow)
-}
-
-fn has_fn_relevant_attr(func: &FnDecl) -> bool {
-    func.attrs
-        .iter()
-        .any(|attr| attr.is_no_swallow() || parse_allow_swallow(attr).is_some())
-}
-
-fn has_relevant_attr(program: &Program) -> bool {
-    program.items.iter().any(|item| match item {
-        Item::Function(func) => has_fn_relevant_attr(func),
-        Item::ImplBlock(block) => block.methods.iter().any(has_fn_relevant_attr),
-        Item::ModInline { program, .. } => has_relevant_attr(program),
-        _ => false,
-    })
-}
-
-fn marked_modules(program: &Program, module: &str, marked: bool, out: &mut BTreeSet<String>) {
-    if marked {
-        out.insert(module.to_string());
-    }
-    for item in &program.items {
-        if let Item::ModInline {
-            name,
-            contract,
-            program,
-            ..
-        } = item
-        {
-            marked_modules(
-                program,
-                &submodule(module, name),
-                marked || contract.no_swallow,
-                out,
-            );
-        }
     }
 }
 

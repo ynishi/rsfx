@@ -1,0 +1,9 @@
+---
+source: tests/scoped_rules.rs
+expression: "check(\"no_alloc\", &[(\"main.rsfx\", main), (\"hot/filed.rsfx\", filed)])"
+---
+error[E0404] main.rsfx:4: function `direct` is marked `#[no_alloc]` and cannot perform heap allocation `vec!`
+error[E0404] main.rsfx:7: function `inherited` is marked `#[no_alloc]` and cannot perform heap allocation `vec!`
+error[E0404] hot/filed.rsfx:1: function `in_a_file` is marked `#[no_alloc]` and cannot perform heap allocation `vec!`
+error[E0404] main.rsfx:17: function `marked` is marked `#[no_alloc]` and cannot perform heap allocation `vec!`
+error[E0404] main.rsfx:24: function `method` is marked `#[no_alloc]` and cannot perform heap allocation `vec!`
