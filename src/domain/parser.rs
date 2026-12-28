@@ -1195,10 +1195,11 @@ impl<'a> Parser<'a> {
                 let bounds = self.consume_until_header_clause(true)?;
                 let returns = return_type.as_deref().unwrap_or("()");
                 return_type = Some(format!("{returns} {bounds}"));
-            } else if self.consume_keyword("requires") {
-                contracts.extend(self.consume_contracts(ContractKind::Requires)?);
-            } else if self.consume_keyword("ensures") {
-                contracts.extend(self.consume_contracts(ContractKind::Ensures)?);
+            } else if let Some(kind) = ContractKind::ALL
+                .into_iter()
+                .find(|kind| self.consume_keyword(kind.word()))
+            {
+                contracts.extend(self.consume_contracts(kind)?);
             } else {
                 break;
             }
@@ -1231,7 +1232,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// What stands behind `requires` or `ensures`: one expression, or some with commas between.
+    /// What stands behind the word of a contract: one expression, or some with commas between.
     fn consume_contracts(&mut self, kind: ContractKind) -> Result<Vec<Contract>> {
         self.skip_ws_and_comments();
         let line = self.line;
@@ -1302,6 +1303,44 @@ impl<'a> Parser<'a> {
         Ok(self.src[start..self.pos].trim().to_string())
     }
 
+    /// Whether a clause of a head starts here, with `before` in front of it: a type where
+    /// `in_type`, and else the expressions of a contract. The other words are kept for clauses;
+    /// `covers` may be a name of the program, and is one where what is before it does not end yet
+    /// (`x == covers`), or where it ends an expression or one goes on behind it
+    /// ([`Parser::is_name_before`]).
+    fn starts_clause(&self, before: &str, in_type: bool) -> bool {
+        let is_clause = |kind: ContractKind| {
+            self.starts_with_keyword(kind.word())
+                && match kind {
+                    ContractKind::Requires | ContractKind::Ensures => true,
+                    ContractKind::Covers => {
+                        !self.is_name_before(kind.word().len(), in_type)
+                            && is_whole(before, in_type)
+                    }
+                }
+        };
+        self.is_at_word_start()
+            && (self.starts_with_keyword("with") || ContractKind::ALL.into_iter().any(is_clause))
+    }
+
+    /// Whether a word of this length that stands here is a name, by what is behind it: the head
+    /// ends there or has its next clause, or an expression goes on ([`goes_on`]). No type goes on
+    /// with a `(` behind such a name.
+    fn is_name_before(&self, len: usize, in_type: bool) -> bool {
+        let mut ahead = self.lookahead();
+        ahead.bump_bytes(len);
+        let behind = ahead.rest();
+        if in_type && behind.starts_with('(') {
+            return false;
+        }
+        ahead.skip_ws_and_comments();
+        let ends = ahead.peek_char() == Some('{')
+            || ["requires", "ensures", "with", "where"]
+                .iter()
+                .any(|word| ahead.starts_with_keyword(word));
+        ends || goes_on(behind, ahead.rest())
+    }
+
     fn consume_until_header_clause(&mut self, track_angles: bool) -> Result<String> {
         self.skip_ws_and_comments();
         let start = self.pos;
@@ -1313,10 +1352,7 @@ impl<'a> Parser<'a> {
             if paren_depth == 0
                 && angle_depth == 0
                 && (self.peek_char() == Some('{')
-                    || (self.is_at_word_start()
-                        && (self.starts_with_keyword("with")
-                            || self.starts_with_keyword("requires")
-                            || self.starts_with_keyword("ensures"))))
+                    || self.starts_clause(&self.src[start..end], track_angles))
             {
                 break;
             }
@@ -1387,6 +1423,48 @@ impl<'a> Parser<'a> {
         }
         self.src[start..self.pos].to_string()
     }
+}
+
+/// Whether a text of a head can be read as it stands: a type with its `where`, or a `where` alone,
+/// and else the expressions of a contract.
+fn is_whole(text: &str, in_type: bool) -> bool {
+    type Listed = syn::punctuated::Punctuated<syn::Expr, syn::Token![,]>;
+    // `syn` reads the bounds of a type also with a `+` at the end.
+    if text.trim().is_empty() || text.trim_end().ends_with('+') {
+        return false;
+    }
+    if !in_type {
+        return Listed::parse_terminated.parse_str(text).is_ok();
+    }
+    let arrow = match text.split_whitespace().next() {
+        Some("where") => "",
+        _ => "->",
+    };
+    syn::parse_str::<syn::ItemFn>(&format!("fn f() {arrow} {text} {{}}")).is_ok()
+}
+
+/// Whether an expression that starts with a name goes on with the text behind the name: `next` is
+/// that text from its first token on.
+fn goes_on(behind: &str, next: &str) -> bool {
+    if behind.starts_with(['(', '[', '.', ',']) || behind.starts_with("::") {
+        return true;
+    }
+    let is_cast = next
+        .strip_prefix("as")
+        .is_some_and(|rest| !rest.starts_with(is_ident_continue));
+    // No expression starts with one of these.
+    if is_cast
+        || ["=", "!=", ">", "<=", "+", "/", "%", "^", "?"]
+            .iter()
+            .any(|operator| next.starts_with(operator))
+    {
+        return true;
+    }
+    // One may start with these (`covers *n > 0`): between two values they stand right behind the
+    // name, or have a blank behind them.
+    let after = next.trim_start_matches(['-', '*', '&', '|', '<']);
+    after.len() < next.len()
+        && (next.len() == behind.len() || after.starts_with(char::is_whitespace))
 }
 
 fn extract_module_contract(attrs: &[Attr], line: usize) -> Result<(String, ModuleContract)> {

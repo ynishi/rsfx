@@ -87,7 +87,7 @@ pub fn lower_to_verus(program: &Program, refused: &Refused) -> LoweredVerus {
     scope.collect(program, "");
     let (given, plain): (Vec<Given<'_>>, Vec<Given<'_>>) = functions_of(program, "", &symbols)
         .into_iter()
-        .partition(|one| !one.placed.func.contracts.is_empty());
+        .partition(|one| one.placed.func.promises().next().is_some());
     scope.plain = plain.into_iter().map(|one| (one.key(), one)).collect();
     let mut covered = Vec::new();
     let mut uncovered = Vec::new();
@@ -407,7 +407,7 @@ impl Scope<'_> {
         };
         let mut needs = Needs::default();
         self.head(given, &mut needs)?;
-        for contract in &func.contracts {
+        for contract in func.promises() {
             // What a constant in it is made with is no call of the contract.
             let items = self.items.keys().cloned().collect();
             let mut own_calls = Needs {
@@ -970,7 +970,7 @@ fn emit_fn(func: &FnDecl, file: Option<&str>, out: &mut Text) {
     };
     let head = func.head_span.line;
     let visibility = &func.visibility;
-    let is_seen = !func.contracts.is_empty();
+    let is_seen = func.promises().next().is_some();
     if !is_seen {
         out.push("#[verifier::external_body]\n");
     }

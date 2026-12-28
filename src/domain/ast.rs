@@ -279,7 +279,7 @@ pub struct EffectAliasDecl {
     pub span: Span,
 }
 
-/// Contract clause attached to a function (`requires` / `ensures`).
+/// Contract clause attached to a function (`requires` / `ensures` / `covers`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Contract {
     pub kind: ContractKind,
@@ -291,6 +291,21 @@ pub struct Contract {
 pub enum ContractKind {
     Requires,
     Ensures,
+    /// No promise to who calls it: what `rsfx test` has to come to at least once.
+    Covers,
+}
+
+impl ContractKind {
+    pub const ALL: [Self; 3] = [Self::Requires, Self::Ensures, Self::Covers];
+
+    /// The word a clause of this kind starts with.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Requires => "requires",
+            Self::Ensures => "ensures",
+            Self::Covers => "covers",
+        }
+    }
 }
 
 /// Method metadata on an `#[effect] trait`, including optional `#[transition(A -> B)]`.
@@ -468,6 +483,23 @@ impl FnDecl {
     pub fn attr_text(&self) -> String {
         let texts: Vec<&str> = self.attrs.iter().map(|attr| attr.text.as_str()).collect();
         texts.join("\n")
+    }
+
+    /// What it promises, or asks of who calls it.
+    pub fn promises(&self) -> impl Iterator<Item = &Contract> {
+        self.contracts.iter().filter(|one| match one.kind {
+            ContractKind::Requires | ContractKind::Ensures => true,
+            ContractKind::Covers => false,
+        })
+    }
+
+    /// Whether `rsfx test` tries it also where it is no `#[property]`: it says something of what
+    /// it does.
+    pub fn is_tried(&self) -> bool {
+        self.contracts.iter().any(|one| match one.kind {
+            ContractKind::Ensures | ContractKind::Covers => true,
+            ContractKind::Requires => false,
+        })
     }
 }
 

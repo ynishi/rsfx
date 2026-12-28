@@ -43,7 +43,7 @@ rsfx emit-rust hello.rsfx
 
 ## Running property and contract tests
 
-`rsfx test` runs deterministic property-based tests (`#[property]`) and automatically exercises functions that declare `ensures` contracts:
+`rsfx test` runs deterministic property-based tests (`#[property]`) and automatically exercises functions that declare `ensures` or `covers` contracts:
 
 ```sh
 rsfx test examples/pbt_chemistry.rsfx

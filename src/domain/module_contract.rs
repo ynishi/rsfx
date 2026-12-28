@@ -570,8 +570,7 @@ fn check_fn_against_module_contract(
     // 3. Layer 2 contract obligation (`#[require_contracts]` -> E0403) and `#[no_contract]` (E0407, W0402)
     let is_e0403_target = require_contracts && func.visibility.trim_start().starts_with("pub");
     let has_substantive_contract = func
-        .contracts
-        .iter()
+        .promises()
         .any(|c| matches!(classify_contract(func, c), ContractSubstance::Substantive));
 
     let unneeded = if !is_e0403_target {
@@ -584,7 +583,7 @@ fn check_fn_against_module_contract(
     let no_contract = opt_out::check(func, file, &NO_CONTRACT, unneeded, diagnostics);
 
     if is_e0403_target && !has_substantive_contract && no_contract == OptOut::Absent {
-        let message = if func.contracts.is_empty() {
+        let message = if func.promises().next().is_none() {
             format!(
                 "public function `{}` in `#[require_contracts]` module `{mod_name}` must declare at least one `requires` or `ensures` contract",
                 func.name

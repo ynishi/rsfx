@@ -3,7 +3,7 @@
 
 use syn::parse::Parser;
 
-use crate::domain::ast::{Attr, ContractKind, FnDecl, Item, Program};
+use crate::domain::ast::{Attr, FnDecl, Item, Program};
 
 /// The program without the test code that holds nothing to try, and nothing to try with.
 pub fn without_tests(program: &Program) -> Program {
@@ -45,7 +45,8 @@ fn is_test_module(attrs: &str) -> bool {
     )
 }
 
-/// Whether its test code holds a property, a function that says what it ensures, or a mock.
+/// Whether its test code holds a property, a function that says what it ensures or covers, or a
+/// mock.
 pub fn tests_hold_something_to_try(program: &Program) -> bool {
     program.mocks.iter().any(|mock| !mock.cfg.is_empty())
         || program.items.iter().any(|item| match item {
@@ -56,13 +57,7 @@ pub fn tests_hold_something_to_try(program: &Program) -> bool {
 }
 
 fn holds_something_to_try(item: &Item) -> bool {
-    let is_tried = |func: &FnDecl| {
-        func.attrs.iter().any(Attr::is_property)
-            || func
-                .contracts
-                .iter()
-                .any(|one| one.kind == ContractKind::Ensures)
-    };
+    let is_tried = |func: &FnDecl| func.attrs.iter().any(Attr::is_property) || func.is_tried();
     match item {
         Item::Function(func) => is_tried(func),
         Item::ImplBlock(block) => block.methods.iter().any(is_tried),

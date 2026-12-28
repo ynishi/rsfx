@@ -2,8 +2,9 @@
 //! detection.
 //!
 //! This module is the single decision owner for:
-//! - [`classify_contract`]: whether a `requires` / `ensures` clause is substantive or vacuous
-//!   (used for `W0401`, `E0403`, and PBT `PASS` / `SMOKE` classification).
+//! - [`classify_contract`]: whether a `requires` / `ensures` / `covers` clause is substantive or
+//!   vacuous (used for `W0401`, `E0403`, and PBT `PASS` / `SMOKE` classification).
+//! - [`verdict_of`]: whether what a `#[property]` gives says if it holds.
 //! - [`parse_reason_attr`] / [`parse_no_contract`]: parsing reason-bearing outer attributes
 //!   (`#[no_contract = "<non-empty reason>"]`, `#[allow_swallow = "<non-empty reason>"]`).
 //! - [`body_has_assertion`]: whether a `#[property]` function body contains a non-trivial
@@ -12,6 +13,32 @@
 //! Note on [`body_has_assertion`]: assertions delegated to a separate helper function are not
 //! detected by syntactic body traversal; write the assertion directly in the `#[property]` body
 //! or return `bool` / `Option<bool>`.
+//!
+//! # `covers`
+//!
+//! `covers <expr>` stands where `requires` and `ensures` stand, in any order, with commas between
+//! several expressions or as several clauses. It is an order to `rsfx test`, and no promise: at
+//! least one case that passes has to meet it. So it does not satisfy `#[require_contracts]`, Verus
+//! is not given it, and it is in no Rust that `emit-rust`, `build` or `run` make. `rsfx check`
+//! looks at its types.
+//!
+//! `requires`, `ensures` and `with` are kept for the clauses of a head. `covers` may still be a
+//! name of the program: it starts a clause only where what is before it can be read as it stands,
+//! and where no expression goes on behind it.
+//!
+//! ```text
+//! ensures n > 0 covers n > 9      a clause: `n > 0` is whole
+//! ensures n > 0,
+//! covers (n > 9)                  a clause: a blank stands before the `(`
+//! ensures n == covers(n)          a name: `n ==` is not whole
+//! ensures n > 0, covers(n)        a name: the `(` stands right behind it
+//! ensures n > 0, covers - 1 < n   a name: the `-` has a blank behind it
+//! ensures n > 0, covers -1 < n    a clause, `-1 < n`
+//! requires n > 0, covers {        a name: nothing is left for a clause
+//! ```
+//!
+//! A function that only a `covers` calls is unused in what `build` makes, and `rustc` says so: put
+//! `#[allow(dead_code)]` on it.
 
 use std::collections::BTreeSet;
 
@@ -27,11 +54,35 @@ use crate::domain::body::parse_body;
 pub enum VacuousReason {
     /// The clause is a boolean `true` literal (e.g. `true`, `(true)`).
     AlwaysTrue,
-    /// A `requires` clause is a boolean `false` literal, making the contract vacuously satisfied.
-    AlwaysFalseRequires,
+    /// The clause is a boolean `false` literal: a `requires` makes the contract vacuously
+    /// satisfied, and a `covers` is met by no case.
+    AlwaysFalse,
     /// The clause references no relevant binding (parameters / `self` / const generics for
-    /// `requires`; additionally `result` for `ensures`).
+    /// `requires`; additionally `result` for `ensures` and `covers`).
     Unbound,
+    /// A `covers` references the `result` of a `#[property]` alone, which is its verdict: `true`
+    /// in each case that passes, and no other case is counted.
+    PassingVerdict,
+}
+
+/// How a `#[property]` function's return value is interpreted as a pass/fail verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Bool,
+    OptionBool,
+}
+
+/// `None`: what the function gives is no verdict. `is_asked`: it is a `#[property]`.
+pub fn verdict_of(func: &FnDecl, is_asked: bool) -> Option<Verdict> {
+    if !is_asked {
+        return None;
+    }
+    let returns: String = func.return_type.as_ref()?.split_whitespace().collect();
+    match returns.as_str() {
+        "bool" => Some(Verdict::Bool),
+        "Option<bool>" => Some(Verdict::OptionBool),
+        _ => None,
+    }
 }
 
 /// Whether a contract clause asserts something substantive or is vacuous.
@@ -76,8 +127,8 @@ pub fn classify_contract(func: &FnDecl, contract: &Contract) -> ContractSubstanc
             return ContractSubstance::Vacuous(VacuousReason::AlwaysTrue);
         }
         return match contract.kind {
-            ContractKind::Requires => {
-                ContractSubstance::Vacuous(VacuousReason::AlwaysFalseRequires)
+            ContractKind::Requires | ContractKind::Covers => {
+                ContractSubstance::Vacuous(VacuousReason::AlwaysFalse)
             }
             ContractKind::Ensures => ContractSubstance::Substantive,
         };
@@ -86,12 +137,24 @@ pub fn classify_contract(func: &FnDecl, contract: &Contract) -> ContractSubstanc
     let Some(mut bindings) = collect_fn_bindings(func) else {
         return ContractSubstance::Substantive;
     };
-    if contract.kind == ContractKind::Ensures {
+    let is_property = func.attrs.iter().any(Attr::is_property);
+    let covers_verdict =
+        contract.kind == ContractKind::Covers && verdict_of(func, is_property).is_some();
+    let speaks_of_result = match contract.kind {
+        ContractKind::Requires => false,
+        ContractKind::Ensures => true,
+        ContractKind::Covers => !covers_verdict,
+    };
+    if speaks_of_result {
         bindings.insert("result".to_string());
     }
 
     if expr_references_any(&expr, &bindings) {
-        ContractSubstance::Substantive
+        return ContractSubstance::Substantive;
+    }
+    let result = BTreeSet::from(["result".to_string()]);
+    if covers_verdict && expr_references_any(&expr, &result) {
+        ContractSubstance::Vacuous(VacuousReason::PassingVerdict)
     } else {
         ContractSubstance::Vacuous(VacuousReason::Unbound)
     }
@@ -584,7 +647,7 @@ mod tests {
         let f_false = first_fn("fn f(x: i32) -> i32 requires false ensures false { x }");
         assert_eq!(
             classify_contract(&f_false, &f_false.contracts[0]),
-            ContractSubstance::Vacuous(VacuousReason::AlwaysFalseRequires)
+            ContractSubstance::Vacuous(VacuousReason::AlwaysFalse)
         );
         // `ensures false` is an always-failing assertion, never vacuous.
         assert_eq!(
