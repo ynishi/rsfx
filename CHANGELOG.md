@@ -10,16 +10,21 @@ and this project adheres to
 
 ### Added
 
+- `rsfx check` warns of a `requires` or `ensures` that says nothing (`W0401`): it is always `true`, is `requires false`, or references no parameter, `self`, `const` generic, or `result`. Such a contract no longer satisfies `#[require_contracts]` (`E0403`) (#30).
+- `#[no_contract = "<reason>"]` as the opt-out of a function or method from `#[require_contracts]` (`E0407`, `W0402`) (#30).
+- `covers <expr>` beside `requires` and `ensures`: `rsfx test` fails (`UNCOVERED`) unless at least one case that passes meets it, and says how many did. It is no promise, so generated Rust and Verus leave it out (#33).
 - `#[no_swallow]` on a module, function, or method: `rsfx check` rejects what silently discards the error of a `Result` (`E0408`), with `#[allow_swallow = "<reason>"]` as the opt-out of a function or method (`E0409`, `W0403`) (#32).
 - `#[no_wildcard_match]` on a module, function, or method: `rsfx check` rejects a catch-all `match` arm that hides variants of an enum of the program, and names them (`E0410`), with `#[allow_wildcard_match = "<reason>"]` as the opt-out of a function or method (`E0411`, `W0404`) (#34).
 
 ### Changed
 
+- `rsfx test` says `SMOKE` rather than `PASS` of a function that ran without a panic but has nothing of substance to hold to, and counts the two apart (#30).
 - Hold the names of the built-in effects, and of those `rsfx` gives to the standard library, in one place (#24).
 - With `--manifest-path`, take the `Cargo.lock` that stands beside the manifest of the workspace, or of a package in no workspace, rather than the nearest one above, and report it when it cannot be copied.
 
 ### Fixed
 
+- Read a contract that calls something whose name ends in the word of a clause, such as `requires s.starts_with("a")` (#33).
 - Report no `E0201` for a linear payload that is taken apart whole by a tuple, a reference, an or-pattern, or `x @ _` (`Some((a, b))`) (#34).
 - Accept inner attributes (`#![allow(..)]`) at the start of the body of a function with `requires`, or of a trait method with `ensures`, and keep the inner doc comments behind them (#22).
 - Let lint attributes, `#[target_feature]` and `#[track_caller]` hold for the body of a function with `ensures`, too, which stands in a generated function (#22).
