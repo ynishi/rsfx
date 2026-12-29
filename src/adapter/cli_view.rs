@@ -28,11 +28,11 @@ pub fn render_verify_report(report: &VerifyReport, json: bool) -> String {
     if report.proved {
         let functions = &report.verified_functions;
         // What was not looked at is not verified.
-        let how = match report.looked.of {
+        let how = match &report.looked.part {
             None => "VERIFIED".to_string(),
-            Some(of) => format!(
-                "PROVED in {} of {of} ways the `#[cfg(..)]`s can go, and not verified",
-                report.looked.ways
+            Some(part) => format!(
+                "PROVED in {}, and not verified",
+                report.looked.how_many(part)
             ),
         };
         let mut said = format!(

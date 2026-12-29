@@ -120,7 +120,7 @@ impl Finder<'_> {
             } else if is_std(name) || (!rest.is_empty() && self.is_crate(name)) {
                 return false;
             } else if self.anywhere.names.of_modules.contains(&key) {
-                if self.made.modules.contains(&one.module) {
+                if self.made.may_make(&one.module, name) {
                     return false;
                 }
                 is_missing = true;
@@ -138,7 +138,7 @@ impl Finder<'_> {
         let mut keys = found
             .into_iter()
             .filter_map(|one| Some((one.module, one.path.into_iter().next()?)));
-        !self.made.modules.contains(module)
+        !self.made.may_make(module, &path[0])
             && keys.any(|key| self.anywhere.names.of_modules.contains(&key))
     }
 
@@ -314,9 +314,18 @@ struct Made {
     modules: BTreeSet<String>,
     /// The traits that are written for a type, or derived, by their last names.
     traits: BTreeMap<String, BTreeSet<String>>,
+    /// The items behind a `derive` or an attribute of another crate, by their modules. It may make
+    /// something that is called after them: `ConfigBuilder`.
+    behind_macros: BTreeSet<(String, String)>,
 }
 
 impl Made {
+    /// Whether a macro may declare something of this name in a module.
+    fn may_make(&self, module: &str, name: &str) -> bool {
+        let is_after = |(of, item): &(String, String)| of == module && name.contains(item);
+        self.modules.contains(module) || self.behind_macros.iter().any(is_after)
+    }
+
     fn read(&mut self, program: &Program, module: &str) {
         for item in &program.items {
             let texts = match item {
@@ -337,6 +346,39 @@ impl Made {
     }
 }
 
+/// Whether an attribute is one that rustc or rsfx has, and makes nothing.
+fn is_of_rustc(attr: &syn::Attribute) -> bool {
+    const KNOWN: [&str; 25] = [
+        "allow",
+        "cfg",
+        "cfg_attr",
+        "cold",
+        "default",
+        "deny",
+        "deprecated",
+        "derive",
+        "doc",
+        "effect",
+        "expect",
+        "forbid",
+        "inline",
+        "linear",
+        "mock",
+        "must_use",
+        "non_exhaustive",
+        "property",
+        "repr",
+        "rustfmt",
+        "target_feature",
+        "test",
+        "track_caller",
+        "transition",
+        "warn",
+    ];
+    let first = attr.path().segments.first();
+    first.is_some_and(|first| KNOWN.contains(&first.ident.to_string().as_str()))
+}
+
 struct Makers<'a> {
     module: &'a str,
     made: &'a mut Made,
@@ -350,9 +392,22 @@ impl Makers<'_> {
             );
             let traits = read.into_iter().flatten();
             let traits = traits.filter_map(|path| names_of(&path).pop());
+            let traits: Vec<String> = traits.collect();
+            // One of another crate gives whatever it is asked for.
+            if traits.iter().any(|of| gives(of, "")) {
+                self.behind_macro(name);
+            }
             let known = self.made.traits.entry(name.to_string()).or_default();
             known.extend(traits);
         }
+        if attrs.iter().any(|attr| !is_of_rustc(attr)) {
+            self.behind_macro(name);
+        }
+    }
+
+    fn behind_macro(&mut self, name: &syn::Ident) {
+        let item = (self.module.to_string(), name.to_string());
+        self.made.behind_macros.insert(item);
     }
 }
 
@@ -533,6 +588,10 @@ mod tests {
             "#[cfg(a)] fn go() {}\nuse known::*;\nfn f() { go() }".to_string(),
             "#[cfg(a)] mod known { pub fn go() {} }\nfn f() { known::go() }".to_string(),
             "#[cfg(a)] fn go() {}\nmake!(go);\nfn f() { go() }".to_string(),
+            "#[cfg(a)] struct TBuilder;\n#[derive(known::Builder)] struct T;\nfn f(b: TBuilder) {}"
+                .to_string(),
+            "#[cfg(a)] struct TBuilder;\n#[known::builder] struct T;\nfn f(b: TBuilder) {}"
+                .to_string(),
             // So may a trait give a method.
             format!("{of_t}#[cfg(not(a))] impl other::Goes for T {{}}\nfn f(t: &T) {{ t.go() }}"),
             format!(
@@ -544,6 +603,9 @@ mod tests {
         ] {
             assert_eq!(without_a(&text), None, "{text}");
         }
+        // What is not called after it comes from no such macro.
+        let text = "#[cfg(a)] mod imp { pub fn go() {} }\n#[derive(known::Serialize)] #[must_use] struct T;\nfn f() { imp::go() }";
+        assert_eq!(without_a(text).as_deref(), Some("imp::go"));
         // One of which rsfx knows that it gives something else does not.
         let text = format!("{of_t}impl Clone for T {{}}\nfn f(t: &T) {{ t.go() }}");
         assert_eq!(without_a(&text).as_deref(), Some("T::go"));

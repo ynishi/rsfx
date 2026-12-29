@@ -309,8 +309,15 @@ fn how_far_it_was_looked_at_is_said() {
     assert!(ok && said.len() == 1, "{said:?}");
     assert!(
         said[0].starts_with("looked at ")
-            && said[0]
-                .ends_with(" of 4096 ways the `#[cfg(..)]`s can go: every three of them together"),
+            && said[0].ends_with(
+                " of at most 4096 ways the `#[cfg(..)]`s can go: every three of them together"
+            ),
+        "{said:?}"
+    );
+    let (ok, said, _) = emitted("so-many-of-them", &many(70));
+    assert!(ok && said.len() == 1, "{said:?}");
+    assert!(
+        said[0].contains(" of more ways the `#[cfg(..)]`s can go than can be counted: every"),
         "{said:?}"
     );
     // What hangs on more than three of them is seen, too.
@@ -325,7 +332,8 @@ fn how_far_it_was_looked_at_is_said() {
     let (ok, json, _) = rsfx(&dir, &["check", "--json", "main.rsfx"]);
     let json: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert!(ok);
-    assert_eq!(json["looked"]["of"], 4096);
+    assert_eq!(json["looked"]["part"]["of_at_most"], 4096);
+    assert_eq!(json["looked"]["part"]["every_three"], true);
 }
 
 #[test]
@@ -352,5 +360,72 @@ fn a_way_that_lacks_a_name_has_no_say_in_the_rust() {
             ]
         );
         assert_rust(&name, &rust, &[&["nix"], &["win"]]);
+    }
+}
+
+/// Features of which exactly one is there, as a `compile_error!` says.
+fn exactly_one(all: &[String]) -> String {
+    let mut text = format!(
+        "#[cfg(not(any({})))]\ncompile_error!(\"one\");\n",
+        all.join(", ")
+    );
+    for (nth, one) in all.iter().enumerate() {
+        for other in &all[nth + 1..] {
+            text.push_str(&format!(
+                "#[cfg(all({one}, {other}))]\ncompile_error!(\"one\");\n"
+            ));
+        }
+    }
+    text
+}
+
+fn features(name: &str, count: usize) -> Vec<String> {
+    let all = 0..count;
+    all.map(|nth| format!("feature = \"{name}{nth}\""))
+        .collect()
+}
+
+#[test]
+fn what_is_wrong_is_found_however_the_features_hang_together() {
+    let wrong = "pub fn bad() { println!(\"x\"); }\n";
+    // Where none of many features is there.
+    let none = format!(
+        "#[cfg(not(any({})))]\n{wrong}",
+        features("f", 20).join(", ")
+    );
+    // With one of each of six pairs, and with one of thirty.
+    let pairs: String = (0..6)
+        .map(|nth| exactly_one(&features(&format!("g{nth}x"), 2)))
+        .collect();
+    let pairs = format!("{pairs}#[cfg(feature = \"g3x1\")]\n{wrong}");
+    let one = format!(
+        "{}#[cfg(feature = \"chip17\")]\n{wrong}",
+        exactly_one(&features("chip", 30))
+    );
+    for (name, text) in [("none", none), ("pairs", pairs), ("one", one)] {
+        let (ok, said, _) = emitted(&format!("bad-{name}"), &text);
+        let errors: Vec<&String> = said.iter().filter(|line| line.contains("error[")).collect();
+        assert!(!ok && errors.len() == 1, "{name}: {said:?}");
+        assert!(errors[0].contains("E0101") && !said.iter().any(|line| line.contains("W0406")));
+    }
+}
+
+#[test]
+fn a_text_that_is_no_program_anywhere_is_refused() {
+    let never = "#[cfg(unix)]\npub fn f() { println!(\"x\"); }\n#[cfg(any(unix, not(unix)))]\ncompile_error!(\"no\");";
+    let twice = "#[cfg(unix)]\npub struct T;\n#[cfg(not(unix))]\npub struct T;\n#[cfg(any(unix, not(unix)))]\npub struct T;";
+    let nothing =
+        "no target that rustc knows, and no choice of the other `#[cfg(..)]`s, gives a program";
+    for (name, text, why) in [
+        ("never", never, "see this `compile_error!`"),
+        ("twice", twice, "`T` is there twice"),
+    ] {
+        let (ok, said, _) = emitted(&format!("nowhere-{name}"), text);
+        assert!(!ok && said.len() == 1, "{said:?}");
+        assert!(said[0].starts_with("error[E0115] main.rsfx:"), "{said:?}");
+        assert!(
+            said[0].ends_with(&format!("{nothing} ({why}): nothing was looked at")),
+            "{said:?}"
+        );
     }
 }

@@ -374,6 +374,26 @@ fn what_is_wrong_in_one_way_is_not_verified() {
             "many.rsfx",
             format!("fn a() -> u64\n    ensures result <= 11\n{{\n    let mut n = 0;\n{many}    n\n}}\nfn main() {{}}\n"),
         ),
+        // Of eleven features one is there, so that there are eleven ways and no more.
+        ("one.rsfx", {
+            let all: Vec<String> = (0..11).map(|nth| format!("feature = \"c{nth}\"")).collect();
+            let size = |nth: usize| format!("#[cfg({})]\nconst SIZE: u64 = {nth};\n", all[nth]);
+            let sizes: String = (0..11).map(size).collect();
+            let two = (0..11).flat_map(|a| (0..a).map(move |b| (a, b)));
+            let two = two.map(|(a, b)| format!("#[cfg(all({}, {}))]\ncompile_error!(\"one\");\n", all[a], all[b]));
+            let two: String = two.collect();
+            format!(
+                "{sizes}{two}#[cfg(not(any({})))]\ncompile_error!(\"one\");\nfn a() -> u64 ensures result <= 11 {{ SIZE }}\nfn main() {{}}\n",
+                all.join(", ")
+            )
+        }),
+        // A crate for two platforms, which does not say so.
+        (
+            "third.rsfx",
+            "#[cfg(unix)]\nmod imp { pub fn cap() -> u64 ensures result == 1 { 1 } }\n#[cfg(windows)]\nmod imp { pub fn cap() -> u64 ensures result == 2 { 2 } }\n\
+             #[cfg(not(any(unix, windows)))]\nfn a() -> u64\n    ensures result == 3\n{ 4 }\nfn b(n: u64) -> u64 ensures result == n { let _ = imp::cap(); n }\nfn main() {}\n"
+                .to_string(),
+        ),
         ("bin/verus", VERUS.to_string()),
     ];
     let files = files.each_ref().map(|(file, text)| (*file, text.as_str()));
@@ -392,6 +412,13 @@ fn what_is_wrong_in_one_way_is_not_verified() {
             "error[VERUS] feature.rsfx:4: postcondition not satisfied (where `feature = \"a\"`)\n",
         ),
         ("same.rsfx", true, "VERIFIED (1 function(s): a)\n"),
+        ("one.rsfx", true, "VERIFIED (1 function(s): a)\n"),
+        (
+            "third.rsfx",
+            false,
+            "error[VERUS] third.rsfx:7: postcondition not satisfied (where `not(unix)` and `not(windows)`); there `imp::cap` is missing (third.rsfx:9), so that it is likely to be no program: say so with a `compile_error!`, or mend this\n\
+             NOT COVERED b third.rsfx:9: it uses `imp::cap`, which is of another crate (where `not(unix)` and `not(windows)`); there `imp::cap` is missing (third.rsfx:9), so that it is likely to be no program: say so with a `compile_error!`, or mend this\n",
+        ),
         // Two platforms have one text, and it is said of both.
         (
             "others.rsfx",
@@ -416,7 +443,7 @@ fn what_is_wrong_in_one_way_is_not_verified() {
     assert!(
         !ok && said.starts_with("PROVED in ")
             && said.ends_with(
-                " of 2048 ways the `#[cfg(..)]`s can go, and not verified (1 function(s): a)\n"
+                " of at most 2048 ways the `#[cfg(..)]`s can go, and not verified (1 function(s): a)\n"
             ),
         "{said}"
     );

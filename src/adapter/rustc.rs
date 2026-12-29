@@ -5,11 +5,22 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 
 use crate::app::port::{ExecOutput, RustCompiler};
+use crate::domain::cfg::On;
 use crate::domain::cfg_ways::Package;
 
 /// For what is there for tests alone. Not `--test`: that would run the `#[test]` functions in place
 /// of `main`.
 pub const TEST: [&str; 2] = ["--cfg=test", "-Aexplicit_builtin_cfgs_in_flags"];
+
+/// What `--print cfg` says: a predicate on each line.
+pub fn read_cfg(said: &str) -> Result<On> {
+    let lines = said.lines().filter(|line| !line.trim().is_empty());
+    let atoms = lines.map(|line| {
+        line.parse()
+            .with_context(|| format!("rustc says `{line}` of its `cfg`s, which rsfx cannot read"))
+    });
+    atoms.collect()
+}
 
 pub struct SystemRustc;
 
@@ -40,7 +51,7 @@ impl RustCompiler for SystemRustc {
         build_with(&TEST, rust_file, output_bin)
     }
 
-    fn test_cfg(&self, _: &Path) -> Result<String> {
+    fn test_cfg(&self, _: &Path) -> Result<On> {
         let mut cmd = Command::new("rustc");
         let out = cmd
             .args(TEST)
@@ -50,7 +61,7 @@ impl RustCompiler for SystemRustc {
         if !out.status.success() {
             bail!("{}", String::from_utf8_lossy(&out.stderr));
         }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        read_cfg(&String::from_utf8_lossy(&out.stdout))
     }
 
     fn package(&self) -> Result<Package> {

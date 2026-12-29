@@ -139,18 +139,25 @@ pub fn package(manifest: &Path) -> Result<Package> {
 
 impl Manifest {
     /// The features that each feature names. `x/y` of a dependency that is optional switches on
-    /// the feature `x`, too; `x?/y` and `dep:x` do not.
+    /// the feature `x`, too, if there is one: one that is written, or the one that `cargo` makes for
+    /// a dependency that is nowhere named as `dep:x`. `x?/y` and `dep:x` do not.
     fn implied(&self) -> Result<BTreeMap<String, BTreeSet<String>>> {
         let dependencies = self.section("dependencies")?;
         let is_optional = |name: &str| {
             let entry = dependencies.get(name);
             entry.and_then(|entry| entry.get("optional")?.as_bool()) == Some(true)
         };
+        let features = self.section("features")?;
+        let mut said = features.values().filter_map(Value::as_array).flatten();
+        let named: BTreeSet<&str> = said
+            .by_ref()
+            .filter_map(|one| one.as_str()?.strip_prefix("dep:"))
+            .collect();
+        let is_feature = |name: &str| features.contains_key(name) || !named.contains(name);
         let switched = |said: &str| match said.split_once('/') {
-            Some((name, _)) => is_optional(name).then(|| name.to_string()),
+            Some((name, _)) => (is_optional(name) && is_feature(name)).then(|| name.to_string()),
             None => (!said.starts_with("dep:")).then(|| said.to_string()),
         };
-        let features = self.section("features")?;
         let implied = features.iter().map(|(name, all)| {
             let all = all.as_array().into_iter().flatten();
             let all = all.filter_map(Value::as_str).filter_map(switched);
@@ -480,9 +487,12 @@ mod tests {
 
     #[test]
     fn knows_what_a_package_says_of_its_code() {
+        // As `cargo rustc --features .. -- --print cfg` has it.
         let text = "[package]\nname = \"my-app\"\n[dependencies]\nserde_json = \"1\"\nlog-more = { version = \"1\", optional = true }\n\
+             shown = { version = \"1\", optional = true }\nplain = { version = \"1\", optional = true }\n\
              [target.'cfg(unix)'.dependencies]\nlibc = \"1\"\n[dev-dependencies]\ninsta = \"1\"\n\
-             [features]\na = [\"b\"]\nb = [\"c\", \"dep:log-more\"]\nc = [\"serde_json/std\"]\nd = [\"log-more/std\"]\ne = [\"log-more?/std\"]\n";
+             [features]\na = [\"b\"]\nb = [\"c\", \"dep:log-more\"]\nc = [\"serde_json/std\"]\nd = [\"log-more/std\"]\ne = [\"log-more?/std\"]\n\
+             f = [\"shown/std\"]\nshown = [\"dep:shown\", \"c\"]\ng = [\"plain/std\"]\n";
         let (dir, _) = made("package", Unit::Lib, &[("Cargo.toml", text)]);
         let said = package(&dir.join("Cargo.toml")).unwrap();
         let of = |name: &str| {
@@ -493,13 +503,23 @@ mod tests {
         };
         assert_eq!(of("a"), ["b", "c"]);
         assert_eq!(of("b"), ["c"]);
-        assert_eq!(of("d"), ["log-more"]);
-        assert!(of("c").is_empty() && of("e").is_empty());
+        // One that is named as `dep:` is no feature by itself.
+        assert!(of("c").is_empty() && of("d").is_empty() && of("e").is_empty());
+        assert_eq!(of("f"), ["c", "shown"]);
+        assert_eq!(of("g"), ["plain"]);
         let crates = said.crates.unwrap();
         let crates: Vec<&str> = crates.iter().map(String::as_str).collect();
         assert_eq!(
             crates,
-            ["insta", "libc", "log_more", "my_app", "serde_json"]
+            [
+                "insta",
+                "libc",
+                "log_more",
+                "my_app",
+                "plain",
+                "serde_json",
+                "shown"
+            ]
         );
     }
 }

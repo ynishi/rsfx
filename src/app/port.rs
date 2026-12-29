@@ -2,6 +2,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
+use crate::domain::cfg::On;
 use crate::domain::cfg_ways::Package;
 
 /// Port for reading `.rsfx` sources and writing generated Rust files.
@@ -24,8 +25,8 @@ pub trait RustCompiler {
     fn build(&self, rust_file: &Path, output_bin: &Path) -> Result<ExecOutput>;
     /// The same as `build`, with what stands under `#[cfg(test)]`.
     fn build_test(&self, rust_file: &Path, output_bin: &Path) -> Result<ExecOutput>;
-    /// The `cfg`s that hold where `build_test` compiles, a line for each (`feature = "a"`).
-    fn test_cfg(&self, work_dir: &Path) -> Result<String>;
+    /// The predicates that hold where `build_test` compiles.
+    fn test_cfg(&self, work_dir: &Path) -> Result<On>;
     /// What is known of the package that the program is of.
     fn package(&self) -> Result<Package>;
     fn run_binary(&self, binary: &Path) -> Result<ExecOutput>;

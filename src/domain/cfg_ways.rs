@@ -13,21 +13,26 @@
 //! of one, there is a [`Doubt`]: `use log::Entry;` beside a `struct Entry;`.
 //!
 //! Where there are more ways than are asked for, those are given that have the values of every
-//! three predicates together, wherever a way has them, and every piece of code at least once.
+//! three predicates together, wherever a way has them, and every piece of code at least once. That
+//! there is no such way is known, and not guessed from a search that found none: see
+//! [`crate::domain::cfg_solve`]. Where that would take too long, it is said ([`Part`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use proc_macro2::TokenStream;
 use quote::{ToTokens, quote};
 use serde::Serialize;
+use syn::parse::{ParseStream, Parser};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 
 use crate::domain::ast::{FnDecl, Item, Program};
 use crate::domain::body::parse_body;
 use crate::domain::cfg::{Atom, On, Pred};
+use crate::domain::cfg_solve::{Found, Lit, Solver};
 use crate::domain::cfg_strip::{self, Marked};
 use crate::domain::std_effects::std_effect;
-use crate::domain::symbols::{Imports, is_std, parent, submodule};
+use crate::domain::symbols::{Imports, is_std, is_within, parent, seen_in, submodule};
 use crate::domain::targets::{TARGETS, Target};
 
 /// What the manifest of a package says of a program in it.
@@ -42,12 +47,33 @@ pub struct Package {
 /// The ways the `#[cfg(..)]`s of a program can go.
 #[derive(Debug, Default)]
 pub struct Ways {
-    /// None where the program has no `#[cfg(..)]`, or none that rustc takes.
-    pub all: Vec<(On, Option<Doubt>)>,
-    /// How many there are, where `all` has not every one.
-    pub of: Option<u64>,
+    /// None where rustc takes none of them.
+    pub all: Vec<OneWay>,
+    /// Said where `all` has not every one.
+    pub part: Option<Part>,
     /// Why others were left out.
     pub twice: Vec<Twice>,
+    /// The first `compile_error!`, with its file.
+    pub refused: Option<(Option<String>, usize)>,
+}
+
+/// One program that a text is.
+#[derive(Debug, Clone)]
+pub struct OneWay {
+    /// What holds there. More than one where every `#[cfg(..)]` says the same in them.
+    pub on: Vec<On>,
+    pub doubt: Option<Doubt>,
+}
+
+/// How many of the ways were chosen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Part {
+    /// There are no more than so many (`None`: more than can be counted).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub of_at_most: Option<u64>,
+    /// Whether every three predicates are there together in each way they can be, and every piece of
+    /// code that some way has.
+    pub every_three: bool,
 }
 
 /// Why a way is likely to be no program. rustc knows, and rsfx does not.
@@ -74,13 +100,13 @@ pub struct Twice {
     pub name: String,
     pub file: Option<String>,
     pub line: usize,
-    /// Where it is there twice.
-    pub place: String,
+    /// Where it is there twice (`None`: wherever the program is compiled).
+    pub place: Option<String>,
 }
 
 /// The ways of a program: all of them, or a choice where there are more than `most`. In a package,
-/// no feature is there without those it switches on.
-pub fn ways(program: &Program, package: &Package, most: u64) -> Ways {
+/// no feature is there without those it switches on. `None`: it has no `#[cfg(..)]`.
+pub fn ways(program: &Program, package: &Package, most: usize) -> Option<Ways> {
     let mut names = Names::default();
     names.read(program, "", None, &Pred::All(Vec::new()));
     let mut said = Said::default();
@@ -89,41 +115,28 @@ pub fn ways(program: &Program, package: &Package, most: u64) -> Ways {
         said.note_among(all, module, file.as_deref());
     }
     if said.preds.iter().all(Pred::is_none) {
-        return Ways::default();
+        return None;
     }
     let choice = Choice::new(&said, &names, package);
-    let count = choice.count();
-    let (picked, of) = match count <= most {
-        true => (choice.every(), None),
-        false => (choice.cover(), Some(count)),
-    };
-    let mut twice = Vec::new();
-    for pair in &said.pairs {
-        let is_twice = |on: &&On| names.meet(pair, on) == Meet::Surely;
-        let (these, those): (Vec<&On>, Vec<&On>) = picked.iter().partition(is_twice);
-        if let Some(place) = apart(&these, &those) {
-            let one = Twice {
-                name: pair.name.clone(),
-                file: pair.file.clone(),
-                line: pair.line,
-                place,
-            };
-            if !twice.contains(&one) {
-                twice.push(one);
-            }
-        }
-    }
-    // Two are one where every `#[cfg(..)]` says the same in both.
-    let mut seen = BTreeSet::new();
-    let mut all = Vec::new();
-    for on in picked.into_iter().filter(|on| choice.is_program(on)) {
-        let says: Vec<bool> = said.preds.iter().map(|pred| pred.holds(&on)).collect();
-        if seen.insert(says) {
-            let doubt = choice.doubt(&on);
-            all.push((on, doubt));
-        }
-    }
-    Ways { all, of, twice }
+    let (all, part) = choice.ways(most);
+    let doubt = |on: &[On]| on.first().and_then(|on| choice.doubt(on));
+    let all: Vec<OneWay> = all
+        .into_iter()
+        .map(|on| OneWay {
+            doubt: doubt(&on),
+            on,
+        })
+        .collect();
+    Some(Ways {
+        twice: choice.twice(&all),
+        refused: said
+            .never
+            .into_iter()
+            .next()
+            .map(|(_, file, line)| (file, line)),
+        all,
+        part,
+    })
 }
 
 /// Whether a program has a `#[cfg(..)]` at all.
@@ -180,8 +193,8 @@ pub fn apart(these: &[&On], those: &[&On]) -> Option<String> {
 struct Said {
     preds: BTreeSet<Pred>,
     pairs: Vec<Pair>,
-    /// Where a `compile_error!` stands.
-    never: Vec<Pred>,
+    /// Where a `compile_error!` stands: in which ways, in which file and on which line.
+    never: Vec<(Pred, Option<String>, usize)>,
 }
 
 /// Two things with one name in one place.
@@ -341,7 +354,9 @@ impl Inner<'_> {
 impl<'ast> Visit<'ast> for Inner<'_> {
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
         if mac.path.is_ident("compile_error") {
-            self.said.never.push(self.text.pred(mac));
+            let (pred, line) = (self.text.pred(mac), self.text.line(mac));
+            let file = self.text.file.map(str::to_string);
+            self.said.never.push((pred, file, line));
         }
     }
 
@@ -360,6 +375,7 @@ impl<'ast> Visit<'ast> for Inner<'_> {
             Some(Def {
                 name: field.ident.as_ref()?.to_string(),
                 stands: Stands::For(VALUE),
+                seen_in: String::new(),
                 cfg: self.text.pred(field),
                 line: self.text.line(field),
             })
@@ -372,6 +388,7 @@ impl<'ast> Visit<'ast> for Inner<'_> {
         let all = item.variants.iter().map(|variant| Def {
             name: variant.ident.to_string(),
             stands: Stands::For(TYPE),
+            seen_in: String::new(),
             cfg: self.text.pred(variant),
             line: self.text.line(variant),
         });
@@ -399,6 +416,8 @@ enum Stands {
 struct Def {
     name: String,
     stands: Stands,
+    /// The module that it can be seen in, with all inside of it.
+    seen_in: String,
     cfg: Pred,
     line: usize,
 }
@@ -435,6 +454,7 @@ impl Names {
                 Item::Function(func) => all.push(Def {
                     name: func.name.clone(),
                     stands: Stands::For(VALUE),
+                    seen_in: seen_of(&func.visibility, module),
                     cfg: own.clone(),
                     line: func.span.line,
                 }),
@@ -442,19 +462,27 @@ impl Names {
                     name,
                     span,
                     program,
+                    visibility,
                     ..
                 } => {
                     all.push(Def {
                         name: name.clone(),
                         stands: Stands::For(TYPE),
+                        seen_in: seen_of(visibility, module),
                         cfg: own.clone(),
                         line: span.line,
                     });
                     self.read(program, &submodule(module, name), file, own);
                 }
-                Item::ModDecl { name, span, .. } => all.push(Def {
+                Item::ModDecl {
+                    name,
+                    span,
+                    visibility,
+                    ..
+                } => all.push(Def {
                     name: name.clone(),
                     stands: Stands::For(TYPE),
+                    seen_in: seen_of(visibility, module),
                     cfg: own.clone(),
                     line: span.line,
                 }),
@@ -477,30 +505,39 @@ impl Names {
         known.1.append(&mut all);
     }
 
-    /// Whether the two are there together, in one namespace.
-    fn meet(&self, pair: &Pair, on: &On) -> Meet {
+    /// Where the two are there together in one namespace: surely, and by the way they are written.
+    fn meet(&self, pair: &Pair) -> (Pred, Pred) {
         const STEPS: usize = 8;
         let [one, other] = &pair.both;
-        if !one.0.holds(on) || !other.0.holds(on) {
-            return Meet::Never;
-        }
-        let [one, other] =
-            [one, other].map(|(_, stands)| self.space(stands, &pair.module, on, STEPS));
-        if one.known & other.known != 0 {
-            Meet::Surely
-        } else if (one.known | one.likely) & (other.known | other.likely) != 0 {
-            Meet::Likely
-        } else {
-            Meet::Never
-        }
+        let within = |kind: u8| {
+            [one, other].map(|(_, stands)| self.space(stands, &pair.module, kind, STEPS))
+        };
+        let kinds = [TYPE, VALUE].map(within);
+        let both = |parts: Vec<Pred>| {
+            all_of([vec![one.0.clone(), other.0.clone(), any_of(parts)]].concat())
+        };
+        let known = kinds
+            .iter()
+            .map(|[one, other]| all_of(vec![one.known.clone(), other.known.clone()]));
+        let surely = both(known.collect());
+        let likely = kinds.iter().map(|two| {
+            let one = |space: &Space| any_of(vec![space.known.clone(), space.likely.clone()]);
+            all_of(two.iter().map(one).collect())
+        });
+        let likely = both(likely.collect());
+        (
+            surely.clone(),
+            all_of(vec![likely, Pred::Not(Box::new(surely))]),
+        )
     }
 
-    /// The namespaces of what a name stands for.
-    fn space(&self, stands: &Stands, module: &str, on: &On, steps: usize) -> Space {
+    /// Where what a name stands for in `module` is in a namespace.
+    fn space(&self, stands: &Stands, module: &str, kind: u8, steps: usize) -> Space {
         let path = match stands {
-            Stands::For(kinds) => return Space::known(*kinds),
+            Stands::For(kinds) => return Space::known(kinds & kind != 0),
             Stands::Use(path) => path,
         };
+        let from = module;
         let mut module = module.to_string();
         let mut rest = path.as_slice();
         while let [first, behind @ ..] = rest
@@ -515,63 +552,88 @@ impl Names {
             rest = behind;
         }
         let ([name], Some((_, all))) = (rest, self.0.get(&module)) else {
-            return Space::of_outside(path);
+            return Space::of_outside(path, kind);
         };
-        let mut all = all.iter().filter(|def| def.name == *name).peekable();
+        // What cannot be seen from here is not what the `use` brings.
+        let is_it = |def: &&Def| def.name == *name && is_within(from, &def.seen_in);
+        let mut all = all.iter().filter(is_it).peekable();
         // A `use ..::*` or a macro brings it.
         if all.peek().is_none() || steps == 0 {
-            return Space::of_outside(path);
+            return Space::of_outside(path, kind);
         }
-        let there = all.filter(|def| def.cfg.holds(on));
-        there.fold(Space::default(), |all, def| {
-            let one = self.space(&def.stands, &module, on, steps - 1);
-            Space {
-                known: all.known | one.known,
-                likely: all.likely | one.likely,
-            }
-        })
+        let (known, likely) = all
+            .map(|def| {
+                let one = self.space(&def.stands, &module, kind, steps - 1);
+                let there = |pred| all_of(vec![def.cfg.clone(), pred]);
+                (there(one.known), there(one.likely))
+            })
+            .unzip();
+        Space {
+            known: any_of(known),
+            likely: any_of(likely),
+        }
     }
 }
 
-/// Whether two things of one name are there together.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Meet {
-    Never,
-    Likely,
-    Surely,
+/// All of these, without what says nothing.
+fn all_of(parts: Vec<Pred>) -> Pred {
+    if parts.iter().any(Pred::is_never) {
+        return Pred::Any(Vec::new());
+    }
+    Pred::All(parts.into_iter().filter(|one| !one.is_none()).collect())
 }
 
-/// The namespaces something is in.
-#[derive(Default, Clone, Copy)]
+/// One of these, without what never holds.
+fn any_of(parts: Vec<Pred>) -> Pred {
+    if parts.iter().any(Pred::is_none) {
+        return Pred::All(Vec::new());
+    }
+    Pred::Any(parts.into_iter().filter(|one| !one.is_never()).collect())
+}
+
+/// Where something is in a namespace.
 struct Space {
-    known: u8,
+    known: Pred,
     /// By the way names are written.
-    likely: u8,
+    likely: Pred,
 }
 
 impl Space {
-    fn known(known: u8) -> Self {
-        Self { known, likely: 0 }
+    fn known(is: bool) -> Self {
+        Self::both(is, false)
+    }
+
+    fn both(known: bool, likely: bool) -> Self {
+        let always = |is| match is {
+            true => Pred::All(Vec::new()),
+            false => Pred::Any(Vec::new()),
+        };
+        Self {
+            known: always(known),
+            likely: always(likely),
+        }
     }
 
     /// Of what is not of the program.
-    fn of_outside(path: &[String]) -> Self {
+    fn of_outside(path: &[String], kind: u8) -> Self {
         let starts_large = |name: &String| name.starts_with(char::is_uppercase);
         let Some((name, before)) = path.split_last() else {
-            return Self::default();
+            return Self::known(false);
         };
-        let likely = |likely| Self { known: 0, likely };
+        let known = |kinds: u8| Self::known(kinds & kind != 0);
+        let likely = |kinds: u8| Self::both(false, kinds & kind != 0);
         let is_of_std = path.first().is_some_and(|first| is_std(first));
-        let is_shouted = name.len() > 1 && !name.contains(char::is_lowercase);
+        // `std::f64::consts::E` is one, too.
+        let is_shouted = !name.contains(char::is_lowercase) && (name.len() > 1 || is_of_std);
         match (starts_large(name), before.last().is_some_and(starts_large)) {
             // A variant.
             (true, true) => likely(TYPE | VALUE),
             (true, false) if is_shouted => likely(VALUE),
-            (true, false) if is_of_std => Self::known(TYPE),
+            (true, false) if is_of_std => known(TYPE),
             (true, false) => likely(TYPE),
             // A function that rsfx knows an effect of. `std::os::unix` is a module.
             (false, _) if before.len() > 1 && before[1] != "os" && std_effect(path).is_some() => {
-                Self::known(VALUE)
+                known(VALUE)
             }
             // `std::fs`.
             (false, _) if is_of_std && before.len() == 1 => likely(TYPE),
@@ -580,15 +642,47 @@ impl Space {
     }
 }
 
+/// The module that what is written so in `module` can be seen in.
+fn seen_of(visibility: &str, module: &str) -> String {
+    let read = |input: ParseStream<'_>| {
+        let vis = input.parse::<syn::Visibility>()?;
+        // `const `, `async `.
+        input.parse::<TokenStream>()?;
+        Ok(vis)
+    };
+    let vis = read.parse_str(visibility);
+    seen_in(&vis.unwrap_or(syn::Visibility::Inherited), module)
+}
+
+fn vis_of(item: &syn::Item) -> &syn::Visibility {
+    match item {
+        syn::Item::Const(item) => &item.vis,
+        syn::Item::Enum(item) => &item.vis,
+        syn::Item::ExternCrate(item) => &item.vis,
+        syn::Item::Fn(item) => &item.vis,
+        syn::Item::Mod(item) => &item.vis,
+        syn::Item::Static(item) => &item.vis,
+        syn::Item::Struct(item) => &item.vis,
+        syn::Item::Trait(item) => &item.vis,
+        syn::Item::TraitAlias(item) => &item.vis,
+        syn::Item::Type(item) => &item.vis,
+        syn::Item::Union(item) => &item.vis,
+        syn::Item::Use(item) => &item.vis,
+        _ => &syn::Visibility::Inherited,
+    }
+}
+
 /// What an item declares in the place it stands in. `_` is no name, and one `macro_rules!` may
 /// stand behind another.
 fn defs(item: &syn::Item, text: &Text<'_>) -> Vec<Def> {
     let cfg = text.pred(item);
     let line = text.line(item);
+    let seen_in = seen_in(vis_of(item), text.module);
     let one = |name: &syn::Ident, stands: Stands| {
         vec![Def {
             name: name.to_string(),
             stands,
+            seen_in: seen_in.clone(),
             cfg: cfg.clone(),
             line,
         }]
@@ -601,6 +695,7 @@ fn defs(item: &syn::Item, text: &Text<'_>) -> Vec<Def> {
             let names = names.into_iter().map(|(name, path)| Def {
                 name,
                 stands: Stands::Use(path),
+                seen_in: seen_in.clone(),
                 cfg: cfg.clone(),
                 line,
             });
@@ -655,6 +750,7 @@ fn of_impl(
         return vec![Def {
             name: quote!(impl #generics #not #of for #ty #behind).to_string(),
             stands: Stands::For(TYPE),
+            seen_in: String::new(),
             cfg: cfg.clone(),
             line,
         }];
@@ -663,6 +759,7 @@ fn of_impl(
     let methods = methods.map(|(name, cfg, line)| Def {
         name: format!("{head}::{name}"),
         stands: Stands::For(VALUE),
+        seen_in: String::new(),
         cfg,
         line,
     });
@@ -674,17 +771,25 @@ fn of_impl(
 /// What there is to choose from.
 struct Choice<'a> {
     said: &'a Said,
-    names: &'a Names,
-    package: &'a Package,
     /// The predicates that a target settles, then those that are free.
     atoms: Vec<Atom>,
-    free: usize,
     /// The targets that differ in the first of these, by their values.
     rows: Vec<Vec<bool>>,
+    /// Knows the targets, what the author rules out, and which features go together.
+    solver: Solver,
+    /// What each `#[cfg(..)]` says.
+    preds: Vec<Lit>,
+    /// For each pair, that it is no program, and that it is likely to be none.
+    pairs: Vec<(Lit, Lit)>,
+    likely: Vec<Pred>,
+    /// That no name is there twice.
+    fine: Lit,
+    /// That none is likely to be.
+    sure: Lit,
 }
 
 impl<'a> Choice<'a> {
-    fn new(said: &'a Said, names: &'a Names, package: &'a Package) -> Self {
+    fn new(said: &'a Said, names: &Names, package: &Package) -> Self {
         let mut atoms = BTreeSet::new();
         said.preds.iter().for_each(|pred| pred.atoms(&mut atoms));
         let has = |target: &Target, atom: &Atom| target.has(atom.key(), atom.value());
@@ -697,20 +802,70 @@ impl<'a> Choice<'a> {
                 rows.push(row);
             }
         }
+        let atoms = [of_target, free].concat();
+        let mut solver = Solver::new(&atoms);
+
+        let mut targets = Vec::new();
+        for row in &rows {
+            let target = solver.another();
+            for (at, is) in row.iter().enumerate() {
+                solver.one_of(&[target.not(), Lit::new(at, *is)]);
+            }
+            targets.push(target);
+        }
+        solver.one_of(&targets);
+        for (pred, ..) in &said.never {
+            let never = solver.of(pred).not();
+            solver.one_of(&[never]);
+        }
+        let asked = |key: &str, value: &str| {
+            let atom = Atom::new(key, Some(value));
+            let at = atoms.iter().position(|one| *one == atom);
+            at.map(|at| Lit::new(at, true))
+        };
+        // A feature is there with those it switches on.
+        for (one, others) in &package.implies {
+            for other in others {
+                if let (Some(one), Some(other)) = (asked("feature", one), asked("feature", other)) {
+                    solver.one_of(&[one.not(), other]);
+                }
+            }
+        }
+        // One of the two holds.
+        let panics = ["unwind", "abort"].map(|value| asked("panic", value));
+        if let [Some(unwind), Some(abort)] = panics {
+            solver.one_of(&[unwind, abort]);
+            solver.one_of(&[unwind.not(), abort.not()]);
+        }
+
+        let preds = said.preds.iter().map(|pred| solver.of(pred)).collect();
+        let meets: Vec<(Pred, Pred)> = said.pairs.iter().map(|pair| names.meet(pair)).collect();
+        let pairs: Vec<(Lit, Lit)> = meets
+            .iter()
+            .map(|(surely, likely)| (solver.of(surely), solver.of(likely)))
+            .collect();
+        let [fine, sure] = [|two: &(Lit, Lit)| two.0, |two: &(Lit, Lit)| two.1].map(|of| {
+            let all: Vec<Lit> = pairs.iter().map(of).collect();
+            solver.any(&all).not()
+        });
         Self {
             said,
-            names,
-            package,
-            free: of_target.len(),
-            atoms: [of_target, free].concat(),
+            atoms,
             rows,
+            solver,
+            preds,
+            pairs,
+            likely: meets.into_iter().map(|(_, likely)| likely).collect(),
+            fine,
+            sure,
         }
     }
 
-    fn count(&self) -> u64 {
-        let free = u32::try_from(self.atoms.len() - self.free).unwrap_or(u32::MAX);
-        let free = 2u64.checked_pow(free).unwrap_or(u64::MAX);
-        free.saturating_mul(self.rows.len() as u64)
+    /// How many values the predicates can have together, if nothing is ruled out.
+    fn count(&self) -> Option<u64> {
+        let free = self.atoms.len() - self.rows.first().map_or(0, Vec::len);
+        let free = 2u64.checked_pow(u32::try_from(free).ok()?)?;
+        free.checked_mul(self.rows.len() as u64)
     }
 
     fn on(&self, values: &[bool]) -> On {
@@ -718,17 +873,9 @@ impl<'a> Choice<'a> {
         there.map(|(atom, _)| atom.clone()).collect()
     }
 
-    /// Whether rustc may take it.
-    fn is_program(&self, on: &On) -> bool {
-        let is_twice = |pair: &Pair| self.names.meet(pair, on) == Meet::Surely;
-        self.may_be(on)
-            && !self.said.never.iter().any(|pred| pred.holds(on))
-            && !self.said.pairs.iter().any(is_twice)
-    }
-
     fn doubt(&self, on: &On) -> Option<Doubt> {
-        let mut pairs = self.said.pairs.iter();
-        let pair = pairs.find(|pair| self.names.meet(pair, on) == Meet::Likely)?;
+        let at = self.likely.iter().position(|likely| likely.holds(on))?;
+        let pair = &self.said.pairs[at];
         Some(Doubt {
             name: pair.name.clone(),
             why: Why::Twice,
@@ -737,159 +884,182 @@ impl<'a> Choice<'a> {
         })
     }
 
-    /// Whether a compiler can be called so: a feature is there with those it switches on, and of
-    /// `panic = ".."` one value holds.
-    fn may_be(&self, on: &On) -> bool {
-        let feature = |name: &str| Atom::new("feature", Some(name));
-        let is_asked = |atom: &Atom| self.atoms.contains(atom);
-        let implied = self.package.implies.iter().all(|(one, others)| {
-            !on.has(&feature(one))
-                || others
-                    .iter()
-                    .map(|other| feature(other))
-                    .all(|other| on.has(&other) || !is_asked(&other))
-        });
-        let panics = ["unwind", "abort"].map(|value| Atom::new("panic", Some(value)));
-        let count = panics.iter().filter(|atom| on.has(atom)).count();
-        implied && (count == 1 || count == 0 && !panics.iter().all(is_asked))
+    /// The names that some ways have twice, which rustc refuses for nothing else. Each is said once.
+    fn twice(&self, all: &[OneWay]) -> Vec<Twice> {
+        let those: Vec<&On> = all.iter().flat_map(|way| &way.on).collect();
+        let mut seen = BTreeSet::new();
+        let mut twice = Vec::new();
+        for (pair, (surely, _)) in self.said.pairs.iter().zip(&self.pairs) {
+            let named = (&pair.module, &pair.file, &pair.name);
+            if seen.contains(&named) {
+                continue;
+            }
+            // With as little as can be beside the two.
+            let Found::Way(values) = self.solver.find(&[*surely], &|_, _| false) else {
+                continue;
+            };
+            seen.insert(named);
+            twice.push(Twice {
+                name: pair.name.clone(),
+                file: pair.file.clone(),
+                line: pair.line,
+                place: apart(&[&self.on(&values)], &those),
+            });
+        }
+        twice
     }
 
-    /// Every way.
-    fn every(&self) -> Vec<On> {
-        let free = self.atoms.len() - self.free;
-        let all = (0..1usize << free).flat_map(|bits| {
-            // The first has all of them.
-            let is = move |at: usize| bits >> at & 1 == 0;
-            let rows = self.rows.iter();
-            rows.map(move |row| {
-                let values: Vec<bool> = row.iter().copied().chain((0..free).map(is)).collect();
-                self.on(&values)
-            })
-        });
-        all.filter(|on| self.may_be(on)).collect()
+    fn ways(&self, most: usize) -> (Vec<Vec<On>>, Option<Part>) {
+        if let Some(count) = self.count()
+            && count <= most as u64
+        {
+            return (self.every(), None);
+        }
+        if let Some(all) = self.every_program(most) {
+            return (all, None);
+        }
+        let (all, every_three) = match self.solver.find(&[self.fine], &|_, _| false) {
+            // Nor is one found that has more to it.
+            Found::GivenUp => (Vec::new(), false),
+            _ => self.cover(),
+        };
+        let part = Part {
+            of_at_most: self.count(),
+            every_three,
+        };
+        (all, Some(part))
+    }
+
+    /// Every way, with all the values that make it.
+    fn every(&self) -> Vec<Vec<On>> {
+        let of_target = self.rows.first().map_or(0, Vec::len);
+        let free = self.atoms.len() - of_target;
+        let mut all: BTreeMap<Vec<bool>, Vec<On>> = BTreeMap::new();
+        let mut order = Vec::new();
+        for bits in 0..1usize << free {
+            for row in &self.rows {
+                // The first has all of them.
+                let values = row.iter().copied();
+                let values = values.chain((0..free).map(|at| bits >> at & 1 == 0));
+                let held = values.enumerate().map(|(at, is)| Lit::new(at, is));
+                let held: Vec<Lit> = held.chain([self.fine]).collect();
+                let Found::Way(values) = self.solver.find(&held, &|_, _| false) else {
+                    continue;
+                };
+                let says: Vec<bool> = self.preds.iter().map(|lit| lit.holds(&values)).collect();
+                let same = all.entry(says.clone()).or_default();
+                if same.is_empty() {
+                    order.push(says);
+                }
+                same.push(self.on(&values));
+            }
+        }
+        order.iter().filter_map(|says| all.remove(says)).collect()
+    }
+
+    /// Every way, with some values that make it, where there are no more than `most`: what a
+    /// `#[cfg(..)]` can say after what those before it say.
+    fn every_program(&self, most: usize) -> Option<Vec<Vec<On>>> {
+        let first = |held: &[Lit]| self.solver.find(held, &|_, _| false);
+        let start = vec![self.fine];
+        let mut left = match first(&start) {
+            Found::Way(values) => vec![(0, start, values)],
+            Found::None => return Some(Vec::new()),
+            Found::GivenUp => return None,
+        };
+        let mut all = Vec::new();
+        while let Some((from, mut held, values)) = left.pop() {
+            for at in from..self.preds.len() {
+                let says = match self.preds[at] {
+                    lit if lit.holds(&values) => lit,
+                    lit => lit.not(),
+                };
+                let other = [held.as_slice(), &[says.not()]].concat();
+                match first(&other) {
+                    Found::Way(values) => left.push((at + 1, other, values)),
+                    Found::None => {}
+                    Found::GivenUp => return None,
+                }
+                held.push(says);
+                if all.len() + left.len() >= most {
+                    return None;
+                }
+            }
+            all.push(vec![self.on(&values)]);
+        }
+        Some(all)
     }
 
     /// Ways that have the values of every three predicates together, wherever a way has them, and
-    /// every piece of code.
-    fn cover(&self) -> Vec<On> {
+    /// every piece of code, and whether that is so of all of them.
+    ///
+    /// What is wrong in a way that is likely to be no program is only a warning. So each is looked
+    /// for among the others first, and what is seen in such a way does not count there.
+    fn cover(&self) -> (Vec<Vec<On>>, bool) {
         let size = self.atoms.len();
-        let mut left = Left::new(size);
-        let mut picked: Vec<On> = Vec::new();
-        while let Some(want) = left.first() {
-            let made = self.rows.iter().filter_map(|row| {
-                let mut values: Vec<Option<bool>> = row.iter().copied().map(Some).collect();
-                values.resize(size, None);
-                for (at, is) in want {
-                    if values[at].is_some_and(|other| other != is) {
-                        return None;
+        let mut left = Left::new(size, true);
+        let mut picked: Vec<Vec<bool>> = Vec::new();
+        let mut is_all = true;
+        for asked in [vec![self.fine, self.sure], vec![self.fine]] {
+            let mut later = Left::new(size, false);
+            while let Some(want) = left.first() {
+                if self.solver.is_spent() {
+                    is_all = false;
+                    break;
+                }
+                let held = want.map(|(at, is)| Lit::new(at, is));
+                match self.fill(&held, &asked, &left) {
+                    Found::Way(values) => {
+                        left.take(&values[..size]);
+                        picked.push(values);
                     }
-                    values[at] = Some(is);
+                    Found::GivenUp => {
+                        is_all = false;
+                        left.put(want, false);
+                    }
+                    Found::None => {
+                        left.put(want, false);
+                        later.put(want, true);
+                        // Most often two of them do not go together, whatever the third is.
+                        for (at, other) in [(0, 1), (0, 2), (1, 2)] {
+                            let two = [&[held[at], held[other]], asked.as_slice()].concat();
+                            if self.solver.find(&two, &|_, _| false) == Found::None {
+                                left.move_two(want[at], want[other], &mut later);
+                            }
+                        }
+                    }
                 }
-                let values = self.fill(&values, &left)?;
-                Some((left.won(&values), values))
-            });
-            let best = made.reduce(|best, one| if one.0 > best.0 { one } else { best });
-            match best {
-                Some((_, values)) => {
-                    left.take(&values);
-                    picked.push(self.on(&values));
+            }
+            for lit in &self.preds {
+                if !picked.iter().any(|values| lit.holds(values)) {
+                    match self.fill(&[*lit], &asked, &left) {
+                        Found::Way(values) => picked.push(values),
+                        Found::None => {}
+                        Found::GivenUp => is_all = false,
+                    }
                 }
-                // No way has the three.
-                None => left.drop(want),
             }
+            left = later;
         }
-        for pred in &self.said.preds {
-            if !picked.iter().any(|on| pred.holds(on)) {
-                picked.extend(self.search(pred, &|on| self.is_program(on)));
-            }
-        }
-        // What cannot be there together is looked for, to be said.
-        for pair in &self.said.pairs {
-            let both = pair.both[0].0.and(&pair.both[1].0);
-            if !picked.iter().any(|on| both.holds(on)) {
-                picked.extend(self.search(&both, &|on| self.may_be(on)));
-            }
-        }
-        picked
+        let mut seen = BTreeSet::new();
+        picked.retain(|values| {
+            let says: Vec<bool> = self.preds.iter().map(|lit| lit.holds(values)).collect();
+            seen.insert(says)
+        });
+        let picked = picked.iter().map(|values| vec![self.on(values)]);
+        (picked.collect(), is_all)
     }
 
-    /// A way that has these values, and the others so that many threes that are left are in it.
-    fn fill(&self, fixed: &[Option<bool>], left: &Left) -> Option<Vec<bool>> {
-        let mut settled = fixed.to_vec();
-        for at in 0..settled.len() {
-            if settled[at].is_none() {
-                let [yes, no] = [true, false].map(|is| left.gain(&settled, at, is));
-                settled[at] = Some(yes >= no);
+    /// A way in which these are so, with many of the threes that are left.
+    fn fill(&self, held: &[Lit], asked: &[Lit], left: &Left) -> Found {
+        let size = self.atoms.len();
+        let prefer = |settled: &[Option<bool>], at: usize| {
+            at < size && {
+                let [yes, no] = [true, false].map(|is| left.gain(&settled[..size], at, is));
+                yes >= no
             }
-        }
-        let values: Vec<bool> = settled.into_iter().flatten().collect();
-        let is_sure = |on: &On| self.is_program(on) && self.doubt(on).is_none();
-        self.mended(values.clone(), fixed, &is_sure)
-            .or_else(|| self.mended(values, fixed, &|on| self.is_program(on)))
-    }
-
-    /// The nearest way that is fine: with one or two of the values that are not fixed the other way
-    /// round, or with all of them on or off.
-    fn mended(
-        &self,
-        values: Vec<bool>,
-        fixed: &[Option<bool>],
-        is_fine: &dyn Fn(&On) -> bool,
-    ) -> Option<Vec<bool>> {
-        let is_fine = |values: &[bool]| is_fine(&self.on(values));
-        let open: Vec<usize> = (0..values.len())
-            .filter(|at| fixed[*at].is_none())
-            .collect();
-        let all = |is: bool| {
-            let values = fixed.iter().map(|value| value.unwrap_or(is));
-            values.collect::<Vec<bool>>()
         };
-        for mut values in [values, all(true), all(false)] {
-            if is_fine(&values) {
-                return Some(values);
-            }
-            for (nth, one) in open.iter().enumerate() {
-                values[*one] ^= true;
-                if is_fine(&values) {
-                    return Some(values);
-                }
-                for other in &open[nth + 1..] {
-                    values[*other] ^= true;
-                    if is_fine(&values) {
-                        return Some(values);
-                    }
-                    values[*other] ^= true;
-                }
-                values[*one] ^= true;
-            }
-        }
-        None
-    }
-
-    /// A way in which this holds, and that is fine.
-    fn search(&self, pred: &Pred, is_fine: &dyn Fn(&On) -> bool) -> Option<On> {
-        /// So many predicates in one `#[cfg(..)]` are tried in every way.
-        const TRIED: usize = 12;
-        let mut own = BTreeSet::new();
-        pred.atoms(&mut own);
-        let of_pred = |at: &usize| own.contains(&self.atoms[*at]);
-        let own: Vec<usize> = (self.free..self.atoms.len()).filter(of_pred).collect();
-        for others in [false, true] {
-            for bits in 0..1usize << own.len().min(TRIED) {
-                for row in &self.rows {
-                    let mut values = row.clone();
-                    values.resize(self.atoms.len(), others);
-                    for (nth, at) in own.iter().enumerate() {
-                        values[*at] = bits >> nth.min(TRIED) & 1 == 0;
-                    }
-                    let on = self.on(&values);
-                    if pred.holds(&on) && is_fine(&on) {
-                        return Some(on);
-                    }
-                }
-            }
-        }
-        None
+        self.solver.find(&[held, asked].concat(), &prefer)
     }
 }
 
@@ -904,12 +1074,16 @@ struct Left {
 type Three = [(usize, bool); 3];
 
 impl Left {
-    fn new(size: usize) -> Self {
+    /// Of so many predicates: all threes, or none.
+    fn new(size: usize, is_all: bool) -> Self {
         let mut left = Self {
             size,
             all: vec![false; size * size * size * 8],
             next: 0,
         };
+        if !is_all {
+            return left;
+        }
         for a in 0..size {
             for b in a + 1..size {
                 for c in b + 1..size {
@@ -941,9 +1115,9 @@ impl Left {
         Some([(a, is(0)), (b, is(1)), (c, is(2))])
     }
 
-    fn drop(&mut self, three: Three) {
+    fn put(&mut self, three: Three, is: bool) {
         let at = self.at(three);
-        self.all[at] = false;
+        self.all[at] = is;
     }
 
     /// How many are left of `at` with two others, if it is so: with the values that these have,
@@ -969,24 +1143,25 @@ impl Left {
         count
     }
 
-    fn won(&self, values: &[bool]) -> usize {
-        let mut count = 0;
-        for c in 0..values.len() {
-            for b in 0..c {
-                for a in 0..b {
-                    let three = [(a, values[a]), (b, values[b]), (c, values[c])];
-                    count += usize::from(self.all[self.at(three)]);
+    /// Leave two values, with any third, to another.
+    fn move_two(&mut self, one: (usize, bool), other: (usize, bool), to: &mut Self) {
+        for third in (0..self.size).filter(|at| ![one.0, other.0].contains(at)) {
+            for is in [true, false] {
+                let mut three = [one, other, (third, is)];
+                three.sort_unstable();
+                if self.all[self.at(three)] {
+                    self.put(three, false);
+                    to.put(three, true);
                 }
             }
         }
-        count
     }
 
     fn take(&mut self, values: &[bool]) {
         for c in 0..values.len() {
             for b in 0..c {
                 for a in 0..b {
-                    self.drop([(a, values[a]), (b, values[b]), (c, values[c])]);
+                    self.put([(a, values[a]), (b, values[b]), (c, values[c])], false);
                 }
             }
         }
@@ -998,10 +1173,15 @@ mod tests {
     use super::*;
     use crate::domain::parser::parse_program;
 
-    const MOST: u64 = 64;
+    const MOST: usize = 64;
 
-    fn of(text: &str, package: &Package, most: u64) -> Ways {
-        ways(&parse_program(text).unwrap(), package, most)
+    fn of(text: &str, package: &Package, most: usize) -> Ways {
+        ways(&parse_program(text).unwrap(), package, most).unwrap_or_default()
+    }
+
+    /// What holds in each way.
+    fn first(ways: &Ways) -> Vec<&On> {
+        ways.all.iter().map(|way| &way.on[0]).collect()
     }
 
     /// The ways of a program, each as what holds there.
@@ -1010,7 +1190,7 @@ mod tests {
     }
 
     fn written(ways: &Ways) -> Vec<String> {
-        let all = ways.all.iter().map(|(on, _)| {
+        let all = first(ways).into_iter().map(|on| {
             let atoms: Vec<String> = on.iter().map(ToString::to_string).collect();
             atoms.join(" ")
         });
@@ -1090,6 +1270,13 @@ mod tests {
         );
     }
 
+    #[derive(Debug, PartialEq)]
+    enum Meet {
+        Never,
+        Likely,
+        Surely,
+    }
+
     /// Two things of one name where `a` and `b` hold: whether that is known to be no program, may
     /// be none, or is one.
     #[track_caller]
@@ -1097,18 +1284,19 @@ mod tests {
         for (one, other) in [(one, other), (other, one)] {
             let text = format!("#[cfg(a)]\n{one}\n#[cfg(b)]\n{other}\n{rest}\n");
             let ways = of(&text, &Package::default(), MOST);
-            let both = ways.all.iter().find(|(on, _)| on.iter().count() == 2);
-            let found = match both {
+            let both = ways.all.iter().find(|way| way.on[0].iter().count() == 2);
+            let found = match both.map(|way| &way.doubt) {
                 None => Meet::Surely,
-                Some((_, Some(doubt))) => {
+                Some(Some(doubt)) => {
                     assert_eq!(doubt.why, Why::Twice);
                     Meet::Likely
                 }
-                Some((_, None)) => Meet::Never,
+                Some(None) => Meet::Never,
             };
             assert_eq!(found, meet, "{text}");
             assert_eq!(ways.all.len(), if both.is_some() { 4 } else { 3 }, "{text}");
-            let said: Vec<&str> = ways.twice.iter().map(|one| one.place.as_str()).collect();
+            let said = ways.twice.iter().map(|one| one.place.as_deref().unwrap());
+            let said: Vec<&str> = said.collect();
             match meet {
                 Meet::Surely => assert_eq!(said, ["where `a` and `b`"], "{text}"),
                 _ => assert!(said.is_empty(), "{text}: {said:?}"),
@@ -1152,6 +1340,13 @@ mod tests {
             "struct T<X>(X);",
             Never,
         );
+        // A `use` brings what can be seen from where it stands.
+        let hidden = "mod m { pub mod run {} fn run() {} }";
+        assert_two("use m::run;", "fn run() {}", hidden, Never);
+        assert_two("use m::run;", "mod run {}", hidden, Surely);
+        let shown = "mod m { pub mod run {} pub(crate) fn run() {} }";
+        assert_two("use m::run;", "fn run() {}", shown, Surely);
+        assert_two("use std::f64::consts::E;", "enum E {}", "", Never);
         // Of another crate, what it is can only be told by how it is written.
         assert_two("use log::Entry;", "struct Entry { n: u64 }", "", Likely);
         assert_two("use log::entry;", "fn entry() {}", "", Likely);
@@ -1189,10 +1384,10 @@ mod tests {
         );
     }
 
-    /// The values of every three of these features that are there together in some way.
-    fn threes(ways: &Ways, names: &[String]) -> BTreeSet<Vec<(usize, bool)>> {
+    /// The values of every three of these features that are there together in some of the ways.
+    fn threes(ways: &[&On], names: &[String]) -> BTreeSet<Vec<(usize, bool)>> {
         let mut out = BTreeSet::new();
-        for (on, _) in &ways.all {
+        for on in ways {
             let has = |at: usize| (at, on.has(&Atom::new("feature", Some(&names[at]))));
             for a in 0..names.len() {
                 for b in 0..a {
@@ -1213,10 +1408,14 @@ mod tests {
             .collect();
         let mut text = preds(&each.iter().map(String::as_str).collect::<Vec<_>>());
         let ways = of(&text, &Package::default(), MOST);
-        assert_eq!(ways.of, Some(4096));
+        let part = Part {
+            of_at_most: Some(4096),
+            every_three: true,
+        };
+        assert_eq!(ways.part, Some(part));
         assert!(ways.all.len() < 40, "{}", ways.all.len());
         let every = COUNT * (COUNT - 1) * (COUNT - 2) / 6 * 8;
-        assert_eq!(threes(&ways, &names).len(), every);
+        assert_eq!(threes(&first(&ways), &names).len(), every);
 
         // Code that needs more than three of them is seen, too.
         let asked: Vec<String> = each
@@ -1234,10 +1433,10 @@ mod tests {
         let ways = of(&text, &Package::default(), MOST);
         let has = |on: &On, at: usize| on.has(&Atom::new("feature", Some(&names[at])));
         let is_asked = |on: &On| (0..COUNT).all(|at| has(on, at) == (at % 3 == 0));
-        assert!(ways.all.iter().any(|(on, _)| is_asked(on)));
+        assert!(first(&ways).into_iter().any(is_asked));
         // With as many as there are, none is left out.
         let ways = of(&text, &Package::default(), 4096);
-        assert_eq!((ways.of, ways.all.len()), (None, 4096));
+        assert_eq!((ways.part, ways.all.len()), (None, 4096));
     }
 
     #[test]
@@ -1248,8 +1447,259 @@ mod tests {
         text.push_str("#[cfg(feature = \"f0\")]\nstruct T;\n#[cfg(feature = \"f1\")]\nstruct T;\n");
         let ways = of(&text, &Package::default(), MOST);
         let both = |on: &On| ["f0", "f1"].map(|one| on.has(&Atom::new("feature", Some(one))));
-        assert!(ways.all.iter().all(|(on, _)| both(on) != [true, true]));
+        assert!(first(&ways).into_iter().all(|on| both(on) != [true, true]));
         assert_eq!(ways.twice.len(), 1, "{:?}", ways.twice);
         assert_eq!(ways.twice[0].name, "T");
+    }
+
+    /// What a `#[cfg(..)]` asks for that none of these features has, or two of them have.
+    fn features(name: &str, count: usize) -> Vec<String> {
+        let all = 0..count;
+        all.map(|nth| format!("feature = \"{name}{nth}\""))
+            .collect()
+    }
+
+    /// Exactly one of these, as a `compile_error!` says.
+    fn exactly_one(all: &[String]) -> String {
+        let mut text = format!(
+            "#[cfg(not(any({})))]\ncompile_error!(\"one\");\n",
+            all.join(", ")
+        );
+        for (nth, one) in all.iter().enumerate() {
+            for other in &all[nth + 1..] {
+                text.push_str(&format!(
+                    "#[cfg(all({one}, {other}))]\ncompile_error!(\"one\");\n"
+                ));
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn code_for_when_none_of_many_features_is_there_is_seen() {
+        for count in [11, 12, 13, 16, 30] {
+            let all = features("f", count);
+            for (asked, is_there) in [
+                (format!("not(any({}))", all.join(", ")), false),
+                (format!("all({})", all.join(", ")), true),
+            ] {
+                let each: Vec<&str> = all.iter().map(String::as_str).collect();
+                let text = format!("{}#[cfg({asked})]\nfn last() {{}}\n", preds(&each));
+                let ways = of(&text, &Package::default(), MOST);
+                let has_all = |on: &On| on.iter().count() == if is_there { count } else { 0 };
+                assert!(first(&ways).into_iter().any(has_all), "{asked}");
+                assert!(ways.part.is_some_and(|part| part.every_three));
+            }
+        }
+    }
+
+    #[test]
+    fn one_of_each_group_is_found_however_many_groups_there_are() {
+        for (groups, size) in [(4, 3), (6, 2), (6, 3), (8, 2)] {
+            let all = (0..groups).map(|group| features(&format!("g{group}x"), size));
+            let all: Vec<Vec<String>> = all.collect();
+            let mut text: String = all.iter().map(|group| exactly_one(group)).collect();
+            let each: Vec<&str> = all.iter().flatten().map(String::as_str).collect();
+            text.push_str(&preds(&each));
+            let ways = of(&text, &Package::default(), MOST);
+            let count = size.pow(groups);
+            match count <= MOST {
+                true => assert_eq!((ways.all.len(), &ways.part), (count, &None)),
+                false => assert!(ways.part.as_ref().is_some_and(|part| part.every_three)),
+            }
+            // Every three that go together: no two of one group, and not none of all of it.
+            let names =
+                (0..groups).flat_map(|group| (0..size).map(move |nth| format!("g{group}x{nth}")));
+            let names: Vec<String> = names.collect();
+            let may_be = |three: &[(usize, bool)]| {
+                (0..groups as usize).all(|group| {
+                    let of_group = three.iter().copied().filter(|(at, _)| at / size == group);
+                    let (yes, no): (Vec<_>, Vec<_>) = of_group.partition(|(_, is)| *is);
+                    yes.len() < 2 && no.len() < size
+                })
+            };
+            let mut every = BTreeSet::new();
+            for c in 0..names.len() {
+                for (b, a) in (0..c).flat_map(|b| (0..b).map(move |a| (b, a))) {
+                    for bits in 0..8 {
+                        let is = |nth: usize| bits >> nth & 1 == 1;
+                        every.insert(vec![(a, is(0)), (b, is(1)), (c, is(2))]);
+                    }
+                }
+            }
+            every.retain(|three| may_be(three));
+            assert_eq!(threes(&first(&ways), &names), every, "{groups} of {size}");
+            // As many as there are groups, and each one at least once.
+            let on = ways.all.iter().map(|way| &way.on[0]);
+            assert!(on.clone().all(|on| on.iter().count() == groups as usize));
+            let seen: BTreeSet<&Atom> = on.flat_map(On::iter).collect();
+            assert_eq!(seen.len(), each.len());
+            // The author knows of those that are left out.
+            assert!(ways.twice.is_empty());
+        }
+    }
+
+    #[test]
+    fn one_of_many_is_a_few_ways_and_all_there_are() {
+        let all = features("chip", 40);
+        let sizes = all
+            .iter()
+            .map(|one| format!("#[cfg({one})]\nconst SIZE: u64 = 1;\n"));
+        let sizes: String = sizes.collect();
+        let ways = of(
+            &format!("{}{sizes}", exactly_one(&all)),
+            &Package::default(),
+            MOST,
+        );
+        assert_eq!((ways.all.len(), ways.part), (40, None));
+        assert!(ways.twice.is_empty());
+        // As many as may be looked at, and one more.
+        let few = format!("{}{}", exactly_one(&all[..10]), preds(&[&all[0]]));
+        let few = format!(
+            "{few}{}",
+            preds(&all[..10].iter().map(String::as_str).collect::<Vec<_>>())
+        );
+        assert!(of(&few, &Package::default(), 10).part.is_none());
+        assert!(of(&few, &Package::default(), 9).part.is_some());
+        // Where nobody says so, it is said of the name, and once.
+        let ways = of(&sizes, &Package::default(), MOST);
+        assert_eq!((ways.all.len(), ways.part), (41, None));
+        assert_eq!(ways.twice.len(), 1, "{:?}", ways.twice);
+    }
+
+    #[test]
+    fn what_can_be_seen_without_a_doubt_is_seen_so() {
+        // Twelve features, of which `f0` and `f1` are likely not to go together.
+        const COUNT: usize = 12;
+        let names: Vec<String> = (0..COUNT).map(|nth| format!("f{nth}")).collect();
+        let each = features("f", COUNT);
+        let mut text = preds(&each.iter().map(String::as_str).collect::<Vec<_>>());
+        text.push_str("#[cfg(feature = \"f0\")]\nuse log::Entry;\n#[cfg(feature = \"f1\")]\nstruct Entry { n: u64 }\n");
+        let ways = of(&text, &Package::default(), MOST);
+        let sure = ways.all.iter().filter(|way| way.doubt.is_none());
+        let sure: Vec<&On> = sure.map(|way| &way.on[0]).collect();
+        // All but those with both of them, and any third.
+        let every = COUNT * (COUNT - 1) * (COUNT - 2) / 6 * 8;
+        assert_eq!(threes(&sure, &names).len(), every - (COUNT - 2) * 2);
+        assert_eq!(threes(&first(&ways), &names).len(), every);
+    }
+
+    #[test]
+    fn what_can_be_there_is_seen_and_without_a_doubt_if_it_can_be() {
+        const COUNT: usize = 8;
+        let names: Vec<String> = (0..COUNT).map(|nth| format!("f{nth}")).collect();
+        let mut seed = 11u64;
+        let mut next = |sides: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as usize % sides
+        };
+        let (mut hidden, mut doubted) = (0, 0);
+        for _ in 0..60 {
+            // Some features, each with what it is: `f0`, and `not(f1)`.
+            let mut some = |count: usize| -> BTreeMap<usize, bool> {
+                (0..count).map(|_| (next(COUNT), next(2) == 0)).collect()
+            };
+            let ruled_out: Vec<_> = (0..12).map(|nth| some(2 + nth % 2)).collect();
+            let code: Vec<_> = (0..6).map(|_| some(6)).collect();
+            let written = |all: &BTreeMap<usize, bool>| {
+                let each = all.iter().map(|(at, is)| match is {
+                    true => format!("feature = \"f{at}\""),
+                    false => format!("not(feature = \"f{at}\")"),
+                });
+                each.collect::<Vec<_>>().join(", ")
+            };
+            // Each by itself, so that no two ways are one program.
+            let each = features("f", COUNT);
+            let mut text = preds(&each.iter().map(String::as_str).collect::<Vec<_>>());
+            for all in &ruled_out {
+                text.push_str(&format!(
+                    "#[cfg(all({}))]\ncompile_error!(\"\");\n",
+                    written(all)
+                ));
+            }
+            for (nth, all) in code.iter().enumerate() {
+                text.push_str(&format!(
+                    "#[cfg(all({}))]\nfn c{nth}() {{}}\n",
+                    written(all)
+                ));
+            }
+            text.push_str("#[cfg(feature = \"f0\")]\nuse log::Entry;\n#[cfg(feature = \"f1\")]\nstruct Entry { n: u64 }\n");
+
+            let ways = of(&text, &Package::default(), 1);
+            let on = |bits: usize| -> On {
+                let there = (0..COUNT).filter(|at| bits >> at & 1 == 1);
+                there
+                    .map(|at| Atom::new("feature", Some(&names[at])))
+                    .collect()
+            };
+            let has = |on: &On, at: usize| on.has(&Atom::new("feature", Some(&names[at])));
+            let holds = |on: &On, all: &BTreeMap<usize, bool>| {
+                all.iter().all(|(at, is)| has(on, *at) == *is)
+            };
+            let every = (0..1 << COUNT).map(on);
+            let every: Vec<On> = every
+                .filter(|on| !ruled_out.iter().any(|all| holds(on, all)))
+                .collect();
+            let seen: Vec<&On> = first(&ways);
+            let sure = |on: &&On| !(has(on, 0) && has(on, 1));
+            for (every, seen) in [
+                (every.iter().collect::<Vec<_>>(), seen.clone()),
+                (
+                    every.iter().filter(sure).collect(),
+                    seen.into_iter().filter(sure).collect(),
+                ),
+            ] {
+                assert_eq!(threes(&seen, &names), threes(&every, &names), "{text}");
+                for all in &code {
+                    let is_in = |ways: &[&On]| ways.iter().any(|on| holds(on, all));
+                    assert_eq!(is_in(&seen), is_in(&every), "{all:?} of\n{text}");
+                    hidden += usize::from(!is_in(&every));
+                }
+            }
+            doubted += ways.all.iter().filter(|way| way.doubt.is_some()).count();
+        }
+        assert!(hidden > 50 && doubted > 50, "{hidden} {doubted}");
+    }
+
+    #[test]
+    fn what_takes_too_long_to_find_is_not_said_to_be_nowhere() {
+        // So many things, each in one of so many places, no two in one.
+        let text = |things: usize, places: usize| {
+            let at = |thing: usize, place: usize| format!("feature = \"t{thing}p{place}\"");
+            let mut text = String::new();
+            for thing in 0..things {
+                let all: Vec<String> = (0..places).map(|place| at(thing, place)).collect();
+                text.push_str(&format!(
+                    "#[cfg(not(any({})))]\ncompile_error!(\"\");\n",
+                    all.join(", ")
+                ));
+                for (other, place) in
+                    (0..thing).flat_map(|other| (0..places).map(move |place| (other, place)))
+                {
+                    let two = format!("{}, {}", at(thing, place), at(other, place));
+                    text.push_str(&format!("#[cfg(all({two}))]\ncompile_error!(\"\");\n"));
+                }
+            }
+            text
+        };
+        // Few enough to know that there is none.
+        let few = of(&text(5, 4), &Package::default(), MOST);
+        assert!(few.all.is_empty() && few.part.is_none());
+        let many = of(&text(11, 10), &Package::default(), MOST);
+        assert!(many.all.is_empty() && many.part.is_some_and(|part| !part.every_three));
+    }
+
+    #[test]
+    fn what_rustc_takes_nowhere_has_no_way() {
+        for text in [
+            "#[cfg(unix)]\nfn f() {}\ncompile_error!(\"no\");\n",
+            "#[cfg(unix)]\nfn f() {}\n#[cfg(not(unix))]\nfn f() {}\n#[cfg(any(unix, not(unix)))]\nfn f() {}\n",
+        ] {
+            let ways = ways(&parse_program(text).unwrap(), &Package::default(), MOST);
+            let ways = ways.expect("it has a `#[cfg(..)]`");
+            assert!(ways.all.is_empty() && ways.part.is_none(), "{text}");
+        }
+        let plain = parse_program("fn f() {}\n").unwrap();
+        assert!(ways(&plain, &Package::default(), MOST).is_none());
     }
 }

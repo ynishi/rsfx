@@ -350,7 +350,6 @@ fn what_is_taken_apart_is_moved_in_the_rust_that_is_made() {
     ");
 }
 
-/// Inside of another pattern, only the way on which it matched moves the value.
 /// What is held is held where the statement is there, and nowhere else.
 #[test]
 fn what_is_put_in_front_of_a_statement_is_there_when_the_statement_is() {
@@ -380,6 +379,7 @@ fn main() with { Console } {
     assert!(said.ends_with(&format!("3 {n}\n")), "{said}");
 }
 
+/// Inside of another pattern, only the way on which it matched moves the value.
 #[test]
 fn what_an_inner_pattern_takes_apart_is_received_by_it() {
     let program = r#"#[linear]

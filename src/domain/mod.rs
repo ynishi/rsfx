@@ -2,6 +2,7 @@ pub mod ast;
 pub mod body;
 pub mod cfg;
 pub mod cfg_doubt;
+pub mod cfg_solve;
 pub mod cfg_strip;
 pub mod cfg_ways;
 pub mod changes;

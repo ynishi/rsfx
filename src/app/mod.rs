@@ -11,10 +11,10 @@ use crate::app::port::{ExecOutput, RustCompiler, SourceStore, VerusVerifier};
 use crate::domain::ast::{Diagnostic, Item, Program};
 use crate::domain::cfg::On;
 use crate::domain::cfg_strip::{strip, without_cfgs};
-use crate::domain::cfg_ways::{Package, apart, has_cfg, ways};
+use crate::domain::cfg_ways::{Doubt, OneWay, Package, apart, has_cfg, ways};
 use crate::domain::effect_check::{check_effects, effects_declared_twice};
 use crate::domain::effect_names;
-use crate::domain::judged::{Judged, Looked, judge};
+use crate::domain::judged::{Judged, Lacks, Looked, doubted, judge};
 use crate::domain::lower::{CoversIn, LoweredRust, lower_to_rust, lower_with};
 use crate::domain::parser::read_source;
 use crate::domain::pbt_lower::{Asked, LeftOut, LoweredPbt, lower_to_pbt};
@@ -478,68 +478,102 @@ pub struct VerifyReport {
 /// A text for Verus, and the ways of the program that it stands for.
 struct VerusText {
     /// None where the program has no `#[cfg(..)]`.
-    ways: Vec<On>,
+    ways: Vec<OneWay>,
     program: Program,
     lowered: LoweredVerus,
 }
 
-/// What Verus is given of a program: a text for all the ways that have the same. How the ways
-/// differ is asked of the texts, so that more of them can be looked at than are proved.
-fn verus_texts(program: Program, package: &Package, refused: &Refused) -> (Vec<VerusText>, Looked) {
-    const MOST: u64 = 1024;
-    let chosen = ways(&program, package, MOST);
-    let looked = Looked {
-        ways: chosen.all.len().max(1),
-        of: chosen.of,
-        left_out: Vec::new(),
-    };
-    if chosen.all.is_empty() {
-        let lowered = lower_to_verus(&program, refused);
-        let ways = Vec::new();
-        let one = VerusText {
-            ways,
+/// What Verus is given of a program: a text for all the ways that have the same.
+struct VerusTexts<'a> {
+    all: Vec<VerusText>,
+    looked: Looked,
+    program: &'a Program,
+    lacks: Lacks<'a>,
+}
+
+impl<'a> VerusTexts<'a> {
+    /// How the ways differ is asked of the texts, so that more of them can be looked at than are
+    /// proved.
+    fn of(program: &'a Program, package: &'a Package, refused: &Refused) -> Self {
+        const MOST: usize = 1024;
+        let text = |program: Program, ways| VerusText {
+            lowered: lower_to_verus(&program, refused),
             program,
-            lowered,
+            ways,
         };
-        return (vec![one], looked);
-    }
-    let on = chosen.all.into_iter().map(|(on, _)| on).collect();
-    let all = at_once(on, &|on: On| {
-        let there = without_cfgs(strip(&program, &on).0);
-        VerusText {
-            lowered: lower_to_verus(&there, refused),
-            program: there,
-            ways: vec![on],
-        }
-    });
-    let mut texts: Vec<VerusText> = Vec::new();
-    for one in all {
-        let is_same = |other: &&mut VerusText| {
-            let (one, other) = (&one.lowered, &other.lowered);
-            one.code() == other.code() && one.uncovered == other.uncovered
+        let mut texts = Self {
+            all: Vec::new(),
+            looked: Looked::default(),
+            program,
+            lacks: Lacks::new(program, package),
         };
-        match texts.iter_mut().find(is_same) {
-            Some(same) => same.ways.extend(one.ways),
-            None => texts.push(one),
+        let Some(chosen) = ways(program, package, MOST) else {
+            texts.looked.ways = 1;
+            texts.all.push(text(program.clone(), Vec::new()));
+            return texts;
+        };
+        texts.looked.ways = chosen.all.len();
+        texts.looked.part = chosen.part;
+        let all = at_once(chosen.all, &|way: OneWay| {
+            text(there_for_verus(program, &way), vec![way])
+        });
+        for one in all {
+            let is_same = |other: &&mut VerusText| {
+                let (one, other) = (&one.lowered, &other.lowered);
+                one.code() == other.code() && one.uncovered == other.uncovered
+            };
+            match texts.all.iter_mut().find(is_same) {
+                Some(same) => same.ways.extend(one.ways),
+                None => texts.all.push(one),
+            }
+        }
+        texts
+    }
+
+    /// Where the ways of these texts are, of all.
+    fn place(&self, is_of: &dyn Fn(usize) -> bool) -> Option<String> {
+        let ways = |is: bool| -> Vec<&On> {
+            let texts = self.all.iter().enumerate();
+            let texts = texts.filter(|(at, _)| is_of(*at) == is);
+            let ways = texts.flat_map(|(_, text)| &text.ways);
+            ways.flat_map(|way| &way.on).collect()
+        };
+        apart(&ways(true), &ways(false))
+    }
+
+    /// What to add to what is said of these texts: where they are, and why each of their ways is
+    /// likely to be no program, if it is.
+    fn said_of(&self, is_of: &dyn Fn(usize) -> bool) -> String {
+        let place = self.place(is_of);
+        let texts = self.all.iter().enumerate().filter(|(at, _)| is_of(*at));
+        let mut ways = texts.flat_map(|(_, text)| &text.ways);
+        let doubt = |way: &OneWay| {
+            let missing = || self.lacks.of(&there_for_verus(self.program, way));
+            way.doubt.clone().or_else(missing)
+        };
+        let doubts: Option<Vec<Doubt>> = ways.by_ref().map(doubt).collect();
+        let there = place.as_ref().map_or("wherever this is,", |_| "there");
+        let doubt = doubts.and_then(|all| all.into_iter().next());
+        let doubt = doubt.map(|one| doubted(&one, there)).unwrap_or_default();
+        match place {
+            Some(place) => format!(" ({place}){doubt}"),
+            None => doubt,
         }
     }
-    (texts, looked)
 }
 
-/// Where the ways of these texts are, of all.
-fn place_of(texts: &[VerusText], is_of: impl Fn(usize) -> bool) -> Option<String> {
-    let ways = |is: bool| -> Vec<&On> {
-        let texts = texts.iter().enumerate();
-        let texts = texts.filter(|(at, _)| is_of(*at) == is);
-        texts.flat_map(|(_, text)| &text.ways).collect()
-    };
-    apart(&ways(true), &ways(false))
+/// The program in one of its ways, of which nothing is left to be asked where Verus runs.
+fn there_for_verus(program: &Program, way: &OneWay) -> Program {
+    let on = way.on.first().cloned().unwrap_or_default();
+    without_cfgs(strip(program, &on).0)
 }
 
-/// What Verus is given of some of the ways a program is, and where those are (`None`: of all).
+/// What Verus is given of a program, with what is said of it.
 pub struct EmittedVerus {
-    pub place: Option<String>,
-    pub lowered: LoweredVerus,
+    /// Each with where it is (`None`: wherever the program is compiled).
+    pub texts: Vec<(Option<String>, LoweredVerus)>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub looked: Looked,
 }
 
 /// Parse, check effects, and return the lowered Verus verification source: one for each of the
@@ -548,16 +582,19 @@ pub fn emit_verus(
     store: &dyn SourceStore,
     compiler: &dyn RustCompiler,
     input: &Path,
-) -> Result<(Vec<EmittedVerus>, Vec<Diagnostic>)> {
+) -> Result<EmittedVerus> {
     let program = load_program(store, input)?;
-    let said = judged(&program, compiler)?.said;
-    let refused = Refused::by_rsfx(&said);
-    let (texts, _) = verus_texts(program, &compiler.package()?, &refused);
-    let places = (0..texts.len()).map(|at| place_of(&texts, |one| one == at));
+    let diagnostics = judged(&program, compiler)?.said;
+    let package = compiler.package()?;
+    let texts = VerusTexts::of(&program, &package, &Refused::by_rsfx(&diagnostics));
+    let places = (0..texts.all.len()).map(|at| texts.place(&|one| one == at));
     let places: Vec<Option<String>> = places.collect();
-    let emitted = places.into_iter().zip(texts);
-    let emitted = emitted.map(|(place, VerusText { lowered, .. })| EmittedVerus { place, lowered });
-    Ok((emitted.collect(), said))
+    let lowered = texts.all.into_iter().map(|text| text.lowered);
+    Ok(EmittedVerus {
+        texts: places.into_iter().zip(lowered).collect(),
+        diagnostics,
+        looked: texts.looked,
+    })
 }
 
 /// Run Layer 1 effect/linear/protocol checks followed by Layer 2 Verus verification. What the
@@ -588,40 +625,36 @@ pub fn verify_source(
     }
     let refused = Refused::by_rsfx(&report.diagnostics);
     let verus_rs = work_dir.join(verus_rs_name(input));
-    let (mut texts, looked) = verus_texts(program, &compiler.package()?, &refused);
+    let package = compiler.package()?;
+    let mut texts = VerusTexts::of(&program, &package, &refused);
     let mut went = Vec::new();
-    for text in &mut texts {
+    for text in &mut texts.all {
         went.push(prove(store, verifier, &verus_rs, text, refused.clone())?);
     }
-    let is_all = looked.of.is_none();
-    report.looked = looked;
-    report.ok = is_all
+    report.looked = texts.looked.clone();
+    report.ok = report.looked.part.is_none()
         && went.iter().all(|one| one.ok)
         && !report.diagnostics.iter().any(Diagnostic::is_error);
 
     // What holds in some ways alone is said with where it does.
-    let where_said = |said: &dyn Fn(usize) -> bool| match place_of(&texts, said) {
-        Some(place) => format!(" ({place})"),
-        None => String::new(),
-    };
     for one in went.iter().flat_map(|one| &one.said) {
         let mut said = one.clone();
-        let place = where_said(&|at| went[at].said.contains(one));
-        said.message.push_str(&place);
+        let is_of = |at: usize| went[at].said.contains(one);
+        said.message.push_str(&texts.said_of(&is_of));
         if !report.diagnostics.contains(&said) {
             report.diagnostics.push(said);
         }
     }
-    for one in texts.iter().flat_map(|text| &text.lowered.uncovered) {
+    for one in texts.all.iter().flat_map(|text| &text.lowered.uncovered) {
         let mut said = one.clone();
-        let is_of = |at: usize| texts[at].lowered.uncovered.contains(one);
-        said.reason.push_str(&where_said(&is_of));
+        let is_of = |at: usize| texts.all[at].lowered.uncovered.contains(one);
+        said.reason.push_str(&texts.said_of(&is_of));
         if !report.uncovered.contains(&said) {
             report.uncovered.push(said);
         }
     }
     let is_left_out = |name: &String| report.uncovered.iter().any(|one| one.function == *name);
-    for (text, one) in texts.iter().zip(&went) {
+    for (text, one) in texts.all.iter().zip(&went) {
         for name in &text.lowered.verified_functions {
             if !is_left_out(name) && !report.verified_functions.contains(name) {
                 report.verified_functions.push(name.clone());
@@ -641,7 +674,8 @@ pub fn verify_source(
         if one.ok && went.len() > 1 {
             continue;
         }
-        let place = where_said(&|at| at == nth);
+        let place = texts.place(&|at| at == nth);
+        let place = place.map_or(String::new(), |place| format!(" ({place})"));
         let lines = one.stdout.lines().filter(|line| !line.trim().is_empty());
         let lines = lines.map(|line| format!("{line}{place}\n"));
         report.verus_stdout.extend(lines);
@@ -883,7 +917,7 @@ pub fn emit_test(
 ) -> Result<(LoweredPbt, Vec<Diagnostic>)> {
     let read = read_program(store, input)?;
     let on = match has_cfg(&read) {
-        true => Some(On::read(&compiler.test_cfg(work_dir)?)),
+        true => Some(compiler.test_cfg(work_dir)?),
         false => None,
     };
     let checked = |program: Program| {

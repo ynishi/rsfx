@@ -11,6 +11,14 @@
 //! A way that is likely to be no program (see [`Doubt`]) is looked at, too. What is wrong there
 //! alone is a warning, which says what the doubt is: who means the way can mend it, and who does
 //! not can say so with a `compile_error!`.
+//!
+//! What is said here, beside what the checks say:
+//!
+//! - `E0105`: one Rust cannot be right in every way. Name the module of what is called, or write the
+//!   function once for each `#[cfg(..)]`.
+//! - `E0115`: there is no way that rustc takes, so that nothing was looked at. Mend the name that is
+//!   there twice, or the `compile_error!`.
+//! - `W0406`: code that no way has. Mend its `#[cfg(..)]`, or take it out.
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,13 +30,13 @@ use crate::domain::ast::{About, Diagnostic, Program, Severity};
 use crate::domain::cfg::On;
 use crate::domain::cfg_doubt::{Anywhere, missing};
 use crate::domain::cfg_strip::{Off, strip};
-use crate::domain::cfg_ways::{Doubt, Package, Why, apart, ways};
+use crate::domain::cfg_ways::{Doubt, OneWay, Package, Part, Ways, Why, apart, ways};
 use crate::domain::changes::{Changes, Place, Told, merged, told};
 use crate::domain::effect_check::{check_with, effects_declared_twice};
 use crate::domain::symbols::Symbols;
 
 /// So many ways are all looked at.
-const MOST: u64 = 64;
+const MOST: usize = 64;
 
 /// What is known of a program.
 #[derive(Debug, Default)]
@@ -43,9 +51,9 @@ pub struct Judged {
 pub struct Looked {
     /// The ways that were looked at.
     pub ways: usize,
-    /// How many there are, where not every one was looked at.
+    /// Said where not every one was looked at.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub of: Option<u64>,
+    pub part: Option<Part>,
     /// The ways that were taken for no program.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<LeftOut>,
@@ -66,13 +74,23 @@ impl Looked {
     /// What there is to say, a line for each.
     pub fn lines(&self) -> Vec<String> {
         let mut lines: Vec<String> = self.left_out.iter().map(ToString::to_string).collect();
-        if let Some(of) = self.of {
-            lines.push(format!(
-                "looked at {} of {of} ways the `#[cfg(..)]`s can go: every three of them together",
-                self.ways
-            ));
+        if let Some(part) = &self.part {
+            let how = match part.every_three {
+                true => ": every three of them together",
+                false => ", and not every three of them together",
+            };
+            lines.push(format!("looked at {}{how}", self.how_many(part)));
         }
         lines
+    }
+
+    /// In how many ways, of how many.
+    pub fn how_many(&self, part: &Part) -> String {
+        let ways = self.ways;
+        match part.of_at_most {
+            Some(count) => format!("{ways} of at most {count} ways the `#[cfg(..)]`s can go"),
+            None => format!("{ways} of more ways the `#[cfg(..)]`s can go than can be counted"),
+        }
     }
 }
 
@@ -102,9 +120,42 @@ fn at(file: Option<&str>, line: usize) -> String {
     }
 }
 
+/// What the doubt is, behind what is said of a way that is likely to be no program.
+pub fn doubted(doubt: &Doubt, there: &str) -> String {
+    format!(
+        "; {there} `{}` is {} ({}), so that it is likely to be no program: say so with a `compile_error!`, or mend this",
+        doubt.name,
+        how(doubt.why),
+        at(doubt.file.as_deref(), doubt.line),
+    )
+}
+
+/// Tells whether a way lacks a name that others have.
+pub struct Lacks<'a> {
+    program: &'a Program,
+    package: &'a Package,
+    anywhere: OnceCell<Anywhere>,
+}
+
+impl<'a> Lacks<'a> {
+    pub fn new(program: &'a Program, package: &'a Package) -> Self {
+        Self {
+            program,
+            package,
+            anywhere: OnceCell::new(),
+        }
+    }
+
+    /// What is missing in `there`, which is the program in one of its ways.
+    pub fn of(&self, there: &Program) -> Option<Doubt> {
+        let anywhere = self.anywhere.get_or_init(|| Anywhere::of(self.program));
+        missing(there, anywhere, self.package.crates.as_ref())
+    }
+}
+
 /// One way of a program, as it was looked at.
 pub struct Way {
-    on: On,
+    on: Vec<On>,
     program: Program,
     off: Off,
     said: Vec<Diagnostic>,
@@ -113,20 +164,22 @@ pub struct Way {
 }
 
 /// Looks at some ways, and gives what was seen of each, in their order.
-pub type Each<'a> = &'a dyn Fn(Vec<On>, &(dyn Fn(On) -> Way + Sync)) -> Vec<Way>;
+pub type Each<'a> = &'a dyn Fn(Vec<Vec<On>>, &(dyn Fn(Vec<On>) -> Way + Sync)) -> Vec<Way>;
 
 /// One after the other.
 #[cfg(test)]
-pub fn in_turn(all: Vec<On>, look: &(dyn Fn(On) -> Way + Sync)) -> Vec<Way> {
+pub fn in_turn(all: Vec<Vec<On>>, look: &(dyn Fn(Vec<On>) -> Way + Sync)) -> Vec<Way> {
     all.into_iter().map(look).collect()
 }
 
-fn look(program: &Program, on: On) -> Way {
-    let (there, off) = strip(program, &on);
+/// Every `#[cfg(..)]` says the same in all of `on`.
+fn look(program: &Program, on: Vec<On>) -> Way {
+    let first = on.first().cloned().unwrap_or_default();
+    let (there, off) = strip(program, &first);
     let symbols = Symbols::of(&there);
     Way {
         said: check_with(&there, &symbols),
-        told: told(program, &there, Some(&on), &symbols),
+        told: told(program, &there, Some(&first), &symbols),
         doubt: OnceCell::new(),
         on,
         program: there,
@@ -152,26 +205,31 @@ pub fn judge(program: &Program, package: &Package, each: Each<'_>) -> Judged {
     if !twice.is_empty() {
         return as_written(Some(twice));
     }
-    let chosen = ways(program, package, MOST);
-    let left_out = chosen.twice.into_iter().map(|one| LeftOut {
-        place: one.place,
-        name: one.name,
-        why: Why::Twice,
-        file: one.file,
-        line: one.line,
+    let Some(chosen) = ways(program, package, MOST) else {
+        return as_written(None);
+    };
+    if chosen.all.is_empty() {
+        return as_written(Some(vec![no_program(&chosen)]));
+    }
+    let left_out = chosen.twice.into_iter().filter_map(|one| {
+        Some(LeftOut {
+            place: one.place?,
+            name: one.name,
+            why: Why::Twice,
+            file: one.file,
+            line: one.line,
+        })
     });
     let mut looked = Looked {
         ways: chosen.all.len(),
-        of: chosen.of,
+        part: chosen.part,
         left_out: left_out.collect(),
     };
-    if chosen.all.is_empty() {
-        return Judged {
-            looked: Looked { ways: 1, ..looked },
-            ..as_written(None)
-        };
-    }
-    let (all, doubts): (Vec<On>, Vec<Option<Doubt>>) = chosen.all.into_iter().unzip();
+    let all = chosen
+        .all
+        .into_iter()
+        .map(|OneWay { on, doubt }| (on, doubt));
+    let (all, doubts): (Vec<Vec<On>>, Vec<Option<Doubt>>) = all.unzip();
     let ways = each(all, &|on| look(program, on));
     for (way, doubt) in ways.iter().zip(doubts) {
         if doubt.is_some() {
@@ -180,9 +238,9 @@ pub fn judge(program: &Program, package: &Package, each: Each<'_>) -> Judged {
     }
     let joined = Joined {
         program,
-        package,
         ways,
-        anywhere: OnceCell::new(),
+        lacks: Lacks::new(program, package),
+        is_sure: looked.part.as_ref().is_none_or(|part| part.every_three),
     };
     let mut said = joined.said();
     let (changes, torn) = joined.changes(&mut looked);
@@ -197,30 +255,48 @@ pub fn judge(program: &Program, package: &Package, each: Each<'_>) -> Judged {
     }
 }
 
+/// What is said of a text that is no program anywhere, so that there is nothing to look at.
+fn no_program(chosen: &Ways) -> Diagnostic {
+    let twice = chosen.twice.first();
+    let (file, line, why) = match (&chosen.refused, twice) {
+        (_, Some(one)) => {
+            let why = format!(" (`{}` is there twice)", one.name);
+            (&one.file, one.line, why)
+        }
+        (Some((file, line)), None) => (file, *line, " (see this `compile_error!`)".to_string()),
+        (None, None) => (&None, 1, String::new()),
+    };
+    let found = match chosen.part.as_ref().is_none_or(|part| part.every_three) {
+        true => {
+            "no target that rustc knows, and no choice of the other `#[cfg(..)]`s, gives a program"
+        }
+        false => "no way the `#[cfg(..)]`s can go was found that gives a program",
+    };
+    let message = format!("{found}{why}: nothing was looked at");
+    Diagnostic::new("E0115", message, line).in_file(file.as_deref())
+}
+
 /// The ways of a program that are put together.
 struct Joined<'a> {
     program: &'a Program,
-    package: &'a Package,
     ways: Vec<Way>,
-    anywhere: OnceCell<Anywhere>,
+    lacks: Lacks<'a>,
+    /// Whether code that none of the ways has is known to be in none at all.
+    is_sure: bool,
 }
 
 impl Joined<'_> {
     /// Why a way is likely to be no program.
     fn doubt(&self, way: &Way) -> Option<Doubt> {
-        let look = || {
-            let anywhere = self.anywhere.get_or_init(|| Anywhere::of(self.program));
-            let crates = self.package.crates.as_ref();
-            missing(&way.program, anywhere, crates)
-        };
-        way.doubt.get_or_init(look).clone()
+        way.doubt
+            .get_or_init(|| self.lacks.of(&way.program))
+            .clone()
     }
 
     /// Where these ways are, of those.
     fn place(these: &[&Way], those: &[&Way]) -> Option<String> {
-        let on = |ways: &[&Way]| -> Vec<On> { ways.iter().map(|way| way.on.clone()).collect() };
-        let (these, those) = (on(these), on(those));
-        let [these, those] = [&these, &those].map(|all| all.iter().collect::<Vec<_>>());
+        let [these, those] =
+            [these, those].map(|all| all.iter().flat_map(|way| &way.on).collect::<Vec<_>>());
         apart(&these, &those)
     }
 
@@ -255,13 +331,8 @@ impl Joined<'_> {
             let doubts: Option<Vec<Doubt>> = these.iter().map(|way| self.doubt(way)).collect();
             if let Some(doubt) = doubts.and_then(|all| all.into_iter().next()) {
                 one.severity = Severity::Warning;
-                one.message.push_str(&format!(
-                    "; {} `{}` is {} ({}), so that it is likely to be no program: say so with a `compile_error!`, or mend this",
-                    place.map_or("wherever this is,", |_| "there"),
-                    doubt.name,
-                    how(doubt.why),
-                    at(doubt.file.as_deref(), doubt.line),
-                ));
+                let there = place.map_or("wherever this is,", |_| "there");
+                one.message.push_str(&doubted(&doubt, there));
             }
         }
         Some(one)
@@ -277,7 +348,14 @@ impl Joined<'_> {
         });
         let mut out: Vec<Diagnostic> = Vec::new();
         for lines in never {
-            let message = "no target that rustc knows, and no choice of the other `#[cfg(..)]`s, gives a program with this code: it is not looked at";
+            let message = match self.is_sure {
+                true => {
+                    "no target that rustc knows, and no choice of the other `#[cfg(..)]`s, gives a program with this code: it is not looked at"
+                }
+                false => {
+                    "no way the `#[cfg(..)]`s can go was found that gives a program with this code: it is not looked at"
+                }
+            };
             let said = Diagnostic::warning("W0406", message, lines.first);
             let said = said.in_file(lines.file.as_deref());
             if !out.contains(&said) {

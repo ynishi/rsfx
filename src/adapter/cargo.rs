@@ -5,8 +5,9 @@ use std::process::Command;
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::adapter::cargo_manifest::{self, UNIT, Unit, UnitManifest};
-use crate::adapter::rustc::TEST;
+use crate::adapter::rustc::{TEST, read_cfg};
 use crate::app::port::{ExecOutput, RustCompiler};
+use crate::domain::cfg::On;
 use crate::domain::cfg_ways::Package;
 
 /// `RustCompiler` adapter that delegates compilation to `cargo` using dependencies
@@ -140,7 +141,7 @@ impl RustCompiler for CargoRustc {
         self.build_internal("rustc", rust_file, output_bin, Unit::Test, &TEST)
     }
 
-    fn test_cfg(&self, work_dir: &Path) -> Result<String> {
+    fn test_cfg(&self, work_dir: &Path) -> Result<On> {
         let rust_file = work_dir.join("rsfx_cfg.rs");
         fs::create_dir_all(work_dir)?;
         fs::write(&rust_file, "fn main() {}\n")
@@ -159,7 +160,7 @@ impl RustCompiler for CargoRustc {
         if !out.status.success() {
             bail!("{}", String::from_utf8_lossy(&out.stderr));
         }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        read_cfg(&String::from_utf8_lossy(&out.stdout))
     }
 
     fn package(&self) -> Result<Package> {

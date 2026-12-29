@@ -164,11 +164,9 @@ fn main() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::EmitVerus { file } => {
-            let (texts, diagnostics) = app::emit_verus(&store, compiler.as_ref(), &file)?;
-            for d in diagnostics {
-                eprintln!("{d}");
-            }
-            for app::EmittedVerus { place, lowered } in &texts {
+            let made = app::emit_verus(&store, compiler.as_ref(), &file)?;
+            say(&made.diagnostics, &made.looked);
+            for (place, lowered) in &made.texts {
                 for one in &lowered.uncovered {
                     match place {
                         Some(place) => eprintln!("{one} ({place})"),

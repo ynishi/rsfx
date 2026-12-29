@@ -4,8 +4,9 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::str::FromStr;
 
-use proc_macro2::{TokenStream, TokenTree};
+use proc_macro2::{Span, TokenStream, TokenTree};
 use quote::ToTokens;
 use syn::parse::{Parse, ParseStream, Parser};
 use syn::spanned::Spanned;
@@ -43,6 +44,21 @@ impl fmt::Display for Atom {
     }
 }
 
+impl FromStr for Atom {
+    type Err = syn::Error;
+
+    /// As it is written in a `#[cfg(..)]`.
+    fn from_str(text: &str) -> syn::Result<Self> {
+        match syn::parse_str(text)? {
+            Pred::Is(atom) => Ok(atom),
+            _ => Err(syn::Error::new(
+                Span::call_site(),
+                "this is more than one predicate",
+            )),
+        }
+    }
+}
+
 /// The predicates that hold somewhere. No other one does.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct On(BTreeSet<Atom>);
@@ -54,16 +70,6 @@ impl On {
 
     pub fn iter(&self) -> impl Iterator<Item = &Atom> {
         self.0.iter()
-    }
-
-    /// What rustc prints of itself: a predicate on each line.
-    pub fn read(text: &str) -> Self {
-        let read = |line: &str| syn::parse_str(line).ok();
-        let atoms = text.lines().filter_map(read).filter_map(|pred| match pred {
-            Pred::Is(atom) => Some(atom),
-            _ => None,
-        });
-        atoms.collect()
     }
 }
 
@@ -111,6 +117,11 @@ impl Pred {
     /// Whether it asks for nothing: it holds everywhere.
     pub fn is_none(&self) -> bool {
         matches!(self, Self::All(all) if all.is_empty())
+    }
+
+    /// Whether it is written so that it never holds.
+    pub fn is_never(&self) -> bool {
+        matches!(self, Self::Any(all) if all.is_empty())
     }
 
     pub fn holds(&self, on: &On) -> bool {

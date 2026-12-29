@@ -2939,7 +2939,7 @@ pub fn is_within(module: &str, outer: &str) -> bool {
 }
 
 /// The module that what is declared in `module` can be seen in, with all inside of it.
-fn seen_in(vis: &syn::Visibility, module: &str) -> String {
+pub fn seen_in(vis: &syn::Visibility, module: &str) -> String {
     match vis {
         syn::Visibility::Public(_) => String::new(),
         syn::Visibility::Inherited => module.to_string(),
