@@ -276,15 +276,11 @@ fn check_linear_not_copied(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     check_linear_not_derived(program, "", None, symbols, diagnostics);
-    for one in impls {
-        let of = match one.of {
-            StdTrait::Clone => "Clone",
-            StdTrait::Copy => "Copy",
-            StdTrait::Drop => continue,
-        };
+    for one in impls.iter().filter(|one| one.of.makes_a_second()) {
         let message = format!(
-            "linear struct `{}` must not implement `{of}`: its value could be used more than once",
-            one.name
+            "linear struct `{}` must not implement `{}`: its value could be used more than once",
+            one.name,
+            one.of.name()
         );
         let said = Diagnostic::new("E0202", message, one.line);
         diagnostics.push(said.in_file(one.file.as_deref()));
@@ -403,7 +399,7 @@ fn derives_copy(attr: &syn::Meta, module: &str, symbols: &Symbols) -> bool {
     if list.path.is_ident("derive") {
         given.iter().any(|one| {
             let of = derived(one.path(), module, symbols);
-            matches!(of, Some(StdTrait::Clone | StdTrait::Copy))
+            of.is_some_and(StdTrait::makes_a_second)
         })
     } else {
         // The first of a `cfg_attr` is its condition.

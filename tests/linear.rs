@@ -384,6 +384,10 @@ fn a_ghost_is_told_from_what_has_its_name_in_another_module() {
             "far-ghost",
             "mod a { #[linear(ghost)] pub struct Q; }\nmod b { use super::a::Q as R; #[linear(ghost)] pub struct X { r: R, q: crate::a::Q } }\nfn main() {}\n",
         ),
+        (
+            "glob-ghost",
+            "#[linear(ghost)]\npub struct G;\nmod m { use super::*; #[linear(ghost)] pub struct H(G); }\nfn main() {}\n",
+        ),
     ] {
         assert_eq!(said_by("check", name, program), "OK\n", "{name}");
     }
@@ -464,6 +468,51 @@ fn a_linear_struct_is_not_cloned_or_copied_by_an_impl() {
             3,
             "Clone",
         ),
+        // A glob brings nothing that is private where it leads.
+        ("mod m { trait Clone {} }\nuse m::*;\nimpl Clone for Proof BODY", 5, "Clone"),
+        (
+            "mod m { trait Clone {} }\nfn f() {\n    use m::*;\n    impl Clone for Proof BODY\n}",
+            6,
+            "Clone",
+        ),
+        (
+            "mod a { struct Proof; }\nmod b {\n    use crate::a::*;\n    use crate::*;\n    impl Clone for Proof BODY\n}",
+            7,
+            "Clone",
+        ),
+        // What a `type` stands for may be private where the `type` is not.
+        (
+            "mod m {\n    #[linear]\n    struct Proof;\n    pub type Alias = Proof;\n}\nuse m::*;\nimpl Clone for Alias BODY",
+            9,
+            "Clone",
+        ),
+        // A block comes before what is around it.
+        (
+            "trait Clone {}\nfn f() {\n    use std::clone::*;\n    impl Clone for Proof BODY\n}",
+            6,
+            "Clone",
+        ),
+        (
+            "fn f() {\n    trait Clone {}\n    {\n        use std::clone::*;\n        impl Clone for Proof BODY\n    }\n}",
+            7,
+            "Clone",
+        ),
+        // A module inside of a function sees only what it has itself.
+        (
+            "fn f() {\n    mod m {\n        use super::*;\n        impl Clone for Proof BODY\n    }\n}",
+            6,
+            "Clone",
+        ),
+        (
+            "mod n {\n    use super::Proof;\n    fn f() {\n        mod m {\n            use super::Proof;\n            impl Clone for Proof BODY\n        }\n    }\n}",
+            8,
+            "Clone",
+        ),
+        (
+            "trait Clone {}\nfn f() {\n    struct Proof;\n    mod m {\n        use crate::Proof;\n        impl Clone for Proof BODY\n    }\n}",
+            8,
+            "Clone",
+        ),
     ]
     .iter()
     .enumerate()
@@ -535,6 +584,11 @@ fn an_impl_of_a_trait_of_the_program_or_for_another_struct_is_fine() {
         "mod m { pub trait Clone {} }\nfn f() {\n    use m::*;\n    impl Clone for Proof {}\n}",
         "mod m {\n    pub struct Proof;\n    impl Clone for Proof { fn clone(&self) -> Self { Proof } }\n}",
         "fn f() {\n    struct Proof;\n    impl Clone for Proof { fn clone(&self) -> Self { Proof } }\n}",
+        "mod m { pub(crate) trait Clone {} }\nuse m::*;\nimpl Clone for Proof {}",
+        "mod m {\n    trait Clone {}\n    mod n {\n        use super::*;\n        impl Clone for crate::Proof {}\n    }\n}",
+        "fn f() {\n    union Proof { a: u8 }\n    impl Clone for Proof { fn clone(&self) -> Self { Proof { a: 0 } } }\n}",
+        "mod m {\n    use super::*;\n    pub union Proof { a: u8 }\n    impl Clone for Proof { fn clone(&self) -> Self { Proof { a: 0 } } }\n}",
+        "fn f() {\n    mod m {\n        pub struct Proof;\n        impl Clone for Proof { fn clone(&self) -> Self { Proof } }\n    }\n}",
     ]
     .iter()
     .enumerate()
@@ -566,6 +620,10 @@ fn an_impl_drop_for_a_ghost_is_found_by_the_names_where_it_stands() {
             6,
         ),
         ("impl Drop for (G) { fn drop(&mut self) {} }", 3),
+        (
+            "mod m { trait Drop {} }\nuse m::*;\nimpl Drop for G { fn drop(&mut self) {} }",
+            5,
+        ),
     ]
     .iter()
     .enumerate()

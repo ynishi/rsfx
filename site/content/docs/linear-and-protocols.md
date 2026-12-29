@@ -21,7 +21,7 @@ Linear tokens pair naturally with Rust newtypes and phantom state types:
 
 {{< file-example "order_domain.rsfx" >}}
 
-A `#[linear]` struct has no `Clone` and no `Copy`, by `derive` or by hand (`E0202`). `rsfx` does not see a method of your own that makes a second value. Give the struct a private field, as in `pub struct Proof(());`, and only its own module can make one.
+A `#[linear]` struct has no `Clone` and no `Copy`, by `derive` or by hand (`E0202`). `rsfx` does not see a method of your own that makes a second value. Give the struct a private field, as in `pub struct Proof(());`, and only its own module, and those inside of it, can make one.
 
 ## Proof tokens that cost nothing
 

@@ -9,7 +9,13 @@
 //!        +------------- the blocks around, then the module ---> a trait of Rust, not one of its own
 //! ```
 //!
-//! An `impl` that a `macro_rules!` writes is not seen: to expand a macro is the work of rustc.
+//! Not seen are:
+//!
+//! - an `impl` that a `macro_rules!` writes: to expand a macro is the work of rustc;
+//! - an `impl` for a `type` that stands for its own parameter, as `Id<Proof>` with
+//!   `type Id<T> = T;`;
+//! - that a `use` is private: a trait `Drop` of the program that `m` has by `use super::a::Drop;`
+//!   is taken for what `use m::*;` brings, and then an `impl Drop` for one of that trait.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -17,7 +23,7 @@ use syn::visit::Visit;
 
 use crate::domain::ast::{FnDecl, Item, LinearMark, Program};
 use crate::domain::body::parse_body;
-use crate::domain::symbols::{Home, Imports, MOST_STEPS, Symbols, TypeAt, names_of, submodule};
+use crate::domain::symbols::{Imports, MOST_STEPS, Symbols, TypeAt, names_of, submodule};
 
 /// A trait of the standard library that says what may become of a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +31,40 @@ pub enum StdTrait {
     Drop,
     Clone,
     Copy,
+}
+
+impl StdTrait {
+    const ALL: [Self; 3] = [Self::Drop, Self::Clone, Self::Copy];
+
+    /// Every module has the trait by this name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Drop => "Drop",
+            Self::Clone => "Clone",
+            Self::Copy => "Copy",
+        }
+    }
+
+    /// The module of `std` and `core` it is in.
+    fn home(self) -> &'static str {
+        match self {
+            Self::Drop => "ops",
+            Self::Clone => "clone",
+            Self::Copy => "marker",
+        }
+    }
+
+    /// Whether it makes a second value of a first.
+    pub fn makes_a_second(self) -> bool {
+        match self {
+            Self::Clone | Self::Copy => true,
+            Self::Drop => false,
+        }
+    }
+
+    fn by_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|of| of.name() == name)
+    }
 }
 
 /// An `impl` of one of these traits for a `#[linear]` struct.
@@ -52,20 +92,11 @@ pub fn impls_for_linear(program: &Program, symbols: &Symbols) -> Vec<TraitImpl> 
 /// it is one by its last name, or where a `use` leads from it to the trait of Rust.
 pub fn derived(path: &syn::Path, module: &str, symbols: &Symbols) -> Option<StdTrait> {
     let names = names_of(path);
-    names.last().and_then(|last| by_name(last)).or_else(|| {
+    let by_name = names.last().and_then(|last| StdTrait::by_name(last));
+    by_name.or_else(|| {
         let found = symbols.expand(&names, module);
         found.iter().find_map(|found| of_std(&found.path))
     })
-}
-
-/// The trait that every module has by this name.
-fn by_name(name: &str) -> Option<StdTrait> {
-    match name {
-        "Drop" => Some(StdTrait::Drop),
-        "Clone" => Some(StdTrait::Clone),
-        "Copy" => Some(StdTrait::Copy),
-        _ => None,
-    }
 }
 
 /// The trait a path into `std` or `core` leads to.
@@ -74,12 +105,9 @@ fn of_std(path: &[String]) -> Option<StdTrait> {
     if !matches!(root.as_str(), "std" | "core") {
         return None;
     }
-    let inside: Vec<&str> = inside.iter().map(String::as_str).collect();
-    match inside.as_slice() {
-        ["ops", name @ "Drop"]
-        | ["clone", name @ "Clone"]
-        | ["marker", name @ "Copy"]
-        | ["prelude", _, name] => by_name(name),
+    match inside {
+        [home, name] => StdTrait::by_name(name).filter(|of| of.home() == home),
+        [prelude, _, name] if prelude == "prelude" => StdTrait::by_name(name),
         _ => None,
     }
 }
@@ -87,7 +115,8 @@ fn of_std(path: &[String]) -> Option<StdTrait> {
 fn walk(program: &Program, module: &str, symbols: &Symbols, found: &mut Vec<TraitImpl>) {
     let impls = |first: usize| Impls {
         first,
-        module,
+        module: module.to_string(),
+        file: symbols.file_of(module),
         symbols,
         scopes: Vec::new(),
         found: Vec::new(),
@@ -115,50 +144,61 @@ fn walk(program: &Program, module: &str, symbols: &Symbols, found: &mut Vec<Trai
     }
 }
 
-/// What a block declares. Its names come before those of the blocks around it and of the module.
+/// What a block, or a module inside of a function, declares. The names of a block come before
+/// those of the blocks around it and of the module.
 #[derive(Default)]
 struct Scope {
     uses: Imports,
     /// `type Name = ..;`
     aliases: HashMap<String, syn::Type>,
-    /// Its structs, enums and traits.
+    /// Its structs, enums, unions and traits.
     declared: BTreeSet<String>,
 }
 
 impl Scope {
-    fn of(block: &syn::Block) -> Self {
+    fn of<'i>(items: impl IntoIterator<Item = &'i syn::Item>) -> Self {
         let mut scope = Self::default();
-        for stmt in &block.stmts {
-            let syn::Stmt::Item(item) = stmt else {
-                continue;
-            };
-            match item {
-                syn::Item::Use(item) => scope.uses.add(&item.tree, &mut Vec::new()),
+        for item in items {
+            let declared = match item {
+                syn::Item::Use(item) => {
+                    scope.uses.add(&item.tree, &mut Vec::new());
+                    continue;
+                }
                 syn::Item::Type(item) => {
                     let target = (*item.ty).clone();
                     scope.aliases.insert(item.ident.to_string(), target);
+                    continue;
                 }
-                syn::Item::Struct(item) => {
-                    scope.declared.insert(item.ident.to_string());
-                }
-                syn::Item::Enum(item) => {
-                    scope.declared.insert(item.ident.to_string());
-                }
-                syn::Item::Trait(item) => {
-                    scope.declared.insert(item.ident.to_string());
-                }
-                _ => {}
-            }
+                syn::Item::Struct(item) => &item.ident,
+                syn::Item::Enum(item) => &item.ident,
+                syn::Item::Union(item) => &item.ident,
+                syn::Item::Trait(item) => &item.ident,
+                _ => continue,
+            };
+            scope.declared.insert(declared.to_string());
         }
         scope
     }
+}
+
+/// Where a path leads from where an `impl` stands.
+enum Place<'a> {
+    /// To a `type` of a block, whose own names are asked from the first so many scopes.
+    Alias(&'a syn::Type, usize),
+    /// To what else a block declares.
+    Block,
+    /// Out of the blocks: this path, asked from the module.
+    Module(Vec<String>),
 }
 
 /// Looks for the `impl`s in a piece of code.
 struct Impls<'a> {
     /// The line the text starts on.
     first: usize,
-    module: &'a str,
+    /// A module inside of a function has a name here that no program can write: `Symbols` does
+    /// not know what is in it, and must not take it for another.
+    module: String,
+    file: Option<&'a str>,
     symbols: &'a Symbols,
     /// Those of the blocks around, the innermost last.
     scopes: Vec<Scope>,
@@ -181,49 +221,71 @@ impl Impls<'_> {
         self.found
     }
 
-    /// The trait an `impl` names. One of the program is not meant, by whatever name.
-    fn trait_at(&self, path: &syn::Path) -> Option<StdTrait> {
+    /// Where a path leads, asked from the innermost of the first `blocks` scopes outwards. All of
+    /// a block, also what a `use ..::*` of it brings, comes before the blocks around it.
+    fn place_of(&self, path: &syn::Path, blocks: usize) -> Place<'_> {
         let mut names = names_of(path);
-        let mut globbed = Vec::new();
-        for scope in self.scopes.iter().rev() {
+        for (at, scope) in self.scopes.iter().enumerate().take(blocks).rev() {
             let used = names.first().and_then(|first| scope.uses.names.get(first));
             if let Some(target) = used {
                 names.splice(..1, target.iter().cloned());
             }
             // What a `use` of the block leads to may be declared in it.
-            if let [name] = names.as_slice()
-                && scope.declared.contains(name)
-            {
-                return None;
+            if let [name] = names.as_slice() {
+                if let Some(target) = scope.aliases.get(name) {
+                    return Place::Alias(target, at + 1);
+                }
+                if scope.declared.contains(name) {
+                    return Place::Block;
+                }
+            }
+            // Such a path is of the module, whatever the blocks have.
+            let first = names.first().map(String::as_str);
+            if matches!(first, Some("crate" | "self" | "super")) {
+                break;
             }
             if used.is_some() {
                 continue;
             }
             let globs = scope.uses.globs.iter();
-            globbed.extend(globs.map(|glob| [glob.as_slice(), names.as_slice()].concat()));
+            let through = globs
+                .map(|glob| [glob.as_slice(), names.as_slice()].concat())
+                .find(|through| self.is_there(through));
+            if let Some(through) = through {
+                return Place::Module(through);
+            }
         }
-        let mut found = self.symbols.expand(&names, self.module);
-        for through in &globbed {
-            found.extend(self.symbols.expand(through, self.module));
+        Place::Module(names)
+    }
+
+    /// Whether a path put together from a `use ..::*` leads to something that is known.
+    fn is_there(&self, through: &[String]) -> bool {
+        self.symbols.is_own(through, &self.module, true) || {
+            let found = self.symbols.expand(through, &self.module);
+            found.iter().any(|found| of_std(&found.path).is_some())
         }
-        let is_own = found.iter().any(|found| match found.path.as_slice() {
-            [name] => self.symbols.is_declared(&found.module, name),
-            _ => false,
-        });
-        if is_own {
+    }
+
+    /// The trait an `impl` names. One of the program is not meant, by whatever name.
+    fn trait_at(&self, path: &syn::Path) -> Option<StdTrait> {
+        let Place::Module(names) = self.place_of(path, self.scopes.len()) else {
+            return None;
+        };
+        if self.symbols.is_own(&names, &self.module, false) {
             return None;
         }
+        let found = self.symbols.expand(&names, &self.module);
         let by_path = found.iter().find_map(|found| of_std(&found.path));
         by_path.or_else(|| {
             found.iter().find_map(|found| match found.path.as_slice() {
-                [name] => by_name(name),
+                [name] => StdTrait::by_name(name),
                 _ => None,
             })
         })
     }
 
-    /// The `#[linear]` struct a type is, asked from the innermost of the first `blocks` scopes
-    /// outwards, then from the module. `steps` ends a circle of `type`s.
+    /// The `#[linear]` struct a type is, asked as [`Self::place_of`] does. `steps` ends a circle
+    /// of `type`s.
     fn linear_at(
         &self,
         ty: &syn::Type,
@@ -235,38 +297,14 @@ impl Impls<'_> {
             syn::Type::Path(path) if path.qself.is_none() => &path.path,
             _ => return None,
         };
-        let mut names = names_of(path);
-        for (at, scope) in self.scopes.iter().enumerate().take(blocks).rev() {
-            let used = names.first().and_then(|first| scope.uses.names.get(first));
-            if let Some(target) = used {
-                names.splice(..1, target.iter().cloned());
+        let names = match self.place_of(path, blocks) {
+            Place::Alias(target, blocks) => {
+                return self.linear_at(target, blocks, steps.checked_sub(1)?);
             }
-            // What a `use` of the block leads to may be declared in it.
-            if let [name] = names.as_slice() {
-                if let Some(target) = scope.aliases.get(name) {
-                    return self.linear_at(target, at + 1, steps.checked_sub(1)?);
-                }
-                if scope.declared.contains(name) {
-                    return None;
-                }
-            }
-            if used.is_some() {
-                continue;
-            }
-            let globs = scope.uses.globs.iter();
-            let own = globs
-                .map(|glob| [glob.as_slice(), names.as_slice()].concat())
-                .find(|through| {
-                    let home = self
-                        .symbols
-                        .home_of(through, self.module, &Imports::default());
-                    matches!(home, Home::Own { .. })
-                });
-            if let Some(through) = own {
-                names = through;
-            }
-        }
-        match self.symbols.type_at(&names, self.module) {
+            Place::Block => return None,
+            Place::Module(names) => names,
+        };
+        match self.symbols.type_at(&names, &self.module) {
             TypeAt::Linear(name, mark) => Some((name, mark)),
             TypeAt::Std(_) | TypeAt::Unit | TypeAt::Other => None,
         }
@@ -275,9 +313,27 @@ impl Impls<'_> {
 
 impl<'ast> Visit<'ast> for Impls<'_> {
     fn visit_block(&mut self, block: &'ast syn::Block) {
-        self.scopes.push(Scope::of(block));
+        let items = block.stmts.iter().filter_map(|stmt| match stmt {
+            syn::Stmt::Item(item) => Some(item),
+            _ => None,
+        });
+        self.scopes.push(Scope::of(items));
         syn::visit::visit_block(self, block);
         self.scopes.pop();
+    }
+
+    /// A module inside of a function sees nothing of the blocks around it, and `super` is the
+    /// module the function is in.
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        let Some((_, items)) = &item.content else {
+            return;
+        };
+        let inside = submodule(&self.module, &format!("{{{}}}", item.ident));
+        let module = std::mem::replace(&mut self.module, inside);
+        let scopes = std::mem::replace(&mut self.scopes, vec![Scope::of(items)]);
+        syn::visit::visit_item_mod(self, item);
+        self.module = module;
+        self.scopes = scopes;
     }
 
     fn visit_item_impl(&mut self, block: &'ast syn::ItemImpl) {
@@ -291,7 +347,7 @@ impl<'ast> Visit<'ast> for Impls<'_> {
                 name,
                 mark,
                 line: self.first + block.impl_token.span.start().line - 1,
-                file: self.symbols.file_of(self.module).map(str::to_string),
+                file: self.file.map(str::to_string),
             });
         }
         syn::visit::visit_item_impl(self, block);

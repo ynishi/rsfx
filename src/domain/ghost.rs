@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! #[linear(ghost)] struct Checked;                        nothing in it
-//! #[linear(ghost)] struct Checked(());                    only its own module can make one
+//! #[linear(ghost)] struct Checked(());                    only its own module, and those inside of it, can make one
 //! #[linear(ghost)] struct Checked<T>(PhantomData<T>);     of a type
 //! #[linear(ghost)] struct Both { a: Checked, b: Done }    of other ghosts
 //! #[linear(ghost)] struct Checked { at: u64 }             E0205
