@@ -35,6 +35,7 @@ A program that 0.2 accepted may be refused now. These are the places that most o
 - `#[seal_fields(Type::field, ...)]` on a module: `rsfx check` rejects a use of the field of a value, or a pattern that looks at it, outside of that module (`E0412`), and warns where it cannot tell whose field it is (`W0405`). `E0413` reports an attribute that names no field of a struct, or one that another module seals (#36).
 - `rsfx check` warns of code that is in no program (`W0406`), such as behind `#[cfg(all(unix, windows))]` (#54).
 - `rsfx check` refuses a program of which the `#[cfg(..)]`s leave nothing that can be compiled on any target (`E0115`) (#54).
+- `rsfx --version` (`-V`) says which version is installed.
 - Each diagnostic in the output of `--json` has a `severity`, `error` or `warning`. With warnings alone, `ok` is `true` (#30).
 - `rsfx check --json` and `rsfx verify --json` say in `looked` in how many ways the `#[cfg(..)]`s can go a program was looked at, of how many at most, and which were taken for no program (#54).
 
