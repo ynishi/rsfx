@@ -379,7 +379,7 @@ pub struct OpSig {
     pub transition: Option<StateTransition>,
     /// Its `with`: what a call hands to the handler.
     pub given: EffectSet,
-    /// Whether every name of its `with` gave an effect.
+    /// Whether no name of its `with` is refused.
     pub given_is_whole: bool,
 }
 
