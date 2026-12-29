@@ -37,15 +37,7 @@ Linear tokens pair naturally with Rust newtypes and phantom state types:
 
 A `#[linear]` struct has no `Clone` and no `Copy`, by `derive` or by hand (`E0202`). `rsfx` does not see a method of your own that makes a second value. Give the struct a private field, as in `pub struct Proof(());`, and only its own module, and those inside of it, can make one.
 
-## Proof tokens that cost nothing
-
-`#[linear(ghost)]` marks a linear struct that holds nothing at run time: the proof that a step was taken, or that something is still to be done. It is consumed once, as any `#[linear]` value, and `rsfx check` reports (`E0205`) a field that is something at run time, or an `impl Drop`. It may hold `()`, `PhantomData<..>` and other `#[linear(ghost)]` structs.
-
-A private field, as in `pub struct Checked(());`, keeps other modules from making the proof themselves. `rsfx check` warns (`W0407`) of a `#[linear(ghost)]` struct that can be made outside of its module. Where anyone may make one, as of a mark that something is still to be done, give it a private field and a `pub fn` that makes it. A struct at the root of a crate is seen by every module of it, with its private fields, so nothing is said there.
-
-With `#[linear(ghost, or_error)]`, it may be dropped where the function leaves by an error.
-
-{{< file-example "proof_pipeline.rsfx" >}}
+A linear struct that holds nothing at run time, such as the proof that a step was taken, has a page of its own: [Proof Tokens](../proof-tokens/).
 
 ## Structured concurrency and `.await` safety
 

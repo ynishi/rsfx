@@ -6,7 +6,8 @@
 //! An `E` is made as an error and a `W` as a warning. The hundreds of an error part the rules:
 //! `E00xx` what cannot be read, `E01xx` effects, `E02xx` what is used up and what may block,
 //! `E03xx` grades and states, `E04xx` the rules of a module or a function; the warnings are
-//! `W04xx`. A new code takes the next free number of its group, and is added to [`RsfxCode`].
+//! `W04xx`. A new code takes the next free number of its group, and is added to [`RsfxCode`] and to
+//! the page of the guide that has them all (`site/content/docs/diagnostics.md`).
 //!
 //! The numbers are those of rsfx. `rustc` has some of them with another meaning (`E0106`), so the
 //! text alone does not say whose a code is: [`Code`] does.
@@ -203,6 +204,16 @@ mod tests {
             let warns = code.severity() == Severity::Warning;
             assert_eq!(warns, letter == "W", "{text}");
         }
+    }
+
+    /// The page of the guide has a row for each code, in the order they stand here.
+    #[test]
+    fn the_guide_has_each_code_once() {
+        let page = include_str!("../../site/content/docs/diagnostics.md");
+        let rows = page.lines().filter_map(|line| line.strip_prefix("| `"));
+        let told: Vec<&str> = rows.filter_map(|row| row.split('`').next()).collect();
+        let all: Vec<&str> = RsfxCode::ALL.iter().map(|code| code.as_str()).collect();
+        assert_eq!(told, all);
     }
 
     #[test]

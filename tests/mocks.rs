@@ -210,3 +210,23 @@ fn what_a_mark_names_is_read_or_said_to_be_unreadable() {
         );
     }
 }
+
+/// The example of the guide, and what the guide says of it.
+#[test]
+fn the_example_of_the_store_holds_and_finds_what_is_wrong() {
+    let example = include_str!("../examples/mocked_store.rsfx");
+    let (program, _) = example.split_once("\nfn main()").unwrap();
+    let (ok, text) = rsfx("example", "test", program);
+    assert!(
+        ok && text.contains("PASS bank::withdraw (1000 cases")
+            && text.contains("covered `result.is_ok()` in ")
+            && text.contains("PASS bank::an_error_takes_nothing (1000 cases"),
+        "{text}"
+    );
+
+    let looks = "        let left = has.checked_sub(amount)";
+    let empties = format!("        Accounts::put(from, 0);\n{looks}");
+    let (ok, text) = rsfx("example-wrong", "test", &program.replace(looks, &empties));
+    let state = "minimal counterexample: from=\"\", amount=2, Accounts=Memory::open(Memory::new(), \"\", 1)): property returned false";
+    assert!(!ok && text.contains(state), "{text}");
+}
