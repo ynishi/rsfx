@@ -31,6 +31,23 @@ Standard Rust `mod` declarations resolve `.rsfx` submodules (`ports.rsfx`, `usec
 
 The name of an effect is there once in a program: a second `#[effect]` declaration of it is an error that names both places (`E0114`). Only declarations in modules of one path that say the same, as where `#[cfg(..)]` chooses one of them, count as one.
 
+## An effect of your own with the name of a built-in one
+
+`rsfx` has names of its own for what functions do outside of the program: `Console`, `FS` (or `Fs`), `Clock`, `Net`, `STM` (or `Stm`), `Async`, `Blocking`, `Alloc`, `Env`, `Process`, `Thread`, `Random`, `Static` and `Ffi`. An `#[effect]` trait or struct may have one of these names, and is then another effect. The name alone stands for yours, and declaring it does not allow the standard library:
+
+```rust
+#[effect]
+trait Clock { fn now(&self) -> u64; }
+
+fn stamp() -> u64 with { Clock } { Clock::now() }
+
+fn wall() -> std::time::SystemTime with { std::Clock } { std::time::SystemTime::now() }
+```
+
+`std::Clock` is the one of `rsfx`, written in `{ .. }` like any other effect. `stamp` does not have it, so that a call of `std::time::SystemTime::now()` in it is `E0101`. A handler (`impl Clock for ..`) calls the standard library as any handler does, and a function that it calls and that reads the clock declares `with { std::Clock }`. A type parameter of a function takes a name in the same way.
+
+Where nothing in the program has the name, `Clock` and `std::Clock` are the same. What is forbidden of a built-in effect (`STM` with I/O, `Blocking` in `async`, `Alloc` under `#[no_alloc]`) is forbidden of yours too, by its name.
+
 ## Code for some platforms or features (`#[cfg(...)]`)
 
 One text is a program of its own on each platform, and with each choice of the features. `rsfx` looks at every one of them, whatever it is run on, and says where something is wrong:

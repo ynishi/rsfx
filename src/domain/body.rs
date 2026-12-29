@@ -10,12 +10,12 @@ use std::ops::Range;
 use anyhow::{Result, anyhow};
 use proc_macro2::{Delimiter, Span, TokenStream, TokenTree};
 
-use crate::domain::ast::Effect;
-
 /// `using [mut] Effect = expr;`
 #[derive(Debug, Clone)]
 pub struct Using {
-    pub effect: Effect,
+    /// The name as it is written. [`Symbols::used_as`](crate::domain::symbols::Symbols::used_as)
+    /// says which effect it is.
+    pub name: String,
     pub is_mut: bool,
     /// From `using` to `=`, both included.
     pub header: Range<usize>,
@@ -118,7 +118,7 @@ fn mask(
                 usings.insert(
                     place.start,
                     Using {
-                        effect: Effect::parse(&name.to_string()),
+                        name: name.to_string(),
                         is_mut,
                         header: place.start..eq.span().byte_range().end,
                     },

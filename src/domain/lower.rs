@@ -1126,4 +1126,20 @@ fn main() with { Console } {
             "{code}"
         );
     }
+
+    #[test]
+    fn a_capability_with_the_name_of_a_built_in_effect_keeps_its_place_among_the_others() {
+        let src = r#"
+#[effect]
+trait Audit { fn note(&mut self); }
+#[effect]
+trait Clock { fn now(&self) -> u64; }
+fn stamp() with { mut Audit, Clock } { Audit::note(); Clock::now(); }
+"#;
+        let code = rust_of(src);
+        assert!(
+            code.contains("fn stamp(__eff_Clock: &dyn Clock, __eff_Audit: &mut dyn Audit)"),
+            "{code}"
+        );
+    }
 }

@@ -211,8 +211,8 @@ impl Bodies<'_> {
             let message = format!("function `{}` is marked `#[no_alloc]` {what}", func.name);
             diagnostics.push(Diagnostic::new("E0404", message, line).in_file(file));
         };
-        if func.effects.contains(&Effect::Alloc) {
-            say("but declares `Alloc` effect".to_string(), func.span.line);
+        if let Some(alloc) = self.declared_alloc(placed) {
+            say(format!("but declares `{alloc}` effect"), func.span.line);
         }
         let facts = self.facts(at);
         for (what, line) in &facts.allocates {
@@ -239,6 +239,16 @@ impl Bodies<'_> {
         }
     }
 
+    /// The `Alloc` in the `with` of a function, the built-in one or one of the program, as it is
+    /// said there.
+    fn declared_alloc(&self, placed: &Placed<'_>) -> Option<String> {
+        let func = &*placed.func;
+        let mut effects = func.effects.iter();
+        let alloc = effects.find(|effect| effect.has_name_of(&Effect::Alloc))?;
+        let open = self.symbols.open_effects(func, &placed.module);
+        Some(self.symbols.shown(alloc, &open))
+    }
+
     /// The shortest way from one of these functions to an allocation, in words.
     fn way_to_heap(&self, from: &[usize]) -> Option<String> {
         let mut before: BTreeMap<usize, Option<usize>> =
@@ -255,9 +265,9 @@ impl Bodies<'_> {
                 None => format!("line {line}"),
             };
             let facts = self.facts(at);
-            let end = if placed.func.effects.contains(&Effect::Alloc) {
+            let end = if let Some(alloc) = self.declared_alloc(placed) {
                 Some(format!(
-                    "declares `Alloc` ({})",
+                    "declares `{alloc}` ({})",
                     place(placed.func.span.line)
                 ))
             } else {

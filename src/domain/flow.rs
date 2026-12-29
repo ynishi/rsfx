@@ -22,8 +22,8 @@ use crate::domain::cfg;
 use crate::domain::pattern::{is_plain, takes_any};
 use crate::domain::std_effects::{io_function, outside, outside_effect, static_effect};
 use crate::domain::symbols::{
-    ARRAY, Callee, FnSig, Found, Hidden, Imports, Open, Placed, Receiver, Symbols, Ty, any_of,
-    is_console_macro, names_of, names_of_expr, params_of, static_type, thread_locals,
+    ARRAY, Callee, FnSig, Found, Hidden, Imports, Open, Placed, Receiver, Symbols, Taker, Ty,
+    any_of, is_console_macro, names_of, names_of_expr, params_of, static_type, thread_locals,
 };
 use crate::domain::types::{
     self, Copies, Reading, added, copies, is_container, is_filling, is_iterator, round,
@@ -65,7 +65,7 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
     let body = parse_body(&func.body, func.body_span.line)?;
     let mut available = func.effects.clone();
     for using in body.usings.values() {
-        available.insert_mut(using.effect.clone(), using.is_mut);
+        available.insert_mut(symbols.used_as(&using.name), using.is_mut);
     }
     let mut walk = Walk {
         func,
@@ -550,22 +550,26 @@ impl Walk<'_> {
             );
         }
         let body = self.body;
+        let symbols = self.symbols;
         for using in body.usings.values() {
-            if !self.symbols.effects.values().any(|e| *e == using.effect) {
+            let effect = symbols.used_as(&using.name);
+            if !symbols.effects.values().any(|e| *e == effect) {
                 let line =
                     func.body_span.line + func.body[..using.header.start].matches('\n').count();
                 let message = format!(
                     "`using {}` names no `#[effect]` trait or struct",
-                    using.effect
+                    using.name
                 );
                 self.diagnostics
                     .push(Diagnostic::new("E0106", message, line).about(About::Name));
             }
         }
-        let used = body.usings.values().map(|using| &using.effect);
-        for effect in func.effects.iter().chain(used) {
-            let known = self.symbols.port_structs().get(effect);
+        let used = body.usings.values();
+        let used = used.map(|using| symbols.used_as(&using.name));
+        for effect in func.effects.iter().cloned().chain(used) {
+            let known = symbols.port_structs().get(&effect);
             if known.is_some_and(|known| known.is_generic) {
+                let effect = self.shown(&effect);
                 self.report(
                     "E0112",
                     format!(
@@ -594,6 +598,7 @@ impl Walk<'_> {
                     .map(|exit| (used(&exit.usage, effect), exit.is_error))
                     .find(|(count, is_error)| !count.at_most(n) || (!is_error && count.min != n));
                 if let Some((count, _)) = broken {
+                    let effect = self.shown(effect);
                     self.report(
                         "E0301",
                         format!(
@@ -613,6 +618,7 @@ impl Walk<'_> {
                     .filter_map(|exit| exit.index.get(effect))
                     .find(|end| *end != to)
             {
+                let effect = self.shown(effect);
                 self.report(
                     "E0302",
                     format!(
@@ -629,6 +635,11 @@ impl Walk<'_> {
 
     fn line(&self, span: Span) -> usize {
         self.func.body_span.line + span.start().line - 1
+    }
+
+    /// The name of an effect as it is said in this function.
+    fn shown(&self, effect: &Effect) -> String {
+        self.symbols.shown(effect, &self.open)
     }
 
     /// An effect the function uses and does not have, or not to change.
@@ -1923,11 +1934,12 @@ impl Walk<'_> {
             return;
         }
         let func = &self.func.name;
-        if self.in_async && *effect == Effect::Blocking {
+        if self.in_async && effect.has_name_of(&Effect::Blocking) {
+            let shown = self.shown(effect);
             self.report(
                 "E0204",
                 format!(
-                    "function `{func}` calls `{callee}`, which has the effect `Blocking`, in `async` code; offload blocking work via a dedicated handler"
+                    "function `{func}` calls `{callee}`, which has the effect `{shown}`, in `async` code; offload blocking work via a dedicated handler"
                 ),
                 line,
             );
@@ -1948,31 +1960,56 @@ impl Walk<'_> {
         let instead = self.less.iter().find(|(held, _)| self.covers(held, effect));
         match self.held(effect).and_then(|held| self.available.get(&held)) {
             None if within == Some(true) || (within.is_some() && !needs_mut) => {}
-            None if let Some((held, given)) = instead => self.report(
-                "E0111",
-                format!(
-                    "function `{func}` uses `{callee}` in a closure that is given only `{given}` of its `{held}`; let the function that takes the closure take a type parameter (`S: {given}`, `with {{ mut S }}`)"
-                ),
-                line,
-            ),
-            None if within.is_none() => self.lack(
-                "E0101",
-                effect,
-                format!(
-                    "function `{func}` {does} {kind}`{callee}` requiring effect `{effect}`, which is neither declared in `with {{ ... }}` nor provided by `using {effect} = ...`"
-                ),
-                line,
-            ),
+            None if let Some((held, given)) = instead => {
+                let (held, given) = (self.shown(held), self.shown(given));
+                self.report(
+                    "E0111",
+                    format!(
+                        "function `{func}` uses `{callee}` in a closure that is given only `{given}` of its `{held}`; let the function that takes the closure take a type parameter (`S: {given}`, `with {{ mut S }}`)"
+                    ),
+                    line,
+                );
+            }
+            None if within.is_none() => {
+                let (shown, lacking) = (self.shown(effect), self.lacking(effect));
+                self.lack(
+                    "E0101",
+                    effect,
+                    format!(
+                        "function `{func}` {does} {kind}`{callee}` requiring effect `{shown}`, {lacking}"
+                    ),
+                    line,
+                );
+            }
             Some(spec) if !needs_mut || spec.is_mut || within == Some(true) => {}
-            _ => self.lack(
-                "E0104",
-                effect,
-                format!(
-                    "function `{func}` {does} `{callee}` requiring mutable effect `mut {effect}`, but only immutable `{effect}` is available"
-                ),
-                line,
-            ),
+            _ => {
+                let shown = self.shown(effect);
+                self.lack(
+                    "E0104",
+                    effect,
+                    format!(
+                        "function `{func}` {does} `{callee}` requiring mutable effect `mut {shown}`, but only immutable `{shown}` is available"
+                    ),
+                    line,
+                );
+            }
         }
+    }
+
+    /// The end of `E0101`: what would give the effect, or why what has its name does not.
+    fn lacking(&self, effect: &Effect) -> String {
+        let (name, what) = match self.symbols.taker(effect, &self.open) {
+            None => {
+                return format!(
+                    "which is neither declared in `with {{ ... }}` nor provided by `using {effect} = ...`"
+                );
+            }
+            Some(Taker::Declared(name)) => (name, "an `#[effect]` of the program"),
+            Some(Taker::TypeParam(name)) => (name, "a type parameter of the function"),
+        };
+        format!(
+            "which is not declared in `with {{ ... }}`; `{name}` is {what}, and does not stand for it"
+        )
     }
 
     /// Whether a struct at hand holds a port for `effect`, and if so, whether to change it.
@@ -2081,10 +2118,13 @@ impl Walk<'_> {
         match all.as_slice() {
             [] => Ok(first.clone()),
             [one] => Ok((*one).clone()),
-            [one, other, ..] => Err(format!(
-                "function `{}` calls `{callee}`, whose `{param}` may be `{one}` or `{other}` here",
-                self.func.name
-            )),
+            [one, other, ..] => {
+                let [param, one, other] = [param, *one, *other].map(|effect| self.shown(effect));
+                Err(format!(
+                    "function `{}` calls `{callee}`, whose `{param}` may be `{one}` or `{other}` here",
+                    self.func.name
+                ))
+            }
         }
     }
 
@@ -2188,10 +2228,11 @@ impl Walk<'_> {
             return;
         }
         if current != step.from {
+            let shown = self.shown(effect);
             self.diverge(
                 effect,
                 format!(
-                    "calls `{callee}` requiring `{effect}` state `{}`, but current state is `{current}`",
+                    "calls `{callee}` requiring `{shown}` state `{}`, but current state is `{current}`",
                     step.from
                 ),
                 line,
@@ -2294,6 +2335,8 @@ impl Walk<'_> {
                 continue;
             };
             if *is_mut || other_mut {
+                let (other, effect, held) =
+                    (self.shown(&other), self.shown(effect), self.shown(&held));
                 self.report(
                     "E0110",
                     format!(
@@ -2415,8 +2458,9 @@ impl Walk<'_> {
                     joined.index.insert(effect, state);
                 }
                 Some(other) => {
+                    let shown = self.shown(&effect);
                     let what = format!(
-                        "has divergent `{effect}` states across branches (`{state}` vs `{other}`)"
+                        "has divergent `{shown}` states across branches (`{state}` vs `{other}`)"
                     );
                     self.diverge(&effect, what, line);
                 }
@@ -2621,7 +2665,7 @@ impl Walk<'_> {
         if let Some(using) = self.body.usings.get(&start).cloned() {
             self.value(&init.expr, false);
             let borrow = if using.is_mut { "&mut " } else { "&" };
-            let name = using.effect.capability_param_name();
+            let name = self.symbols.used_as(&using.name).capability_param_name();
             let value = init.expr.span().byte_range().start;
             self.edit(start..value, format!("let {name} = {borrow}("));
             let semi = local.semi_token.span().byte_range().start;
@@ -4327,9 +4371,10 @@ impl Walk<'_> {
     fn same_index(&mut self, before: &BTreeMap<Effect, String>, within: &str, line: usize) {
         for (effect, state) in before {
             if self.state.index.get(effect).is_some_and(|now| now != state) {
+                let shown = self.shown(effect);
                 self.diverge(
                     effect,
-                    format!("moves `{effect}` on from `{state}` inside {within}, which may run any number of times"),
+                    format!("moves `{shown}` on from `{state}` inside {within}, which may run any number of times"),
                     line,
                 );
             }
@@ -4415,9 +4460,10 @@ impl Walk<'_> {
             }
             for (effect, state) in &entry.index {
                 if round.index.get(effect).is_some_and(|now| now != state) {
+                    let shown = self.shown(effect);
                     self.diverge(
                         effect,
-                        format!("moves `{effect}` on from `{state}` inside a loop, which may run any number of times"),
+                        format!("moves `{shown}` on from `{state}` inside a loop, which may run any number of times"),
                         line,
                     );
                 }

@@ -433,10 +433,11 @@ pub fn check_handed_ports(
     let func = &*placed.func;
     let mut ports = symbols.handed_ports(placed);
     // A type parameter in the `with` is one of the effects it is bound by.
-    for (param, bounds) in symbols.open_effects(func, &placed.module) {
-        let is_mut = func.effects.get(&param).is_some_and(|spec| spec.is_mut);
+    let open = symbols.open_effects(func, &placed.module);
+    for (param, bounds) in &open {
+        let is_mut = func.effects.get(param).is_some_and(|spec| spec.is_mut);
         for bound in bounds {
-            ports.insert_mut(bound, is_mut);
+            ports.insert_mut(bound.clone(), is_mut);
         }
     }
     // A struct that holds ports is what its ports are, unless the module names the struct.
@@ -457,11 +458,12 @@ pub fn check_handed_ports(
             continue;
         }
         let port = if spec.is_mut { "mutable port" } else { "port" };
+        let effect = symbols.shown(&spec.effect, &open);
         diagnostics.push(Diagnostic::new(
             "E0401",
             format!(
-                "function `{}` in module `{}` takes a {port} of effect `{}`, which is forbidden by `#[allow_effects(...)]`",
-                func.name, placed.module, spec.effect
+                "function `{}` in module `{}` takes a {port} of effect `{effect}`, which is forbidden by `#[allow_effects(...)]`",
+                func.name, placed.module
             ),
             func.span.line,
         ));
@@ -491,10 +493,10 @@ fn narrow_effect_ceiling(
     }
 }
 
+/// Whether the effect is a type parameter of the function, which the one of rsfx of its name is
+/// not.
 fn is_type_param(func: &FnDecl, effect: &Effect) -> bool {
-    func.type_params()
-        .iter()
-        .any(|param| param == effect.name())
+    matches!(effect, Effect::Custom(name) if func.type_params().contains(name))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -513,20 +515,22 @@ fn check_fn_against_module_contract(
 ) {
     // 1. Effect ceiling (`#[allow_effects(...)]` -> E0401)
     if let Some(ceiling) = effect_ceiling {
+        let open = symbols.open_effects(func, mod_path);
         for spec in func.effects.specs() {
             // `check_handed_ports` judges a type parameter by its bounds, and a struct by the
             // ports in it.
             if is_type_param(func, &spec.effect) || symbols.is_port_struct(&spec.effect) {
                 continue;
             }
+            let effect = symbols.shown(&spec.effect, &open);
             match ceiling.get(&spec.effect) {
                 None => {
                     diagnostics.push(
                         Diagnostic::new(
                             "E0401",
                             format!(
-                                "function `{}` in module `{mod_name}` declares effect `{}` which is forbidden by `#[allow_effects(...)]`",
-                                func.name, spec.effect
+                                "function `{}` in module `{mod_name}` declares effect `{effect}` which is forbidden by `#[allow_effects(...)]`",
+                                func.name
                             ),
                             func.span.line,
                         )
@@ -538,8 +542,8 @@ fn check_fn_against_module_contract(
                         Diagnostic::new(
                             "E0401",
                             format!(
-                                "function `{}` in module `{mod_name}` declares mutable effect `mut {}`, but `#[allow_effects(...)]` only permits immutable `{}`",
-                                func.name, spec.effect, spec.effect
+                                "function `{}` in module `{mod_name}` declares mutable effect `mut {effect}`, but `#[allow_effects(...)]` only permits immutable `{effect}`",
+                                func.name
                             ),
                             func.span.line,
                         )
@@ -865,6 +869,28 @@ mod query {
         let diags = check_effects(&program);
         assert_eq!(diags.len(), 2, "unexpected diagnostics: {diags:?}");
         assert!(diags.iter().all(|d| d.code == "E0401"));
+    }
+
+    #[test]
+    fn a_type_parameter_with_the_name_of_an_effect_of_rsfx_does_not_let_that_one_in() {
+        let src = r#"
+#[effect]
+trait Store { fn put(&self); }
+
+#[allow_effects(Store)]
+mod low {
+    use crate::Store;
+    pub fn f<Clock: Store>() with { Clock, std::Clock } {}
+}
+"#;
+        let program = parse_program(src).unwrap();
+        let diags = check_effects(&program);
+        assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
+        assert_eq!(diags[0].code, "E0401");
+        assert!(
+            diags[0].message.contains("declares effect `std::Clock`"),
+            "{diags:?}"
+        );
     }
 
     #[test]

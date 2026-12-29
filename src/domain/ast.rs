@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -63,7 +64,10 @@ impl Attr {
 /// The names of the values of an enum, for reading and for writing. The first name of a value is
 /// the one it is written with. A value that is not in the table does not compile.
 macro_rules! names {
-    ($of:ident { $($value:ident => $name:literal $(| $also:literal)*,)* } $(or $other:ident)?) => {
+    (
+        $of:ident { $($value:ident => $name:literal $(| $also:literal)*,)* }
+        $(or $other:ident)? $(and $wrapped:ident)?
+    ) => {
         impl $of {
             pub(crate) fn from_name(name: &str) -> Option<Self> {
                 match name {
@@ -76,6 +80,7 @@ macro_rules! names {
                 match self {
                     $(Self::$value => $name,)*
                     $(Self::$other(name) => name,)?
+                    $(Self::$wrapped(of) => of.name(),)?
                 }
             }
         }
@@ -92,7 +97,7 @@ names! {
         Async => "Async",
         Blocking => "Blocking",
         Alloc => "Alloc",
-    } or Custom
+    } or Custom and Given
 }
 
 names! {
@@ -107,9 +112,9 @@ names! {
 }
 
 /// An effect that is not built in, but that rsfx itself says something has: a call of the standard
-/// library, the use of a shared `static`, a foreign function. In a program it is an
-/// [`Effect::Custom`] like one that the program declares.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// library, the use of a shared `static`, a foreign function. It is an [`Effect::Given`], which no
+/// effect of the program stands for, whatever its name is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Given {
     Env,
     Process,
@@ -132,12 +137,17 @@ impl Given {
 
 impl From<Given> for Effect {
     fn from(given: Given) -> Self {
-        Self::Custom(given.name().to_string())
+        Self::Given(given)
     }
 }
 
 /// First-class effect tracked in function signatures (`with { Console, FS, ... }`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+///
+/// An effect of rsfx (a built-in one, or a [`Given`]) and one of the program are two, also where
+/// they have one name: with an `#[effect] trait Clock`, the calls on that trait do not let a
+/// function read the clock of the standard library.
+/// [`effect_names`](crate::domain::effect_names) says which of them a written name stands for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Effect {
     Console,
     Fs,
@@ -147,27 +157,92 @@ pub enum Effect {
     Async,
     Blocking,
     Alloc,
+    Given(Given),
+    /// One of the program: an `#[effect]` it declares, a type parameter of a function, or a name
+    /// that is not settled yet.
     Custom(String),
 }
 
 impl Effect {
-    /// The built-in effect of this name, or else a custom one.
+    /// The built-in effect of this name, or else a custom one. This reads what is written: the
+    /// name of a [`Given`] stays custom, too, as an alias of that name comes before it.
     pub fn parse(name: &str) -> Self {
         Self::from_name(name).unwrap_or_else(|| Self::Custom(name.to_string()))
     }
 
+    /// The effect of rsfx that has this name, built in or a [`Given`].
+    pub fn of_rsfx(name: &str) -> Option<Self> {
+        Self::from_name(name).or_else(|| Given::from_name(name).map(Self::from))
+    }
+
+    /// Whether it is this built-in effect, or one of the program that has its name: a rule that
+    /// forbids something holds for both.
+    pub fn has_name_of(&self, built_in: &Effect) -> bool {
+        match self {
+            Self::Custom(name) => Self::from_name(name).as_ref() == Some(built_in),
+            Self::Console
+            | Self::Fs
+            | Self::Clock
+            | Self::Net
+            | Self::Stm
+            | Self::Async
+            | Self::Blocking
+            | Self::Alloc
+            | Self::Given(_) => self == built_in,
+        }
+    }
+
     /// Whether it is known to reach outside of the program, which a transaction (`STM`) cannot
-    /// take back.
+    /// take back. One of the program says what the effect of rsfx of its name does.
     pub fn is_external_io(&self) -> bool {
         match self {
             Self::Console | Self::Fs | Self::Net | Self::Blocking => true,
-            Self::Custom(name) => Given::from_name(name).is_some_and(Given::is_external_io),
+            Self::Given(given) => given.is_external_io(),
+            Self::Custom(name) => Self::of_rsfx(name).is_some_and(|of| of.is_external_io()),
             Self::Clock | Self::Stm | Self::Async | Self::Alloc => false,
         }
     }
 
     pub fn capability_param_name(&self) -> String {
         format!("__eff_{self}")
+    }
+
+    /// One number for each variant, the built-in ones in the order of their table.
+    fn variant(&self) -> usize {
+        match self {
+            Self::Console => 0,
+            Self::Fs => 1,
+            Self::Clock => 2,
+            Self::Net => 3,
+            Self::Stm => 4,
+            Self::Async => 5,
+            Self::Blocking => 6,
+            Self::Alloc => 7,
+            Self::Given(_) => 8,
+            Self::Custom(_) => 9,
+        }
+    }
+}
+
+/// By the built-in effect whose name it has (the others come behind all of these), then by name,
+/// and then by whose it is. A set of effects is in this order, and so are the capabilities of a
+/// function: whether a name is of the program does not move it.
+impl Ord for Effect {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let key = |effect: &Self| {
+            let built_in = Self::from_name(effect.name());
+            built_in.map_or(usize::MAX, |built_in| built_in.variant())
+        };
+        key(self)
+            .cmp(&key(other))
+            .then_with(|| self.name().cmp(other.name()))
+            .then_with(|| self.variant().cmp(&other.variant()))
+    }
+}
+
+impl PartialOrd for Effect {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -355,8 +430,8 @@ pub enum Why {
     Twice(String),
     /// The alias this name stands in is a part of what the name stands for.
     Circular,
-    /// `with Store`, where `Store` is an effect.
-    NotAnAlias,
+    /// `with Store`, where `Store` is an effect: what to write in the braces instead.
+    NotAnAlias(String),
     /// `with { ports::Store }`, where `Store` is an effect: it is written without its path.
     PathToEffect(String),
     /// A type parameter of the `impl` or the trait: only one of the function can be an effect.
@@ -391,8 +466,8 @@ impl Why {
                 "which is an alias that leads back to the one it stands in: take it out of one of them"
                     .to_string()
             }
-            Self::NotAnAlias => {
-                format!("which is an effect, and no alias: write it as `with {{ {short} }}`")
+            Self::NotAnAlias(written) => {
+                format!("which is an effect, and no alias: write it as `with {{ {written} }}`")
             }
             Self::PathToEffect(effect) => format!(
                 "which is an effect: write it as `{effect}`, without its path (`use` brings it here)"
@@ -679,6 +754,10 @@ pub struct Program {
     pub items: Vec<Item>,
     /// The types marked `#[mock(..)]`. The mark itself is taken out of the text of the item.
     pub mocks: Vec<MockDecl>,
+    /// The effects of rsfx whose name an `#[effect]` of the program has, each with that name, as
+    /// [`effect_names`](crate::domain::effect_names) found them in the whole program. The root
+    /// alone holds them: the program of a module has none.
+    pub taken: BTreeMap<Effect, String>,
 }
 
 impl FnDecl {
@@ -819,20 +898,77 @@ mod tests {
         assert_eq!(Effect::parse("Mine").to_string(), "Mine");
     }
 
+    const GIVEN: [(Given, &str, bool); 6] = [
+        (Given::Env, "Env", true),
+        (Given::Process, "Process", true),
+        (Given::Thread, "Thread", true),
+        (Given::Random, "Random", false),
+        (Given::Static, "Static", false),
+        (Given::Ffi, "Ffi", false),
+    ];
+
+    const BUILT_IN: [&str; 8] = [
+        "Console", "FS", "Clock", "Net", "STM", "Async", "Blocking", "Alloc",
+    ];
+
     #[test]
-    fn what_rsfx_gives_is_a_custom_effect() {
-        for (given, name, is_external_io) in [
-            (Given::Env, "Env", true),
-            (Given::Process, "Process", true),
-            (Given::Thread, "Thread", true),
-            (Given::Random, "Random", false),
-            (Given::Static, "Static", false),
-            (Given::Ffi, "Ffi", false),
-        ] {
+    fn what_rsfx_gives_is_no_effect_of_the_program() {
+        for (given, name, is_external_io) in GIVEN {
             let effect = Effect::from(given);
-            assert_eq!(effect, Effect::Custom(name.to_string()));
-            assert_eq!(effect, Effect::parse(name));
+            assert_eq!(effect, Effect::Given(given));
+            assert_eq!(effect.to_string(), name);
+            // What is written stays of the program until its names are settled.
+            assert_eq!(Effect::parse(name), Effect::Custom(name.to_string()));
+            assert_eq!(Effect::of_rsfx(name), Some(effect.clone()));
+            assert_ne!(effect, Effect::Custom(name.to_string()));
             assert_eq!(effect.is_external_io(), is_external_io, "{name}");
+            // One of the program of that name says the same.
+            let own = Effect::Custom(name.to_string());
+            assert_eq!(own.is_external_io(), is_external_io, "{name}");
+        }
+    }
+
+    #[test]
+    fn an_effect_of_the_program_has_the_name_of_a_built_in_one_and_is_another() {
+        for name in BUILT_IN {
+            let built_in = Effect::parse(name);
+            let own = Effect::Custom(name.to_string());
+            assert_ne!(own, built_in, "{name}");
+            assert!(own.has_name_of(&built_in), "{name}");
+            assert!(built_in.has_name_of(&built_in), "{name}");
+            assert_eq!(own.is_external_io(), built_in.is_external_io(), "{name}");
+        }
+        assert!(Effect::Custom("Fs".to_string()).has_name_of(&Effect::Fs));
+        assert!(!Effect::Custom("Mine".to_string()).has_name_of(&Effect::Fs));
+        assert!(!Effect::Clock.has_name_of(&Effect::Fs));
+    }
+
+    #[test]
+    fn effects_are_in_the_order_of_their_names_and_equal_only_to_themselves() {
+        let own = |name: &str| Effect::Custom(name.to_string());
+        let ordered = [
+            Effect::Console,
+            own("Console"),
+            Effect::Fs,
+            own("FS"),
+            own("Fs"),
+            Effect::Clock,
+            own("Clock"),
+            Effect::Net,
+            Effect::Stm,
+            Effect::Async,
+            Effect::Blocking,
+            Effect::Alloc,
+            own("Audit"),
+            Effect::from(Given::Env),
+            own("Env"),
+            own("Mine"),
+        ];
+        for (at, one) in ordered.iter().enumerate() {
+            for (of, other) in ordered.iter().enumerate() {
+                assert_eq!(one.cmp(other), at.cmp(&of), "{one:?} {other:?}");
+                assert_eq!(one == other, at == of, "{one:?} {other:?}");
+            }
         }
     }
 }
