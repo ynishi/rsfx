@@ -40,6 +40,7 @@ and this project adheres to
 - Let lint attributes, `#[target_feature]` and `#[track_caller]` hold for the body of a function with `ensures`, too, which stands in a generated function (#22).
 - Show what Verus says in plain text, and its errors about no line, when `rsfx verify` fails (#23).
 - With `--manifest-path`, accept dependencies and an edition that a package inherits from its workspace, a crate listed in both `[dependencies]` and `[dev-dependencies]`, `[dependencies.<name>]` tables, and names that contain `path` (#25).
+- Say that a `#[mock(..)]` that cannot be read is malformed (`E0103`), where it was taken for a mock of nothing, and refuse one with type arguments (`#[mock(Clock<u8>)]`), which were dropped (#40).
 
 ## [0.2.1] - 2026-12-27
 

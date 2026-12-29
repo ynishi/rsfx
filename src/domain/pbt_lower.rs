@@ -328,7 +328,8 @@ impl Walk<'_> {
                 ty: mock.ty.clone(),
                 cfg: mock.cfg.clone(),
                 effects: mock
-                    .effects
+                    .of
+                    .effects()
                     .iter()
                     .filter_map(|name| self.symbols.effects.get(name))
                     .cloned()
