@@ -32,12 +32,13 @@ use quote::ToTokens;
 use crate::domain::ast::{
     Attr, Contract, ContractKind, Effect, EffectTraitDecl, FnDecl, Item, Program,
 };
+use crate::domain::cfg;
 use crate::domain::contract_check::{
     ContractSubstance, Verdict, body_has_assertion, classify_contract, verdict_of,
 };
 use crate::domain::fitted::Fitted;
 use crate::domain::lower::{CoversIn, LoweredRust, checking_name, cover_id, lower_with, renamed};
-use crate::domain::own_types::{Given, OwnTypes, cfg_of, cfgs};
+use crate::domain::own_types::{Given, OwnTypes};
 use crate::domain::reach::{Site, Sites, marked};
 use crate::domain::symbols::{Open, Placed, Symbols, head_of, submodule};
 
@@ -349,7 +350,7 @@ impl Walk<'_> {
                     program,
                     ..
                 } => {
-                    self.collect_mocks(program, &submodule(module, name), &cfg_of(attrs));
+                    self.collect_mocks(program, &submodule(module, name), &cfg::text_in(attrs));
                 }
                 _ => {}
             }
@@ -457,7 +458,7 @@ impl Walk<'_> {
                     if let Some((runner, name, kind)) =
                         self.property(&placed, None, program, &mut end)?
                     {
-                        let cfg = cfg_of(&func.attr_text());
+                        let cfg = cfg::text_in(&func.attr_text());
                         calls.push_str(&format!(
                             "    {cfg}run.push(({name:?}, {}, {runner}));\n",
                             kind.prelude_expr()
@@ -476,8 +477,9 @@ impl Walk<'_> {
                             && let Ok(within) = within.as_ref()
                         {
                             let ty = within.held(&header.self_ty).to_token_stream();
-                            let of_block = cfgs(&header.attrs);
-                            let cfg = format!("{of_block}{}", cfg_of(&placed.func.attr_text()));
+                            let of_block = cfg::text_of(&header.attrs);
+                            let cfg =
+                                format!("{of_block}{}", cfg::text_in(&placed.func.attr_text()));
                             end.push_str(&format!("\n{of_block}impl {ty} {{{runners}}}\n"));
                             calls.push_str(&format!(
                                 "    {cfg}run.push(({name:?}, {}, <{ty}>::{runner}));\n",
@@ -492,7 +494,7 @@ impl Walk<'_> {
                     program,
                     ..
                 } if self.module(program, &submodule(module, name))? => {
-                    let cfg = cfg_of(attrs);
+                    let cfg = cfg::text_in(attrs);
                     calls.push_str(&format!("    {cfg}{name}::__rsfx_tests(run);\n"));
                 }
                 _ => {}
@@ -625,7 +627,7 @@ impl Walk<'_> {
             seed: self.asked.seed.unwrap_or(cfg.seed),
         };
         out.push('\n');
-        out.push_str(&cfg_of(&func.attr_text()));
+        out.push_str(&cfg::text_in(&func.attr_text()));
         emit_property_runner(&property, program, self.symbols, &self.mocked, out)?;
         self.properties.push(name.clone());
         Ok(Some((runner, name, kind)))

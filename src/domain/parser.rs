@@ -13,6 +13,7 @@ use crate::domain::ast::{
     ModuleContract, Program, RawMember, SealedField, Span, StateTransition, StructDecl,
 };
 use crate::domain::body::parse_body;
+use crate::domain::cfg;
 
 /// Read an `.rsfx` source file into effect aliases, effect traits, linear structs,
 /// top-level functions, and pass-through Rust items. No name of an effect or an alias is settled:
@@ -62,7 +63,7 @@ fn note_mocks(program: &mut Program) {
                         mocks.push(MockDecl {
                             ty: name.to_string(),
                             of: read_mock(mark),
-                            cfg: crate::domain::own_types::cfgs(attrs),
+                            cfg: cfg::text_of(attrs),
                             span: Span::new(span.line + mark.span().start().line - 1),
                         });
                         blank_mark(text, mark.span().byte_range(), blanked);
