@@ -1,6 +1,6 @@
 //! `#[linear(ghost)]`: a linear struct that holds nothing at run time, such as the proof that a
 //! step was taken. Each value is used once, as of any `#[linear]` struct (`flow`); that there is
-//! nothing in it is checked here (`E0205`).
+//! nothing in it is checked here ([`E0205`](crate::domain::code::RsfxCode::E0205)).
 //!
 //! ```text
 //! #[linear(ghost)] struct Checked;                        nothing in it
@@ -17,11 +17,12 @@
 use syn::spanned::Spanned;
 
 use crate::domain::ast::{Diagnostic, Item, Program, StructDecl, param_names};
+use crate::domain::code::RsfxCode;
 use crate::domain::symbols::{Symbols, TypeAt, names_of, submodule};
 use crate::domain::trait_impls::{StdTrait, TraitImpl};
 
-/// Report (`E0205`) what a `#[linear(ghost)]` struct holds, or does, at run time. `impls` are
-/// the `impl`s for `#[linear]` structs.
+/// Report ([`E0205`](crate::domain::code::RsfxCode::E0205)) what a `#[linear(ghost)]` struct holds,
+/// or does, at run time. `impls` are the `impl`s for `#[linear]` structs.
 pub fn check_ghosts(
     program: &Program,
     symbols: &Symbols,
@@ -39,7 +40,7 @@ pub fn check_ghosts(
             "ghost `{}` has an `impl Drop`, which runs: a `#[linear(ghost)]` struct is nothing at run time",
             one.name
         );
-        Diagnostic::new("E0205", message, one.line).in_file(one.file.as_deref())
+        Diagnostic::new(RsfxCode::E0205, message, one.line).in_file(one.file.as_deref())
     }));
 }
 
@@ -82,7 +83,7 @@ fn held(decl: &StructDecl, module: &str, symbols: &Symbols) -> Vec<Diagnostic> {
             decl.name
         );
         let line = decl.span.line + field.span().start().line - 1;
-        said.push(Diagnostic::new("E0205", message, line));
+        said.push(Diagnostic::new(RsfxCode::E0205, message, line));
     }
     said
 }

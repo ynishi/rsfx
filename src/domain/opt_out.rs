@@ -3,6 +3,7 @@
 //! Whether it is needed is for the rule it opts out of to say.
 
 use crate::domain::ast::{About, Diagnostic, FnDecl};
+use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::{ReasonAttr, parse_reason_attr};
 
 /// The opt-out attribute of one rule, with the codes said about it.
@@ -10,9 +11,9 @@ pub struct OptOutRule {
     /// The name of the attribute.
     pub attr: &'static str,
     /// The error for an empty reason or a malformed attribute.
-    pub invalid_code: &'static str,
+    pub invalid_code: RsfxCode,
     /// The warning for a duplicate or an unnecessary attribute.
-    pub unneeded_code: &'static str,
+    pub unneeded_code: RsfxCode,
 }
 
 /// What the attributes of a function say about one opt-out.
@@ -60,7 +61,7 @@ pub fn check(
                 line,
             ),
             Some(ReasonAttr::Valid(_)) => match found {
-                OptOut::Exempt => Diagnostic::warning(
+                OptOut::Exempt => Diagnostic::new(
                     unneeded_code,
                     format!("duplicate `#[{name}]` on function `{}`", func.name),
                     line,
@@ -70,7 +71,7 @@ pub fn check(
                     let Some(why) = unneeded else {
                         continue;
                     };
-                    Diagnostic::warning(
+                    Diagnostic::new(
                         unneeded_code,
                         format!("unnecessary `#[{name}]` on function `{}`: {why}", func.name),
                         line,

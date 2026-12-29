@@ -14,9 +14,11 @@ use syn::visit::Visit;
 
 use crate::domain::ast::{
     Contract, ContractKind, Diagnostic, Effect, EffectMethod, EffectSet, EffectTraitDecl, FnDecl,
-    Given, ImplBlock, Item, LinearMark, Program, Span, StateTransition, UnresolvedEffect, Why,
+    Given, ImplBlock, Item, LinearMark, Program, Qualifiers, Span, StateTransition,
+    UnresolvedEffect, Visibility, Why,
 };
 use crate::domain::body::parse_body;
+use crate::domain::code::RsfxCode;
 use crate::domain::effect_names::declared_as;
 use crate::domain::std_effects::{
     is_cell, outside_effect, static_effect, std_effect, std_method_effect,
@@ -1850,7 +1852,8 @@ impl Symbols {
                     ..
                 } => {
                     let message = format!("rsfx cannot check the module `{name}`: {missing}");
-                    let said = Diagnostic::new("E0583", message, span.line);
+                    // The number of `rustc` for this, which rsfx says in its place.
+                    let said = Diagnostic::other("E0583", message, span.line);
                     unreadable.push(said.in_file(self.file_of(module)));
                 }
                 Item::ModInline { name, program, .. } => {
@@ -1879,7 +1882,7 @@ impl Symbols {
             Ok(items) => items,
             Err(error) => {
                 let said = Diagnostic::new(
-                    "E0001",
+                    RsfxCode::E0001,
                     format!("rsfx cannot read this item, so it cannot check it: {error}"),
                     line + error.span().start().line - 1,
                 );
@@ -2731,7 +2734,8 @@ impl RawCode<'_> {
                 docs: Vec::new(),
                 inner_docs: Vec::new(),
                 attrs: Vec::new(),
-                visibility: String::new(),
+                visibility: Visibility::default(),
+                qualifiers: Qualifiers::default(),
                 name,
                 generics: String::new(),
                 params: "()".to_string(),

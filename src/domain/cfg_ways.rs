@@ -19,14 +19,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use proc_macro2::TokenStream;
 use quote::{ToTokens, quote};
 use serde::Serialize;
-use syn::parse::{ParseStream, Parser};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 
-use crate::domain::ast::{FnDecl, Item, Program};
+use crate::domain::ast::{FnDecl, Item, Program, Visibility};
 use crate::domain::body::parse_body;
 use crate::domain::cfg::{Atom, On, Pred};
 use crate::domain::cfg_solve::{Found, Lit, Solver};
@@ -643,15 +641,17 @@ impl Space {
 }
 
 /// The module that what is written so in `module` can be seen in.
-fn seen_of(visibility: &str, module: &str) -> String {
-    let read = |input: ParseStream<'_>| {
-        let vis = input.parse::<syn::Visibility>()?;
-        // `const `, `async `.
-        input.parse::<TokenStream>()?;
-        Ok(vis)
+fn seen_of(visibility: &Visibility, module: &str) -> String {
+    let public = || syn::Visibility::Public(Default::default());
+    let vis = match visibility {
+        Visibility::Private => syn::Visibility::Inherited,
+        Visibility::Public => public(),
+        // What syn cannot read (`pub(a::b)`) is refused by rustc, and counts as `pub`.
+        Visibility::Limited(_) => {
+            syn::parse_str(&visibility.to_string()).unwrap_or_else(|_| public())
+        }
     };
-    let vis = read.parse_str(visibility);
-    seen_in(&vis.unwrap_or(syn::Visibility::Inherited), module)
+    seen_in(&vis, module)
 }
 
 fn vis_of(item: &syn::Item) -> &syn::Visibility {
@@ -1204,6 +1204,23 @@ mod tests {
         items
             .map(|(nth, pred)| format!("#[cfg({pred})]\nfn f{nth}() {{}}\n"))
             .collect()
+    }
+
+    #[test]
+    fn a_visibility_says_which_module_sees_what_has_it() {
+        let limited = |limit: &str| Visibility::Limited(limit.to_string());
+        for (visibility, seen_in) in [
+            (Visibility::Private, "m::n"),
+            (Visibility::Public, ""),
+            (limited("(crate)"), ""),
+            (limited("(super)"), "m"),
+            (limited("(self)"), "m::n"),
+            (limited("(in crate::m)"), "m"),
+            // Refused by rustc, and no path to syn.
+            (limited("(a::b)"), ""),
+        ] {
+            assert_eq!(seen_of(&visibility, "m::n"), seen_in, "{visibility}");
+        }
     }
 
     #[test]

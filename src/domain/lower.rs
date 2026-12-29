@@ -6,7 +6,9 @@ use quote::{ToTokens, quote};
 use syn::parse::Parser;
 use syn::spanned::Spanned;
 
-use crate::domain::ast::{Attr, Contract, ContractKind, DocComment, Effect, FnDecl, Item, Program};
+use crate::domain::ast::{
+    Attr, Contract, ContractKind, DocComment, Effect, FnDecl, Item, Program, Qualifiers, Visibility,
+};
 use crate::domain::changes::{Changes, IN_IMPL, Part, in_impl};
 use crate::domain::contract_check::parse_no_contract;
 use crate::domain::flow::{Edits, capability_param};
@@ -100,11 +102,7 @@ pub fn cover_id(placed: &Placed<'_>, index: usize) -> String {
 /// The name of the function that checks what is promised of this one. A `const fn` cannot check
 /// itself: a function that is no `const` stands beside it.
 pub fn checking_name(func: &FnDecl, covers: CoversIn) -> String {
-    let is_const = func
-        .visibility
-        .split_whitespace()
-        .any(|word| word == "const");
-    if is_const && !checked_after(func, covers).is_empty() {
+    if func.qualifiers.is_const && !checked_after(func, covers).is_empty() {
         made_name("checked", &func.name)
     } else {
         func.name.clone()
@@ -404,8 +402,8 @@ fn lower_function(
         covers,
         placed,
     };
-    let words: Vec<&str> = func.visibility.split_whitespace().collect();
-    let is_const = words.contains(&"const");
+    let qualifiers = func.qualifiers;
+    let is_const = qualifiers.is_const;
     let is_split = !after.contracts.is_empty() && !placed.of_trait;
     // For a split non-const fn, the public function is a wrapper and the body stands in
     // `__rsfx_body_*`: omit `expect` on the wrapper so it checks the body alone without misfiring.
@@ -442,8 +440,8 @@ fn lower_function(
         out_line,
         last: func.body_span.line,
     };
-    let head = |visibility: &str, name: &str, params: &str| {
-        format!("{visibility}fn {name}{generics}{params}{ret} {{\n")
+    let head = |visibility: &Visibility, qualifiers: Qualifiers, name: &str, params: &str| {
+        format!("{visibility}{qualifiers}fn {name}{generics}{params}{ret} {{\n")
     };
     // What can run without the check is there still when the check is not. What the program says
     // of a lint comes last, and holds. Keep `expect` only when this generated function holds the
@@ -453,7 +451,10 @@ fn lower_function(
         kept_attrs(&func.attr_text(), !is_const)
     );
     if after.contracts.is_empty() {
-        code.put(&head(&func.visibility, &func.name, &params), head_line);
+        code.put(
+            &head(&func.visibility, qualifiers, &func.name, &params),
+            head_line,
+        );
         code.docs(&func.inner_docs);
         code.requires(func);
         code.body(func, edits);
@@ -463,7 +464,10 @@ fn lower_function(
     let called = Called::of(func, &params, &after.contracts);
     if placed.of_trait {
         // Nothing may stand beside it in its `impl`: the body is a closure in it.
-        code.put(&head(&func.visibility, &func.name, &params), head_line);
+        code.put(
+            &head(&func.visibility, qualifiers, &func.name, &params),
+            head_line,
+        );
         code.docs(&func.inner_docs);
         code.requires(func);
         let again = called.keep_names(&mut code, head_line);
@@ -474,7 +478,7 @@ fn lower_function(
         let returns = returns
             .filter(|ty| !names(ty, "impl"))
             .map_or(String::new(), |ty| format!(" -> {ty}"));
-        let (is_async, wait) = if words.contains(&"async") {
+        let (is_async, wait) = if qualifiers.is_async {
             ("async ", ".await")
         } else {
             ("", "")
@@ -492,22 +496,17 @@ fn lower_function(
     } else {
         made_name("body", &func.name)
     };
-    let outer = if is_const {
-        func.visibility.replace("const ", "")
-    } else {
-        func.visibility.clone()
+    let outer_words = Qualifiers {
+        is_const: false,
+        ..qualifiers
     };
     let inner = match is_const {
-        true => func.visibility.clone(),
+        true => &func.visibility,
         // It is for the function that checks alone.
-        false => words
-            .iter()
-            .filter(|word| ["async", "unsafe"].contains(word))
-            .map(|word| format!("{word} "))
-            .collect(),
+        false => &Visibility::Private,
     };
     if is_const {
-        code.put(&head(&inner, &body_name, &params), head_line);
+        code.put(&head(inner, qualifiers, &body_name, &params), head_line);
         code.docs(&func.inner_docs);
         code.requires(func);
         code.body(func, edits);
@@ -517,7 +516,10 @@ fn lower_function(
             func.body_span.line,
         );
     }
-    code.put(&head(&outer, &outer_name, &called.params), head_line);
+    code.put(
+        &head(&func.visibility, outer_words, &outer_name, &called.params),
+        head_line,
+    );
     if !is_const {
         code.docs(&func.inner_docs);
     }
@@ -537,10 +539,10 @@ fn lower_function(
         called.generics,
         called.args.join(", ")
     );
-    if words.contains(&"unsafe") {
+    if qualifiers.is_unsafe {
         call = format!("unsafe {{ {call} }}");
     }
-    if words.contains(&"async") {
+    if qualifiers.is_async {
         call.push_str(".await");
     }
     code.put(
@@ -551,7 +553,7 @@ fn lower_function(
     code.put("    result\n}\n", func.body_span.line);
     if !is_const {
         code.put(&beside, head_line);
-        code.put(&head(&inner, &body_name, &params), head_line);
+        code.put(&head(inner, qualifiers, &body_name, &params), head_line);
         if in_body {
             code.requires(func);
         }

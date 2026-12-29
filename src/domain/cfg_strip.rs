@@ -479,6 +479,7 @@ impl Stripper<'_> {
 mod tests {
     use super::*;
     use crate::domain::cfg::Atom;
+    use crate::domain::code::RsfxCode;
     use crate::domain::parser::parse_program;
 
     fn on(all: &[&str]) -> On {
@@ -673,11 +674,11 @@ mod tests {
             "fn a() {}\n#[cfg(unix)]\nfn b() {\n}\nfn c() {\n    #[cfg(unix)]\n    d();\n}\n";
         let program = parse_program(text).unwrap();
         let (_, off) = strip(&program, &on(&[]));
-        let gone = |line| off.has(&Diagnostic::new("E0101", "", line));
+        let gone = |line| off.has(&Diagnostic::new(RsfxCode::E0101, "", line));
         let lines: Vec<usize> = (1..=8).filter(|line| gone(*line)).collect();
         assert_eq!(lines, [2, 3, 4, 6, 7]);
         // Of another file nothing is said here.
-        let other = Diagnostic::new("E0101", "", 3).in_file(Some("other.rsfx"));
+        let other = Diagnostic::new(RsfxCode::E0101, "", 3).in_file(Some("other.rsfx"));
         assert!(off.has(&other) || off.iter().all(|lines| lines.file.is_some()));
     }
 

@@ -453,11 +453,7 @@ impl Scope<'_> {
         if placed.of_trait {
             return Err("it is a method of a trait".to_string());
         }
-        if func
-            .visibility
-            .split_whitespace()
-            .any(|word| word == "async")
-        {
+        if func.qualifiers.is_async {
             return Err("it is `async`".to_string());
         }
         Ok(())
@@ -834,8 +830,8 @@ impl Output<'_> {
             match item {
                 Item::RawRust { text, .. } if self.modules.contains(module) => {
                     for one in uses_in(text).iter().filter(|one| self.is_used(one, module)) {
-                        for end in 1..=one.path.len() {
-                            all.extend(self.scope.module_at(&one.path[..end], module));
+                        for end in 1..=one.import.path().len() {
+                            all.extend(self.scope.module_at(&one.import.path()[..end], module));
                         }
                     }
                 }
@@ -849,17 +845,20 @@ impl Output<'_> {
 
     /// Whether a `use` brings in something that is written, or of the standard library.
     fn is_used(&self, one: &Use, module: &str) -> bool {
-        if one.path.first().is_some_and(|root| is_std(root)) {
+        let path = one.import.path();
+        if path.first().is_some_and(|root| is_std(root)) {
             return self.functions.iter().any(|key| key.module == module)
                 || self.items.iter().any(|(of, _)| of == module);
         }
-        if let Some(inside) = self.scope.module_at(&one.path, module)
+        if let Some(inside) = self.scope.module_at(path, module)
             && self.modules.contains(&inside)
         {
             return true;
         }
-        !one.is_glob
-            && self.found(&one.path, module).iter().any(|found| {
+        match &one.import {
+            // The module is not in the program for Verus.
+            Import::Glob { .. } => false,
+            Import::Named { path, .. } => self.found(path, module).iter().any(|found| {
                 let [name, rest @ ..] = found.path.as_slice() else {
                     return false;
                 };
@@ -870,7 +869,8 @@ impl Output<'_> {
                 };
                 self.items.contains(&(found.module.clone(), name.clone()))
                     || (rest.is_empty() && self.functions.contains(&function))
-            })
+            }),
+        }
     }
 
     fn found(&self, path: &[String], module: &str) -> Vec<Found> {
@@ -976,7 +976,7 @@ fn emit_fn(func: &FnDecl, file: Option<&str>, out: &mut Text) {
         in_contract,
     };
     let head = func.head_span.line;
-    let visibility = &func.visibility;
+    let (visibility, qualifiers) = (&func.visibility, func.qualifiers);
     let is_seen = func.promises().next().is_some();
     if !is_seen {
         out.push("#[verifier::external_body]\n");
@@ -992,7 +992,7 @@ fn emit_fn(func: &FnDecl, file: Option<&str>, out: &mut Text) {
     };
     out.from(
         &format!(
-            "{visibility}fn {}{}{params}{ret}\n",
+            "{visibility}{qualifiers}fn {}{}{params}{ret}\n",
             func.name, func.generics
         ),
         at(head, false),
@@ -1110,21 +1110,40 @@ impl Refused {
     }
 }
 
-/// One name a `use` brings in.
+/// One thing a `use` brings in.
 struct Use {
     visibility: String,
-    path: Vec<String>,
-    here: Option<String>,
-    is_glob: bool,
+    import: Import,
+}
+
+enum Import {
+    /// A name, with the one behind `as` where it has another here.
+    Named {
+        path: Vec<String>,
+        here: Option<String>,
+    },
+    /// Every name in a module (`::*`).
+    Glob { path: Vec<String> },
+}
+
+impl Import {
+    fn path(&self) -> &[String] {
+        match self {
+            Self::Named { path, .. } | Self::Glob { path } => path,
+        }
+    }
 }
 
 impl std::fmt::Display for Use {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}use {}", self.visibility, self.path.join("::"))?;
-        match &self.here {
-            _ if self.is_glob => f.write_str("::*;"),
-            Some(here) => write!(f, " as {here};"),
-            None => f.write_str(";"),
+        let path = self.import.path().join("::");
+        write!(f, "{}use {path}", self.visibility)?;
+        match &self.import {
+            Import::Glob { .. } => f.write_str("::*;"),
+            Import::Named {
+                here: Some(here), ..
+            } => write!(f, " as {here};"),
+            Import::Named { here: None, .. } => f.write_str(";"),
         }
     }
 }
@@ -1150,17 +1169,13 @@ fn uses_in(text: &str) -> Vec<Use> {
             let here = Some(here).filter(|here| path.last() != Some(here));
             all.push(Use {
                 visibility: visibility.clone(),
-                path,
-                here,
-                is_glob: false,
+                import: Import::Named { path, here },
             });
         }
         for path in imports.globs {
             all.push(Use {
                 visibility: visibility.clone(),
-                path,
-                here: None,
-                is_glob: true,
+                import: Import::Glob { path },
             });
         }
     }

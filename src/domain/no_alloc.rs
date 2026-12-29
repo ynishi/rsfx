@@ -1,5 +1,6 @@
 //! `#[no_alloc]`: a function that allocates nothing on the heap, by itself or through what it
-//! calls (`E0404`). Who allocates need not say so: the bodies of the program are read.
+//! calls ([`E0404`](crate::domain::code::RsfxCode::E0404)). Who allocates need not say so: the
+//! bodies of the program are read.
 //!
 //! A body is read as tokens, so that no form of expression and no argument of a macro is left
 //! out. Not followed: a handler behind its effect, a closure that is handed in, an operator, and
@@ -11,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 
 use crate::domain::ast::{Attr, ContractKind, Diagnostic, Effect, Program};
+use crate::domain::code::RsfxCode;
 use crate::domain::macros::expanded;
 use crate::domain::rule_scope::RuleScope;
 use crate::domain::symbols::{
@@ -209,7 +211,7 @@ impl Bodies<'_> {
         let file = self.symbols.file_of(&placed.module);
         let mut say = |what: String, line: usize| {
             let message = format!("function `{}` is marked `#[no_alloc]` {what}", func.name);
-            diagnostics.push(Diagnostic::new("E0404", message, line).in_file(file));
+            diagnostics.push(Diagnostic::new(RsfxCode::E0404, message, line).in_file(file));
         };
         if let Some(alloc) = self.declared_alloc(placed) {
             say(format!("but declares `{alloc}` effect"), func.span.line);
@@ -908,6 +910,7 @@ fn pattern_names(tokens: TokenStream, names: &mut BTreeSet<String>) {
 
 #[cfg(test)]
 mod tests {
+    use crate::domain::code::RsfxCode;
     use crate::domain::effect_check::check_effects;
     use crate::domain::parser::parse_program;
 
@@ -943,7 +946,7 @@ fn bad_calls_alloc() -> Vec<u64> with { Alloc } {
         let program = parse_program(src).unwrap();
         let diags = check_effects(&program);
         assert!(
-            diags.iter().all(|d| d.code == "E0404"),
+            diags.iter().all(|d| d.code == RsfxCode::E0404),
             "unexpected diagnostics: {diags:?}"
         );
         assert!(
@@ -1298,7 +1301,9 @@ fn hot(key: &Key, row: &Row, names: &[Name], at: At) {
     fn a_marked_module_is_checked_in_the_impls_of_traits_too() {
         let src = "#[no_alloc]\nmod hot {\n    pub struct A;\n    impl Drop for A {\n        fn drop(&mut self) { let _ = vec![1]; }\n    }\n    pub mod low {\n        fn f() -> String { String::new() }\n    }\n}\n";
         let diags = check_effects(&parse_program(src).unwrap());
-        let found: Vec<(&str, usize)> = diags.iter().map(|d| (d.code.as_str(), d.line)).collect();
-        assert_eq!(found, [("E0404", 5), ("E0404", 8)], "{diags:?}");
+        let found: Vec<(String, usize)> =
+            diags.iter().map(|d| (d.code.to_string(), d.line)).collect();
+        let expected = [("E0404".to_string(), 5), ("E0404".to_string(), 8)];
+        assert_eq!(found, expected, "{diags:?}");
     }
 }

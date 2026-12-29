@@ -1,6 +1,8 @@
 //! `#[no_wildcard_match]`: static rejection of a catch-all `match` arm that hides variants of an
-//! enum of the program (`E0410`), paired with reason-bearing opt-out
-//! `#[allow_wildcard_match = "<non-empty reason>"]` (`E0411` / `W0404`).
+//! enum of the program ([`E0410`](crate::domain::code::RsfxCode::E0410)), paired with
+//! reason-bearing opt-out `#[allow_wildcard_match = "<non-empty reason>"]`
+//! ([`E0411`](crate::domain::code::RsfxCode::E0411) /
+//! [`W0404`](crate::domain::code::RsfxCode::W0404)).
 //!
 //! ## Scope and inheritance
 //!
@@ -21,14 +23,14 @@
 //!
 //! ## Diagnostics
 //!
-//! - `E0410`: a function or method in a `#[no_wildcard_match]` scope hides variants behind a
-//!   catch-all arm. Fix by writing the variants out, or by adding an explicit
+//! - [`E0410`](crate::domain::code::RsfxCode::E0410): see [What is reported](#what-is-reported).
+//!   Fix by writing the variants out, or by adding an explicit
 //!   `#[allow_wildcard_match = "<non-empty reason>"]` when the catch-all is justified.
-//! - `E0411`: `#[allow_wildcard_match]` has an empty/whitespace reason or malformed syntax.
-//!   Fix by writing `#[allow_wildcard_match = "<non-empty reason>"]`.
-//! - `W0404`: `#[allow_wildcard_match = "..."]` is unnecessary (outside any
-//!   `#[no_wildcard_match]` scope, duplicated on the same function, or placed on a body with no
-//!   `match` to report). Fix by removing the redundant attribute.
+//! - [`E0411`](crate::domain::code::RsfxCode::E0411): an empty or whitespace reason, or malformed
+//!   syntax. Fix by writing `#[allow_wildcard_match = "<non-empty reason>"]`.
+//! - [`W0404`](crate::domain::code::RsfxCode::W0404): the attribute is outside any
+//!   `#[no_wildcard_match]` scope, duplicated on the same function, or on a body with no
+//!   `match` to report. Fix by removing the redundant attribute.
 //!
 //! ## Limitations
 //!
@@ -57,6 +59,7 @@ use syn::visit::Visit;
 
 use crate::domain::ast::{Attr, Diagnostic, Program};
 use crate::domain::body::parse_body;
+use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::{ReasonAttr, parse_reason_attr};
 use crate::domain::no_alloc::ProgramReturns;
 use crate::domain::opt_out::{self, OptOut, OptOutRule};
@@ -68,8 +71,8 @@ use crate::domain::types::{self, Reading, Returns};
 /// `#[allow_wildcard_match = "..."]`, the opt-out of `#[no_wildcard_match]`.
 const ALLOW_WILDCARD_MATCH: OptOutRule = OptOutRule {
     attr: "allow_wildcard_match",
-    invalid_code: "E0411",
-    unneeded_code: "W0404",
+    invalid_code: RsfxCode::E0411,
+    unneeded_code: RsfxCode::W0404,
 };
 
 /// A `match` that hides variants behind a catch-all arm.
@@ -88,8 +91,9 @@ pub fn parse_allow_wildcard_match(attr: &Attr) -> Option<ReasonAttr> {
     parse_reason_attr(attr, ALLOW_WILDCARD_MATCH.attr)
 }
 
-/// Enforce `#[no_wildcard_match]` (`E0410`) and validate `#[allow_wildcard_match]` (`E0411`,
-/// `W0404`) across the program.
+/// Enforce `#[no_wildcard_match]` ([`E0410`](crate::domain::code::RsfxCode::E0410)) and validate
+/// `#[allow_wildcard_match]` ([`E0411`](crate::domain::code::RsfxCode::E0411),
+/// [`W0404`](crate::domain::code::RsfxCode::W0404)) across the program.
 pub fn check_no_wildcard_match(
     program: &Program,
     symbols: &Symbols,
@@ -144,7 +148,7 @@ fn check_fn(
     for hit in hits.into_iter().flatten() {
         diagnostics.push(
             Diagnostic::new(
-                "E0410",
+                RsfxCode::E0410,
                 format!(
                     "function `{}` is in a `#[no_wildcard_match]` scope and hides {} behind a catch-all arm",
                     func.name, hit.hidden
@@ -438,7 +442,7 @@ fn f(t: Token, n: u8) -> u8 {
         let program = parse_program(src).unwrap();
         let diags = check_effects(&program);
         assert_eq!(diags.len(), 1, "{diags:?}");
-        assert_eq!(diags[0].code, "E0410");
+        assert_eq!(diags[0].code, RsfxCode::E0410);
         assert_eq!(diags[0].line, 7);
         assert!(
             diags[0]

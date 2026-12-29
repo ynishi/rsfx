@@ -952,7 +952,7 @@ impl Found {
                     };
                     for func in &block.methods {
                         if let Some(sig) = signature(func) {
-                            let is_public = func.visibility.contains("pub");
+                            let is_public = func.visibility.is_public();
                             let method = (
                                 module.to_string(),
                                 header.clone(),
@@ -1277,8 +1277,7 @@ fn default_of(name: &str) -> Maker {
 
 /// The head of a function that has no effect.
 fn signature(func: &FnDecl) -> Option<syn::Signature> {
-    let words: Vec<&str> = func.visibility.split_whitespace().collect();
-    if !func.effects.is_empty() || words.contains(&"async") || words.contains(&"unsafe") {
+    if !func.effects.is_empty() || func.qualifiers.is_async || func.qualifiers.is_unsafe {
         return None;
     }
     let mut sig = syn::parse_str::<syn::ItemFn>(&head_of(func)).ok()?.sig;

@@ -10,7 +10,8 @@ use syn::spanned::Spanned;
 use crate::domain::ast::{
     Attr, Contract, ContractKind, DocComment, Effect, EffectAliasDecl, EffectGrade, EffectMethod,
     EffectSet, EffectSpec, EffectTraitDecl, FnDecl, ImplBlock, Item, LinearMark, MockDecl, MockOf,
-    ModuleContract, Program, RawMember, SealedField, Span, StateTransition, StructDecl,
+    ModuleContract, Program, Qualifiers, RawMember, SealedField, Span, StateTransition, StructDecl,
+    Visibility,
 };
 use crate::domain::body::parse_body;
 use crate::domain::cfg;
@@ -604,32 +605,34 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Consume `pub` or `pub(...)`; the text comes with a trailing space, or is empty.
-    fn consume_visibility(&mut self) -> Result<String> {
+    /// Consume `pub` or `pub(...)`, where one stands.
+    fn consume_visibility(&mut self) -> Result<Visibility> {
         if !self.consume_keyword("pub") {
-            return Ok(String::new());
+            return Ok(Visibility::Private);
         }
         self.skip_ws_and_comments();
-        let mut visibility = "pub".to_string();
-        if self.peek_char() == Some('(') {
-            visibility.push_str(&self.consume_balanced('(', ')')?);
-            self.skip_ws_and_comments();
+        if self.peek_char() != Some('(') {
+            return Ok(Visibility::Public);
         }
-        visibility.push(' ');
-        Ok(visibility)
+        let limit = self.consume_balanced('(', ')')?;
+        self.skip_ws_and_comments();
+        Ok(Visibility::Limited(limit))
     }
 
-    /// Consume everything before `fn`: visibility and qualifiers.
-    fn consume_fn_qualifiers(&mut self) -> Result<String> {
-        let mut text = self.consume_visibility()?;
-        for qualifier in ["const", "async", "unsafe"] {
-            if self.consume_keyword(qualifier) {
-                text.push_str(qualifier);
-                text.push(' ');
+    /// Consume the words between the visibility of a function and its `fn`.
+    fn consume_qualifiers(&mut self) -> Qualifiers {
+        let mut word = |qualifier: &str| {
+            let is_there = self.consume_keyword(qualifier);
+            if is_there {
                 self.skip_ws_and_comments();
             }
+            is_there
+        };
+        Qualifiers {
+            is_const: word("const"),
+            is_async: word("async"),
+            is_unsafe: word("unsafe"),
         }
-        Ok(text)
     }
 
     fn parse_effect_trait(&mut self) -> Result<EffectTraitDecl> {
@@ -875,9 +878,10 @@ impl<'a> Parser<'a> {
 
     fn looks_like_fn_decl(&self) -> bool {
         let mut ahead = self.lookahead();
-        ahead.consume_attrs().is_ok()
-            && ahead.consume_fn_qualifiers().is_ok()
-            && ahead.starts_with_keyword("fn")
+        ahead.consume_attrs().is_ok() && ahead.consume_visibility().is_ok() && {
+            let _ = ahead.consume_qualifiers();
+            ahead.starts_with_keyword("fn")
+        }
     }
 
     fn consume_keyword(&mut self, kw: &str) -> bool {
@@ -1016,7 +1020,8 @@ impl<'a> Parser<'a> {
         let mut docs = Vec::new();
         let mut attrs = self.consume_item_attrs(&mut docs)?;
         let head_line = self.line;
-        let visibility = self.consume_fn_qualifiers()?;
+        let visibility = self.consume_visibility()?;
+        let qualifiers = self.consume_qualifiers();
         if !self.consume_keyword("fn") {
             bail!("line {}: expected 'fn'", self.line);
         }
@@ -1074,6 +1079,7 @@ impl<'a> Parser<'a> {
             inner_docs,
             attrs,
             visibility,
+            qualifiers,
             name,
             generics,
             params,
@@ -1702,7 +1708,8 @@ fn read_effect_trait(
             }
         }
         let start = parser.pos;
-        let _ = parser.consume_fn_qualifiers()?;
+        let _ = parser.consume_visibility()?;
+        let _ = parser.consume_qualifiers();
         if !parser.consume_keyword("fn") {
             // An associated type or const.
             let _ = parser.consume_raw_item();
@@ -1812,6 +1819,66 @@ pub fn is_ident_continue(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_head_of_a_function_is_read_as_values_that_write_it_back() {
+        let heads = |source: &str| -> Vec<(Visibility, Qualifiers)> {
+            let program = parse_program(source).unwrap();
+            let functions = program.items.iter().flat_map(|item| match item {
+                Item::Function(func) => std::slice::from_ref(func),
+                Item::ImplBlock(block) => block.methods.as_slice(),
+                _ => &[],
+            });
+            functions
+                .map(|func| (func.visibility.clone(), func.qualifiers))
+                .collect()
+        };
+        let limited = |limit: &str| Visibility::Limited(limit.to_string());
+        let words = |is_const, is_async, is_unsafe| Qualifiers {
+            is_const,
+            is_async,
+            is_unsafe,
+        };
+        for (source, visibility, qualifiers, written) in [
+            (
+                "pub(crate) const unsafe fn f() {}",
+                limited("(crate)"),
+                words(true, false, true),
+                "pub(crate) const unsafe ",
+            ),
+            (
+                "pub async fn f() {}",
+                Visibility::Public,
+                words(false, true, false),
+                "pub async ",
+            ),
+            (
+                "pub ( crate ) fn f() {}",
+                limited("( crate )"),
+                words(false, false, false),
+                "pub( crate ) ",
+            ),
+            (
+                "fn f() {}",
+                Visibility::Private,
+                words(false, false, false),
+                "",
+            ),
+            (
+                "struct S;\nimpl S {\n    pub(super) unsafe fn m(&self) {}\n}",
+                limited("(super)"),
+                words(false, false, true),
+                "pub(super) unsafe ",
+            ),
+        ] {
+            assert_eq!(
+                heads(source),
+                [(visibility.clone(), qualifiers)],
+                "{source}"
+            );
+            assert_eq!(format!("{visibility}{qualifiers}"), written, "{source}");
+        }
+    }
 
     #[test]
     fn a_linear_mark_says_what_its_struct_is() {

@@ -4,6 +4,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::domain::code::{Code, RsfxCode};
+
 /// Source location (1-based line number) for diagnostics and span mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Span {
@@ -599,6 +601,63 @@ pub fn param_names(generics: &syn::Generics) -> Vec<String> {
     params.map(|param| param.ident.to_string()).collect()
 }
 
+/// Who may name an item, as it is written.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Visibility {
+    #[default]
+    Private,
+    /// `pub`
+    Public,
+    /// `pub(..)`, with what stands behind the `pub`: `(crate)`, `(in crate::a)`.
+    Limited(String),
+}
+
+impl Visibility {
+    /// Whether it says `pub`: `pub(crate)`, `pub(super)` and `pub(self)` count as public, too.
+    pub fn is_public(&self) -> bool {
+        match self {
+            Self::Private => false,
+            Self::Public | Self::Limited(_) => true,
+        }
+    }
+}
+
+/// The text of the head, with a space behind it, or nothing.
+impl fmt::Display for Visibility {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Private => Ok(()),
+            Self::Public => f.write_str("pub "),
+            Self::Limited(limit) => write!(f, "pub{limit} "),
+        }
+    }
+}
+
+/// The words between the visibility of a function and its `fn`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Qualifiers {
+    pub is_const: bool,
+    pub is_async: bool,
+    pub is_unsafe: bool,
+}
+
+/// The words in the order Rust takes them, each with a space behind it.
+impl fmt::Display for Qualifiers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let words = [
+            (self.is_const, "const "),
+            (self.is_async, "async "),
+            (self.is_unsafe, "unsafe "),
+        ];
+        for (is_there, word) in words {
+            if is_there {
+                f.write_str(word)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Parsed top-level function declaration in `.rsfx`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FnDecl {
@@ -608,8 +667,8 @@ pub struct FnDecl {
     /// Its attributes (`#[must_use]`, ...), passed through to Rust. Behind the outer ones are the
     /// inner ones of the body, which has blanks in their place, as outer ones.
     pub attrs: Vec<Attr>,
-    /// Visibility and qualifiers before `fn` (`pub(crate) const `), with a trailing space.
-    pub visibility: String,
+    pub visibility: Visibility,
+    pub qualifiers: Qualifiers,
     pub name: String,
     pub generics: String,
     pub params: String,
@@ -684,7 +743,7 @@ pub enum Item {
     ModDecl {
         docs: Vec<DocComment>,
         attrs: String,
-        visibility: String,
+        visibility: Visibility,
         name: String,
         contract: ModuleContract,
         /// Why the file it names was not read, where it was looked for.
@@ -694,7 +753,7 @@ pub enum Item {
     ModInline {
         docs: Vec<DocComment>,
         attrs: String,
-        visibility: String,
+        visibility: Visibility,
         name: String,
         contract: ModuleContract,
         program: Program,
@@ -791,25 +850,30 @@ impl FnDecl {
 }
 
 /// Diagnostic severity level.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
-    #[default]
     Error,
     Warning,
 }
 
+impl Severity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warning => "warning",
+        }
+    }
+}
+
 /// Structured compiler diagnostic suitable for both humans and AI agents.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
-    #[serde(default)]
     pub severity: Severity,
-    pub code: String,
+    pub code: Code,
     pub message: String,
     /// The `.rsfx` file the line is in (`None`: the program was not read from one).
     pub file: Option<String>,
     pub line: usize,
-    #[serde(skip)]
     pub about: About,
 }
 
@@ -828,9 +892,10 @@ pub enum About {
 }
 
 impl Diagnostic {
-    pub fn new(code: impl Into<String>, message: impl Into<String>, line: usize) -> Self {
+    /// One of rsfx: its code says how grave it is.
+    pub fn new(code: RsfxCode, message: impl Into<String>, line: usize) -> Self {
         Self {
-            severity: Severity::Error,
+            severity: code.severity(),
             code: code.into(),
             message: message.into(),
             file: None,
@@ -839,10 +904,11 @@ impl Diagnostic {
         }
     }
 
-    pub fn warning(code: impl Into<String>, message: impl Into<String>, line: usize) -> Self {
+    /// An error with a code that is not one of rsfx (see [`Code::Other`]).
+    pub fn other(code: impl Into<String>, message: impl Into<String>, line: usize) -> Self {
         Self {
-            severity: Severity::Warning,
-            code: code.into(),
+            severity: Severity::Error,
+            code: Code::Other(code.into()),
             message: message.into(),
             file: None,
             line,
@@ -867,11 +933,7 @@ impl Diagnostic {
 
 impl fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let level = match self.severity {
-            Severity::Error => "error",
-            Severity::Warning => "warning",
-        };
-        write!(f, "{level}[{}] ", self.code)?;
+        write!(f, "{}[{}] ", self.severity.as_str(), self.code)?;
         match &self.file {
             Some(file) => write!(f, "{file}:{}", self.line)?,
             None => write!(f, "(line {})", self.line)?,
@@ -883,6 +945,41 @@ impl fmt::Display for Diagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_visibility_is_written_as_it_was_and_says_whether_it_is_public() {
+        let limited = |limit: &str| Visibility::Limited(limit.to_string());
+        for (visibility, written, is_public) in [
+            (Visibility::Public, "pub ", true),
+            (limited("(crate)"), "pub(crate) ", true),
+            (limited("(in crate::a)"), "pub(in crate::a) ", true),
+            (Visibility::Private, "", false),
+        ] {
+            assert_eq!(visibility.to_string(), written);
+            assert_eq!(visibility.is_public(), is_public, "{written}");
+        }
+    }
+
+    #[test]
+    fn qualifiers_are_written_in_the_order_rust_takes_them() {
+        for (is_const, is_async, is_unsafe, written) in [
+            (false, false, false, ""),
+            (true, false, false, "const "),
+            (false, true, false, "async "),
+            (false, false, true, "unsafe "),
+            (true, true, false, "const async "),
+            (true, false, true, "const unsafe "),
+            (false, true, true, "async unsafe "),
+            (true, true, true, "const async unsafe "),
+        ] {
+            let qualifiers = Qualifiers {
+                is_const,
+                is_async,
+                is_unsafe,
+            };
+            assert_eq!(qualifiers.to_string(), written);
+        }
+    }
 
     #[test]
     fn an_effect_is_read_by_the_name_it_is_written_with() {

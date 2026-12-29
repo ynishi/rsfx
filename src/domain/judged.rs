@@ -14,11 +14,12 @@
 //!
 //! What is said here, beside what the checks say:
 //!
-//! - `E0105`: one Rust cannot be right in every way. Name the module of what is called, or write the
-//!   function once for each `#[cfg(..)]`.
-//! - `E0115`: there is no way that rustc takes, so that nothing was looked at. Mend the name that is
-//!   there twice, or the `compile_error!`.
-//! - `W0406`: code that no way has. Mend its `#[cfg(..)]`, or take it out.
+//! - [`E0105`](crate::domain::code::RsfxCode::E0105): name the module of what is called, or write
+//!   the function once for each `#[cfg(..)]`.
+//! - [`E0115`](crate::domain::code::RsfxCode::E0115): mend the name that is there twice, or the
+//!   `compile_error!`.
+//! - [`W0406`](crate::domain::code::RsfxCode::W0406): mend the `#[cfg(..)]` of the code, or take
+//!   it out.
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,6 +33,7 @@ use crate::domain::cfg_doubt::{Anywhere, missing};
 use crate::domain::cfg_strip::{Off, strip};
 use crate::domain::cfg_ways::{Doubt, OneWay, Package, Part, Ways, Why, apart, ways};
 use crate::domain::changes::{Changes, Place, Told, merged, told};
+use crate::domain::code::RsfxCode;
 use crate::domain::effect_check::{check_with, effects_declared_twice};
 use crate::domain::symbols::Symbols;
 
@@ -273,7 +275,7 @@ fn no_program(chosen: &Ways) -> Diagnostic {
         false => "no way the `#[cfg(..)]`s can go was found that gives a program",
     };
     let message = format!("{found}{why}: nothing was looked at");
-    Diagnostic::new("E0115", message, line).in_file(file.as_deref())
+    Diagnostic::new(RsfxCode::E0115, message, line).in_file(file.as_deref())
 }
 
 /// The ways of a program that are put together.
@@ -356,7 +358,7 @@ impl Joined<'_> {
                     "no way the `#[cfg(..)]`s can go was found that gives a program with this code: it is not looked at"
                 }
             };
-            let said = Diagnostic::warning("W0406", message, lines.first);
+            let said = Diagnostic::new(RsfxCode::W0406, message, lines.first);
             let said = said.in_file(lines.file.as_deref());
             if !out.contains(&said) {
                 out.push(said);
@@ -406,7 +408,7 @@ impl Joined<'_> {
             let message = format!(
                 "{what}: what a name in it stands for hangs on a `#[cfg(..)]`, and no one text in Rust fits every case; name its module, or write the function once for each"
             );
-            Diagnostic::new("E0105", message, one.line).in_file(one.file.as_deref())
+            Diagnostic::new(RsfxCode::E0105, message, one.line).in_file(one.file.as_deref())
         });
         (changes, torn.collect())
     }
@@ -778,7 +780,7 @@ pub mod clock { use crate::Clk; pub fn run() -> u64 with { Clk } { Clk::now() } 
         let mut said = errors(&judged);
         assert!(judged.looked.left_out.is_empty(), "seed {seed}:\n{whole}");
         if right.is_empty() && !said.is_empty() {
-            said.retain(|(_, code)| code != "E0105");
+            said.retain(|(_, code)| *code != RsfxCode::E0105.as_str());
             assert!(said.is_empty(), "seed {seed}: {said:?}\n{whole}");
             return Came::Torn;
         }

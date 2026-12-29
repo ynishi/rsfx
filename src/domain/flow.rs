@@ -19,6 +19,8 @@ use crate::domain::ast::{
 };
 use crate::domain::body::{Body, parse_body};
 use crate::domain::cfg;
+use crate::domain::code::RsfxCode;
+use crate::domain::leaving::{Leaves, leaves};
 use crate::domain::pattern::{field_at, is_plain, is_rest, takes_any};
 use crate::domain::spent::{Spent, Step, Use};
 use crate::domain::std_effects::{io_function, outside, outside_effect, static_effect};
@@ -580,7 +582,7 @@ impl Walk<'_> {
             .filter(|(_, bounds)| bounds.is_empty())
         {
             self.report(
-                "E0111",
+                RsfxCode::E0111,
                 format!(
                     "function `{}` has the type parameter `{param}` in its `with`, but no `#[effect] trait` bounds it",
                     func.name
@@ -600,7 +602,7 @@ impl Walk<'_> {
                     using.name
                 );
                 self.diagnostics
-                    .push(Diagnostic::new("E0106", message, line).about(About::Name));
+                    .push(Diagnostic::new(RsfxCode::E0106, message, line).about(About::Name));
             }
         }
         let used = body.usings.values();
@@ -610,7 +612,7 @@ impl Walk<'_> {
             if known.is_some_and(|known| known.is_generic) {
                 let effect = self.shown(&effect);
                 self.report(
-                    "E0112",
+                    RsfxCode::E0112,
                     format!(
                         "function `{}` takes `{effect}` as a capability, but that struct has type parameters; let it hold a `&dyn` of the trait, or take it as an argument",
                         func.name
@@ -639,7 +641,7 @@ impl Walk<'_> {
                 if let Some((count, _)) = broken {
                     let effect = self.shown(effect);
                     self.report(
-                        "E0301",
+                        RsfxCode::E0301,
                         format!(
                             "function `{}` declares `{effect}[{n}]`, but invoked `{effect}` {}",
                             func.name,
@@ -659,7 +661,7 @@ impl Walk<'_> {
             {
                 let effect = self.shown(effect);
                 self.report(
-                    "E0302",
+                    RsfxCode::E0302,
                     format!(
                         "function `{}` must end `{effect}` in state `{to}`, but ended in `{end}`",
                         func.name
@@ -682,13 +684,13 @@ impl Walk<'_> {
     }
 
     /// An effect the function uses and does not have, or not to change.
-    fn lack(&mut self, code: &str, effect: &Effect, message: String, line: usize) {
+    fn lack(&mut self, code: RsfxCode, effect: &Effect, message: String, line: usize) {
         self.lacks
             .push((Diagnostic::new(code, message.clone(), line), effect.clone()));
         self.report(code, message, line);
     }
 
-    fn report(&mut self, code: &str, message: String, line: usize) {
+    fn report(&mut self, code: RsfxCode, message: String, line: usize) {
         self.diagnostics.push(Diagnostic::new(code, message, line));
     }
 
@@ -1615,7 +1617,8 @@ impl Walk<'_> {
     }
 
     /// `place` in the variable `var` is used at `at` as `how` says, when the walk has come to the
-    /// byte `when`. `E0206`, once for each pattern, where that touches what the pattern took apart.
+    /// byte `when`. [`E0206`](crate::domain::code::RsfxCode::E0206), once for each pattern, where
+    /// that touches what the pattern took apart.
     fn touch_var(&mut self, var: usize, place: &[String], how: &Use<'_>, at: Span, when: usize) {
         if !self.state.reachable {
             return;
@@ -1641,7 +1644,7 @@ impl Walk<'_> {
                 "linear value `{}` in function `{}` is used again{round}, but the pattern on line {taken_on} took it apart",
                 self.state.vars[var].name, self.func.name
             );
-            self.report("E0206", message, self.line(at));
+            self.report(RsfxCode::E0206, message, self.line(at));
         }
     }
 
@@ -2081,7 +2084,7 @@ impl Walk<'_> {
             && let Some(ty) = ty
         {
             self.report(
-                "E0201",
+                RsfxCode::E0201,
                 format!(
                     "linear value of type `{ty}` in function `{}` is discarded without being consumed",
                     self.func.name
@@ -2114,7 +2117,7 @@ impl Walk<'_> {
                 var.name, self.func.name
             )
         };
-        self.report("E0201", message, var.line);
+        self.report(RsfxCode::E0201, message, var.line);
     }
 
     /// Drop the variables from `base` on.
@@ -2196,7 +2199,7 @@ impl Walk<'_> {
         if self.in_async && effect.has_name_of(&Effect::Blocking) {
             let shown = self.shown(effect);
             self.report(
-                "E0204",
+                RsfxCode::E0204,
                 format!(
                     "function `{func}` calls `{callee}`, which has the effect `{shown}`, in `async` code; offload blocking work via a dedicated handler"
                 ),
@@ -2222,7 +2225,7 @@ impl Walk<'_> {
             None if let Some((held, given)) = instead => {
                 let (held, given) = (self.shown(held), self.shown(given));
                 self.report(
-                    "E0111",
+                    RsfxCode::E0111,
                     format!(
                         "function `{func}` uses `{callee}` in a closure that is given only `{given}` of its `{held}`; let the function that takes the closure take a type parameter (`S: {given}`, `with {{ mut S }}`)"
                     ),
@@ -2232,7 +2235,7 @@ impl Walk<'_> {
             None if within.is_none() => {
                 let (shown, lacking) = (self.shown(effect), self.lacking(effect));
                 self.lack(
-                    "E0101",
+                    RsfxCode::E0101,
                     effect,
                     format!(
                         "function `{func}` {does} {kind}`{callee}` requiring effect `{shown}`, {lacking}"
@@ -2244,7 +2247,7 @@ impl Walk<'_> {
             _ => {
                 let shown = self.shown(effect);
                 self.lack(
-                    "E0104",
+                    RsfxCode::E0104,
                     effect,
                     format!(
                         "function `{func}` {does} `{callee}` requiring mutable effect `mut {shown}`, but only immutable `{shown}` is available"
@@ -2255,7 +2258,8 @@ impl Walk<'_> {
         }
     }
 
-    /// The end of `E0101`: what would give the effect, or why what has its name does not.
+    /// The end of [`E0101`](crate::domain::code::RsfxCode::E0101): what would give the effect, or
+    /// why what has its name does not.
     fn lacking(&self, effect: &Effect) -> String {
         let (name, what) = match self.symbols.taker(effect, &self.open) {
             None => {
@@ -2506,7 +2510,7 @@ impl Walk<'_> {
         self.state.index.remove(effect);
         if self.diverged.insert(effect.clone()) {
             self.report(
-                "E0302",
+                RsfxCode::E0302,
                 format!("function `{}` {what}", self.func.name),
                 line,
             );
@@ -2527,7 +2531,7 @@ impl Walk<'_> {
                 self.need(&sig.effects, &sig, callee, line);
                 self.give(&given, paren, has_args);
             }
-            Err(message) => self.report("E0111", message, line),
+            Err(message) => self.report(RsfxCode::E0111, message, line),
         }
     }
 
@@ -2597,7 +2601,7 @@ impl Walk<'_> {
                 let (other, effect, held) =
                     (self.shown(&other), self.shown(effect), self.shown(&held));
                 self.report(
-                    "E0110",
+                    RsfxCode::E0110,
                     format!(
                         "function `{}` calls what takes both `{other}` and `{effect}`, but here both are the one `{held}`, and one of them is `mut`; let the callee take one effect that covers both",
                         self.func.name
@@ -2673,7 +2677,7 @@ impl Walk<'_> {
 
     fn ambiguous(&mut self, callee: &str, line: usize) {
         self.report(
-            "E0105",
+            RsfxCode::E0105,
             format!(
                 "function `{}` calls `{callee}`, and more than one function of that name has other effects; name its module, or give the receiver a type",
                 self.func.name
@@ -3789,7 +3793,7 @@ impl Walk<'_> {
                         .collect();
                     for (name, ty) in held {
                         self.report(
-                            "E0203",
+                            RsfxCode::E0203,
                             format!(
                                 "linear value `{name}: {ty}` in function `{}` is held across an `.await` point",
                                 self.func.name
@@ -4405,7 +4409,7 @@ impl Walk<'_> {
         let is_empty = matches!(place, Place::Var(idx) if !is_lent && self.state.vars[idx].holds == Holds::Nothing);
         if (may_drop || drops) && !is_empty && !(is_lent && is_iterator) && self.state.reachable {
             self.report(
-                "E0201",
+                RsfxCode::E0201,
                 format!(
                     "function `{}` may drop linear values of `{}` with `{name}`",
                     self.func.name,
@@ -4538,7 +4542,7 @@ impl Walk<'_> {
             self.hidden(&name, hidden, line);
         } else if name == "include" {
             self.report(
-                "E0107",
+                RsfxCode::E0107,
                 format!(
                     "function `{}` takes in Rust with `include!`, which rsfx cannot follow; make it a `mod`",
                     self.func.name
@@ -4608,14 +4612,20 @@ impl Walk<'_> {
                 value = self.value(arg, false);
             }
         }
-        match name.as_str() {
-            "panic" | "unreachable" | "todo" | "unimplemented" => self.state.reachable = false,
-            "ensure" | "bail" => {
+        // A panic is no way out that anything is asked of; an error is one, so the linear values
+        // and the grades are looked at there.
+        match leaves(mac) {
+            Leaves::Panics => self.state.reachable = false,
+            Leaves::ReturnsError => {
                 self.leave_early(true);
                 self.exit(true);
-                self.state.reachable &= name == "ensure";
+                self.state.reachable = false;
             }
-            _ => {}
+            Leaves::MayReturnError => {
+                self.leave_early(true);
+                self.exit(true);
+            }
+            Leaves::GoesOn => {}
         }
         if matches!(name.as_str(), "assert" | "ensure")
             && let Some((idx, true)) = args.first().and_then(|arg| self.asks_if_empty(arg))
@@ -4665,7 +4675,7 @@ impl Walk<'_> {
         }
         if let Some(followed) = hidden.needs_capability {
             self.report(
-                "E0107",
+                RsfxCode::E0107,
                 format!(
                     "function `{}` uses `{followed}` inside `{name}!`, which rsfx cannot follow; bind the value with `let` first",
                     self.func.name
@@ -4742,7 +4752,7 @@ impl Walk<'_> {
                 }
                 None if hint.is_unclear => {}
                 None => self.report(
-                    "E0108",
+                    RsfxCode::E0108,
                     format!(
                         "function `{}` has a `with |..|` closure that is not given straight to a function with effects",
                         self.func.name
@@ -5399,6 +5409,7 @@ fn idents(tokens: TokenStream, out: &mut Vec<String>) {
 
 #[cfg(test)]
 mod tests {
+    use crate::domain::code::RsfxCode;
     use crate::domain::effect_check::check_effects;
     use crate::domain::parser::parse_program;
 
@@ -5438,7 +5449,7 @@ fn f(k: bool, n: u8, p: Pass) {header}
 "#
         );
         let diags = check_effects(&parse_program(&src).unwrap());
-        diags.into_iter().map(|d| d.code).collect()
+        diags.into_iter().map(|d| d.code.to_string()).collect()
     }
 
     fn all(header: &str, cases: &[(&str, &[&str])]) {
@@ -5601,7 +5612,7 @@ struct Bag { all: Vec<Green> }
             let src = format!("{mark}{around}fn f(n: u64) -> Result<u64, String> {{ {body} }}");
             let diags = check_effects(&parse_program(&src).unwrap());
             assert!(
-                diags.iter().all(|said| said.code == "E0201"),
+                diags.iter().all(|said| said.code == RsfxCode::E0201),
                 "{body}: {diags:?}"
             );
             !diags.is_empty()
@@ -5776,6 +5787,37 @@ struct Bag { all: Vec<Green> }
     }
 
     #[test]
+    fn a_macro_that_gives_back_an_error_leaves_by_an_error() {
+        all(
+            "-> Result<u64, String> with { mut Gate }",
+            &[
+                ("bail!(\"no\");", &["E0201"]),
+                ("ensure!(k, \"no\"); Ok(spend(p))", &["E0201"]),
+                ("panic!(\"no\");", &[]),
+                // Nothing comes behind `bail!`; what stands behind `ensure!` does run.
+                ("spend(p); bail!(\"no\"); let q = Gate::raw(); Ok(1)", &[]),
+                (
+                    "spend(p); ensure!(k, \"no\"); let q = Gate::raw(); Ok(1)",
+                    &["E0201"],
+                ),
+            ],
+        );
+        all(
+            "-> Result<u64, String> with { mut Tick[1] }",
+            &[
+                ("spend(p); bail!(\"no\");", &[]),
+                ("spend(p); panic!(\"no\");", &[]),
+                ("spend(p); Tick::t(); Tick::t(); bail!(\"no\");", &["E0301"]),
+                ("spend(p); Tick::t(); Tick::t(); panic!(\"no\");", &[]),
+                (
+                    "spend(p); Tick::t(); Tick::t(); ensure!(k, \"no\"); panic!(\"no\");",
+                    &["E0301"],
+                ),
+            ],
+        );
+    }
+
+    #[test]
     fn an_indexed_effect_agrees_where_ways_meet() {
         all(
             "-> Result<u64, String> with { mut Conn(Off -> On) }",
@@ -5840,7 +5882,7 @@ fn pure(b: &B, all: &[B]) -> u64 with {{}} {{ {receiver}.step() }}
         let codes = |receiver: &str| -> Vec<String> {
             check_effects(&parse_program(&src(receiver)).unwrap())
                 .into_iter()
-                .map(|d| d.code)
+                .map(|d| d.code.to_string())
                 .collect()
         };
         assert!(codes("b").is_empty());
@@ -5869,7 +5911,7 @@ fn f({params}) -> u64 with {{}} {{ {body} }}
         );
         let diags = check_effects(&parse_program(&src).unwrap());
         assert!(
-            diags.iter().all(|said| said.code == "E0101"),
+            diags.iter().all(|said| said.code == RsfxCode::E0101),
             "{body}: {diags:?}"
         );
         !diags.is_empty()
@@ -6020,7 +6062,10 @@ fn f(all: &[Outer]) -> String with {} { all[0].read_it() }
 "#;
         let diags = check_effects(&parse_program(src).unwrap());
         assert_eq!(
-            diags.into_iter().map(|d| d.code).collect::<Vec<_>>(),
+            diags
+                .into_iter()
+                .map(|d| d.code.to_string())
+                .collect::<Vec<_>>(),
             ["E0101"]
         );
     }
@@ -6045,7 +6090,10 @@ fn dump(file: &mut File) with {} { serde_json::to_writer(file, &1); }
 "#;
         let diags = check_effects(&parse_program(refused_fn).unwrap());
         assert_eq!(
-            diags.into_iter().map(|d| d.code).collect::<Vec<_>>(),
+            diags
+                .into_iter()
+                .map(|d| d.code.to_string())
+                .collect::<Vec<_>>(),
             ["E0101"]
         );
 
@@ -6062,7 +6110,10 @@ fn dump(w: &ext::Writer, file: &mut File) with {} { w.write_to(file); }
 "#;
         let diags = check_effects(&parse_program(refused_method).unwrap());
         assert_eq!(
-            diags.into_iter().map(|d| d.code).collect::<Vec<_>>(),
+            diags
+                .into_iter()
+                .map(|d| d.code.to_string())
+                .collect::<Vec<_>>(),
             ["E0101"]
         );
 
