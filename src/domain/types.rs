@@ -143,6 +143,11 @@ pub enum Copies {
     Unknown,
 }
 
+/// Whether it is the name of a number, of `bool` or of `char`.
+pub fn is_primitive(name: &str) -> bool {
+    is_number(name) || matches!(name, "bool" | "char")
+}
+
 /// The types that are surely `Copy`: the plain ones, `&T`, `PhantomData<..>` and tuples of these.
 pub fn copies(ty: &syn::Type) -> Copies {
     match ty {
@@ -159,29 +164,11 @@ pub fn copies(ty: &syn::Type) -> Copies {
             })
         }
         syn::Type::Path(path) if path.qself.is_none() => {
-            let is_plain = path.path.get_ident().is_some_and(|name| {
-                matches!(
-                    name.to_string().as_str(),
-                    "bool"
-                        | "char"
-                        | "u8"
-                        | "u16"
-                        | "u32"
-                        | "u64"
-                        | "u128"
-                        | "usize"
-                        | "i8"
-                        | "i16"
-                        | "i32"
-                        | "i64"
-                        | "i128"
-                        | "isize"
-                        | "f32"
-                        | "f64"
-                )
-            });
+            let name = path.path.get_ident();
             let last = path.path.segments.last();
-            if is_plain || last.is_some_and(|last| last.ident == "PhantomData") {
+            if name.is_some_and(|name| is_primitive(&name.to_string()))
+                || last.is_some_and(|last| last.ident == "PhantomData")
+            {
                 Copies::Yes
             } else {
                 Copies::Unknown
