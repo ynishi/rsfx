@@ -13,7 +13,7 @@ use syn::spanned::Spanned;
 
 use crate::domain::ast::{
     Contract, ContractKind, Diagnostic, Effect, EffectMethod, EffectSet, EffectTraitDecl, FnDecl,
-    Given, ImplBlock, Item, Program, Span, StateTransition, UnresolvedEffect, Why,
+    Given, ImplBlock, Item, LinearMark, Program, Span, StateTransition, UnresolvedEffect, Why,
 };
 use crate::domain::std_effects::{
     is_cell, outside_effect, static_effect, std_effect, std_method_effect,
@@ -415,9 +415,9 @@ pub struct Symbols {
     /// The types a value of which must be consumed, with whether it may be dropped where a
     /// function leaves by an error (`#[linear(or_error)]`).
     linear: BTreeMap<String, bool>,
-    /// The structs marked `#[linear(ghost)]`, by module and name. What holds one is linear, and
-    /// no ghost by that.
-    ghosts: BTreeSet<(String, String)>,
+    /// The structs marked `#[linear]`, by module and name, with their mark. What holds one is
+    /// linear, and not marked by that.
+    marked: BTreeMap<(String, String), LinearMark>,
     /// The fields of each struct, and of each variant (`Enum::Variant`), in order.
     shapes: BTreeMap<String, Vec<String>>,
     variants: HashMap<String, Vec<String>>,
@@ -433,6 +433,8 @@ pub struct Symbols {
     pub types: BTreeSet<String>,
     /// The types and the traits by module and name, with the fields of those that are structs.
     declared: BTreeMap<(String, String), Option<Vec<String>>>,
+    /// The module each of them, and each `type Name = ..;`, can be seen in, with all inside of it.
+    seen_in: HashMap<(String, String), String>,
     /// The names more than one module has a type of: `shapes` and the fields know the last alone.
     shared_names: BTreeSet<String>,
     /// The fields as their structs write them, until every alias is known.
@@ -507,13 +509,13 @@ pub struct Found {
     pub path: Vec<String>,
 }
 
-/// What a type is, as far as a `#[linear(ghost)]` asks.
+/// What a type is, as far as who asks for a `#[linear]` struct needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeAt {
     /// Of the standard library, by its path there (`marker::PhantomData`).
     Std(String),
-    /// A `#[linear(ghost)]` struct of this name.
-    Ghost(String),
+    /// A `#[linear]` struct of this name, with its mark.
+    Linear(String, LinearMark),
     /// `()`.
     Unit,
     Other,
@@ -769,7 +771,10 @@ impl Symbols {
             match item {
                 Item::EffectTrait(decl) => {
                     self.effects.insert(decl.name.clone(), decl.effect.clone());
-                    self.declare(decl.name.clone(), module, None);
+                    // One that cannot be read is said by rustc.
+                    let read = syn::parse_str::<syn::ItemTrait>(&decl.raw_trait);
+                    let vis = read.map_or(syn::Visibility::Inherited, |read| read.vis);
+                    self.declare(decl.name.clone(), module, &vis, None);
                     for method in &decl.methods {
                         self.ops.insert(
                             (decl.effect.clone(), method.name.clone()),
@@ -786,9 +791,11 @@ impl Symbols {
                 }
                 Item::LinearStruct(decl, mark) => {
                     self.linear.insert(decl.name.clone(), mark.or_error);
-                    if mark.ghost {
-                        self.ghosts.insert((module.to_string(), decl.name.clone()));
-                    }
+                    // Two of one name under a `#[cfg(..)]` are one.
+                    let key = (module.to_string(), decl.name.clone());
+                    let held = self.marked.entry(key).or_default();
+                    held.ghost |= mark.ghost;
+                    held.or_error = mark.or_error;
                     self.collect_raw_names(&decl.raw_struct, module);
                 }
                 Item::EffectStruct(decl) => {
@@ -818,7 +825,7 @@ impl Symbols {
                     self.params
                         .insert(name.clone(), type_params(&decl.generics));
                     let fields = self.shapes.get(&name).cloned();
-                    self.declare(name.clone(), module, fields);
+                    self.declare(name.clone(), module, &decl.vis, fields);
                     self.types.insert(name);
                 }
                 syn::Item::Enum(decl) => {
@@ -832,10 +839,15 @@ impl Symbols {
                     self.variants.insert(name.clone(), variants);
                     self.params
                         .insert(name.clone(), type_params(&decl.generics));
-                    self.declare(name.clone(), module, None);
+                    self.declare(name.clone(), module, &decl.vis, None);
                     self.types.insert(name);
                 }
-                syn::Item::Trait(decl) => self.declare(decl.ident.to_string(), module, None),
+                syn::Item::Union(decl) => {
+                    self.declare(decl.ident.to_string(), module, &decl.vis, None);
+                }
+                syn::Item::Trait(decl) => {
+                    self.declare(decl.ident.to_string(), module, &decl.vis, None);
+                }
                 syn::Item::Use(item) => self
                     .imports
                     .entry(module.to_string())
@@ -870,6 +882,7 @@ impl Symbols {
                         );
                     }
                     let key = (module.to_string(), item.ident.to_string());
+                    self.seen_in.insert(key.clone(), seen_in(&item.vis, module));
                     self.aliases.insert(key, Ty::of(&item.ty));
                 }
                 syn::Item::Const(item) => {
@@ -898,12 +911,20 @@ impl Symbols {
     }
 
     /// Note a type or a trait of a module, with its fields if it is a struct.
-    fn declare(&mut self, name: String, module: &str, fields: Option<Vec<String>>) {
+    fn declare(
+        &mut self,
+        name: String,
+        module: &str,
+        vis: &syn::Visibility,
+        fields: Option<Vec<String>>,
+    ) {
         let is_elsewhere = |(of, one): &(String, String)| *one == name && of != module;
         if self.declared.keys().any(is_elsewhere) {
             self.shared_names.insert(name.clone());
         }
-        self.declared.insert((module.to_string(), name), fields);
+        let key = (module.to_string(), name);
+        self.seen_in.insert(key.clone(), seen_in(vis, module));
+        self.declared.insert(key, fields);
     }
 
     fn collect_fields(&mut self, owner: String, fields: &syn::Fields, module: &str) {
@@ -1036,12 +1057,14 @@ impl Symbols {
         self.shapes.contains_key(name) && !name.contains("::")
     }
 
-    /// What a path to a type leads to, through `use` and `type`.
+    /// What a path to a type leads to, through `use` and `type`: of the places it may lead to,
+    /// the first that the program declares.
     pub fn type_at(&self, path: &[String], module: &str) -> TypeAt {
         let mut path = path.to_vec();
         let mut module = module.to_string();
         for _ in 0..MOST_STEPS {
-            let found = self.expand(&path, &module);
+            // Up to a `type`: what it stands for may be private where the `type` is not.
+            let found = self.expand_to_alias(&path, &module);
             let Some(first) = found.first() else { break };
             let is_std = first.path.first().is_some_and(|first| is_std(first));
             if let [_, inside @ ..] = first.path.as_slice()
@@ -1049,16 +1072,12 @@ impl Symbols {
             {
                 return TypeAt::Std(inside.join("::"));
             }
-            let own = found.iter().find_map(|found| match found.path.as_slice() {
-                [name] => Some((found.module.clone(), name.clone())),
-                _ => None,
-            });
+            let own = self.own_among(&found, &module, false);
             let Some(own) = own else { break };
             let Some(target) = self.aliases.get(&own) else {
-                return if self.ghosts.contains(&own) {
-                    TypeAt::Ghost(own.1)
-                } else {
-                    TypeAt::Other
+                return match self.marked.get(&own) {
+                    Some(mark) => TypeAt::Linear(own.1, *mark),
+                    None => TypeAt::Other,
                 };
             };
             if target.by_ref {
@@ -1067,9 +1086,35 @@ impl Symbols {
             if target.is_tuple() && target.args.is_empty() {
                 return TypeAt::Unit;
             }
-            (path, module) = (vec![target.name.clone()], own.0);
+            path = match &target.home {
+                Home::Written(path) => path.clone(),
+                _ => vec![target.name.clone()],
+            };
+            module = own.0;
         }
         TypeAt::Other
+    }
+
+    /// Whether a path leads to a type or a trait that the program declares, as seen from `module`.
+    /// `by_glob`: the path itself was put together from a `use ..::*`.
+    pub fn is_own(&self, path: &[String], module: &str, by_glob: bool) -> bool {
+        let found = self.expand_to_alias(path, module);
+        self.own_among(&found, module, by_glob).is_some()
+    }
+
+    /// The first of these places where the program declares a type or a trait, by module and name.
+    /// A `use ..::*` brings only what can be seen from `module`. The first place of all comes by
+    /// none, unless `by_glob`: if it cannot be seen, rustc says so.
+    fn own_among(&self, found: &[Found], module: &str, by_glob: bool) -> Option<(String, String)> {
+        found.iter().enumerate().find_map(|(at, found)| {
+            let [name] = found.path.as_slice() else {
+                return None;
+            };
+            let key = (found.module.clone(), name.clone());
+            let outer = self.seen_in.get(&key)?;
+            let is_named = at == 0 && !by_glob;
+            (is_named || is_within(module, outer)).then_some(key)
+        })
     }
 
     /// Where the type a path leads to was declared, through `use` and `type`. What cannot be told
@@ -1136,7 +1181,12 @@ impl Symbols {
     }
 
     pub fn has_ghosts(&self) -> bool {
-        !self.ghosts.is_empty()
+        self.marked.values().any(|mark| mark.ghost)
+    }
+
+    /// Whether a struct of the program is marked `#[linear]`.
+    pub fn has_marked(&self) -> bool {
+        !self.marked.is_empty()
     }
 
     /// Whether a name leads to a `struct Name;` of the program: as a pattern it binds nothing, and
@@ -2519,7 +2569,7 @@ struct Way {
 }
 
 /// How far a name is followed through `use`s: enough for any program, and an end for a circle.
-const MOST_STEPS: usize = 8;
+pub const MOST_STEPS: usize = 8;
 
 pub fn submodule(module: &str, name: &str) -> String {
     if module.is_empty() {
@@ -2535,6 +2585,25 @@ pub fn is_within(module: &str, outer: &str) -> bool {
         || module
             .strip_prefix(outer)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+}
+
+/// The module that what is declared in `module` can be seen in, with all inside of it.
+fn seen_in(vis: &syn::Visibility, module: &str) -> String {
+    match vis {
+        syn::Visibility::Public(_) => String::new(),
+        syn::Visibility::Inherited => module.to_string(),
+        syn::Visibility::Restricted(within) => {
+            let names = names_of(&within.path);
+            names
+                .iter()
+                .fold(module.to_string(), |at, name| match name.as_str() {
+                    "crate" => String::new(),
+                    "self" => at,
+                    "super" => parent(&at).to_string(),
+                    name => submodule(&at, name),
+                })
+        }
+    }
 }
 
 pub fn parent(module: &str) -> &str {

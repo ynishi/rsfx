@@ -384,6 +384,10 @@ fn a_ghost_is_told_from_what_has_its_name_in_another_module() {
             "far-ghost",
             "mod a { #[linear(ghost)] pub struct Q; }\nmod b { use super::a::Q as R; #[linear(ghost)] pub struct X { r: R, q: crate::a::Q } }\nfn main() {}\n",
         ),
+        (
+            "glob-ghost",
+            "#[linear(ghost)]\npub struct G;\nmod m { use super::*; #[linear(ghost)] pub struct H(G); }\nfn main() {}\n",
+        ),
     ] {
         assert_eq!(said_by("check", name, program), "OK\n", "{name}");
     }
@@ -393,4 +397,253 @@ fn a_ghost_is_told_from_what_has_its_name_in_another_module() {
 fn a_ghost_struct_is_taken_apart_by_its_name_and_has_no_size() {
     let program = "#[linear(ghost)]\npub struct Checked;\n#[linear(ghost)]\npub struct WarningsEmitted;\npub fn check(src: &str) -> (Checked, WarningsEmitted) { let _ = src; (Checked, WarningsEmitted) }\npub fn lower(src: &str, proof: Checked) -> String { let Checked = proof; src.to_string() }\npub fn flush_warnings(done: WarningsEmitted) { let WarningsEmitted = done; }\nfn main() with { Console } {\n    let (proof, done) = check(\"a\");\n    flush_warnings(done);\n    println!(\"{} {}\", lower(\"a\", proof), std::mem::size_of::<(Checked, WarningsEmitted)>());\n}\n";
     assert_eq!(said_by("run", "by-name", program), "a 0\n");
+}
+
+/// A linear struct on the first 2 lines, to implement traits for.
+const PROOF: &str = "#[linear]\npub struct Proof;\n";
+
+/// The body of an `impl Clone`, which `BODY` stands for.
+const BODY: &str = "{ fn clone(&self) -> Self { todo!() } }";
+
+/// What is said of an `impl` of `Clone` or `Copy`.
+fn not_implemented(line: usize, of: &str) -> String {
+    format!(
+        "error[E0202] main.rsfx:{line}: linear struct `Proof` must not implement `{of}`: its value could be used more than once"
+    )
+}
+
+#[test]
+fn a_linear_struct_is_not_cloned_or_copied_by_an_impl() {
+    for (at, (code, line, of)) in [
+        ("impl Clone for Proof BODY", 3, "Clone"),
+        ("impl Copy for Proof {}", 3, "Copy"),
+        ("impl std::clone::Clone for Proof BODY", 3, "Clone"),
+        ("impl core::marker::Copy for Proof {}", 3, "Copy"),
+        ("impl std::prelude::v1::Clone for Proof BODY", 3, "Clone"),
+        ("use std::clone::Clone as Dup;\nimpl Dup for Proof BODY", 4, "Clone"),
+        ("mod m {\n    use super::*;\n    impl Clone for Proof BODY\n}", 5, "Clone"),
+        ("type Alias = Proof;\nimpl Clone for Alias BODY", 4, "Clone"),
+        (
+            "mod m {\n    type C = super::Proof;\n    impl std::clone::Clone for C BODY\n}",
+            5,
+            "Clone",
+        ),
+        (
+            "fn f() {\n    use std::clone::Clone as Dup;\n    impl Dup for Proof BODY\n}",
+            5,
+            "Clone",
+        ),
+        (
+            "fn f() {\n    type Alias = Proof;\n    impl Clone for Alias BODY\n}",
+            5,
+            "Clone",
+        ),
+        (
+            "mod m {\n    fn f() {\n        use super::*;\n        impl Clone for Proof BODY\n    }\n}",
+            6,
+            "Clone",
+        ),
+        // From another module.
+        ("mod m {\n    impl Clone for crate::Proof BODY\n}", 4, "Clone"),
+        (
+            "mod g {\n    #[linear]\n    pub struct Proof<T>(std::marker::PhantomData<T>);\n    impl<T> Clone for Proof<T> BODY\n}",
+            6,
+            "Clone",
+        ),
+        ("impl Clone for (Proof) BODY", 3, "Clone"),
+        ("fn f() {\n    impl Clone for Proof BODY\n}", 4, "Clone"),
+        (
+            "struct E;\nimpl E {\n    fn f() {\n        impl Clone for Proof BODY\n    }\n}",
+            6,
+            "Clone",
+        ),
+        ("const _: () = {\n    impl Clone for Proof BODY\n};", 4, "Clone"),
+        (
+            "struct E;\nimpl E {\n    const A: () = {\n        impl Clone for Proof BODY\n    };\n}",
+            6,
+            "Clone",
+        ),
+        (
+            "impl Clone for Proof {\n    fn clone(&self) -> Self with {} { todo!() }\n}",
+            3,
+            "Clone",
+        ),
+        // A glob brings nothing that is private where it leads.
+        ("mod m { trait Clone {} }\nuse m::*;\nimpl Clone for Proof BODY", 5, "Clone"),
+        (
+            "mod m { trait Clone {} }\nfn f() {\n    use m::*;\n    impl Clone for Proof BODY\n}",
+            6,
+            "Clone",
+        ),
+        (
+            "mod a { struct Proof; }\nmod b {\n    use crate::a::*;\n    use crate::*;\n    impl Clone for Proof BODY\n}",
+            7,
+            "Clone",
+        ),
+        // What a `type` stands for may be private where the `type` is not.
+        (
+            "mod m {\n    #[linear]\n    struct Proof;\n    pub type Alias = Proof;\n}\nuse m::*;\nimpl Clone for Alias BODY",
+            9,
+            "Clone",
+        ),
+        // A block comes before what is around it.
+        (
+            "trait Clone {}\nfn f() {\n    use std::clone::*;\n    impl Clone for Proof BODY\n}",
+            6,
+            "Clone",
+        ),
+        (
+            "fn f() {\n    trait Clone {}\n    {\n        use std::clone::*;\n        impl Clone for Proof BODY\n    }\n}",
+            7,
+            "Clone",
+        ),
+        // A module inside of a function sees only what it has itself.
+        (
+            "fn f() {\n    mod m {\n        use super::*;\n        impl Clone for Proof BODY\n    }\n}",
+            6,
+            "Clone",
+        ),
+        (
+            "mod n {\n    use super::Proof;\n    fn f() {\n        mod m {\n            use super::Proof;\n            impl Clone for Proof BODY\n        }\n    }\n}",
+            8,
+            "Clone",
+        ),
+        (
+            "trait Clone {}\nfn f() {\n    struct Proof;\n    mod m {\n        use crate::Proof;\n        impl Clone for Proof BODY\n    }\n}",
+            8,
+            "Clone",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let code = code.replace("BODY", BODY);
+        let program = format!("{PROOF}{code}\nfn main() {{}}\n");
+        let said = said_by("check", &format!("copy-{at}"), &program);
+        assert!(
+            said.starts_with(&not_implemented(*line, of)),
+            "{code}: {said}"
+        );
+    }
+
+    let program =
+        format!("{PROOF}impl Clone for Proof {BODY}\nimpl Copy for Proof {{}}\nfn main() {{}}\n");
+    let said = said_by("check", "copy-both", &program);
+    for one in [not_implemented(3, "Clone"), not_implemented(4, "Copy")] {
+        assert!(said.contains(&one), "{one}: {said}");
+    }
+
+    for (at, mark) in ["ghost", "or_error", "ghost, or_error"].iter().enumerate() {
+        let program = format!(
+            "#[linear({mark})]\npub struct Proof;\nimpl Clone for Proof {BODY}\nfn main() {{}}\n"
+        );
+        let said = said_by("check", &format!("copy-mark-{at}"), &program);
+        assert!(
+            said.starts_with(&not_implemented(3, "Clone")),
+            "{mark}: {said}"
+        );
+    }
+}
+
+/// A `derive` names a macro, which a `use` may give another name, and no trait hides.
+#[test]
+fn a_linear_struct_derives_no_clone_by_any_name() {
+    for (at, (program, line)) in [
+        ("use std::clone::Clone as Dup;\n#[linear]\n#[derive(Dup)]\npub struct P;\n", 2),
+        (
+            "use std::marker::Copy as Dup;\nmod m {\n    use super::*;\n    #[linear]\n    #[derive(Dup)]\n    pub struct P;\n}\n",
+            4,
+        ),
+        ("trait Clone {}\n#[linear]\n#[derive(Clone)]\npub struct P;\n", 2),
+        (
+            "mod m { pub trait Clone {} }\nuse m::Clone;\n#[linear]\n#[derive(Clone)]\npub struct P;\n",
+            3,
+        ),
+        (
+            "mod m { pub trait Clone {} }\nuse m::*;\n#[linear]\n#[derive(Clone)]\npub struct P;\n",
+            3,
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let program = format!("{program}fn main() {{}}\n");
+        let said = said_by("check", &format!("copy-derive-{at}"), &program);
+        let start = format!("error[E0202] main.rsfx:{line}: linear struct `P` must not derive");
+        assert!(said.starts_with(&start), "{program}: {said}");
+    }
+}
+
+#[test]
+fn an_impl_of_a_trait_of_the_program_or_for_another_struct_is_fine() {
+    for (at, code) in [
+        "trait Clone {}\nimpl Clone for Proof {}",
+        "fn f() {\n    trait Clone {}\n    impl Clone for Proof {}\n}",
+        "mod m { pub trait Clone {} }\nuse m::Clone;\nimpl Clone for Proof {}",
+        "mod m { pub trait Clone {} }\nuse m::*;\nimpl Clone for Proof {}",
+        "mod m { pub trait Clone {} }\nfn f() {\n    use m::*;\n    impl Clone for Proof {}\n}",
+        "mod m {\n    pub struct Proof;\n    impl Clone for Proof { fn clone(&self) -> Self { Proof } }\n}",
+        "fn f() {\n    struct Proof;\n    impl Clone for Proof { fn clone(&self) -> Self { Proof } }\n}",
+        "mod m { pub(crate) trait Clone {} }\nuse m::*;\nimpl Clone for Proof {}",
+        "mod m {\n    trait Clone {}\n    mod n {\n        use super::*;\n        impl Clone for crate::Proof {}\n    }\n}",
+        "fn f() {\n    union Proof { a: u8 }\n    impl Clone for Proof { fn clone(&self) -> Self { Proof { a: 0 } } }\n}",
+        "mod m {\n    use super::*;\n    pub union Proof { a: u8 }\n    impl Clone for Proof { fn clone(&self) -> Self { Proof { a: 0 } } }\n}",
+        "fn f() {\n    mod m {\n        pub struct Proof;\n        impl Clone for Proof { fn clone(&self) -> Self { Proof } }\n    }\n}",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let program = format!("{PROOF}{code}\nfn main() {{}}\n");
+        let said = said_by("check", &format!("copy-own-{at}"), &program);
+        assert_eq!(said, "OK\n", "{code}");
+    }
+}
+
+#[test]
+fn an_impl_drop_for_a_ghost_is_found_by_the_names_where_it_stands() {
+    let ghost = "#[linear(ghost)]\npub struct G;\n";
+    for (at, (code, line)) in [
+        (
+            "mod m {\n    use super::*;\n    impl Drop for G { fn drop(&mut self) {} }\n}",
+            5,
+        ),
+        (
+            "fn f() {\n    use G as H;\n    impl Drop for H { fn drop(&mut self) {} }\n}",
+            5,
+        ),
+        (
+            "fn f() {\n    type H = G;\n    impl Drop for H { fn drop(&mut self) {} }\n}",
+            5,
+        ),
+        (
+            "struct E;\nimpl E {\n    const A: () = {\n        impl Drop for G { fn drop(&mut self) {} }\n    };\n}",
+            6,
+        ),
+        ("impl Drop for (G) { fn drop(&mut self) {} }", 3),
+        (
+            "mod m { trait Drop {} }\nuse m::*;\nimpl Drop for G { fn drop(&mut self) {} }",
+            5,
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let program = format!("{ghost}{code}\nfn main() {{}}\n");
+        let said = said_by("check", &format!("drop-found-{at}"), &program);
+        let start = format!("error[E0205] main.rsfx:{line}: ghost `G` has an `impl Drop`");
+        assert!(said.starts_with(&start), "{code}: {said}");
+    }
+
+    for (at, code) in [
+        "mod m { pub trait Drop {} }\nuse m::*;\nimpl Drop for G {}",
+        "fn f() {\n    trait Drop {}\n    impl Drop for G {}\n}",
+        "fn f() {\n    struct G;\n    impl Drop for G { fn drop(&mut self) {} }\n}",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let program = format!("{ghost}{code}\nfn main() {{}}\n");
+        let said = said_by("check", &format!("drop-own-{at}"), &program);
+        assert_eq!(said, "OK\n", "{code}");
+    }
 }

@@ -18,6 +18,7 @@ use crate::domain::no_swallow::check_no_swallow;
 use crate::domain::no_wildcard_match::check_no_wildcard_match;
 use crate::domain::seal_fields::check_seal_fields;
 use crate::domain::symbols::{Home, Placed, Symbols, Ty, names_of, submodule};
+use crate::domain::trait_impls::{StdTrait, TraitImpl, derived, impls_for_linear};
 
 /// Verify effect containment, STM isolation, linear resource consumption (1-to-1), that a
 /// `#[linear(ghost)]` holds nothing at run time ([`ghost`](crate::domain::ghost)),
@@ -38,8 +39,9 @@ pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
     }
     let symbols = Symbols::of(program);
     let mut diagnostics = Vec::new();
-    check_linear_not_copied(program, None, &mut diagnostics);
-    check_ghosts(program, &symbols, &mut diagnostics);
+    let impls = impls_for_linear(program, &symbols);
+    check_linear_not_copied(program, &symbols, &impls, &mut diagnostics);
+    check_ghosts(program, &symbols, &impls, &mut diagnostics);
     check_declared_names(program, None, &mut diagnostics);
     check_mocks(program, None, &symbols, &mut diagnostics);
     check_module_contracts(program, &symbols, &mut diagnostics);
@@ -523,10 +525,32 @@ fn check_port_structs(
     }
 }
 
-/// A `#[linear]` struct that derives `Clone` or `Copy` could be spent more than once.
+/// A `#[linear]` struct that has `Clone` or `Copy`, by `derive` or by an `impl` in `impls`,
+/// could be spent more than once.
 fn check_linear_not_copied(
     program: &Program,
+    symbols: &Symbols,
+    impls: &[TraitImpl],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    check_linear_not_derived(program, "", None, symbols, diagnostics);
+    for one in impls.iter().filter(|one| one.of.makes_a_second()) {
+        let message = format!(
+            "linear struct `{}` must not implement `{}`: its value could be used more than once",
+            one.name,
+            one.of.name()
+        );
+        let said = Diagnostic::new("E0202", message, one.line);
+        diagnostics.push(said.in_file(one.file.as_deref()));
+    }
+}
+
+/// The same of the `derive`s, for the linear structs of a module and of those inside of it.
+fn check_linear_not_derived(
+    program: &Program,
+    module: &str,
     within: Option<&str>,
+    symbols: &Symbols,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let file = program.file.as_deref().or(within);
@@ -534,9 +558,12 @@ fn check_linear_not_copied(
         match item {
             Item::LinearStruct(decl, _) => {
                 // One that cannot be read is said by rustc.
-                let derived = syn::parse_str::<syn::ItemStruct>(&decl.raw_struct)
-                    .is_ok_and(|read| read.attrs.iter().any(|attr| derives_copy(&attr.meta)));
-                if derived {
+                let read = syn::parse_str::<syn::ItemStruct>(&decl.raw_struct);
+                let has_derive = read.is_ok_and(|read| {
+                    let mut attrs = read.attrs.iter();
+                    attrs.any(|attr| derives_copy(&attr.meta, module, symbols))
+                });
+                if has_derive {
                     let said = Diagnostic::new(
                         "E0202",
                         format!(
@@ -548,8 +575,9 @@ fn check_linear_not_copied(
                     diagnostics.push(said.in_file(file));
                 }
             }
-            Item::ModInline { program, .. } => {
-                check_linear_not_copied(program, file, diagnostics);
+            Item::ModInline { name, program, .. } => {
+                let module = submodule(module, name);
+                check_linear_not_derived(program, &module, file, symbols, diagnostics);
             }
             _ => {}
         }
@@ -618,7 +646,7 @@ fn check_vacuous_contracts(placed: &Placed<'_>, diagnostics: &mut Vec<Diagnostic
 }
 
 /// Whether an attribute derives `Clone` or `Copy`, by itself or under a `cfg_attr`.
-fn derives_copy(attr: &syn::Meta) -> bool {
+fn derives_copy(attr: &syn::Meta, module: &str, symbols: &Symbols) -> bool {
     type Metas = syn::punctuated::Punctuated<syn::Meta, syn::Token![,]>;
     let syn::Meta::List(list) = attr else {
         return false;
@@ -627,13 +655,14 @@ fn derives_copy(attr: &syn::Meta) -> bool {
         return false;
     };
     if list.path.is_ident("derive") {
-        given.iter().any(|derived| {
-            let last = derived.path().segments.last();
-            last.is_some_and(|name| name.ident == "Clone" || name.ident == "Copy")
+        given.iter().any(|one| {
+            let of = derived(one.path(), module, symbols);
+            of.is_some_and(StdTrait::makes_a_second)
         })
     } else {
         // The first of a `cfg_attr` is its condition.
-        list.path.is_ident("cfg_attr") && given.iter().skip(1).any(derives_copy)
+        let mut given = given.iter().skip(1);
+        list.path.is_ident("cfg_attr") && given.any(|one| derives_copy(one, module, symbols))
     }
 }
 
