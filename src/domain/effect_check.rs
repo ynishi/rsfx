@@ -9,6 +9,7 @@ use crate::domain::module_contract::{check_handed_ports, check_module_contracts,
 use crate::domain::no_alloc::check_no_alloc;
 use crate::domain::no_swallow::check_no_swallow;
 use crate::domain::no_wildcard_match::check_no_wildcard_match;
+use crate::domain::seal_fields::check_seal_fields;
 use crate::domain::symbols::{Placed, Symbols};
 
 /// Verify effect containment, STM isolation, linear resource consumption (1-to-1), that a
@@ -31,6 +32,7 @@ pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
     check_no_alloc(program, &symbols, &mut diagnostics);
     check_no_swallow(program, &symbols, &mut diagnostics);
     check_no_wildcard_match(program, &symbols, &mut diagnostics);
+    check_seal_fields(program, &symbols, &mut diagnostics);
     check_port_structs(program, None, &symbols, &mut diagnostics);
     let (all_code, unreadable) = symbols.code_of(program);
     diagnostics.extend(unreadable);

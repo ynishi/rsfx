@@ -2,13 +2,15 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 use anyhow::{Result, bail};
-use syn::parse::Parser as _;
+use syn::ext::IdentExt;
+use syn::parse::{ParseStream, Parser as _};
+use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 
 use crate::domain::ast::{
     Attr, Contract, ContractKind, DocComment, Effect, EffectAliasDecl, EffectGrade, EffectMethod,
     EffectSet, EffectSpec, EffectTraitDecl, FnDecl, ImplBlock, Item, LinearMark, MockDecl,
-    ModuleContract, Program, RawMember, Span, StateTransition, StructDecl,
+    ModuleContract, Program, RawMember, SealedField, Span, StateTransition, StructDecl,
 };
 use crate::domain::body::parse_body;
 
@@ -1366,12 +1368,59 @@ fn extract_module_contract(attrs: &[Attr], line: usize) -> Result<(String, Modul
             contract.no_swallow = true;
         } else if attr.is_no_wildcard_match() {
             contract.no_wildcard_match = true;
+        } else if let Some(sealed) = seal_fields(&attr.text) {
+            contract.seal_fields.push(sealed);
         } else {
             pass_through.push(attr.text.clone());
         }
     }
 
     Ok((pass_through.join("\n"), contract))
+}
+
+/// What a `#[seal_fields(Type::field, ..)]` names, or what is wrong with it (`None`: it is another
+/// attribute).
+pub fn seal_fields(attr: &str) -> Option<Result<Vec<SealedField>, String>> {
+    if !attr.contains(SEAL_FIELDS) {
+        return None;
+    }
+    let attrs = syn::Attribute::parse_outer.parse_str(attr).ok()?;
+    let attr = attrs.iter().find(|attr| is_seal_fields(attr))?;
+    let fields = |input: ParseStream<'_>| {
+        Punctuated::<_, syn::Token![,]>::parse_terminated_with(input, sealed_field)
+    };
+    Some(match &attr.meta {
+        syn::Meta::List(list) => match fields.parse2(list.tokens.clone()) {
+            Ok(fields) if fields.is_empty() => Err("it names no field".to_string()),
+            Ok(fields) => Ok(fields.into_iter().collect::<Vec<SealedField>>()),
+            Err(error) => Err(error.to_string()),
+        },
+        _ => Err("it names no field".to_string()),
+    })
+}
+
+const SEAL_FIELDS: &str = "seal_fields";
+
+pub fn is_seal_fields(attr: &syn::Attribute) -> bool {
+    attr.path().is_ident(SEAL_FIELDS)
+}
+
+/// `path::Type::field`, or `path::Type::0`.
+fn sealed_field(input: ParseStream<'_>) -> syn::Result<SealedField> {
+    let mut of = vec![syn::Ident::parse_any(input)?.to_string()];
+    loop {
+        if of.len() == 1 || input.peek(syn::Token![::]) {
+            input.parse::<syn::Token![::]>()?;
+        } else {
+            let field = of.pop().unwrap_or_default();
+            return Ok(SealedField { of, field });
+        }
+        if input.peek(syn::LitInt) {
+            let field = input.parse::<syn::Index>()?.index.to_string();
+            return Ok(SealedField { of, field });
+        }
+        of.push(syn::Ident::parse_any(input)?.to_string());
+    }
 }
 
 /// An item that rsfx passes on as it is.

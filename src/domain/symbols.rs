@@ -7,20 +7,37 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use proc_macro2::{TokenStream, TokenTree};
+use quote::ToTokens;
 use syn::parse::{ParseStream, Parser};
 use syn::spanned::Spanned;
 
 use crate::domain::ast::{
-    Diagnostic, Effect, EffectMethod, EffectSet, EffectTraitDecl, FnDecl, Given, ImplBlock, Item,
-    Program, Span, StateTransition, UnresolvedEffect, Why,
+    Contract, ContractKind, Diagnostic, Effect, EffectMethod, EffectSet, EffectTraitDecl, FnDecl,
+    Given, ImplBlock, Item, Program, Span, StateTransition, UnresolvedEffect, Why,
 };
 use crate::domain::std_effects::{
     is_cell, outside_effect, static_effect, std_effect, std_method_effect,
 };
 use crate::domain::types::{COLLECTED, ITERATOR, Returns, is_container};
 
+/// Where a type was declared, as far as that is known. Two types may have one name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Home {
+    #[default]
+    Unknown,
+    /// Not followed yet: the path it is written with. [`Symbols::settle`] follows it.
+    Written(Vec<String>),
+    /// The same of a trait, where that is all that is known of a value: one of another crate does
+    /// not say where the type of the value is from.
+    Bound(Vec<String>),
+    /// In this module of the program, under this name.
+    Own { module: String, name: String },
+    /// In another crate.
+    Outside,
+}
+
 /// A type as far as the checks need it: its last name and its arguments.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Ty {
     pub name: String,
     pub args: Vec<Ty>,
@@ -29,7 +46,21 @@ pub struct Ty {
     pub also: Vec<String>,
     /// An `#[effect] struct` put together here: for the ports in it was asked then.
     pub is_made: bool,
+    pub home: Home,
 }
+
+/// Where it was declared is left out: most checks know a type by its name alone.
+impl PartialEq for Ty {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.args == other.args
+            && self.by_ref == other.by_ref
+            && self.also == other.also
+            && self.is_made == other.is_made
+    }
+}
+
+impl Eq for Ty {}
 
 /// A type as it is written, with the module it is written in.
 struct Written {
@@ -57,7 +88,20 @@ impl Ty {
             by_ref: false,
             also: Vec::new(),
             is_made: false,
+            home: Home::Unknown,
         }
+    }
+
+    pub fn at(mut self, home: Home) -> Self {
+        self.home = home;
+        self
+    }
+
+    /// The same, when it is not sure which of the types of its name it is.
+    pub fn of_any_home(mut self) -> Self {
+        self.home = Home::Unknown;
+        self.args = self.args.into_iter().map(Self::of_any_home).collect();
+        self
     }
 
     pub fn tuple(parts: Vec<Option<Ty>>) -> Self {
@@ -142,6 +186,7 @@ impl Ty {
     pub fn replace_self(mut self, owner: &str) -> Self {
         if self.name == "Self" {
             self.name = owner.to_string();
+            self.home = Home::Written(vec![owner.to_string()]);
         }
         self.args = self
             .args
@@ -178,7 +223,7 @@ impl Ty {
                         .collect(),
                     _ => Vec::new(),
                 };
-                Self::with(&last.ident.to_string(), args)
+                Self::with(&last.ident.to_string(), args).at(Home::Written(names_of(&path.path)))
             }
             syn::Type::Reference(inner) => Self::read(&inner.elem, full).referenced(),
             syn::Type::Paren(inner) => Self::read(&inner.elem, full),
@@ -225,20 +270,20 @@ impl Ty {
     }
 
     fn of_bounds<'a>(bounds: impl IntoIterator<Item = &'a syn::TypeParamBound>) -> Self {
-        let mut names = bounds.into_iter().filter_map(|bound| match bound {
-            syn::TypeParamBound::Trait(bound) => bound
-                .path
-                .segments
-                .last()
-                .map(|last| last.ident.to_string())
-                .filter(|name| !matches!(name.as_str(), "Send" | "Sync" | "Sized" | "Unpin")),
+        let mut paths = bounds.into_iter().filter_map(|bound| match bound {
+            syn::TypeParamBound::Trait(bound) => {
+                let path = names_of(&bound.path);
+                let marks = ["Send", "Sync", "Sized", "Unpin"];
+                (!marks.contains(&path.last()?.as_str())).then_some(path)
+            }
             _ => None,
         });
+        let first = paths.next().unwrap_or_else(|| vec![UNKNOWN.to_string()]);
         Self {
-            name: names.next().unwrap_or_else(|| UNKNOWN.to_string()),
-            also: names.collect(),
-            ..Self::named(UNKNOWN)
+            also: paths.filter_map(|mut path| path.pop()).collect(),
+            ..Self::named(first.last().map_or(UNKNOWN, String::as_str))
         }
+        .at(Home::Bound(first))
     }
 
     /// What a method call on the value reaches through `Box`, `Rc` and `Arc`.
@@ -386,6 +431,10 @@ pub struct Symbols {
     /// The same, read by `Ty::full`.
     full_fields: HashMap<(String, String), Ty>,
     pub types: BTreeSet<String>,
+    /// The types and the traits by module and name, with the fields of those that are structs.
+    declared: BTreeMap<(String, String), Option<Vec<String>>>,
+    /// The names more than one module has a type of: `shapes` and the fields know the last alone.
+    shared_names: BTreeSet<String>,
     /// The fields as their structs write them, until every alias is known.
     written_fields: HashMap<(String, String), Written>,
     /// The `use`s of each module.
@@ -499,6 +548,8 @@ pub struct Placed<'a> {
     pub func: Cow<'a, FnDecl>,
     pub module: String,
     pub owner: Option<String>,
+    /// Where the `owner` was declared.
+    pub owner_home: Home,
     /// The trait each type parameter in scope is bound by.
     pub bounds: HashMap<String, Ty>,
     /// The effect it is a handler's method of (`impl EffectTrait for T`): the place where
@@ -572,6 +623,7 @@ impl<'a> Placed<'a> {
             func: Cow::Borrowed(func),
             module: module.to_string(),
             owner: None,
+            owner_home: Home::Unknown,
             bounds: HashMap::new(),
             handles: None,
             of_trait: false,
@@ -588,7 +640,11 @@ impl Symbols {
     /// The methods of an `impl` that rsfx lowers.
     pub fn methods_of<'a>(&self, block: &'a ImplBlock, module: &str) -> Vec<Placed<'a>> {
         let header = syn::parse_str::<syn::ItemImpl>(&format!("{} {{}}", block.header)).ok();
-        let owner = header.as_ref().map(|header| Ty::of(&header.self_ty).name);
+        let owner = header.as_ref().map(|header| Ty::of(&header.self_ty));
+        let owner_home = owner
+            .clone()
+            .map_or(Home::Unknown, |owner| self.settle(owner, module).home);
+        let owner = owner.map(|owner| owner.name);
         let of_trait = header.as_ref().and_then(|header| header.trait_.as_ref());
         let handles = of_trait.and_then(|(_, path, _)| self.effect_named(&names_of(path), module));
         let trait_name = of_trait.and_then(|(_, path, _)| names_of(path).pop());
@@ -599,6 +655,7 @@ impl Symbols {
             .iter()
             .map(|func| Placed {
                 owner: owner.clone(),
+                owner_home: owner_home.clone(),
                 bounds: bounds.clone(),
                 handles: handles.cloned(),
                 of_trait,
@@ -712,6 +769,7 @@ impl Symbols {
             match item {
                 Item::EffectTrait(decl) => {
                     self.effects.insert(decl.name.clone(), decl.effect.clone());
+                    self.declare(decl.name.clone(), module, None);
                     for method in &decl.methods {
                         self.ops.insert(
                             (decl.effect.clone(), method.name.clone()),
@@ -759,6 +817,8 @@ impl Symbols {
                     self.collect_fields(name.clone(), &decl.fields, module);
                     self.params
                         .insert(name.clone(), type_params(&decl.generics));
+                    let fields = self.shapes.get(&name).cloned();
+                    self.declare(name.clone(), module, fields);
                     self.types.insert(name);
                 }
                 syn::Item::Enum(decl) => {
@@ -772,8 +832,10 @@ impl Symbols {
                     self.variants.insert(name.clone(), variants);
                     self.params
                         .insert(name.clone(), type_params(&decl.generics));
+                    self.declare(name.clone(), module, None);
                     self.types.insert(name);
                 }
+                syn::Item::Trait(decl) => self.declare(decl.ident.to_string(), module, None),
                 syn::Item::Use(item) => self
                     .imports
                     .entry(module.to_string())
@@ -833,6 +895,15 @@ impl Symbols {
                 _ => {}
             }
         }
+    }
+
+    /// Note a type or a trait of a module, with its fields if it is a struct.
+    fn declare(&mut self, name: String, module: &str, fields: Option<Vec<String>>) {
+        let is_elsewhere = |(of, one): &(String, String)| *one == name && of != module;
+        if self.declared.keys().any(is_elsewhere) {
+            self.shared_names.insert(name.clone());
+        }
+        self.declared.insert((module.to_string(), name), fields);
     }
 
     fn collect_fields(&mut self, owner: String, fields: &syn::Fields, module: &str) {
@@ -1001,6 +1072,69 @@ impl Symbols {
         TypeAt::Other
     }
 
+    /// Where the type a path leads to was declared, through `use` and `type`. What cannot be told
+    /// (a type parameter, `T::Item`, a name of no `use`) is not said to be of another crate.
+    pub fn home_of(&self, path: &[String], module: &str, uses: &Imports) -> Home {
+        let mut found = self.expand_with(path, module, uses);
+        for _ in 0..MOST_STEPS {
+            let own = found.iter().find_map(|found| match found.path.as_slice() {
+                [name] => Some((found.module.clone(), name.clone())),
+                _ => None,
+            });
+            let of_program = found.iter().find_map(|found| match found.path.as_slice() {
+                [name] => {
+                    let key = (found.module.clone(), name.clone());
+                    self.declared.contains_key(&key).then_some(key)
+                }
+                _ => None,
+            });
+            if let Some((module, name)) = of_program {
+                return Home::Own { module, name };
+            }
+            if let Some(target) = own.as_ref().and_then(|own| self.aliases.get(own)) {
+                let (Home::Written(path), Some((module, _))) = (&target.home, own) else {
+                    return Home::Unknown;
+                };
+                found = self.expand(path, &module);
+                continue;
+            }
+            // A crate has a small first letter, a type parameter a capital one.
+            let is_crate = |found: &Found| {
+                let first = found.path.first().and_then(|first| first.chars().next());
+                found.path.len() > 1 && first.is_some_and(|ch| ch.is_lowercase() || ch == '_')
+            };
+            return match found.first() {
+                Some(first) if is_crate(first) => Home::Outside,
+                _ => Home::Unknown,
+            };
+        }
+        Home::Unknown
+    }
+
+    /// With the path followed, if it is one.
+    pub fn followed(&self, home: Home, module: &str, uses: &Imports) -> Home {
+        match home {
+            Home::Written(path) => self.home_of(&path, module, uses),
+            Home::Bound(path) => match self.home_of(&path, module, uses) {
+                Home::Outside => Home::Unknown,
+                own => own,
+            },
+            known => known,
+        }
+    }
+
+    /// The fields of a struct of the program (`None`: it is no struct of it).
+    pub fn fields_at(&self, module: &str, name: &str) -> Option<&[String]> {
+        let key = (module.to_string(), name.to_string());
+        self.declared.get(&key)?.as_deref()
+    }
+
+    /// Whether what is looked up by the name of a type of this home alone, as the type of a field
+    /// or what a method gives, is of that type: no other of the program has its name.
+    pub fn is_only_one(&self, home: &Home) -> bool {
+        matches!(home, Home::Own { name, .. } if !self.shared_names.contains(name))
+    }
+
     pub fn has_ghosts(&self) -> bool {
         !self.ghosts.is_empty()
     }
@@ -1154,6 +1288,7 @@ impl Symbols {
     }
 
     fn settle_within(&self, mut ty: Ty, module: &str, depth: usize) -> Ty {
+        ty.home = self.followed(ty.home, module, &Imports::default());
         ty.args = ty
             .args
             .into_iter()
@@ -1175,6 +1310,9 @@ impl Symbols {
         if let Some(target) = self.aliases.get(&(module.to_string(), ty.name.clone())) {
             let mut target = self.settle_within(target.clone(), module, depth + 1);
             target.by_ref |= ty.by_ref;
+            if ty.home != Home::Unknown {
+                target.home = ty.home;
+            }
             if target.args.is_empty() || target.args.len() == ty.args.len() {
                 target.args = ty.args;
             }
@@ -1457,7 +1595,9 @@ impl Symbols {
                     code.push(raw.value(&item.mac.path, item));
                 }
                 syn::Item::Impl(block) => {
-                    let owner = Ty::of(&block.self_ty).name;
+                    let owner = Ty::of(&block.self_ty);
+                    let owner_home = self.settle(owner.clone(), module).home;
+                    let owner = owner.name;
                     let handles = block
                         .trait_
                         .as_ref()
@@ -1469,6 +1609,7 @@ impl Symbols {
                             _ => continue,
                         };
                         placed.owner = Some(owner.clone());
+                        placed.owner_home = owner_home.clone();
                         placed.bounds = bounds_of(&block.generics);
                         placed.handles = handles.cloned();
                         placed.of_trait = block.trait_.is_some();
@@ -1493,6 +1634,10 @@ impl Symbols {
                             _ => continue,
                         };
                         placed.owner = Some(name.clone());
+                        placed.owner_home = Home::Own {
+                            module: module.to_string(),
+                            name: name.clone(),
+                        };
                         placed.handles = handles.cloned();
                         code.push(placed);
                     }
@@ -2192,6 +2337,7 @@ impl RawCode<'_> {
             }),
             module: self.module.to_string(),
             owner: None,
+            owner_home: Home::Unknown,
             bounds: HashMap::new(),
             handles: None,
             of_trait: false,
@@ -2257,6 +2403,42 @@ fn contracts_of<'a>(placed: &Placed<'a>) -> Vec<Placed<'a>> {
             code
         })
         .collect()
+}
+
+/// The contracts of a function as code that is handed what the function is, and `result`.
+pub fn contracts_with_args<'a>(placed: &Placed<'a>) -> Vec<Placed<'a>> {
+    let func = &*placed.func;
+    // A `where` clause may stand behind the type.
+    let given = func.return_type.as_deref().and_then(|text| {
+        let first = |input: ParseStream<'_>| {
+            let ty: syn::Type = input.parse()?;
+            input.parse::<TokenStream>()?;
+            Ok(ty)
+        };
+        first.parse_str(text).ok()
+    });
+    let given = given.map_or_else(|| "()".to_string(), |ty| ty.to_token_stream().to_string());
+    let params = func.params.trim();
+    let params = params.strip_suffix(')').unwrap_or(params).trim_end();
+    let comma = if params.ends_with(['(', ',']) {
+        ""
+    } else {
+        ","
+    };
+    let of = |contract: &Contract| {
+        let mut code = placed.clone();
+        code.is_contract = true;
+        let func = code.func.to_mut();
+        // `requires` speaks of what is there before there is a `result`.
+        if contract.kind != ContractKind::Requires {
+            func.params = format!("{params}{comma} result: {given})");
+        }
+        func.body = format!("{{ {} }}", contract.expr);
+        (func.span, func.body_span) = (contract.span, contract.span);
+        func.contracts.clear();
+        code
+    };
+    func.contracts.iter().map(of).collect()
 }
 
 fn idents_of(tokens: TokenStream, names: &mut Vec<String>) {
@@ -2345,6 +2527,14 @@ pub fn submodule(module: &str, name: &str) -> String {
     } else {
         format!("{module}::{name}")
     }
+}
+
+/// Whether a module is `outer`, or stands inside of it.
+pub fn is_within(module: &str, outer: &str) -> bool {
+    outer.is_empty()
+        || module
+            .strip_prefix(outer)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
 }
 
 pub fn parent(module: &str) -> &str {

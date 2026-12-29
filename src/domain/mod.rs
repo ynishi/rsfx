@@ -19,6 +19,7 @@ pub mod pattern;
 pub mod pbt_lower;
 pub mod reach;
 pub mod rule_scope;
+pub mod seal_fields;
 pub mod std_effects;
 pub mod symbols;
 pub mod test_code;

@@ -1,0 +1,39 @@
+// A field that one module alone may use, though another one declares its struct.
+
+mod model {
+    pub struct Header {
+        pub name: String,
+        // As it came over the wire: what it means is for `policy` to say.
+        pub raw: String,
+    }
+
+    // To make a value is free to all: nothing is read out of the raw text here.
+    pub fn header(name: &str, raw: &str) -> Header {
+        Header { name: name.to_string(), raw: raw.to_string() }
+    }
+}
+
+#[seal_fields(Header::raw)]
+mod policy {
+    use super::model::Header;
+
+    pub fn is_private(header: &Header) -> bool {
+        header.raw.split(',').any(|part| part.trim() == "private")
+    }
+}
+
+mod cache {
+    use super::model::Header;
+
+    // `header.raw.contains("private")` here is E0412: ask `policy`.
+    pub fn may_store(header: &Header) -> bool {
+        !super::policy::is_private(header)
+    }
+}
+
+fn main() with { Console } {
+    for raw in ["max-age=60", "private, max-age=60"] {
+        let header = model::header("cache-control", raw);
+        println!("{}: {raw} -> store: {}", header.name, cache::may_store(&header));
+    }
+}

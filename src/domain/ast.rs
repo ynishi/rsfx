@@ -514,8 +514,16 @@ pub struct RawMember {
     pub span: Span,
 }
 
+/// A field that `#[seal_fields(..)]` names: `ast::Attr::text`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedField {
+    /// The path of its struct, as seen from inside of the module.
+    pub of: Vec<String>,
+    pub field: String,
+}
+
 /// Architecture-level contract attached to a `mod` declaration:
-/// `#[allow_effects(...)]`, `#[deps(...)]`, and `#[require_contracts]`.
+/// `#[allow_effects(...)]`, `#[deps(...)]`, `#[seal_fields(...)]`, and `#[require_contracts]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModuleContract {
     pub allow_effects: Option<EffectSet>,
@@ -527,6 +535,8 @@ pub struct ModuleContract {
     pub no_alloc: bool,
     pub no_swallow: bool,
     pub no_wildcard_match: bool,
+    /// What each `#[seal_fields(..)]` names, or what is wrong with it.
+    pub seal_fields: Vec<Result<Vec<SealedField>, String>>,
 }
 
 /// Top-level item in an `.rsfx` source file.

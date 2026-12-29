@@ -17,7 +17,6 @@ use crate::domain::ast::{
     Diagnostic, Effect, EffectGrade, EffectSet, EffectSpec, FnDecl, StateTransition,
 };
 use crate::domain::body::{Body, parse_body};
-use crate::domain::no_alloc::uses_and_names;
 use crate::domain::pattern::{is_plain, takes_any};
 use crate::domain::std_effects::{io_function, outside, outside_effect, static_effect};
 use crate::domain::symbols::{
@@ -153,21 +152,7 @@ fn said_once(
 
 /// The types in the body, for what the walk does not know: it stops where a container begins.
 pub fn read(placed: &Placed<'_>, symbols: &Symbols) -> Reading {
-    let func = &*placed.func;
-    let mut uses = Imports::default();
-    if let Ok(tokens) = func.body.parse() {
-        uses_and_names(tokens, &mut uses, &mut BTreeSet::new());
-    }
-    let mut bounds = placed.bounds.clone();
-    bounds.extend(params_of(func).bounds);
-    let place = types::Place {
-        func,
-        module: &placed.module,
-        owner: placed.owner.as_deref(),
-        uses: &uses,
-        bounds: &bounds,
-    };
-    types::read(place, symbols, symbols)
+    types::read_placed(placed, &types::uses_in(&placed.func), symbols, symbols)
 }
 
 /// How often an effect was used: at least `min`, at most `max` times (`None`: no bound).
@@ -3445,21 +3430,33 @@ fn binds_by_value(pat: &Pat) -> bool {
     }
 }
 
+/// `matches!(value, pattern if guard)`
+pub struct Matches {
+    pub value: Expr,
+    pub pat: Pat,
+    pub guard: Option<Expr>,
+}
+
+pub fn matches_args(mac: &syn::Macro) -> Option<Matches> {
+    let parser = |input: ParseStream<'_>| {
+        let value = input.parse()?;
+        input.parse::<syn::Token![,]>()?;
+        let pat = Pat::parse_multi_with_leading_vert(input)?;
+        let guard = match input.parse::<Option<syn::Token![if]>>()? {
+            Some(_) => Some(input.parse()?),
+            None => None,
+        };
+        input.parse::<Option<syn::Token![,]>>()?;
+        Ok(Matches { value, pat, guard })
+    };
+    parser.parse2(mac.tokens.clone()).ok()
+}
+
 /// The expressions among a macro's arguments (`None`: they cannot be read as such).
 pub fn macro_args(name: &str, mac: &syn::Macro) -> Option<Vec<Expr>> {
     if name == "matches" {
-        // `matches!(value, pattern if guard)`
-        let parser = |input: ParseStream<'_>| {
-            let mut args = vec![input.parse::<Expr>()?];
-            input.parse::<syn::Token![,]>()?;
-            Pat::parse_multi_with_leading_vert(input)?;
-            if input.parse::<Option<syn::Token![if]>>()?.is_some() {
-                args.push(input.parse()?);
-            }
-            input.parse::<Option<syn::Token![,]>>()?;
-            Ok(args)
-        };
-        return parser.parse2(mac.tokens.clone()).ok();
+        let Matches { value, guard, .. } = matches_args(mac)?;
+        return Some(std::iter::once(value).chain(guard).collect());
     }
     if let Ok(args) = mac.parse_body_with(Punctuated::<Expr, syn::Token![,]>::parse_terminated) {
         return Some(args.into_iter().collect());

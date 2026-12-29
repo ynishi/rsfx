@@ -25,20 +25,18 @@
 //!   duplicated on the same function, or placed on a body with no error-swallowing pattern).
 //!   Fix by removing the redundant attribute.
 
-use std::collections::BTreeSet;
-
-use proc_macro2::{Span as ProcSpan, TokenStream};
+use proc_macro2::Span as ProcSpan;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 
 use crate::domain::ast::{Attr, Diagnostic, Program};
 use crate::domain::body::parse_body;
 use crate::domain::contract_check::{ReasonAttr, parse_reason_attr};
-use crate::domain::no_alloc::{ProgramReturns, uses_and_names};
+use crate::domain::no_alloc::ProgramReturns;
 use crate::domain::opt_out::{self, OptOut, OptOutRule};
 use crate::domain::rule_scope::{RuleScope, any_function};
-use crate::domain::symbols::{Imports, Placed, Symbols, Ty, params_of};
-use crate::domain::types::{self, Place, Reading, Returns};
+use crate::domain::symbols::{Placed, Symbols, Ty};
+use crate::domain::types::{self, Reading, Returns};
 
 /// `#[allow_swallow = "..."]`, the opt-out of `#[no_swallow]`.
 const ALLOW_SWALLOW: OptOutRule = OptOutRule {
@@ -123,22 +121,7 @@ pub fn scan_swallows(
     let Ok(body) = parse_body(&func.body, func.body_span.line) else {
         return Vec::new();
     };
-    let mut uses = Imports::default();
-    let mut names = BTreeSet::new();
-    if let Ok(tokens) = func.body.parse::<TokenStream>() {
-        uses_and_names(tokens, &mut uses, &mut names);
-    }
-    let params = params_of(func);
-    let mut bounds = placed.bounds.clone();
-    bounds.extend(params.bounds);
-    let place = Place {
-        func,
-        module: &placed.module,
-        owner: placed.owner.as_deref(),
-        uses: &uses,
-        bounds: &bounds,
-    };
-    let reading = types::read(place, symbols, returns);
+    let reading = types::read_placed(placed, &types::uses_in(func), symbols, returns);
     let mut scanner = SwallowScanner {
         first_line: func.body_span.line,
         reading,
