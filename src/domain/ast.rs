@@ -1,6 +1,8 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
@@ -499,6 +501,77 @@ pub struct Contract {
     pub kind: ContractKind,
     pub expr: String,
     pub span: Span,
+    /// Told of the whole program at once, by [`old::resolve`](crate::domain::old::resolve).
+    #[serde(skip)]
+    pub olds: Olds,
+}
+
+impl Contract {
+    /// Its values from before the call, in the order they stand. One that is misused has none.
+    pub fn before(&self) -> &[Old] {
+        match &self.olds {
+            Olds::Before(all) => all,
+            Olds::Misused(_) => &[],
+        }
+    }
+
+    /// The expression for who asks what it speaks of, and not when: an `old(..)` is there as what is
+    /// in it. The word is blank, and a comma behind what is in it (which would make a tuple of it), so
+    /// that all the rest stands where it stood.
+    pub fn read_through(&self) -> Cow<'_, str> {
+        let mut text = Cow::Borrowed(self.expr.as_str());
+        for old in self.before() {
+            let word = old.whole.start..old.whole.start + Old::WORD.len();
+            let behind = old.inner.end..old.whole.end;
+            let text = text.to_mut();
+            text.replace_range(word, &" ".repeat(Old::WORD.len()));
+            let without = text[behind.clone()].replace(',', " ");
+            text.replace_range(behind, &without);
+        }
+        text
+    }
+}
+
+/// What the `old(..)`s of a contract stand for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Olds {
+    /// Each a value from before the call, in the order they stand. Of most contracts there is none.
+    Before(Vec<Old>),
+    /// One cannot stand for such a value.
+    Misused(Misused),
+}
+
+impl Default for Olds {
+    fn default() -> Self {
+        Self::Before(Vec::new())
+    }
+}
+
+/// An `old(..)`: where it stands in the text of its contract, and what is in its parentheses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Old {
+    pub whole: Range<usize>,
+    /// From behind the `(` to the end of the expression: a comma behind that is not in it.
+    pub inner: Range<usize>,
+}
+
+impl Old {
+    pub const WORD: &'static str = "old";
+}
+
+/// Why an `old(..)` cannot stand for a value from before the call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Misused {
+    InRequires,
+    /// It speaks of `result`.
+    OfResult,
+    InAnother,
+    /// Not one expression is in its parentheses.
+    NotOne,
+    /// It speaks of this name, which the contract itself binds outside of it.
+    OfBound(String),
+    /// It stands among the arguments of this macro, which cannot be read.
+    InMacro(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

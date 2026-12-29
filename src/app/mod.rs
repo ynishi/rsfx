@@ -17,6 +17,7 @@ use crate::domain::effect_check::{check_effects, effects_declared_twice};
 use crate::domain::effect_names;
 use crate::domain::judged::{Judged, Lacks, Looked, doubted, judge};
 use crate::domain::lower::{CoversIn, LoweredRust, lower_to_rust, lower_with};
+use crate::domain::old;
 use crate::domain::parser::read_source;
 use crate::domain::pbt_lower::{Asked, LeftOut, LoweredPbt, lower_to_pbt};
 use crate::domain::symbols::{Lines, lines_of_functions};
@@ -49,13 +50,14 @@ pub fn load_program(store: &dyn SourceStore, entry: &Path) -> Result<Program> {
     read_program(store, entry).map(settled)
 }
 
-/// The same before the names of its effects are settled.
+/// The same before the names of its effects are settled, and what an `old(..)` stands for.
 fn read_program(store: &dyn SourceStore, entry: &Path) -> Result<Program> {
     read_file(store, entry, dir_of(entry), &mut Vec::new())
 }
 
 fn settled(mut program: Program) -> Program {
     effect_names::resolve(&mut program);
+    old::resolve(&mut program);
     program
 }
 

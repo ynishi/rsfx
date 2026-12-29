@@ -478,6 +478,8 @@ pub struct Symbols {
     led: RefCell<HashMap<(String, Vec<String>, usize), Vec<Found>>>,
     /// The functions of `extern "C" { .. }`, with the module they are in.
     foreign: Vec<(String, String)>,
+    /// What is `safe` there, which `syn` does not read. Only [`Self::is_called`] asks for it.
+    foreign_safe: BTreeSet<(String, String)>,
     /// [`Program::taken`].
     taken: BTreeMap<Effect, String>,
 }
@@ -545,6 +547,8 @@ impl Imports {
 pub struct Found {
     pub module: String,
     pub path: Vec<String>,
+    /// Whether a `use` names it on the way, and not only a `use ..::*` may bring it.
+    pub by_use: bool,
 }
 
 /// What a type is, as far as who asks for a `#[linear]` struct needs it.
@@ -944,6 +948,11 @@ impl Symbols {
                             syn::ForeignItem::Static(item) => {
                                 let key = (module.to_string(), item.ident.to_string());
                                 self.written_statics.insert(key, None);
+                            }
+                            syn::ForeignItem::Verbatim(item) => {
+                                let name = safe_name(item);
+                                let key = name.map(|name| (module.to_string(), name));
+                                self.foreign_safe.extend(key);
                             }
                             _ => {}
                         }
@@ -1707,9 +1716,11 @@ impl Symbols {
             steps: way.steps + 1,
             ..way
         };
+        let by_use = way.by_use;
         let here = |path: Vec<String>| Found {
             module: module.to_string(),
             path,
+            by_use,
         };
         let Some((first, rest)) = path.split_first() else {
             return;
@@ -1760,7 +1771,13 @@ impl Symbols {
             let whole: Vec<String> = one.path.iter().chain(rest).cloned().collect();
             // `use anyhow::anyhow;`: `anyhow::Result` is of the crate still.
             if one.path.first() == Some(first) {
-                found.push(here(if rest.is_empty() { whole } else { path }));
+                found.push(match rest {
+                    [] => Found {
+                        by_use: true,
+                        ..here(whole)
+                    },
+                    _ => here(path),
+                });
                 return;
             }
             // The `use` writes where the name is, and rustc says whether that can be seen.
@@ -1769,6 +1786,8 @@ impl Symbols {
             next = Way {
                 len: whole.len(),
                 guesses: 0,
+                // Of a longer path, the `use` names what the last name is looked for in.
+                by_use: by_use || rest.is_empty(),
                 ..next
             };
             self.follow(whole, module, next, seen, found);
@@ -2556,6 +2575,35 @@ impl Symbols {
         )
     }
 
+    /// Whether `name(..)` in `module` is a call of what the program has by that name: a function, a
+    /// `struct Name(..);`, a variant of an enum, a `const` or a `static` that holds one, or what a
+    /// `use` names. What only a `use krate::*;` may bring from another crate is not known, and not
+    /// counted.
+    pub fn is_called(&self, name: &str, module: &str) -> bool {
+        let found = self.expand(&[name.to_string()], module);
+        found.iter().any(|found| match found.path.as_slice() {
+            _ if found.by_use => true,
+            [name] => {
+                let is_function = |sig: &FnSig| {
+                    sig.owner.is_none() && sig.module == found.module && sig.name == *name
+                };
+                let key = (found.module.clone(), name.clone());
+                let fields = self.declared.get(&key);
+                let is_tuple = fields
+                    .and_then(|fields| fields.as_ref()?.first())
+                    .is_some_and(|first| first == "0");
+                is_tuple
+                    || self.fns.iter().any(is_function)
+                    || self.is_constant(std::slice::from_ref(found))
+                    || self.foreign.contains(&key)
+                    || self.foreign_safe.contains(&key)
+            }
+            _ => self
+                .variant_among(std::slice::from_ref(found), None)
+                .is_some(),
+        })
+    }
+
     /// The method `name` of a value of type `ty` (`None`: the type is not known here).
     pub fn method(&self, ty: Option<&Ty>, name: &str) -> Callee<'_> {
         let ty = ty.map(Ty::pointee).filter(|ty| ty.is_known());
@@ -2806,7 +2854,7 @@ fn contracts_of<'a>(placed: &Placed<'a>) -> Vec<Placed<'a>> {
                 line: contract.span.line,
                 module: &placed.module,
             };
-            let body = format!("{{ {} }}", contract.expr);
+            let body = format!("{{ {} }}", contract.read_through());
             let mut code = raw.code(
                 placed.func.name.clone(),
                 body,
@@ -2848,7 +2896,7 @@ pub fn contracts_with_args<'a>(placed: &Placed<'a>) -> Vec<Placed<'a>> {
         if contract.kind != ContractKind::Requires {
             func.params = format!("{params}{comma} result: {given})");
         }
-        func.body = format!("{{ {} }}", contract.expr);
+        func.body = format!("{{ {} }}", contract.read_through());
         (func.span, func.body_span) = (contract.span, contract.span);
         func.contracts.clear();
         code
@@ -2955,6 +3003,8 @@ struct Way {
     guesses: usize,
     /// Whether an alias ends it.
     to_alias: bool,
+    /// [`Found::by_use`].
+    by_use: bool,
     /// Those on the way.
     brought: Brought,
 }
@@ -3116,6 +3166,19 @@ fn closure_type_params_of(generics: &syn::Generics) -> BTreeSet<String> {
         }
     }
     set
+}
+
+/// The name of a `safe fn` or a `safe static` of an `extern "C" { .. }`.
+pub fn safe_name(item: &TokenStream) -> Option<String> {
+    let mut tokens = item.clone().into_iter();
+    tokens.find(
+        |token| matches!(token, TokenTree::Ident(word) if word == "fn" || word == "static"),
+    )?;
+    let mut names = tokens.filter_map(|token| match token {
+        TokenTree::Ident(name) if name != "mut" => Some(name.to_string()),
+        _ => None,
+    });
+    names.next()
 }
 
 pub fn params_of(func: &FnDecl) -> Params {

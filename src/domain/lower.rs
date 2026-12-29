@@ -14,7 +14,7 @@ use crate::domain::contract_check::parse_no_contract;
 use crate::domain::flow::{Edits, capability_param};
 use crate::domain::no_swallow::parse_allow_swallow;
 use crate::domain::no_wildcard_match::parse_allow_wildcard_match;
-use crate::domain::symbols::{Open, Placed, Symbols, submodule};
+use crate::domain::symbols::{Open, Placed, Symbols, params_of, submodule};
 use crate::domain::types::{Copies, copies};
 use crate::domain::verus_lower::{names, where_at};
 
@@ -398,13 +398,14 @@ fn lower_function(
             && parse_allow_wildcard_match(attr).is_none()
     };
     let after = After {
-        contracts: checked_after(func, covers),
+        contracts: Looked::all(checked_after(func, covers)),
         covers,
         placed,
     };
     let qualifiers = func.qualifiers;
     let is_const = qualifiers.is_const;
-    let is_split = !after.contracts.is_empty() && !placed.of_trait;
+    let in_closure = body_in_closure(placed, covers);
+    let is_split = !after.contracts.is_empty() && !in_closure;
     // For a split non-const fn, the public function is a wrapper and the body stands in
     // `__rsfx_body_*`: omit `expect` on the wrapper so it checks the body alone without misfiring.
     // For a `const fn`, the public function holds the body and `__rsfx_checked_*` is the wrapper.
@@ -445,10 +446,10 @@ fn lower_function(
     };
     // What can run without the check is there still when the check is not. What the program says
     // of a lint comes last, and holds. Keep `expect` only when this generated function holds the
-    // body (non-const); omit it on `__rsfx_checked_*` wrappers.
+    // body (non-const, or in a closure); omit it on `__rsfx_checked_*` wrappers.
     let beside = format!(
         "#[allow(dead_code, clippy::all)]\n{}",
-        kept_attrs(&func.attr_text(), !is_const)
+        kept_attrs(&func.attr_text(), !is_const || in_closure)
     );
     if after.contracts.is_empty() {
         code.put(
@@ -462,14 +463,38 @@ fn lower_function(
         return;
     }
     let called = Called::of(func, &params, &after.contracts);
-    if placed.of_trait {
-        // Nothing may stand beside it in its `impl`: the body is a closure in it.
+    let outer_name = checking_name(func, covers);
+    let outer_words = Qualifiers {
+        is_const: false,
+        ..qualifiers
+    };
+    // The function itself, where another one checks it.
+    let is_beside = is_const && !placed.of_trait;
+    if is_beside {
         code.put(
             &head(&func.visibility, qualifiers, &func.name, &params),
             head_line,
         );
         code.docs(&func.inner_docs);
         code.requires(func);
+        code.body(func, edits);
+        // It is as public as the function: hide it from rustdoc and satisfy `missing_docs`.
+        code.put(
+            &format!("}}\n#[doc(hidden)]\n{beside}"),
+            func.body_span.line,
+        );
+    }
+    if in_closure {
+        let (words, name) = match is_beside {
+            true => (outer_words, &outer_name),
+            false => (qualifiers, &func.name),
+        };
+        code.put(&head(&func.visibility, words, name, &params), head_line);
+        if !is_beside {
+            code.docs(&func.inner_docs);
+        }
+        code.requires(func);
+        code.olds(&after);
         let again = called.keep_names(&mut code, head_line);
         let returns = func
             .return_type
@@ -484,38 +509,18 @@ fn lower_function(
             ("", "")
         };
         code.put(&format!("    #[allow(clippy::redundant_closure_call)]\n    let result = ({is_async}||{returns} {{\n"), head_line);
+        called.lend(&mut code, head_line);
         code.body(func, edits);
         code.put(&format!("    }})(){wait};\n"), func.body_span.line);
         called.check(&mut code, func, &after, &again);
         code.put("    result\n}\n", func.body_span.line);
         return;
     }
-    let outer_name = checking_name(func, covers);
     let body_name = if is_const {
         func.name.clone()
     } else {
         made_name("body", &func.name)
     };
-    let outer_words = Qualifiers {
-        is_const: false,
-        ..qualifiers
-    };
-    let inner = match is_const {
-        true => &func.visibility,
-        // It is for the function that checks alone.
-        false => &Visibility::Private,
-    };
-    if is_const {
-        code.put(&head(inner, qualifiers, &body_name, &params), head_line);
-        code.docs(&func.inner_docs);
-        code.requires(func);
-        code.body(func, edits);
-        // It is as public as the function: hide it from rustdoc and satisfy `missing_docs`.
-        code.put(
-            &format!("}}\n#[doc(hidden)]\n{beside}"),
-            func.body_span.line,
-        );
-    }
     code.put(
         &head(&func.visibility, outer_words, &outer_name, &called.params),
         head_line,
@@ -525,9 +530,12 @@ fn lower_function(
     }
     // What takes an argument apart gives the names only in the body.
     let in_body = called.args.iter().any(|arg| arg.starts_with("__rsfx_arg"));
-    if !is_const && !in_body {
+    // What a `const fn` requires is looked at in it, and before an `old(..)` is found here, too.
+    let has_olds = after.contracts.iter().any(|one| !one.before.is_empty());
+    if !in_body && (!is_const || has_olds) {
         code.requires(func);
     }
+    code.olds(&after);
     let again = called.keep(&mut code, head_line);
     let on = match (called.has_self, &placed.owner) {
         (true, _) => "self.",
@@ -553,12 +561,36 @@ fn lower_function(
     code.put("    result\n}\n", func.body_span.line);
     if !is_const {
         code.put(&beside, head_line);
+        // It is for the function that checks alone.
+        let inner = &Visibility::Private;
         code.put(&head(inner, qualifiers, &body_name, &params), head_line);
         if in_body {
             code.requires(func);
         }
         code.body(func, edits);
         code.put("}\n", func.body_span.line);
+    }
+}
+
+/// Whether the body of a function that is held to its contracts is a closure in it, and no function
+/// beside it. Nothing may stand beside the method of a trait in its `impl`. And what takes an
+/// argument apart in the head gives the names there alone, where an `old(..)` needs them before the
+/// body runs.
+pub fn body_in_closure(placed: &Placed<'_>, covers: CoversIn) -> bool {
+    let after = checked_after(&placed.func, covers);
+    if placed.of_trait {
+        return !after.is_empty();
+    }
+    let takes_apart = |param: &syn::PatType| own_name(&param.pat).is_none();
+    after.iter().any(|one| !one.before().is_empty())
+        && params_of(&placed.func).typed.iter().any(takes_apart)
+}
+
+/// The name an argument has in its head, where that does not take it apart.
+fn own_name(pat: &syn::Pat) -> Option<String> {
+    match pat {
+        syn::Pat::Ident(name) if name.subpat.is_none() => Some(name.ident.to_string()),
+        _ => None,
     }
 }
 
@@ -698,6 +730,15 @@ impl Code<'_> {
         self.lines(&check, |offset, _| contract.span.line + offset);
     }
 
+    /// What each `old(..)` stands for: found once, and only where it is looked at.
+    fn olds(&mut self, after: &After<'_>) {
+        for one in after.contracts.iter().flat_map(|looked| &looked.before) {
+            self.lines("    #[cfg(debug_assertions)]\n", |_, _| one.line);
+            let kept = format!("    let {} = {};\n", one.name, one.value);
+            self.lines(&kept, |offset, _| one.line + offset);
+        }
+    }
+
     fn keep(&mut self, to: &str, from: &str, line: usize) {
         self.put(
             &format!("    #[cfg(debug_assertions)]\n    let {to} = {from}.clone();\n"),
@@ -724,14 +765,71 @@ impl Code<'_> {
 /// What is looked at when a function gives back.
 struct After<'a> {
     /// See [`checked_after`].
-    contracts: Vec<&'a Contract>,
+    contracts: Vec<Looked<'a>>,
     covers: CoversIn,
     placed: &'a Placed<'a>,
 }
 
+/// A contract that is looked at when a function gives back.
+struct Looked<'a> {
+    contract: &'a Contract,
+    /// What is looked at: the name of what was kept stands in the place of each `old(..)`.
+    expr: String,
+    before: Vec<Before<'a>>,
+}
+
+/// What an `old(..)` stands for.
+struct Before<'a> {
+    /// The name it is kept by.
+    name: String,
+    value: &'a str,
+    /// The line the `old(..)` starts on.
+    line: usize,
+}
+
+impl<'a> Looked<'a> {
+    /// The contracts of one function, whose `old(..)`s are counted through.
+    fn all(contracts: Vec<&'a Contract>) -> Vec<Self> {
+        let mut count = 0;
+        let of = |contract: &'a Contract| {
+            let text = contract.expr.as_str();
+            let lines = |of: &str| of.matches('\n').count();
+            let mut expr = String::new();
+            let mut done = 0;
+            let mut before = Vec::new();
+            for old in contract.before() {
+                let name = format!("__rsfx_old_{count}");
+                count += 1;
+                expr.push_str(&text[done..old.whole.start]);
+                expr.push_str(&name);
+                // What stands behind it stays on its line.
+                expr.push_str(&"\n".repeat(lines(&text[old.whole.clone()])));
+                done = old.whole.end;
+                // `old(n)as u64`
+                if text[done..].starts_with(|ch: char| ch.is_alphanumeric() || ch == '_') {
+                    expr.push(' ');
+                }
+                before.push(Before {
+                    name,
+                    value: &text[old.inner.clone()],
+                    line: contract.span.line + lines(&text[..old.whole.start]),
+                });
+            }
+            expr.push_str(&text[done..]);
+            Self {
+                contract,
+                expr,
+                before,
+            }
+        };
+        contracts.into_iter().map(of).collect()
+    }
+}
+
 /// How a function with an `ensures` or a `covers` calls its own body, and what it keeps for the
 /// check: its contract speaks of the arguments as they came in (or of what is behind a `&mut`, as
-/// it is then).
+/// it is then). What is in an `old(..)` is found before the call, and of an argument that only
+/// stands there no copy is made.
 struct Called {
     has_self: bool,
     /// The head of who calls: every argument has a name there.
@@ -740,6 +838,9 @@ struct Called {
     /// `::<T, N>`
     generics: String,
     kept: Vec<Kept>,
+    /// The names that are a `&mut` and that a contract speaks of, with whether they are `mut`
+    /// themselves. None where there is no `old(..)`.
+    lent: Vec<(String, bool)>,
 }
 
 /// An argument that a contract speaks of.
@@ -754,8 +855,8 @@ struct Kept {
 }
 
 impl Called {
-    fn of(func: &FnDecl, params: &str, after: &[&Contract]) -> Self {
-        let speaks_of = |name: &str| after.iter().any(|contract| names(&contract.expr, name));
+    fn of(func: &FnDecl, params: &str, after: &[Looked<'_>]) -> Self {
+        let speaks_of = |name: &str| after.iter().any(|looked| names(&looked.expr, name));
         let inner = params
             .strip_prefix('(')
             .and_then(|s| s.strip_suffix(')'))
@@ -766,7 +867,9 @@ impl Called {
             args: Vec::new(),
             generics: generics_given(&func.generics),
             kept: Vec::new(),
+            lent: Vec::new(),
         };
+        let has_olds = after.iter().any(|looked| !looked.before.is_empty());
         let mut heads = Vec::new();
         for (at, text) in split_params_top_level(inner)
             .into_iter()
@@ -789,13 +892,13 @@ impl Called {
                 Ok(syn::FnArg::Typed(param)) => {
                     let ty = &text[param.ty.span().byte_range()];
                     let pat = &text[param.pat.span().byte_range()];
-                    let arg = match &*param.pat {
-                        syn::Pat::Ident(name) if name.subpat.is_none() => name.ident.to_string(),
-                        _ => format!("__rsfx_arg{at}"),
-                    };
+                    let arg = own_name(&param.pat).unwrap_or_else(|| format!("__rsfx_arg{at}"));
                     let mut bound = Vec::new();
                     idents(pat.parse().unwrap_or_default(), &mut bound);
                     bound.retain(|name| speaks_of(name));
+                    if has_olds {
+                        lent_names(&param.pat, &param.ty, &mut called.lent);
+                    }
                     if !bound.is_empty() {
                         called.kept.push(Kept {
                             is_taken: !stays(&param.ty),
@@ -810,6 +913,7 @@ impl Called {
                 Err(_) => {}
             }
         }
+        called.lent.retain(|(name, _)| speaks_of(name));
         called.params = format!("({})", heads.join(", "));
         called
     }
@@ -838,6 +942,15 @@ impl Called {
         again
     }
 
+    /// At the start of a body that is a closure: it may give a `&mut` away, which the contract needs
+    /// behind it.
+    fn lend(&self, code: &mut Code<'_>, line: usize) {
+        for (name, is_mut) in &self.lent {
+            let word = if *is_mut { "mut " } else { "" };
+            code.put(&format!("    let {word}{name} = &mut *{name};\n"), line);
+        }
+    }
+
     /// The same where the body is in the function itself: it may change its arguments, too.
     fn keep_names(&self, code: &mut Code<'_>, line: usize) -> Vec<String> {
         let mut again = Vec::new();
@@ -846,7 +959,8 @@ impl Called {
             .iter()
             .filter(|kept| kept.is_taken || kept.pat.contains("mut "))
         {
-            for name in &kept.names {
+            let is_lent = |name: &&String| self.lent.iter().any(|(lent, _)| lent == *name);
+            for name in kept.names.iter().filter(|name| !is_lent(name)) {
                 if name == "self" {
                     code.keep(&kept.pat, name, line);
                 } else {
@@ -866,11 +980,11 @@ impl Called {
         );
         let takes_self = self.kept.iter().any(|kept| kept.arg == "self");
         let mut covered = 0;
-        for contract in &after.contracts {
+        for Looked { contract, expr, .. } in &after.contracts {
             let expr = if takes_self {
-                renamed(&contract.expr, "self", "__rsfx_self")
+                renamed(expr, "self", "__rsfx_self")
             } else {
-                contract.expr.clone()
+                expr.clone()
             };
             if contract.kind == ContractKind::Covers {
                 let id = cover_id(after.placed, covered);
@@ -881,6 +995,27 @@ impl Called {
             }
         }
         code.put("    }\n", func.body_span.line);
+    }
+}
+
+/// The names a pattern gives to what is a `&mut` as a whole, with whether they are `mut` themselves.
+fn lent_names(pat: &syn::Pat, ty: &syn::Type, out: &mut Vec<(String, bool)>) {
+    match (pat, ty) {
+        (syn::Pat::Paren(pat), _) => lent_names(&pat.pat, ty, out),
+        (_, syn::Type::Paren(ty)) => lent_names(pat, &ty.elem, out),
+        (syn::Pat::Ident(name), syn::Type::Reference(ty))
+            if ty.mutability.is_some() && name.by_ref.is_none() && name.subpat.is_none() =>
+        {
+            out.push((name.ident.to_string(), name.mutability.is_some()));
+        }
+        (syn::Pat::Tuple(pats), syn::Type::Tuple(types)) => {
+            let is_rest = |pat: &syn::Pat| matches!(pat, syn::Pat::Rest(_));
+            if !pats.elems.iter().any(is_rest) {
+                let both = pats.elems.iter().zip(&types.elems);
+                both.for_each(|(pat, ty)| lent_names(pat, ty, out));
+            }
+        }
+        _ => {}
     }
 }
 

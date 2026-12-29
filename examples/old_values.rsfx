@@ -1,0 +1,38 @@
+// What a function changed, said by what was there before the call.
+
+/// Of `n`, an `ensures` sees what the body left there, and an `old(..)` what it found.
+pub fn bump(n: &mut u32)
+    requires *n < 10
+    ensures *n == old(*n) + 1
+{
+    *n += 1;
+}
+
+/// There is no `Clone`: a contract that speaks of a whole `Findings` it was given cannot be checked.
+pub struct Findings {
+    pub all: Vec<u32>,
+}
+
+/// One `bool` is kept of what goes away.
+pub fn finish(findings: Findings) -> Result<(), Findings>
+    ensures result.is_ok() == old(findings.all.is_empty())
+{
+    if findings.all.is_empty() { Ok(()) } else { Err(findings) }
+}
+
+/// `rsfx test` fails if no case that passes takes anything off.
+pub fn cut(all: &mut Vec<u32>, most: usize)
+    ensures all.len() == old(all.len()).min(most)
+    covers all.len() < old(all.len())
+{
+    all.truncate(most);
+}
+
+fn main() with { Console } {
+    let mut n = 1;
+    bump(&mut n);
+    let mut all = vec![3, 1, 2];
+    cut(&mut all, 2);
+    println!("{n} {all:?}");
+    println!("{}", finish(Findings { all }).is_ok());
+}

@@ -21,6 +21,7 @@ pub mod module_contract;
 pub mod no_alloc;
 pub mod no_swallow;
 pub mod no_wildcard_match;
+pub mod old;
 pub mod opt_out;
 pub mod own_types;
 pub mod parser;

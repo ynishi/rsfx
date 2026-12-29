@@ -19,7 +19,9 @@ use serde::Serialize;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 
-use crate::domain::ast::{ContractKind, Diagnostic, FnDecl, ImplBlock, Item, Program};
+use crate::domain::ast::{
+    Contract, ContractKind, Diagnostic, FnDecl, ImplBlock, Item, Old, Olds, Program,
+};
 use crate::domain::body::parse_body;
 use crate::domain::flow::read;
 use crate::domain::macros::expanded;
@@ -408,6 +410,7 @@ impl Scope<'_> {
         };
         let mut needs = Needs::default();
         self.head(given, &mut needs)?;
+        let lent = Lent::by(func);
         for contract in func.promises() {
             // What a constant in it is made with is no call of the contract.
             let items = self.items.keys().cloned().collect();
@@ -415,7 +418,7 @@ impl Scope<'_> {
                 items,
                 ..Needs::default()
             };
-            let tokens = tokens_of(&contract.expr)?;
+            let tokens = tokens_of(&contract.read_through())?;
             self.scan(tokens.clone(), &around, None, &mut own_calls)?;
             self.scan(tokens, &around, None, &mut needs)?;
             if let Some(called) = own_calls.calls.iter().chain(&own_calls.unseen).next() {
@@ -423,6 +426,7 @@ impl Scope<'_> {
                     "its contract calls `{called}`, which is no `spec` function"
                 ));
             }
+            for_verus(contract, &lent)?;
         }
         if let Some(reason) = self.turns_errors(placed, &tokens_of(&func.body)?) {
             return Err(reason);
@@ -662,7 +666,7 @@ impl Scope<'_> {
         let is_type = path[0].starts_with(|ch: char| ch.is_uppercase());
         self.through(&path, around.module, needs);
         // An alias is written itself, with what it stands for.
-        for Found { module, path } in self.symbols.expand_to_alias(&path, around.module) {
+        for Found { module, path, .. } in self.symbols.expand_to_alias(&path, around.module) {
             let key = (module, path[0].clone());
             if self.symbols.is_alias(&key)
                 && let Some(kind) = self.items.get(&key)
@@ -678,6 +682,7 @@ impl Scope<'_> {
         for Found {
             module,
             path: found,
+            ..
         } in &found
         {
             let key = (module.clone(), found[0].clone());
@@ -949,6 +954,192 @@ impl Output<'_> {
     }
 }
 
+/// The names of the arguments of a function through which it may change what is of who calls it.
+#[derive(Default)]
+struct Lent {
+    /// Those that stand for what is behind a `&mut`.
+    whole: BTreeSet<String>,
+    /// Those with a `&mut` somewhere in their type (`Option<&mut T>`).
+    within: BTreeSet<String>,
+}
+
+impl Lent {
+    fn by(func: &FnDecl) -> Self {
+        let params = params_of(func);
+        let mut lent = Self::default();
+        if params.changes_self {
+            lent.whole.insert("self".to_string());
+        }
+        for param in &params.typed {
+            let is_whole =
+                matches!(&*param.ty, syn::Type::Reference(ty) if ty.mutability.is_some());
+            match &*param.pat {
+                syn::Pat::Ident(pat) if is_whole && pat.subpat.is_none() => {
+                    lent.whole.insert(pat.ident.to_string());
+                }
+                pat if lends(&param.ty) => Bound(&mut lent.within).visit_pat(pat),
+                _ => {}
+            }
+        }
+        lent
+    }
+}
+
+/// Whether a `&mut` is in a type.
+fn lends(ty: &syn::Type) -> bool {
+    struct Lends(bool);
+    impl<'ast> Visit<'ast> for Lends {
+        fn visit_type_reference(&mut self, ty: &'ast syn::TypeReference) {
+            self.0 |= ty.mutability.is_some();
+            syn::visit::visit_type_reference(self, ty);
+        }
+    }
+    let mut lends = Lends(false);
+    lends.visit_type(ty);
+    lends.0
+}
+
+/// Where a contract names an argument.
+#[derive(Debug, Clone)]
+struct Place {
+    at: Range<usize>,
+    /// `S { n }`: the field has to be named where its value is no longer its name.
+    shorthand: bool,
+}
+
+/// Where `expr` names one of the arguments `of`, or why that cannot be told.
+fn names_at(expr: &str, of: &BTreeSet<String>) -> Result<Vec<Place>, String> {
+    if !of.iter().any(|name| names(expr, name)) {
+        return Ok(Vec::new());
+    }
+    let expr = syn::parse_str::<syn::Expr>(expr.trim_end_matches(','))
+        .map_err(|_| "its contract cannot be read".to_string())?;
+    let mut named = Named {
+        of,
+        places: Vec::new(),
+        in_pattern: None,
+        in_macro: None,
+    };
+    named.visit_expr(&expr);
+    if let Some(name) = named.in_pattern {
+        return Err(format!(
+            "a pattern in its contract has the name of its argument `{name}`, too"
+        ));
+    }
+    if let Some(name) = named.in_macro {
+        return Err(format!("its contract speaks of `{name}` in a macro"));
+    }
+    named.places.sort_by_key(|place| place.at.start);
+    Ok(named.places)
+}
+
+/// Looks for [`names_at`] through an expression.
+struct Named<'n> {
+    of: &'n BTreeSet<String>,
+    places: Vec<Place>,
+    /// An argument whose name a pattern gives to something else.
+    in_pattern: Option<String>,
+    /// An argument that stands among the tokens of a macro, where nothing can be told of it.
+    in_macro: Option<String>,
+}
+
+impl Named<'_> {
+    /// Where it stands, if this is the name of an argument and nothing else.
+    fn argument(&self, expr: &syn::ExprPath) -> Option<Range<usize>> {
+        let name = expr.path.get_ident()?;
+        (expr.qself.is_none() && self.of.contains(&name.to_string()))
+            .then(|| name.span().byte_range())
+    }
+}
+
+impl<'ast> Visit<'ast> for Named<'_> {
+    fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
+        if let Some(at) = self.argument(expr) {
+            self.places.push(Place {
+                at,
+                shorthand: false,
+            });
+        }
+        syn::visit::visit_expr_path(self, expr);
+    }
+
+    fn visit_field_value(&mut self, field: &'ast syn::FieldValue) {
+        if field.colon_token.is_none()
+            && let syn::Expr::Path(path) = &field.expr
+            && let Some(at) = self.argument(path)
+        {
+            self.places.push(Place {
+                at,
+                shorthand: true,
+            });
+        } else {
+            syn::visit::visit_field_value(self, field);
+        }
+    }
+
+    fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
+        let name = pat.ident.to_string();
+        if self.of.contains(&name) {
+            self.in_pattern.get_or_insert(name);
+        }
+        syn::visit::visit_pat_ident(self, pat);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        let tokens = mac.tokens.to_string();
+        if let Some(name) = self.of.iter().find(|name| names(&tokens, name)) {
+            self.in_macro.get_or_insert_with(|| name.clone());
+        }
+    }
+}
+
+/// A contract as Verus is given it, or why it cannot be. In an `ensures`, an argument that is `lent`
+/// to be changed is what is behind the `&mut` when the body is done, as in the check at run time:
+/// Verus calls it `final(..)`. In an `old(..)` it is what was there before, which Verus calls
+/// `old(..)` of the argument alone: `old(v.len())` is `(old(v).len())`. A `requires` speaks of it as
+/// it came in, as Verus does. There is no line more or less.
+fn for_verus(contract: &Contract, lent: &Lent) -> Result<String, String> {
+    let mut text = contract.expr.clone();
+    if contract.kind != ContractKind::Ensures {
+        return Ok(text);
+    }
+    let olds = match &contract.olds {
+        Olds::Before(olds) => olds.as_slice(),
+        Olds::Misused(_) => return Err("its contract has an `old(..)` it cannot have".to_string()),
+    };
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    for old in olds {
+        // What it is before and after has other words in Verus for each type.
+        if let Some(place) = names_at(&contract.expr[old.inner.clone()], &lent.within)?.first() {
+            let name = &contract.expr[old.inner.clone()][place.at.clone()];
+            return Err(format!(
+                "its contract speaks of what `{name}` lends before the call"
+            ));
+        }
+        let word = old.whole.start..old.whole.start + Old::WORD.len();
+        edits.push((word, String::new()));
+        // Without the comma that may stand there.
+        let end = old.inner.end..old.whole.end;
+        let lines = contract.expr[end.clone()].matches('\n').count();
+        edits.push((end, format!("{})", "\n".repeat(lines))));
+    }
+    for place in names_at(&contract.read_through(), &lent.whole)? {
+        let is_before = olds.iter().any(|old| old.inner.contains(&place.at.start));
+        let when = if is_before { Old::WORD } else { "final" };
+        let name = &contract.expr[place.at.clone()];
+        let written = match place.shorthand {
+            true => format!("{name}: {when}({name})"),
+            false => format!("{when}({name})"),
+        };
+        edits.push((place.at, written));
+    }
+    edits.sort_by_key(|(at, _)| at.start);
+    for (at, written) in edits.into_iter().rev() {
+        text.replace_range(at, &written);
+    }
+    Ok(text)
+}
+
 fn emit_fn(func: &FnDecl, file: Option<&str>, out: &mut Text) {
     let of = |kind: ContractKind| {
         let contracts = func
@@ -1000,12 +1191,15 @@ fn emit_fn(func: &FnDecl, file: Option<&str>, out: &mut Text) {
     if !bounds.is_empty() {
         out.from(&format!("{}\n", bounds.trim_end()), at(head, false));
     }
+    let lent = Lent::by(func);
     for (word, contracts) in [("requires", requires), ("ensures", ensures)] {
         if !contracts.is_empty() {
             out.push(&format!("    {word}\n"));
             for one in contracts {
+                // One that cannot be written so is of a function that is not given to Verus.
+                let expr = for_verus(one, &lent).unwrap_or_else(|_| one.expr.clone());
                 out.from(
-                    &format!("        {},\n", one.expr.trim_end_matches(',')),
+                    &format!("        {},\n", expr.trim_end_matches(',')),
                     at(one.span.line, true),
                 );
             }
@@ -1523,6 +1717,85 @@ fn main() with { Console } {
         );
         assert!(lowered.code().contains("ensures\n        result == a + b,"));
         assert!(!lowered.code().contains("println"));
+    }
+
+    #[test]
+    fn in_an_ensures_a_mut_argument_is_what_the_body_left_behind_it() {
+        for (source, written) in [
+            (
+                "fn f(n: &mut u32) ensures *n > 0 { *n = 1; }",
+                "    ensures\n        *final(n) > 0,\n",
+            ),
+            (
+                "struct S { n: u64 }\nimpl S { fn f(&mut self, n: u64) ensures self.n == n { self.n = n; } }",
+                "    ensures\n        final(self).n == n,\n",
+            ),
+            (
+                "fn f(v: &mut Vec<u64>) ensures v.len() == 1 { v.clear(); v.push(1); }",
+                "    ensures\n        final(v).len() == 1,\n",
+            ),
+            (
+                "fn f(v: &mut Vec<u64>, x: u64) ensures v[0] == x { v.insert(0, x); }",
+                "    ensures\n        final(v)[0] == x,\n",
+            ),
+            (
+                "fn f(a: &mut u32, b: &mut u32) ensures *a == *b { *a = *b; }",
+                "    ensures\n        *final(a) == *final(b),\n",
+            ),
+            (
+                "struct S<T> { n: T }\nfn f(n: &mut u32) ensures *(S { n }).n == 0 { *n = 0; }",
+                "    ensures\n        *(S { n: final(n) }).n == 0,\n",
+            ),
+            (
+                "fn f(n: &mut u32, most: u32)\n    ensures *n > 0\n        && *n <= most\n{ *n = most; }",
+                "    ensures\n        *final(n) > 0\n        && *final(n) <= most,\n",
+            ),
+            (
+                "fn f(n: &mut u32) requires *n < 10 ensures *n < 11 { *n += 1; }",
+                "    requires\n        *n < 10,\n    ensures\n        *final(n) < 11,\n",
+            ),
+            (
+                "fn f(n: &u32, m: u32) -> u32 ensures result == *n + m { *n + m }",
+                "    ensures\n        result == *n + m,\n",
+            ),
+        ] {
+            let lowered = lowered(source);
+            assert!(lowered.uncovered.is_empty(), "{source}");
+            assert!(
+                lowered.code().contains(written),
+                "{source}: {}",
+                lowered.code()
+            );
+        }
+    }
+
+    #[test]
+    fn an_ensures_whose_mut_argument_cannot_be_told_is_said() {
+        for (contract, reason) in [
+            (
+                "(match *n { n => n > 0 })",
+                "a pattern in its contract has the name of its argument `n`, too",
+            ),
+            (
+                "[1].iter().all(|n: &u32| *n > 0) && *n > 0",
+                "a pattern in its contract has the name of its argument `n`, too",
+            ),
+            (
+                "vec![*n].len() == 1",
+                "its contract speaks of `n` in a macro",
+            ),
+            ("*n > 0 ==> *n > 1", "its contract cannot be read"),
+        ] {
+            let lowered = lowered(&format!(
+                "fn f(n: &mut u32)\n    ensures {contract}\n{{}}\n"
+            ));
+            let said: Vec<&str> = lowered
+                .uncovered
+                .iter()
+                .map(|one| one.reason.as_str())
+                .collect();
+            assert_eq!(said, [reason], "{contract}");
+        }
     }
 
     #[test]

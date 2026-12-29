@@ -10,8 +10,8 @@ use syn::spanned::Spanned;
 use crate::domain::ast::{
     Attr, Contract, ContractKind, DocComment, Effect, EffectAliasDecl, EffectGrade, EffectMethod,
     EffectSet, EffectSpec, EffectTraitDecl, FnDecl, ImplBlock, Item, LinearMark, MockDecl, MockOf,
-    ModuleContract, Program, Qualifiers, RawMember, SealedField, Span, StateTransition, StructDecl,
-    Visibility,
+    ModuleContract, Olds, Program, Qualifiers, RawMember, SealedField, Span, StateTransition,
+    StructDecl, Visibility,
 };
 use crate::domain::body::parse_body;
 use crate::domain::cfg;
@@ -37,6 +37,7 @@ pub fn read_source(source: &str) -> Result<Program> {
 pub fn parse_program(source: &str) -> Result<Program> {
     let mut program = read_source(source)?;
     crate::domain::effect_names::resolve(&mut program);
+    crate::domain::old::resolve(&mut program);
     Ok(program)
 }
 
@@ -1111,6 +1112,7 @@ impl<'a> Parser<'a> {
             kind,
             expr: expr.to_string(),
             span: Span::new(line),
+            olds: Olds::default(),
         };
         // One that cannot be read is said by who reads it as code.
         let listed = Listed::parse_terminated

@@ -23,6 +23,9 @@
 //! is not given it, and it is in no Rust that `emit-rust`, `build` or `run` make. `rsfx check`
 //! looks at its types.
 //!
+//! It speaks of the arguments and of `result`, as an `ensures` does. In both, an `old(..)` is what is
+//! in it before the call ([`old`](crate::domain::old)), so it speaks of what that speaks of.
+//!
 //! `requires`, `ensures` and `with` are kept for the clauses of a head. `covers` may still be a
 //! name of the program: it starts a clause only where what is before it can be read as it stands,
 //! and where no expression goes on behind it.

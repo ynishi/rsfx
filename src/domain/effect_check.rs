@@ -5,14 +5,14 @@ use quote::{ToTokens, format_ident, quote};
 use syn::visit_mut::VisitMut;
 
 use crate::domain::ast::{
-    About, ContractKind, Diagnostic, Effect, EffectSet, EffectTraitDecl, Item, Mark, MockOf,
-    Program, StateTransition, StructDecl, UnresolvedEffect,
+    About, ContractKind, Diagnostic, Effect, EffectSet, EffectTraitDecl, Item, Mark, Misused,
+    MockOf, Olds, Program, StateTransition, StructDecl, UnresolvedEffect,
 };
 use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::{ContractSubstance, VacuousReason, classify_contract};
 use crate::domain::flow::analyze;
 use crate::domain::ghost::check_ghosts;
-use crate::domain::lower::{CoversIn, checked_after};
+use crate::domain::lower::{CoversIn, body_in_closure, checked_after};
 use crate::domain::module_contract::{check_handed_ports, check_module_contracts, effect_ceilings};
 use crate::domain::no_alloc::check_no_alloc;
 use crate::domain::no_swallow::check_no_swallow;
@@ -76,6 +76,7 @@ pub fn check_with(program: &Program, symbols: &Symbols) -> Vec<Diagnostic> {
         }
 
         check_handler(&placed, symbols, &mut diagnostics);
+        check_olds(&placed, &mut diagnostics);
         check_ensures(&placed, &mut diagnostics);
         check_vacuous_contracts(&placed, &mut diagnostics);
         check_handed_ports(&placed, symbols, &ceilings, &mut diagnostics);
@@ -600,22 +601,70 @@ fn check_linear_not_derived(
     }
 }
 
-/// What is lent to be changed is with who asked for it: a method of an `impl Trait for T` has no
-/// place to look at it on the way.
+/// An `old(..)` that stands for no value from before the call ([`old`](crate::domain::old)).
+fn check_olds(placed: &Placed<'_>, diagnostics: &mut Vec<Diagnostic>) {
+    let func = &*placed.func;
+    for contract in &func.contracts {
+        let Olds::Misused(how) = &contract.olds else {
+            continue;
+        };
+        let why = match how {
+            Misused::InRequires => "stands in a `requires`, which is looked at when the function is entered: write what is in it".to_string(),
+            Misused::NotOne => "takes one expression".to_string(),
+            Misused::OfResult => {
+                "speaks of `result`, which is not there before the call".to_string()
+            }
+            Misused::InAnother => {
+                "stands in another one, which is from before the call already".to_string()
+            }
+            Misused::OfBound(name) => format!(
+                "speaks of `{name}`, which the contract itself binds: give it another name there"
+            ),
+            Misused::InMacro(name) => format!(
+                "stands in `{name}!`, whose arguments rsfx cannot read: take it out of the macro"
+            ),
+        };
+        let clause = contract.kind.word();
+        diagnostics.push(Diagnostic::new(
+            RsfxCode::E0414,
+            format!(
+                "`old(..)` in the `{clause}` of function `{}` {why}",
+                func.name
+            ),
+            contract.span.line,
+        ));
+    }
+}
+
+/// What is lent to be changed is with who asked for it: a function whose body is a closure in it
+/// has no place to look at it on the way.
 fn check_ensures(placed: &Placed<'_>, diagnostics: &mut Vec<Diagnostic>) {
     let func = &*placed.func;
+    if !body_in_closure(placed, CoversIn::Counted) {
+        return;
+    }
     let looked_at = checked_after(func, CoversIn::Counted);
     let returns = func
         .return_type
         .as_deref()
         .and_then(|ty| syn::parse_str::<syn::Type>(ty).ok());
     let lends = matches!(returns, Some(syn::Type::Reference(lent)) if lent.mutability.is_some());
-    if let Some(contract) = looked_at.first().filter(|_| placed.of_trait && lends) {
+    // Outside of a trait it is the `old(..)` that asks for the closure.
+    let mut asks = looked_at
+        .iter()
+        .filter(|one| placed.of_trait || !one.before().is_empty());
+    if let Some(contract) = asks.next().filter(|_| lends) {
         let clause = contract.kind.word();
-        let message = format!(
-            "`{}` lends something to be changed from an `impl Trait for ..`, where its `{clause}` cannot be held to; let a method of the type's own `impl` do it, with the `{clause}` there",
-            func.name
-        );
+        let message = match placed.of_trait {
+            true => format!(
+                "`{}` lends something to be changed from an `impl Trait for ..`, where its `{clause}` cannot be held to; let a method of the type's own `impl` do it, with the `{clause}` there",
+                func.name
+            ),
+            false => format!(
+                "`{}` lends something to be changed and takes an argument apart in its head, where the `old(..)` of its `{clause}` cannot be held to; let it take the argument by a name",
+                func.name
+            ),
+        };
         diagnostics.push(Diagnostic::new(
             RsfxCode::E0113,
             message,
