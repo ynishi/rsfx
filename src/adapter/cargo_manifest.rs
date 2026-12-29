@@ -12,11 +12,14 @@
 //!
 //! `[patch]`, `[replace]` and the dependencies of a `[target.'cfg(..)']` are not copied.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use toml::{Table, Value};
+
+use crate::domain::cfg_ways::Package;
 
 /// The name of the target that the generated file is.
 pub const UNIT: &str = "rsfx_unit";
@@ -112,7 +115,67 @@ impl UnitManifest {
     }
 }
 
+/// What the manifest of a package says of a program in it.
+pub fn package(manifest: &Path) -> Result<Package> {
+    let manifest = Manifest::read(manifest)?;
+    let mut implies = manifest.implied()?;
+    // What a feature switches on switches on others.
+    loop {
+        let known = implies.clone();
+        for all in implies.values_mut() {
+            let further = all.iter().filter_map(|one| known.get(one));
+            let further: BTreeSet<String> = further.flatten().cloned().collect();
+            all.extend(further);
+        }
+        if implies == known {
+            break;
+        }
+    }
+    Ok(Package {
+        implies,
+        crates: Some(manifest.crates()?),
+    })
+}
+
 impl Manifest {
+    /// The features that each feature names. `x/y` of a dependency that is optional switches on
+    /// the feature `x`, too; `x?/y` and `dep:x` do not.
+    fn implied(&self) -> Result<BTreeMap<String, BTreeSet<String>>> {
+        let dependencies = self.section("dependencies")?;
+        let is_optional = |name: &str| {
+            let entry = dependencies.get(name);
+            entry.and_then(|entry| entry.get("optional")?.as_bool()) == Some(true)
+        };
+        let switched = |said: &str| match said.split_once('/') {
+            Some((name, _)) => is_optional(name).then(|| name.to_string()),
+            None => (!said.starts_with("dep:")).then(|| said.to_string()),
+        };
+        let features = self.section("features")?;
+        let implied = features.iter().map(|(name, all)| {
+            let all = all.as_array().into_iter().flatten();
+            let all = all.filter_map(Value::as_str).filter_map(switched);
+            (name.clone(), all.collect())
+        });
+        Ok(implied.collect())
+    }
+
+    /// The names other crates have in the code of the package, and that of its own library.
+    fn crates(&self) -> Result<BTreeSet<String>> {
+        let mut names = BTreeSet::new();
+        let targets = self.section("target")?;
+        let of_targets = targets.values().filter_map(Value::as_table);
+        for table in std::iter::once(&self.table).chain(of_targets) {
+            for section in ["dependencies", "dev-dependencies"] {
+                let entries = table.get(section).and_then(Value::as_table);
+                names.extend(entries.into_iter().flat_map(Table::keys).cloned());
+            }
+        }
+        let library = self.table.get("lib").and_then(|lib| lib.get("name"));
+        let own = library.or_else(|| self.package("name"));
+        names.extend(own.and_then(Value::as_str).map(str::to_string));
+        Ok(names.iter().map(|name| name.replace('-', "_")).collect())
+    }
+
     fn read(path: &Path) -> Result<Self> {
         let text = fs::read_to_string(path)
             .with_context(|| format!("failed to read {}", path.display()))?;
@@ -413,5 +476,30 @@ mod tests {
             let own = dir.join("m/Cargo.toml").display().to_string();
             assert!(said.contains(&own) && said.contains("is in none"), "{said}");
         }
+    }
+
+    #[test]
+    fn knows_what_a_package_says_of_its_code() {
+        let text = "[package]\nname = \"my-app\"\n[dependencies]\nserde_json = \"1\"\nlog-more = { version = \"1\", optional = true }\n\
+             [target.'cfg(unix)'.dependencies]\nlibc = \"1\"\n[dev-dependencies]\ninsta = \"1\"\n\
+             [features]\na = [\"b\"]\nb = [\"c\", \"dep:log-more\"]\nc = [\"serde_json/std\"]\nd = [\"log-more/std\"]\ne = [\"log-more?/std\"]\n";
+        let (dir, _) = made("package", Unit::Lib, &[("Cargo.toml", text)]);
+        let said = package(&dir.join("Cargo.toml")).unwrap();
+        let of = |name: &str| {
+            said.implies[name]
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(of("a"), ["b", "c"]);
+        assert_eq!(of("b"), ["c"]);
+        assert_eq!(of("d"), ["log-more"]);
+        assert!(of("c").is_empty() && of("e").is_empty());
+        let crates = said.crates.unwrap();
+        let crates: Vec<&str> = crates.iter().map(String::as_str).collect();
+        assert_eq!(
+            crates,
+            ["insta", "libc", "log_more", "my_app", "serde_json"]
+        );
     }
 }

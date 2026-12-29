@@ -4,17 +4,11 @@ pub fn render_check_report(report: &CheckReport, json: bool) -> String {
     if json {
         return serde_json::to_string_pretty(report).unwrap_or_else(|_| "{}".to_string());
     }
+    let mut lines: Vec<String> = report.diagnostics.iter().map(|d| d.to_string()).collect();
+    lines.extend(report.looked.lines());
     if report.ok {
-        if report.diagnostics.is_empty() {
-            return "OK".to_string();
-        }
-        let mut lines: Vec<String> = report.diagnostics.iter().map(|d| d.to_string()).collect();
         lines.push("OK".to_string());
         return lines.join("\n");
-    }
-    let mut lines = Vec::new();
-    for d in &report.diagnostics {
-        lines.push(d.to_string());
     }
     if !report.rustc_stderr.trim().is_empty() {
         lines.push(report.rustc_stderr.trim_end().to_string());
@@ -33,8 +27,16 @@ pub fn render_verify_report(report: &VerifyReport, json: bool) -> String {
     let left_out = report.uncovered.len();
     if report.proved {
         let functions = &report.verified_functions;
+        // What was not looked at is not verified.
+        let how = match report.looked.of {
+            None => "VERIFIED".to_string(),
+            Some(of) => format!(
+                "PROVED in {} of {of} ways the `#[cfg(..)]`s can go, and not verified",
+                report.looked.ways
+            ),
+        };
         let mut said = format!(
-            "VERIFIED ({} function(s): {})",
+            "{how} ({} function(s): {})",
             functions.len(),
             functions.join(", ")
         );

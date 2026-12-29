@@ -15,7 +15,7 @@ use syn::spanned::Spanned;
 use syn::{Expr, Pat, Stmt};
 
 use crate::domain::ast::{
-    Diagnostic, Effect, EffectGrade, EffectSet, EffectSpec, FnDecl, StateTransition,
+    About, Diagnostic, Effect, EffectGrade, EffectSet, EffectSpec, FnDecl, StateTransition,
 };
 use crate::domain::body::{Body, parse_body};
 use crate::domain::cfg;
@@ -554,14 +554,12 @@ impl Walk<'_> {
             if !self.symbols.effects.values().any(|e| *e == using.effect) {
                 let line =
                     func.body_span.line + func.body[..using.header.start].matches('\n').count();
-                self.report(
-                    "E0106",
-                    format!(
-                        "`using {}` names no `#[effect]` trait or struct",
-                        using.effect
-                    ),
-                    line,
+                let message = format!(
+                    "`using {}` names no `#[effect]` trait or struct",
+                    using.effect
                 );
+                self.diagnostics
+                    .push(Diagnostic::new("E0106", message, line).about(About::Name));
             }
         }
         let used = body.usings.values().map(|using| &using.effect);

@@ -5,8 +5,8 @@ use quote::{ToTokens, format_ident, quote};
 use syn::visit_mut::VisitMut;
 
 use crate::domain::ast::{
-    ContractKind, Diagnostic, Effect, EffectSet, EffectTraitDecl, Item, Mark, MockOf, Program,
-    StateTransition, StructDecl, UnresolvedEffect,
+    About, ContractKind, Diagnostic, Effect, EffectSet, EffectTraitDecl, Item, Mark, MockOf,
+    Program, StateTransition, StructDecl, UnresolvedEffect,
 };
 use crate::domain::contract_check::{ContractSubstance, VacuousReason, classify_contract};
 use crate::domain::flow::analyze;
@@ -37,19 +37,23 @@ pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
     if !twice.is_empty() {
         return twice;
     }
-    let symbols = Symbols::of(program);
+    check_with(program, &Symbols::of(program))
+}
+
+/// The same of a program that declares no effect twice.
+pub fn check_with(program: &Program, symbols: &Symbols) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
-    let impls = impls_for_linear(program, &symbols);
-    check_linear_not_copied(program, &symbols, &impls, &mut diagnostics);
-    check_ghosts(program, &symbols, &impls, &mut diagnostics);
+    let impls = impls_for_linear(program, symbols);
+    check_linear_not_copied(program, symbols, &impls, &mut diagnostics);
+    check_ghosts(program, symbols, &impls, &mut diagnostics);
     check_declared_names(program, None, &mut diagnostics);
-    check_mocks(program, None, &symbols, &mut diagnostics);
-    check_module_contracts(program, &symbols, &mut diagnostics);
-    check_no_alloc(program, &symbols, &mut diagnostics);
-    check_no_swallow(program, &symbols, &mut diagnostics);
-    check_no_wildcard_match(program, &symbols, &mut diagnostics);
-    check_seal_fields(program, &symbols, &mut diagnostics);
-    check_port_structs(program, None, &symbols, &mut diagnostics);
+    check_mocks(program, None, symbols, &mut diagnostics);
+    check_module_contracts(program, symbols, &mut diagnostics);
+    check_no_alloc(program, symbols, &mut diagnostics);
+    check_no_swallow(program, symbols, &mut diagnostics);
+    check_no_wildcard_match(program, symbols, &mut diagnostics);
+    check_seal_fields(program, symbols, &mut diagnostics);
+    check_port_structs(program, None, symbols, &mut diagnostics);
     let (all_code, unreadable) = symbols.code_of(program);
     diagnostics.extend(unreadable);
 
@@ -69,10 +73,10 @@ pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
             }
         }
 
-        check_handler(&placed, &symbols, &mut diagnostics);
+        check_handler(&placed, symbols, &mut diagnostics);
         check_ensures(&placed, &mut diagnostics);
         check_vacuous_contracts(&placed, &mut diagnostics);
-        check_handed_ports(&placed, &symbols, &ceilings, &mut diagnostics);
+        check_handed_ports(&placed, symbols, &ceilings, &mut diagnostics);
 
         // STM isolation: STM cannot mix external IO effects.
         if func.effects.contains(&Effect::Stm) {
@@ -102,7 +106,7 @@ pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
             ));
         }
 
-        match analyze(&placed, &symbols) {
+        match analyze(&placed, symbols) {
             Ok(analysis) => {
                 // What a `with` that is not known would give, or give as `mut`, is not known, too.
                 let known = func.unresolved.is_empty();
@@ -429,29 +433,36 @@ fn check_mocks(
 ) {
     let file = program.file.as_deref().or(within);
     for mock in &program.mocks {
+        let mut about = About::Code;
         let said: Vec<String> = match &mock.of {
             MockOf::Nothing => vec![format!(
                 "`{}` is marked as a mock of nothing: write `#[mock(Effect)]`",
                 mock.ty
             )],
-            MockOf::Effects(names) => names
-                .iter()
-                .filter(|name| !symbols.effects.contains_key(*name))
-                .map(|name| {
-                    format!(
-                        "`{}` is marked as a mock of `{name}`, which is no `#[effect] trait`",
-                        mock.ty
-                    )
-                })
-                .collect(),
+            MockOf::Effects(names) => {
+                about = About::Name;
+                let unknown = names
+                    .iter()
+                    .filter(|name| !symbols.effects.contains_key(*name));
+                unknown
+                    .map(|name| {
+                        format!(
+                            "`{}` is marked as a mock of `{name}`, which is no `#[effect] trait`",
+                            mock.ty
+                        )
+                    })
+                    .collect()
+            }
             MockOf::Malformed(why) => vec![format!(
                 "`#[mock(..)]` on `{}` cannot be read ({why}): write `#[mock(Effect)]`, or `#[mock(One, Two)]`",
                 mock.ty
             )],
         };
-        let said = said
-            .into_iter()
-            .map(|said| Diagnostic::new("E0103", said, mock.span.line).in_file(file));
+        let said = said.into_iter().map(|said| {
+            Diagnostic::new("E0103", said, mock.span.line)
+                .in_file(file)
+                .about(about)
+        });
         diagnostics.extend(said);
     }
     for item in &program.items {

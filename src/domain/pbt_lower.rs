@@ -33,6 +33,7 @@ use crate::domain::ast::{
     Attr, Contract, ContractKind, Effect, EffectTraitDecl, FnDecl, Item, Program,
 };
 use crate::domain::cfg;
+use crate::domain::changes::Changes;
 use crate::domain::contract_check::{
     ContractSubstance, Verdict, body_has_assertion, classify_contract, verdict_of,
 };
@@ -107,13 +108,78 @@ pub struct Asked {
     pub only: Option<String>,
 }
 
+impl Asked {
+    /// Whether what has this name is asked for.
+    fn has(&self, name: &str) -> bool {
+        let only = self.only.as_deref();
+        only.is_none_or(|only| name.contains(only))
+    }
+}
+
+/// What a program has to try, and to try with, in other ways its `#[cfg(..)]`s can go.
+#[derive(Debug, Default)]
+pub struct LeftOut {
+    /// The names of what would be tried.
+    names: Vec<String>,
+    /// The effects of each mock.
+    mocks: Vec<Vec<Effect>>,
+}
+
+impl LeftOut {
+    /// What `whole` has, and the program that is there has not.
+    pub fn of(whole: &Program, there: &Program) -> Self {
+        let [mut all, there] = [whole, there].map(|program| {
+            let symbols = Symbols::of(program);
+            let mut all = Self::default();
+            all.collect(program, "", &symbols);
+            all
+        });
+        all.names.retain(|name| !there.names.contains(name));
+        all.mocks.retain(|mock| !there.mocks.contains(mock));
+        all
+    }
+
+    fn collect(&mut self, program: &Program, module: &str, symbols: &Symbols) {
+        for mock in &program.mocks {
+            let effects = mock.of.effects().iter();
+            let effects = effects.filter_map(|name| symbols.effects.get(name));
+            self.mocks.push(effects.cloned().collect());
+        }
+        let is_tried = |func: &FnDecl| func.is_tried() || func.attrs.iter().any(Attr::is_property);
+        for item in &program.items {
+            let placed = match item {
+                Item::Function(func) => vec![Placed::function(func, module)],
+                Item::ImplBlock(block) => symbols.methods_of(block, module),
+                Item::ModInline { name, program, .. } => {
+                    self.collect(program, &submodule(module, name), symbols);
+                    continue;
+                }
+                _ => continue,
+            };
+            let tried = placed.iter().filter(|placed| is_tried(&placed.func));
+            self.names.extend(tried.map(name_of));
+        }
+    }
+}
+
+/// What a property is called where it is spoken of.
+fn name_of(placed: &Placed<'_>) -> String {
+    let owner = placed.owner.as_deref().unwrap_or("");
+    let parts = [placed.module.as_str(), owner, &placed.func.name];
+    let parts = parts.into_iter().filter(|part| !part.is_empty());
+    parts.collect::<Vec<_>>().join("::")
+}
+
 /// Lower an `.rsfx` program into a deterministic PBT runner binary with SplitMix64 PRNG,
-/// `requires` filtering, shrinking, and automatic `Clock`/`Draw` mocks.
-pub fn lower_to_pbt(program: &Program, asked: &Asked) -> Result<LoweredPbt> {
+/// `requires` filtering, shrinking, and automatic `Clock`/`Draw` mocks. It is the program that is
+/// there where the runner is to run; what is not is `left_out`.
+pub fn lower_to_pbt(program: &Program, left_out: &LeftOut, asked: &Asked) -> Result<LoweredPbt> {
     let (program, sites) = &marked(program);
     let symbols = Symbols::of(program);
+    let changes = Changes::of(program, &symbols);
     let mut walk = Walk {
         sites,
+        left_out,
         symbols: &symbols,
         own: OwnTypes::of(program, &symbols),
         needed: BTreeSet::new(),
@@ -129,6 +195,9 @@ pub fn lower_to_pbt(program: &Program, asked: &Asked) -> Result<LoweredPbt> {
     };
     walk.collect_mocks(program, "", "");
     walk.module(program, "")?;
+    // The runner says of those that it did not run them.
+    let names = left_out.names.iter().filter(|name| asked.has(name));
+    walk.properties.extend(names.cloned());
     if let Some(only) = &asked.only
         && walk.properties.is_empty()
         && walk.skipped.is_empty()
@@ -152,7 +221,7 @@ pub fn lower_to_pbt(program: &Program, asked: &Asked) -> Result<LoweredPbt> {
         .map(|(name, why)| format!("({name:?}, {why:?}.to_string()), "))
         .collect();
 
-    let base = lower_with(program, CoversIn::Counted, &at_end);
+    let base = lower_with(program, &changes, CoversIn::Counted, &at_end);
     // Rename any user `fn main(` so the PBT runner provides the executable entry point.
     let base_renamed = base.code.replace("fn main(", "fn __rsfx_user_main(");
 
@@ -282,6 +351,7 @@ fn mock_of(decl: &EffectTraitDecl) -> Option<&'static str> {
 /// Goes through the modules of a program for its properties.
 struct Walk<'a> {
     sites: &'a Sites,
+    left_out: &'a LeftOut,
     symbols: &'a Symbols,
     own: OwnTypes<'a>,
     /// The types of the program that inputs are made of.
@@ -525,22 +595,8 @@ impl Walk<'_> {
             None if func.is_tried() => (PropertyConfig::default(), false),
             None => return Ok(None),
         };
-        let name = [
-            placed.module.as_str(),
-            placed.owner.as_deref().unwrap_or(""),
-            &func.name,
-        ];
-        let name = name
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("::");
-        if self
-            .asked
-            .only
-            .as_ref()
-            .is_some_and(|only| !name.contains(only.as_str()))
-        {
+        let name = name_of(placed);
+        if !self.asked.has(&name) {
             return Ok(None);
         }
         let words: Vec<&str> = func.visibility.split_whitespace().collect();
@@ -563,6 +619,7 @@ impl Walk<'_> {
         let why = why.or(args.is_none().then_some("its arguments cannot be read"));
         let args = args.unwrap_or_default();
         let why = why.map(str::to_string).or(unfit);
+        let why = why.or_else(|| self.without_its_mock(func));
         let why = why.or_else(|| {
             if is_asked {
                 None
@@ -631,6 +688,18 @@ impl Walk<'_> {
         emit_property_runner(&property, program, self.symbols, &self.mocked, out)?;
         self.properties.push(name.clone());
         Ok(Some((runner, name, kind)))
+    }
+
+    /// Why a function is not tried whose mock is there in another way.
+    fn without_its_mock(&self, func: &FnDecl) -> Option<String> {
+        let is_left_out = |effect: &&Effect| {
+            let mocks = self.left_out.mocks.iter().flatten();
+            let has_mock =
+                self.mocked.get(effect) == Some(&true) || self.mock_for(effect).is_some();
+            !has_mock && mocks.into_iter().any(|of| self.symbols.covers(of, effect))
+        };
+        let effect = func.effects.iter().find(is_left_out);
+        effect.map(|_| "the `cfg` of its mock leaves it out".to_string())
     }
 
     /// Why a function that nobody asked to be tested is not: it would reach outside.
@@ -994,7 +1063,7 @@ fn monotonic(a: u64, b: u64) -> u64
 }
 "#;
         let program = parse_program(src).unwrap();
-        let lowered = lower_to_pbt(&program, &Asked::default()).unwrap();
+        let lowered = lower_to_pbt(&program, &LeftOut::default(), &Asked::default()).unwrap();
         assert_eq!(lowered.properties, vec!["monotonic"]);
         assert!(lowered.code.contains("struct __RsfxSimClock"));
         assert!(

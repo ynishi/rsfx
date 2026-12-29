@@ -2,6 +2,9 @@
 //!
 //! One that cannot be read is taken to ask for nothing. rustc refuses it wherever it is compiled.
 
+use std::collections::BTreeSet;
+use std::fmt;
+
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
 use syn::parse::{Parse, ParseStream, Parser};
@@ -20,6 +23,53 @@ impl Atom {
             key: key.to_string(),
             value: value.map(str::to_string),
         }
+    }
+
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub fn value(&self) -> Option<&str> {
+        self.value.as_deref()
+    }
+}
+
+impl fmt::Display for Atom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.value {
+            Some(value) => write!(f, "{} = {value:?}", self.key),
+            None => f.write_str(&self.key),
+        }
+    }
+}
+
+/// The predicates that hold somewhere. No other one does.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct On(BTreeSet<Atom>);
+
+impl On {
+    pub fn has(&self, atom: &Atom) -> bool {
+        self.0.contains(atom)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Atom> {
+        self.0.iter()
+    }
+
+    /// What rustc prints of itself: a predicate on each line.
+    pub fn read(text: &str) -> Self {
+        let read = |line: &str| syn::parse_str(line).ok();
+        let atoms = text.lines().filter_map(read).filter_map(|pred| match pred {
+            Pred::Is(atom) => Some(atom),
+            _ => None,
+        });
+        atoms.collect()
+    }
+}
+
+impl FromIterator<Atom> for On {
+    fn from_iter<T: IntoIterator<Item = Atom>>(all: T) -> Self {
+        Self(all.into_iter().collect())
     }
 }
 
@@ -41,9 +91,30 @@ impl Pred {
         Self::All(cfgs.filter_map(|attr| attr.parse_args().ok()).collect())
     }
 
+    /// The same of the text of some attributes.
+    pub fn of_text(attrs: &str) -> Self {
+        match attrs.contains("cfg") {
+            true => Self::of(&outer(attrs)),
+            false => Self::All(Vec::new()),
+        }
+    }
+
+    /// Both this and that.
+    pub fn and(&self, other: &Self) -> Self {
+        let parts = |one: &Self| match one {
+            Self::All(all) => all.clone(),
+            one => vec![one.clone()],
+        };
+        Self::All([parts(self), parts(other)].concat())
+    }
+
     /// Whether it asks for nothing: it holds everywhere.
     pub fn is_none(&self) -> bool {
         matches!(self, Self::All(all) if all.is_empty())
+    }
+
+    pub fn holds(&self, on: &On) -> bool {
+        self.settled(&|atom| Some(on.has(atom))) == Some(true)
     }
 
     /// Whether it may hold where `atom` does, and cannot where `atom` does not, whatever the others
@@ -70,6 +141,24 @@ impl Pred {
             Self::Any(all) => list(all, true),
             Self::Not(one) => one.settled(is).map(|one| !one),
             Self::Is(atom) => is(atom),
+        }
+    }
+
+    /// Whether there is a predicate in it.
+    pub fn is_named(&self) -> bool {
+        let mut atoms = BTreeSet::new();
+        self.atoms(&mut atoms);
+        !atoms.is_empty()
+    }
+
+    /// The predicates in it.
+    pub fn atoms(&self, out: &mut BTreeSet<Atom>) {
+        match self {
+            Self::All(all) | Self::Any(all) => all.iter().for_each(|one| one.atoms(out)),
+            Self::Not(one) => one.atoms(out),
+            Self::Is(atom) => {
+                out.insert(atom.clone());
+            }
         }
     }
 }
@@ -149,12 +238,26 @@ mod tests {
         syn::parse_str(text).unwrap()
     }
 
+    fn on(all: &[&str]) -> On {
+        let atom = |one: &&str| match one.split_once('=') {
+            Some((key, value)) => Atom::new(key, Some(value)),
+            None => Atom::new(one, None),
+        };
+        all.iter().map(atom).collect()
+    }
+
     #[test]
-    fn a_predicate_is_read_as_rustc_reads_it() {
-        assert_eq!(pred("true"), pred("all()"));
-        assert_eq!(pred("false"), pred("any()"));
-        assert_eq!(pred("all(a, b,)"), pred("all(a, b)"));
-        assert_ne!(pred("feature = \"a\""), pred("feature = \"b\""));
+    fn a_predicate_holds_as_rustc_has_it() {
+        let holds = |text: &str, all: &[&str]| pred(text).holds(&on(all));
+        assert!(holds("unix", &["unix"]) && !holds("unix", &["windows"]));
+        assert!(holds("feature = \"a\"", &["feature=a"]));
+        assert!(!holds("feature = \"a\"", &["feature=b"]) && !holds("feature", &["feature=a"]));
+        assert!(holds("not(any(unix, windows))", &[]));
+        assert!(!holds("not(any(unix, windows))", &["windows"]));
+        assert!(holds("all(unix, not(feature = \"a\"),)", &["unix"]));
+        // Of nothing, and as a word.
+        assert!(holds("all()", &[]) && !holds("any()", &[]));
+        assert!(holds("true", &[]) && !holds("false", &[]));
         assert!(syn::parse_str::<Pred>("not(unix, windows)").is_err());
         assert!(syn::parse_str::<Pred>("some(unix)").is_err());
     }

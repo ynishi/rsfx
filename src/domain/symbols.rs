@@ -2543,6 +2543,50 @@ impl Symbols {
     }
 }
 
+/// The names a program has.
+#[derive(Debug, Default)]
+pub struct NamesThere {
+    /// Those of each module: what it declares, and what a `use` names.
+    pub of_modules: BTreeSet<(String, String)>,
+    /// The functions of each type or trait, and the variants of each enum.
+    pub of_types: BTreeSet<(String, String)>,
+    pub effects: BTreeSet<String>,
+}
+
+impl Symbols {
+    pub fn names_there(&self) -> NamesThere {
+        let mut of_modules: BTreeSet<(String, String)> = self.declared.keys().cloned().collect();
+        of_modules.extend(self.aliases.keys().cloned());
+        of_modules.extend(self.statics.keys().cloned());
+        of_modules.extend(self.foreign.iter().cloned());
+        let brought = self.imports.iter().flat_map(|(module, all)| {
+            let names = all.names.keys();
+            names.map(move |name| (module.clone(), name.clone()))
+        });
+        of_modules.extend(brought);
+        let modules = self.modules.keys().filter(|module| !module.is_empty());
+        of_modules.extend(modules.map(|module| {
+            let name = module.rsplit("::").next().unwrap_or_default();
+            (parent(module).to_string(), name.to_string())
+        }));
+        let mut of_types = BTreeSet::new();
+        for sig in &self.fns {
+            match &sig.owner {
+                Some(owner) => of_types.insert((owner.clone(), sig.name.clone())),
+                None => of_modules.insert((sig.module.clone(), sig.name.clone())),
+            };
+        }
+        for (of, variants) in &self.variants {
+            of_types.extend(variants.iter().map(|one| (of.clone(), one.clone())));
+        }
+        NamesThere {
+            of_modules,
+            of_types,
+            effects: self.effects.keys().cloned().collect(),
+        }
+    }
+}
+
 impl Returns for Symbols {
     fn of_path(&self, found: &[Found], owner: Option<&str>, _: &HashMap<String, Ty>) -> Option<Ty> {
         match self.function(found, owner) {

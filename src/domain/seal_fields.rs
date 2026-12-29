@@ -42,7 +42,7 @@ use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{Expr, Pat};
 
-use crate::domain::ast::{Diagnostic, FnDecl, Item, Program, SealedField, Span};
+use crate::domain::ast::{About, Diagnostic, FnDecl, Item, Program, SealedField, Span};
 use crate::domain::body::parse_body;
 use crate::domain::flow::{Matches, macro_args, matches_args};
 use crate::domain::no_alloc::ProgramReturns;
@@ -103,15 +103,14 @@ fn read_seals(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let file = symbols.file_of(module);
-    let mut say = |message: String, line: usize| {
-        diagnostics.push(Diagnostic::new("E0413", message, line).in_file(file));
+    let mut say = |about: About, message: String, line: usize| {
+        let said = Diagnostic::new("E0413", message, line);
+        diagnostics.push(said.in_file(file).about(about));
     };
     for item in &program.items {
         for line in misplaced(item) {
-            say(
-                "`#[seal_fields(..)]` stands on a `mod` alone".to_string(),
-                line,
-            );
+            let message = "`#[seal_fields(..)]` stands on a `mod` alone".to_string();
+            say(About::Code, message, line);
         }
         let Item::ModInline {
             name,
@@ -130,7 +129,7 @@ fn read_seals(
                     let message = format!(
                         "module `{owner}` has a malformed `#[seal_fields(..)]`: {why}; write `#[seal_fields(Type::field)]`"
                     );
-                    say(message, span.line);
+                    say(About::Code, message, span.line);
                     continue;
                 }
             };
@@ -143,7 +142,7 @@ fn read_seals(
                                 "modules `{first}` and `{owner}` both seal `{}::{}`: a field is left to one module",
                                 key.of, key.field
                             );
-                            say(message, span.line);
+                            say(About::Code, message, span.line);
                             contested.insert(key);
                         }
                     }
@@ -153,7 +152,7 @@ fn read_seals(
                             sealed.of.join("::"),
                             sealed.field
                         );
-                        say(message, span.line);
+                        say(About::Name, message, span.line);
                     }
                 }
             }

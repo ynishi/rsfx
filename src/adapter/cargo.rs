@@ -2,10 +2,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 
-use crate::adapter::cargo_manifest::{UNIT, Unit, UnitManifest};
+use crate::adapter::cargo_manifest::{self, UNIT, Unit, UnitManifest};
+use crate::adapter::rustc::TEST;
 use crate::app::port::{ExecOutput, RustCompiler};
+use crate::domain::cfg_ways::Package;
 
 /// `RustCompiler` adapter that delegates compilation to `cargo` using dependencies
 /// extracted from an existing `Cargo.toml` manifest (`--manifest-path`).
@@ -135,13 +137,33 @@ impl RustCompiler for CargoRustc {
     }
 
     fn build_test(&self, rust_file: &Path, output_bin: &Path) -> Result<ExecOutput> {
-        self.build_internal(
-            "rustc",
-            rust_file,
-            output_bin,
-            Unit::Test,
-            &["--cfg=test", "-Aexplicit_builtin_cfgs_in_flags"],
-        )
+        self.build_internal("rustc", rust_file, output_bin, Unit::Test, &TEST)
+    }
+
+    fn test_cfg(&self, work_dir: &Path) -> Result<String> {
+        let rust_file = work_dir.join("rsfx_cfg.rs");
+        fs::create_dir_all(work_dir)?;
+        fs::write(&rust_file, "fn main() {}\n")
+            .with_context(|| format!("failed to write {}", rust_file.display()))?;
+        let (gen_manifest, target_dir) = self.prepare_package(&rust_file, work_dir, Unit::Test)?;
+        // What `cargo` is told by its configuration counts, too.
+        let out = Command::new("cargo")
+            .args(["rustc", "--example", UNIT, "--manifest-path"])
+            .arg(&gen_manifest)
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .arg("--")
+            .args(TEST)
+            .args(["--print", "cfg"])
+            .output()
+            .context("failed to invoke cargo")?;
+        if !out.status.success() {
+            bail!("{}", String::from_utf8_lossy(&out.stderr));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn package(&self) -> Result<Package> {
+        cargo_manifest::package(&self.manifest_path)
     }
 
     fn run_binary(&self, binary: &Path) -> Result<ExecOutput> {

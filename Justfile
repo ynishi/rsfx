@@ -55,6 +55,10 @@ verus-test:
     rustup toolchain install "$toolchain" --profile minimal --no-self-update
     PATH="$verus:$PATH" cargo test --test verus -- --ignored
 
+# Write the table of targets anew, after `rust-toolchain.toml` names another rustc.
+targets:
+    RSFX_WRITE_TARGETS=1 cargo test --test targets
+
 # Benchmarks (Criterion, `benches/`). Not part of `check`: a run takes minutes.
 bench:
     cargo bench --workspace

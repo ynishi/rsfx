@@ -1,0 +1,700 @@
+//! A program as rustc sees it where some predicates hold, and no other ones.
+//!
+//! One text is another program wherever its `#[cfg(..)]`s say something else. What is left out
+//! leaves blanks, so that every byte, every line and every item of the others stays where it is,
+//! and what is said of a place in one of the programs can be compared with what is said of it in
+//! another:
+//!
+//! ```text
+//! #[cfg(unix)]        where `unix` does not hold:
+//! one();
+//! #[cfg(not(unix))]   #[cfg(not(unix))]
+//! two();              two();
+//! ```
+//!
+//! It is looked for wherever rustc takes something out: at an item, a statement, the member of an
+//! `impl` or a trait, a field, a variant, an arm, a parameter, an element of a list, and as
+//! `#![cfg(..)]` at the start of a module. Not looked into are a `cfg_attr(..)`, a `cfg!(..)` and
+//! the call of a macro: what these ask for is taken to be there.
+
+use std::collections::BTreeSet;
+use std::ops::Range;
+
+use quote::ToTokens;
+use syn::parse::Parser;
+use syn::spanned::Spanned;
+use syn::visit::{self, Visit};
+
+use crate::domain::ast::{Diagnostic, FnDecl, ImplBlock, Item, Program, Span};
+use crate::domain::body::parse_body;
+use crate::domain::cfg::{On, Pred, attrs_of};
+
+/// The pieces of a text that are there only where something holds.
+pub type Marked = Vec<(Range<usize>, Pred)>;
+
+struct Pieces<'a> {
+    text: &'a str,
+    marked: Marked,
+}
+
+impl Pieces<'_> {
+    /// `in_list`: the comma behind it goes with it.
+    fn note(&mut self, node: &impl ToTokens, in_list: bool) {
+        let pred = Pred::of(&attrs_of(node));
+        if pred.is_none() {
+            return;
+        }
+        let mut range = node.span().byte_range();
+        let behind = &self.text[range.end..];
+        let rest = behind.trim_start();
+        if in_list && rest.starts_with(',') {
+            range.end += behind.len() - rest.len() + 1;
+        }
+        self.marked.push((range, pred));
+    }
+}
+
+macro_rules! noted {
+    ($($visit:ident($node:ident, $in_list:literal);)*) => {
+        impl<'ast> Visit<'ast> for Pieces<'_> {
+            $(fn $visit(&mut self, node: &'ast syn::$node) {
+                self.note(node, $in_list);
+                visit::$visit(self, node);
+            })*
+        }
+    };
+}
+
+noted! {
+    visit_item(Item, false);
+    visit_impl_item(ImplItem, false);
+    visit_trait_item(TraitItem, false);
+    visit_foreign_item(ForeignItem, false);
+    visit_stmt(Stmt, false);
+    visit_expr(Expr, true);
+    visit_arm(Arm, true);
+    visit_field(Field, true);
+    visit_variant(Variant, true);
+    visit_field_value(FieldValue, true);
+    visit_field_pat(FieldPat, true);
+    visit_pat(Pat, true);
+    visit_fn_arg(FnArg, true);
+    visit_generic_param(GenericParam, true);
+}
+
+/// The marked pieces of a text that `read` walks through. One that cannot be read is said
+/// elsewhere.
+fn marked<'a>(text: &'a str, read: impl FnOnce(&mut Pieces<'a>)) -> Marked {
+    let mut pieces = Pieces {
+        text,
+        marked: Vec::new(),
+    };
+    if text.contains("cfg") {
+        read(&mut pieces);
+    }
+    pieces.marked
+}
+
+/// Of some items.
+pub fn in_items(text: &str) -> Marked {
+    marked(text, |pieces| {
+        if let Ok(file) = syn::parse_file(text) {
+            pieces.visit_file(&file);
+        }
+    })
+}
+
+/// Of a body with its braces, in which rsfx has words of its own.
+pub fn in_body(text: &str) -> Marked {
+    marked(text, |pieces| {
+        if let Ok(body) = parse_body(text, 1) {
+            pieces.visit_block(&body.block);
+        }
+    })
+}
+
+/// Of a part of an item, which is one with `before` and `behind` around it.
+pub fn in_part(before: &str, text: &str, behind: &str) -> Marked {
+    if !text.contains("cfg") {
+        return Vec::new();
+    }
+    let (start, end) = (before.len(), before.len() + text.len());
+    in_items(&format!("{before}{text}{behind}"))
+        .into_iter()
+        .filter(|(range, _)| range.start >= start && range.end <= end)
+        .map(|(range, pred)| (range.start - start..range.end - start, pred))
+        .collect()
+}
+
+/// Of a member of an `impl` that is no method.
+pub fn in_member(text: &str) -> Marked {
+    in_part("impl T {", text, "}")
+}
+
+/// Of the head of a function.
+pub fn in_head(func: &FnDecl) -> [Marked; 2] {
+    [
+        in_part("fn f", &func.generics, "() {}"),
+        in_part("fn f", &func.params, " {}"),
+    ]
+}
+
+/// What `#![cfg(..)]` says at the start of a module.
+pub fn of_module(program: &Program) -> Pred {
+    let inner = program.items.iter().filter_map(|item| match item {
+        Item::RawRust { text, .. } if text.trim_start().starts_with("#![") => {
+            syn::Attribute::parse_inner.parse_str(text).ok()
+        }
+        _ => None,
+    });
+    Pred::of(&inner.flatten().collect::<Vec<_>>())
+}
+
+/// What the `#[cfg(..)]`s of an item say. Rust that is passed on may be more than one item: each
+/// is a piece of it.
+pub fn of_item(item: &Item) -> Pred {
+    let of_first = |text: &str| match text.contains("cfg") {
+        true => {
+            let first = syn::parse_file(text).ok().and_then(|file| {
+                let first = file.items.into_iter().next();
+                first.map(|item| Pred::of(&attrs_of(&item)))
+            });
+            first.unwrap_or(Pred::All(Vec::new()))
+        }
+        false => Pred::All(Vec::new()),
+    };
+    match item {
+        Item::Function(func) => Pred::of_text(&func.attr_text()),
+        Item::ModInline { attrs, .. } | Item::ModDecl { attrs, .. } => Pred::of_text(attrs),
+        Item::LinearStruct(decl, _) | Item::EffectStruct(decl) => of_first(&decl.raw_struct),
+        Item::EffectTrait(decl) => of_first(&decl.raw_trait),
+        Item::ImplBlock(block) => of_first(&format!("{} {{}}", block.header)),
+        // The names of effects are settled on the whole program.
+        Item::EffectAlias(_) | Item::RawRust { .. } => Pred::All(Vec::new()),
+    }
+}
+
+/// The methods of a block that are there where `on` holds, each with its place in the block.
+pub fn methods_on<'a>(block: &'a ImplBlock, on: &On) -> impl Iterator<Item = (usize, &'a FnDecl)> {
+    let all = block.methods.iter().enumerate();
+    all.filter(move |(_, method)| Pred::of_text(&method.attr_text()).holds(on))
+}
+
+/// Some lines of a file (`None`: the one the program was not read from).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lines {
+    pub file: Option<String>,
+    pub first: usize,
+    pub last: usize,
+    /// What is there, where a `#[cfg(..)]` of its own that names something says so, and not only
+    /// one around it.
+    pub asked: Option<String>,
+}
+
+/// The lines that are not there where some predicates hold.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Off(Vec<Lines>);
+
+impl Off {
+    pub fn iter(&self) -> impl Iterator<Item = &Lines> {
+        self.0.iter()
+    }
+
+    /// Whether what is said is of a line that is not there. A check that does not know its file
+    /// says none.
+    pub fn has(&self, said: &Diagnostic) -> bool {
+        self.0.iter().any(|lines| {
+            let is_file = said.file.is_none() || lines.file.is_none() || lines.file == said.file;
+            is_file && (lines.first..=lines.last).contains(&said.line)
+        })
+    }
+
+    fn add(&mut self, file: Option<&str>, first: usize, last: usize) {
+        self.0.push(Lines {
+            file: file.map(str::to_string),
+            first,
+            last,
+            asked: None,
+        });
+    }
+
+    fn text(&mut self, file: Option<&str>, first: usize, text: &str) {
+        self.add(file, first, first + text.matches('\n').count());
+    }
+
+    fn function(&mut self, file: Option<&str>, func: &FnDecl) {
+        let last = func.body_span.line + func.body.matches('\n').count();
+        self.add(file, func.span.line, last);
+    }
+
+    fn item(&mut self, file: Option<&str>, item: &Item) {
+        match item {
+            Item::Function(func) => self.function(file, func),
+            Item::ModInline { program, span, .. } => {
+                self.add(file, span.line, span.line);
+                let file = program.file.as_deref().or(file);
+                program.items.iter().for_each(|item| self.item(file, item));
+            }
+            Item::ImplBlock(block) => {
+                // Its attributes are kept on lines of their own, wherever they were.
+                let last = block.span.line + block.header.matches('\n').count();
+                let methods = block.methods.iter().map(|method| method.span.line);
+                let members = block.raw_items.iter().map(|member| member.span.line);
+                let last = methods.chain(members).fold(last, usize::min);
+                self.add(file, block.span.line, last);
+                for method in &block.methods {
+                    self.function(file, method);
+                }
+                for member in &block.raw_items {
+                    self.text(file, member.span.line, &member.text);
+                }
+            }
+            Item::RawRust { text, span, .. } => self.text(file, span.line, text),
+            Item::LinearStruct(decl, _) | Item::EffectStruct(decl) => {
+                self.text(file, decl.span.line, &decl.raw_struct);
+            }
+            Item::EffectTrait(decl) => self.text(file, decl.span.line, &decl.raw_trait),
+            Item::ModDecl { span, .. } => self.add(file, span.line, span.line),
+            Item::EffectAlias(_) => {}
+        }
+    }
+
+    /// What was added from `from` on is one thing, which hangs on `pred`.
+    fn ask(&mut self, from: usize, pred: &Pred, what: String) {
+        if let Some(first) = self.0.get_mut(from) {
+            first.asked = pred.is_named().then_some(what);
+        }
+    }
+
+    /// Whether some lines are gone, by themselves or with what is around them.
+    pub fn has_lines(&self, lines: &Lines) -> bool {
+        self.0.iter().any(|one| {
+            let is_around = one.first <= lines.first && lines.last <= one.last;
+            let is_it = one.asked.is_none() || one.asked == lines.asked;
+            one.file == lines.file && is_around && is_it
+        })
+    }
+}
+
+/// The program that is there where `on` holds, and the lines that are not.
+pub fn strip(program: &Program, on: &On) -> (Program, Off) {
+    let mut stripper = Stripper {
+        on,
+        off: Off::default(),
+    };
+    let there = stripper.program(program, None);
+    (there, stripper.off)
+}
+
+/// A program that was stripped, without the `#[cfg(..)]`s that are left in its functions: they hold
+/// there, and may not where the text is compiled.
+pub fn without_cfgs(mut there: Program) -> Program {
+    fn program(there: &mut Program) {
+        for item in &mut there.items {
+            match item {
+                Item::ModInline { program: inner, .. } => program(inner),
+                Item::Function(func) => function(func),
+                Item::ImplBlock(block) => block.methods.iter_mut().for_each(function),
+                _ => {}
+            }
+        }
+    }
+    fn function(func: &mut FnDecl) {
+        blank_cfgs(&mut func.body, "", |text, found| {
+            if let Ok(body) = parse_body(text, 1) {
+                found.visit_block(&body.block);
+            }
+        });
+        let head = |text: &str, found: &mut Cfgs| {
+            if let Ok(head) = syn::parse_str::<syn::ItemFn>(&format!("fn f{text}")) {
+                found.visit_item_fn(&head);
+            }
+        };
+        blank_cfgs(&mut func.generics, "fn f", |text, found| {
+            head(&format!("{text}() {{}}"), found);
+        });
+        blank_cfgs(&mut func.params, "fn f", |text, found| {
+            head(&format!("{text} {{}}"), found);
+        });
+    }
+    program(&mut there);
+    there
+}
+
+/// Put blanks where `read` finds a `#[cfg(..)]` in a text, which it reads with `before` before it.
+fn blank_cfgs(text: &mut String, before: &str, read: impl FnOnce(&str, &mut Cfgs)) {
+    if !text.contains("cfg") {
+        return;
+    }
+    let mut found = Cfgs::default();
+    read(text, &mut found);
+    let mut out = std::mem::take(text).into_bytes();
+    for range in found.0 {
+        let place = out.get_mut(range.start - before.len()..range.end - before.len());
+        let bytes = place.into_iter().flatten();
+        bytes
+            .filter(|byte| **byte != b'\n')
+            .for_each(|byte| *byte = b' ');
+    }
+    *text = String::from_utf8_lossy(&out).into_owned();
+}
+
+/// The places of the `#[cfg(..)]`s in some Rust.
+#[derive(Default)]
+struct Cfgs(Vec<Range<usize>>);
+
+impl<'ast> Visit<'ast> for Cfgs {
+    fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
+        if attr.path().is_ident("cfg") {
+            self.0.push(attr.span().byte_range());
+        }
+    }
+}
+
+/// What an item that has a name of its own is called.
+fn name_of(item: &Item) -> &str {
+    match item {
+        Item::Function(func) => &func.name,
+        Item::ModInline { name, .. } | Item::ModDecl { name, .. } => name,
+        Item::LinearStruct(decl, _) | Item::EffectStruct(decl) => &decl.name,
+        Item::EffectTrait(decl) => &decl.name,
+        Item::ImplBlock(block) => &block.header,
+        Item::EffectAlias(decl) => &decl.name,
+        Item::RawRust { text, .. } => text,
+    }
+}
+
+struct Stripper<'a> {
+    on: &'a On,
+    off: Off,
+}
+
+impl Stripper<'_> {
+    /// Put blanks where the text, which starts on line `first`, has what is not there.
+    fn blank(&mut self, text: &mut String, marked: &Marked, file: Option<&str>, first: usize) {
+        let gone = marked.iter().filter(|(_, pred)| !pred.holds(self.on));
+        let mut out = std::mem::take(text).into_bytes();
+        for (range, pred) in gone {
+            let line = |at: usize| first + out[..at].iter().filter(|byte| **byte == b'\n').count();
+            let from = self.off.0.len();
+            self.off.add(file, line(range.start), line(range.end));
+            let what = String::from_utf8_lossy(&out[range.clone()]).into_owned();
+            // Where rustc is told to refuse the way, that is what is meant.
+            if !what.contains("compile_error") {
+                self.off.ask(from, pred, what);
+            }
+            let bytes = out[range.clone()].iter_mut();
+            bytes
+                .filter(|byte| **byte != b'\n')
+                .for_each(|byte| *byte = b' ');
+        }
+        // A piece starts and ends between two characters.
+        *text = String::from_utf8_lossy(&out).into_owned();
+    }
+
+    fn function(&mut self, func: &mut FnDecl, file: Option<&str>) {
+        let [generics, params] = in_head(func);
+        let line = func.head_span.line;
+        self.blank(&mut func.generics, &generics, file, line);
+        self.blank(&mut func.params, &params, file, line);
+        let body = in_body(&func.body);
+        self.blank(&mut func.body, &body, file, func.body_span.line);
+    }
+
+    fn program(&mut self, program: &Program, file: Option<&str>) -> Program {
+        let mut out = program.clone();
+        let file = program.file.as_deref().or(file);
+        let is_there = of_module(program).holds(self.on);
+        out.mocks
+            .retain(|mock| Pred::of_text(&mock.cfg).holds(self.on));
+        for item in &mut out.items {
+            let pred = of_item(item);
+            if is_there && pred.holds(self.on) {
+                self.item(item, file);
+            } else {
+                let from = self.off.0.len();
+                self.off.item(file, item);
+                self.off.ask(from, &pred, name_of(item).to_string());
+                *item = Item::RawRust {
+                    docs: Vec::new(),
+                    text: String::new(),
+                    blanked: BTreeSet::new(),
+                    span: Span::new(1),
+                };
+            }
+        }
+        out
+    }
+
+    fn item(&mut self, item: &mut Item, file: Option<&str>) {
+        match item {
+            Item::Function(func) => self.function(func, file),
+            Item::ModInline { program, .. } => *program = self.program(program, file),
+            Item::LinearStruct(decl, _) | Item::EffectStruct(decl) => {
+                let marked = in_items(&decl.raw_struct);
+                self.blank(&mut decl.raw_struct, &marked, file, decl.span.line);
+            }
+            Item::EffectTrait(decl) => {
+                let marked = in_items(&decl.raw_trait);
+                let gone = |at: usize| {
+                    let mut around = marked.iter().filter(|(range, _)| range.contains(&at));
+                    around.any(|(_, pred)| !pred.holds(self.on))
+                };
+                decl.methods.retain(|method| !gone(method.params_end));
+                self.blank(&mut decl.raw_trait, &marked, file, decl.span.line);
+            }
+            Item::ImplBlock(block) => {
+                let marked = in_part("", &block.header, " {}");
+                self.blank(&mut block.header, &marked, file, block.span.line);
+                let there: BTreeSet<usize> = methods_on(block, self.on).map(|(at, _)| at).collect();
+                let mut at = 0..;
+                block.methods.retain_mut(|method| {
+                    let is_there = at.next().is_some_and(|at| there.contains(&at));
+                    match is_there {
+                        true => self.function(method, file),
+                        false => {
+                            let from = self.off.0.len();
+                            self.off.function(file, method);
+                            let pred = Pred::of_text(&method.attr_text());
+                            self.off.ask(from, &pred, method.name.clone());
+                        }
+                    }
+                    is_there
+                });
+                for member in &mut block.raw_items {
+                    let marked = in_member(&member.text);
+                    self.blank(&mut member.text, &marked, file, member.span.line);
+                }
+            }
+            Item::RawRust { text, span, .. } => {
+                let marked = in_items(text);
+                self.blank(text, &marked, file, span.line);
+            }
+            Item::EffectAlias(_) | Item::ModDecl { .. } => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::cfg::Atom;
+    use crate::domain::parser::parse_program;
+
+    fn on(all: &[&str]) -> On {
+        let atom = |one: &&str| match one.split_once('=') {
+            Some((key, value)) => Atom::new(key, Some(value)),
+            None => Atom::new(one, None),
+        };
+        all.iter().map(atom).collect()
+    }
+
+    /// The items of the program that is there, without what is blank.
+    fn left(source: &str, all: &[&str]) -> String {
+        let (there, _) = strip(&parse_program(source).unwrap(), &on(all));
+        let mut out = String::new();
+        fn write(program: &Program, out: &mut String) {
+            for item in &program.items {
+                match item {
+                    Item::Function(func) => {
+                        out.push_str(&format!("fn {}{}{}", func.name, func.params, func.body));
+                    }
+                    Item::ModInline { name, program, .. } => {
+                        out.push_str(&format!("mod {name} {{"));
+                        write(program, out);
+                        out.push('}');
+                    }
+                    Item::ImplBlock(block) => {
+                        out.push_str(&format!("{} {{", block.header));
+                        for method in &block.methods {
+                            out.push_str(&format!("fn {}{}", method.name, method.body));
+                        }
+                        block
+                            .raw_items
+                            .iter()
+                            .for_each(|one| out.push_str(&one.text));
+                        out.push('}');
+                    }
+                    Item::RawRust { text, .. } => out.push_str(text),
+                    Item::LinearStruct(decl, _) => out.push_str(&decl.raw_struct),
+                    Item::EffectTrait(decl) => {
+                        out.push_str(&decl.raw_trait);
+                        out.push_str(&format!("[{}]", decl.methods.len()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        write(&there, &mut out);
+        out.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn what_is_not_there_is_taken_out_at_every_depth() {
+        for (source, unix, other) in [
+            (
+                "#[cfg(unix)] fn a() {} #[cfg(not(unix))] fn b() {}",
+                "fn a(){}",
+                "fn b(){}",
+            ),
+            (
+                "fn f(#[cfg(unix)] a: u64, b: u64) { g(#[cfg(unix)] a, b); }",
+                "fn f(#[cfg(unix)] a: u64, b: u64){ g(#[cfg(unix)] a, b); }",
+                "fn f( b: u64){ g( b); }",
+            ),
+            (
+                "fn f() { #[cfg(unix)] let n = 1; #[cfg(not(unix))] use m::g; n }",
+                "fn f(){ #[cfg(unix)] let n = 1; n }",
+                "fn f(){ #[cfg(not(unix))] use m::g; n }",
+            ),
+            (
+                "fn f() { match n { #[cfg(unix)] 1 => 2, _ => T { #[cfg(unix)] a, b }, } }",
+                "fn f(){ match n { #[cfg(unix)] 1 => 2, _ => T { #[cfg(unix)] a, b }, } }",
+                "fn f(){ match n { _ => T { b }, } }",
+            ),
+            (
+                "#[linear] struct T { #[cfg(unix)] a: u64, b: u64 }",
+                "struct T { #[cfg(unix)] a: u64, b: u64 }",
+                "struct T { b: u64 }",
+            ),
+            (
+                "enum E { #[cfg(unix)] A, B }",
+                "enum E { #[cfg(unix)] A, B }",
+                "enum E { B }",
+            ),
+            (
+                "#[effect] trait L { #[cfg(unix)] fn a(&self); fn b(&self); }",
+                "trait L { #[cfg(unix)] fn a(&self); fn b(&self); }[2]",
+                "trait L { fn b(&self); }[1]",
+            ),
+            (
+                "impl S { #[cfg(unix)] fn a() with {} {} fn b() with {} {} #[cfg(unix)] const N: u8 = 1; }",
+                "impl S {fn a{}fn b{}#[cfg(unix)] const N: u8 = 1;}",
+                "impl S {fn b{} }",
+            ),
+            (
+                "mod m { #![cfg(unix)] fn a() {} } mod n { fn b() {} }",
+                "mod m {#![cfg(unix)]fn a(){}}mod n {fn b(){}}",
+                "mod m {}mod n {fn b(){}}",
+            ),
+        ] {
+            assert_eq!(left(source, &["unix"]), unix, "{source}");
+            assert_eq!(left(source, &[]), other, "{source}");
+        }
+    }
+
+    #[test]
+    fn what_stays_keeps_its_place() {
+        let source = "fn f() {\n    #[cfg(unix)]\n    let s = \"枝 🌳\";\n    g()\n}\n";
+        let program = parse_program(source).unwrap();
+        let (there, off) = strip(&program, &On::default());
+        let body = |program: &Program| match &program.items[0] {
+            Item::Function(func) => func.body.clone(),
+            _ => String::new(),
+        };
+        let (before, after) = (body(&program), body(&there));
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before.find("g()"), after.find("g()"));
+        assert!(!after.contains('枝'), "{after}");
+        let lines: Vec<(usize, usize)> = off.iter().map(|one| (one.first, one.last)).collect();
+        assert_eq!(lines, [(2, 3)]);
+        // Where all of it is there, nothing is another.
+        assert_eq!(strip(&program, &on(&["unix"])), (program, Off::default()));
+    }
+
+    /// Every place a `#[cfg(..)]` may stand, on one line: what is there where it holds is `yes`.
+    const PLACES: &[&str] = &[
+        "#[cfg(yes)] pub fn yes() {}",
+        "#[cfg(yes)] use a::yes;",
+        "#[cfg(yes)] pub mod yes { pub fn yes() {} }",
+        "pub mod m { #[cfg(yes)] pub fn yes() {} }",
+        "pub mod m { #![cfg(yes)] pub fn yes() {} }",
+        "#[linear] #[cfg(yes)] pub struct T { pub yes: u64 }",
+        "#[cfg(yes)] #[linear] pub struct T { pub yes: u64 }",
+        "pub struct T { #[cfg(yes)] pub yes: u64, pub no: u64 }",
+        "pub struct T(#[cfg(yes)] yes, u64);",
+        "pub struct T<#[cfg(yes)] yes, U>(U);",
+        "pub enum E { #[cfg(yes)] yes, No }",
+        "pub enum E { No { #[cfg(yes)] yes: u64 } }",
+        "#[effect] pub trait P { #[cfg(yes)] fn yes(&self) -> u64; }",
+        "#[cfg(yes)] #[effect] pub trait P { fn yes(&self) -> u64; }",
+        "#[cfg(yes)] impl T { pub fn yes(&self) {} }",
+        "impl T { #[cfg(yes)] pub fn yes(&self) {} }",
+        "impl T { #[cfg(yes)] pub const yes: u64 = 1; }",
+        "pub fn f(#[cfg(yes)] yes: u64, n: u64) {}",
+        "pub fn f<#[cfg(yes)] yes, U>(n: U) {}",
+        "pub fn f() { #[cfg(yes)] yes(); }",
+        "pub fn f() { #[cfg(yes)] let yes = 1; }",
+        "pub fn f() { #[cfg(yes)] use a::yes; }",
+        "pub fn f() { #[cfg(yes)] { yes(); } }",
+        "pub fn f() { #[cfg(yes)] println!(\"yes\"); }",
+        "pub fn f() -> u64 { no(); #[cfg(yes)] yes }",
+        "pub fn f() { match n { #[cfg(yes)] yes => 1, _ => 2 } }",
+        "pub fn f() { match n { T { #[cfg(yes)] yes, .. } => 1 } }",
+        "pub fn f() { T { #[cfg(yes)] yes: 1, no: 2 } }",
+        "pub fn f() { [#[cfg(yes)] yes, 2] }",
+        "pub fn f() { no(#[cfg(yes)] yes, 2) }",
+        "pub fn f() { if n { #[cfg(yes)] yes(); } }",
+        "#[cfg(all(yes, not(other)))] pub fn yes() {}",
+        "#[cfg(not(other))] #[cfg(yes)] pub fn yes() {}",
+    ];
+
+    /// The Rust of a program, with nothing of rsfx in it.
+    fn written(program: &Program) -> String {
+        use crate::domain::lower::lower_to_rust;
+        use crate::domain::{changes::Changes, symbols::Symbols};
+        let changes = Changes::of(program, &Symbols::of(program));
+        lower_to_rust(program, &changes).code
+    }
+
+    #[test]
+    fn what_does_not_hold_is_gone_from_every_place() {
+        for place in PLACES {
+            // It is told from the word in the `#[cfg(..)]` itself.
+            let text = place.replace("yes", "Yes").replace("cfg(Yes", "cfg(yes");
+            let text = text.replace("all(Yes", "all(yes");
+            let program = parse_program(&format!("{text}\nfn last() {{}}\n")).unwrap();
+            let (there, off) = strip(&program, &on(&["yes"]));
+            assert_eq!(written(&there), written(&program), "{text}");
+            assert_eq!(off, Off::default(), "{text}");
+
+            let (gone, off) = strip(&program, &on(&[]));
+            assert!(!written(&gone).contains("Yes"), "{text}: {gone:?}");
+            assert!(written(&gone).contains("fn last"), "{text}");
+            assert_eq!(gone.items.len(), program.items.len(), "{text}");
+            assert!(off.iter().all(|lines| lines.last == 1), "{text}: {off:?}");
+            assert!(off.iter().count() > 0, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_lines_that_are_gone_are_known() {
+        let text =
+            "fn a() {}\n#[cfg(unix)]\nfn b() {\n}\nfn c() {\n    #[cfg(unix)]\n    d();\n}\n";
+        let program = parse_program(text).unwrap();
+        let (_, off) = strip(&program, &on(&[]));
+        let gone = |line| off.has(&Diagnostic::new("E0101", "", line));
+        let lines: Vec<usize> = (1..=8).filter(|line| gone(*line)).collect();
+        assert_eq!(lines, [2, 3, 4, 6, 7]);
+        // Of another file nothing is said here.
+        let other = Diagnostic::new("E0101", "", 3).in_file(Some("other.rsfx"));
+        assert!(off.has(&other) || off.iter().all(|lines| lines.file.is_some()));
+    }
+
+    #[test]
+    fn a_cfg_that_holds_can_be_taken_out_by_itself() {
+        let text = "pub fn f<#[cfg(a)] T>(#[cfg(a)] n: T) {\n    #[cfg(a)]\n    #[allow(unused)]\n    let cfg = cfg!(a);\n}\nimpl S { pub fn g(&self) { #[cfg(a)] h(); } }\n";
+        let program = parse_program(text).unwrap();
+        let bare = without_cfgs(strip(&program, &on(&["a"])).0);
+        let rust = written(&bare);
+        assert!(!rust.contains("#[cfg"), "{rust}");
+        for left in [
+            "T>(",
+            "n: T)",
+            "#[allow(unused)]\n    let cfg = cfg!(a);",
+            "h();",
+        ] {
+            assert!(rust.contains(left), "{left}: {rust}");
+        }
+    }
+}

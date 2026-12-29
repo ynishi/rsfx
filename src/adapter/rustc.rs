@@ -2,9 +2,14 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::app::port::{ExecOutput, RustCompiler};
+use crate::domain::cfg_ways::Package;
+
+/// For what is there for tests alone. Not `--test`: that would run the `#[test]` functions in place
+/// of `main`.
+pub const TEST: [&str; 2] = ["--cfg=test", "-Aexplicit_builtin_cfgs_in_flags"];
 
 pub struct SystemRustc;
 
@@ -32,9 +37,24 @@ impl RustCompiler for SystemRustc {
     }
 
     fn build_test(&self, rust_file: &Path, output_bin: &Path) -> Result<ExecOutput> {
-        // Not `--test`: that would run the `#[test]` functions in place of `main`.
-        let test = ["--cfg=test", "-Aexplicit_builtin_cfgs_in_flags"];
-        build_with(&test, rust_file, output_bin)
+        build_with(&TEST, rust_file, output_bin)
+    }
+
+    fn test_cfg(&self, _: &Path) -> Result<String> {
+        let mut cmd = Command::new("rustc");
+        let out = cmd
+            .args(TEST)
+            .args(["--print", "cfg"])
+            .output()
+            .context("failed to invoke rustc")?;
+        if !out.status.success() {
+            bail!("{}", String::from_utf8_lossy(&out.stderr));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn package(&self) -> Result<Package> {
+        Ok(Package::default())
     }
 
     fn run_binary(&self, binary: &Path) -> Result<ExecOutput> {

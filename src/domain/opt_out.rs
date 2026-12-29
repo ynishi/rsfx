@@ -2,7 +2,7 @@
 //! how one is written, that it is written once, and the warning for one that is not needed.
 //! Whether it is needed is for the rule it opts out of to say.
 
-use crate::domain::ast::{Diagnostic, FnDecl};
+use crate::domain::ast::{About, Diagnostic, FnDecl};
 use crate::domain::contract_check::{ReasonAttr, parse_reason_attr};
 
 /// The opt-out attribute of one rule, with the codes said about it.
@@ -75,6 +75,7 @@ pub fn check(
                         format!("unnecessary `#[{name}]` on function `{}`: {why}", func.name),
                         line,
                     )
+                    .about(About::Need)
                 }
             },
         };
