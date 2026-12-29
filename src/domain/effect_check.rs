@@ -5,7 +5,7 @@ use quote::{ToTokens, format_ident, quote};
 use syn::visit_mut::VisitMut;
 
 use crate::domain::ast::{
-    ContractKind, Diagnostic, Effect, EffectGrade, EffectSet, EffectTraitDecl, Item, Program,
+    ContractKind, Diagnostic, Effect, EffectSet, EffectTraitDecl, Item, Mark, MockOf, Program,
     StateTransition, StructDecl, UnresolvedEffect,
 };
 use crate::domain::contract_check::{ContractSubstance, VacuousReason, classify_contract};
@@ -56,7 +56,7 @@ pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
         let func = &*placed.func;
         let file = symbols.file_of(&placed.module);
         let from = diagnostics.len();
-        // A name of its `with` that stands for no effect (`with UnknownPolicy`).
+        // A name of its `with` that is refused (`with UnknownPolicy`, `with { Alias[1] }`).
         for UnresolvedEffect { name, why } in &func.unresolved {
             if let Some(why) = why.said(name) {
                 let message = format!(
@@ -403,16 +403,17 @@ fn check_handler(placed: &Placed<'_>, symbols: &Symbols, diagnostics: &mut Vec<D
 
 fn say(effects: &EffectSet) -> String {
     let specs = effects.specs().map(|spec| {
-        let mutable = if spec.is_mut { "mut " } else { "" };
-        let grade = match spec.grade {
-            EffectGrade::Exact(n) => format!("[{n}]"),
-            EffectGrade::Any => String::new(),
-        };
-        let step = spec.transition.as_ref();
-        let step = step.map_or_else(String::new, |step| {
-            format!("({} -> {})", step.from, step.to)
-        });
-        format!("{mutable}{}{grade}{step}", spec.effect)
+        let mut front = String::new();
+        let mut behind = String::new();
+        if let Some(marks) = spec.marks() {
+            for mark in marks.iter() {
+                match mark {
+                    Mark::Mut => front = format!("{mark} "),
+                    Mark::Grade(_) | Mark::Step(_) => behind.push_str(&mark.to_string()),
+                }
+            }
+        }
+        format!("{front}{}{behind}", spec.effect)
     });
     specs.collect::<Vec<_>>().join(", ")
 }
@@ -426,24 +427,26 @@ fn check_mocks(
 ) {
     let file = program.file.as_deref().or(within);
     for mock in &program.mocks {
-        let unknown = mock
-            .effects
-            .iter()
-            .filter(|name| !symbols.effects.contains_key(*name));
-        let mut said: Vec<String> = unknown
-            .map(|name| {
-                format!(
-                    "`{}` is marked as a mock of `{name}`, which is no `#[effect] trait`",
-                    mock.ty
-                )
-            })
-            .collect();
-        if mock.effects.is_empty() {
-            said.push(format!(
+        let said: Vec<String> = match &mock.of {
+            MockOf::Nothing => vec![format!(
                 "`{}` is marked as a mock of nothing: write `#[mock(Effect)]`",
                 mock.ty
-            ));
-        }
+            )],
+            MockOf::Effects(names) => names
+                .iter()
+                .filter(|name| !symbols.effects.contains_key(*name))
+                .map(|name| {
+                    format!(
+                        "`{}` is marked as a mock of `{name}`, which is no `#[effect] trait`",
+                        mock.ty
+                    )
+                })
+                .collect(),
+            MockOf::Malformed(why) => vec![format!(
+                "`#[mock(..)]` on `{}` cannot be read ({why}): write `#[mock(Effect)]`, or `#[mock(One, Two)]`",
+                mock.ty
+            )],
+        };
         let said = said
             .into_iter()
             .map(|said| Diagnostic::new("E0103", said, mock.span.line).in_file(file));
