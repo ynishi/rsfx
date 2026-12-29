@@ -10,11 +10,13 @@ use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
 use syn::parse::{ParseStream, Parser};
 use syn::spanned::Spanned;
+use syn::visit::Visit;
 
 use crate::domain::ast::{
     Contract, ContractKind, Diagnostic, Effect, EffectMethod, EffectSet, EffectTraitDecl, FnDecl,
     Given, ImplBlock, Item, Program, Span, StateTransition, UnresolvedEffect, Why,
 };
+use crate::domain::body::parse_body;
 use crate::domain::std_effects::{
     is_cell, outside_effect, static_effect, std_effect, std_method_effect,
 };
@@ -430,6 +432,10 @@ pub struct Symbols {
     pub fields: HashMap<(String, String), Ty>,
     /// The same, read by `Ty::full`.
     full_fields: HashMap<(String, String), Ty>,
+    /// The type of each field as it is written.
+    field_decls: HashMap<(String, String), syn::Type>,
+    /// The types with an `impl Drop`, by name alone.
+    drops: BTreeSet<String>,
     pub types: BTreeSet<String>,
     /// The types and the traits by module and name, with the fields of those that are structs.
     declared: BTreeMap<(String, String), Option<Vec<String>>>,
@@ -668,6 +674,7 @@ impl Symbols {
     pub fn of(program: &Program) -> Self {
         let mut symbols = Self::default();
         symbols.collect_names(program, "", None);
+        symbols.collect_drops(program, "");
         symbols.settle_types();
         symbols.spread_linear();
         symbols.collect_supers(program, "");
@@ -806,6 +813,52 @@ impl Symbols {
         }
     }
 
+    /// Note the types that have an `impl Drop`, also one inside of a function or a constant.
+    fn collect_drops(&mut self, program: &Program, module: &str) {
+        for item in &program.items {
+            let mut all = Implemented::default();
+            match item {
+                Item::RawRust { text, .. } => all.in_text(text),
+                Item::Function(func) => all.in_body(&func.body),
+                Item::EffectTrait(decl) => all.in_text(&decl.raw_trait),
+                Item::ImplBlock(block) => {
+                    all.in_text(&format!("{} {{}}", block.header));
+                    for method in &block.methods {
+                        all.in_body(&method.body);
+                    }
+                    for member in &block.raw_items {
+                        all.in_text(&format!("impl T {{ {} }}", member.text));
+                    }
+                }
+                Item::ModInline { name, program, .. } => {
+                    self.collect_drops(program, &submodule(module, name));
+                }
+                _ => {}
+            }
+            for (of, name) in all.0 {
+                let found = self.expand(&of, module);
+                let is_drop = found
+                    .iter()
+                    .any(|found| found.path.last().is_some_and(|last| last == "Drop"));
+                if is_drop {
+                    self.drops.insert(name);
+                }
+            }
+        }
+    }
+
+    /// Whether a type of this name has an `impl Drop`: Rust moves nothing out of its value. Only
+    /// the name is compared, which may say so of one too many.
+    pub fn has_drop(&self, name: &str) -> bool {
+        self.drops.contains(name)
+    }
+
+    /// The type of a field of a struct or of a variant (`Enum::Variant`), as it is written.
+    pub fn field_decl(&self, owner: &str, field: &str) -> Option<&syn::Type> {
+        self.field_decls
+            .get(&(owner.to_string(), field.to_string()))
+    }
+
     fn collect_raw_names(&mut self, raw: &str, module: &str) {
         for item in read_items(raw).unwrap_or_default() {
             match item {
@@ -920,6 +973,8 @@ impl Symbols {
             };
             self.written_fields
                 .insert((owner.clone(), name.clone()), written);
+            self.field_decls
+                .insert((owner.clone(), name.clone()), field.ty.clone());
             names.push(name);
         }
         self.shapes.insert(owner, names);
@@ -2297,6 +2352,37 @@ fn choose(candidates: Vec<&FnSig>) -> Callee<'_> {
                 Callee::Ambiguous
             }
         }
+    }
+}
+
+/// The traits implemented in some code, each with the name of the type it is implemented for.
+#[derive(Default)]
+struct Implemented(Vec<(Vec<String>, String)>);
+
+impl Implemented {
+    // What cannot be read is said by the check of its code.
+    fn in_text(&mut self, text: &str) {
+        if let Ok(file) = syn::parse_str::<syn::File>(text) {
+            self.visit_file(&file);
+        }
+    }
+
+    fn in_body(&mut self, body: &str) {
+        if let Ok(body) = parse_body(body, 1) {
+            self.visit_block(&body.block);
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for Implemented {
+    fn visit_item_impl(&mut self, block: &'ast syn::ItemImpl) {
+        if let Some((_, of, _)) = &block.trait_
+            && let syn::Type::Path(ty) = &*block.self_ty
+            && let Some(name) = ty.path.segments.last()
+        {
+            self.0.push((names_of(of), name.ident.to_string()));
+        }
+        syn::visit::visit_item_impl(self, block);
     }
 }
 

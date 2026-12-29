@@ -135,6 +135,62 @@ pub const RANGE: &str = "{range}";
 /// What `collect` gives where nothing says what it is.
 pub const COLLECTED: &str = "{collected}";
 
+/// Whether the values of a type are `Copy`, as far as the type shows by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Copies {
+    Yes,
+    No,
+    Unknown,
+}
+
+/// The types that are surely `Copy`: the plain ones, `&T`, `PhantomData<..>` and tuples of these.
+pub fn copies(ty: &syn::Type) -> Copies {
+    match ty {
+        syn::Type::Reference(inner) if inner.mutability.is_some() => Copies::No,
+        syn::Type::Reference(_) => Copies::Yes,
+        syn::Type::Paren(inner) => copies(&inner.elem),
+        syn::Type::Group(inner) => copies(&inner.elem),
+        syn::Type::Tuple(tuple) => {
+            let parts = tuple.elems.iter().map(copies);
+            parts.fold(Copies::Yes, |all, part| match (all, part) {
+                (Copies::No, _) | (_, Copies::No) => Copies::No,
+                (Copies::Yes, Copies::Yes) => Copies::Yes,
+                _ => Copies::Unknown,
+            })
+        }
+        syn::Type::Path(path) if path.qself.is_none() => {
+            let is_plain = path.path.get_ident().is_some_and(|name| {
+                matches!(
+                    name.to_string().as_str(),
+                    "bool"
+                        | "char"
+                        | "u8"
+                        | "u16"
+                        | "u32"
+                        | "u64"
+                        | "u128"
+                        | "usize"
+                        | "i8"
+                        | "i16"
+                        | "i32"
+                        | "i64"
+                        | "i128"
+                        | "isize"
+                        | "f32"
+                        | "f64"
+                )
+            });
+            let last = path.path.segments.last();
+            if is_plain || last.is_some_and(|last| last.ident == "PhantomData") {
+                Copies::Yes
+            } else {
+                Copies::Unknown
+            }
+        }
+        _ => Copies::Unknown,
+    }
+}
+
 struct Reader<'a> {
     place: Place<'a>,
     symbols: &'a Symbols,
