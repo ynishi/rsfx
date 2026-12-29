@@ -129,6 +129,8 @@ rsfx_codes! {
     W0405,
     /// Code is in no program that was found.
     W0406,
+    /// A `#[linear(ghost)]` struct can be made outside of its module, and so proves nothing.
+    W0407,
 }
 
 impl RsfxCode {

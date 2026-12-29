@@ -9,7 +9,19 @@
 //! #[linear(ghost)] struct Both { a: Checked, b: Done }    of other ghosts
 //! #[linear(ghost)] struct Checked { at: u64 }             E0205
 //! impl Drop for Checked { .. }                            E0205: it would run
+//!
+//! mod check { #[linear(ghost)] pub struct Checked; }      W0407: `Checked` can be written outside of `check`
 //! ```
+//!
+//! A ghost that is made without the step it stands for proves nothing. So one that is seen outside
+//! of its module has to have a field that is not
+//! ([`W0407`](crate::domain::code::RsfxCode::W0407)). Where anyone may make one, as of a mark that
+//! something is still to be done, a `pub fn` of the module says so. Not looked at are:
+//!
+//! - one at the root of a crate: a private field of it is seen in every module, too, and which
+//!   other crates may make one is not asked;
+//! - other ways to make one, which are written on purpose, such as a `derive(Default)`, and
+//!   `unsafe` code.
 //!
 //! The struct is passed on to Rust as it is, without the mark, and functions still take it as an
 //! argument: a type without a size costs nothing there. Verus is given it as any other struct.
@@ -18,11 +30,12 @@ use syn::spanned::Spanned;
 
 use crate::domain::ast::{Diagnostic, Item, Program, StructDecl, param_names};
 use crate::domain::code::RsfxCode;
-use crate::domain::symbols::{Symbols, TypeAt, names_of, submodule};
+use crate::domain::symbols::{Symbols, TypeAt, names_of, seen_in, submodule};
 use crate::domain::trait_impls::{StdTrait, TraitImpl};
 
 /// Report ([`E0205`](crate::domain::code::RsfxCode::E0205)) what a `#[linear(ghost)]` struct holds,
-/// or does, at run time. `impls` are the `impl`s for `#[linear]` structs.
+/// or does, at run time, and warn ([`W0407`](crate::domain::code::RsfxCode::W0407)) of one that can
+/// be made outside of its module. `impls` are the `impl`s for `#[linear]` structs.
 pub fn check_ghosts(
     program: &Program,
     symbols: &Symbols,
@@ -44,13 +57,18 @@ pub fn check_ghosts(
     }));
 }
 
-/// The fields of each ghost.
+/// What is said of each ghost by itself.
 fn walk(program: &Program, module: &str, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
     for item in &program.items {
         match item {
             Item::LinearStruct(decl, mark) if mark.ghost => {
                 let file = symbols.file_of(module);
-                let said = held(decl, module, symbols).into_iter();
+                // One that cannot be read is said by rustc.
+                let Ok(read) = syn::parse_str::<syn::ItemStruct>(&decl.raw_struct) else {
+                    continue;
+                };
+                let said = held(decl, &read, module, symbols);
+                let said = said.into_iter().chain(open(decl, &read, module));
                 diagnostics.extend(said.map(|said| said.in_file(file)));
             }
             Item::ModInline { name, program, .. } => {
@@ -62,11 +80,12 @@ fn walk(program: &Program, module: &str, symbols: &Symbols, diagnostics: &mut Ve
 }
 
 /// The fields of a ghost that are something at run time.
-fn held(decl: &StructDecl, module: &str, symbols: &Symbols) -> Vec<Diagnostic> {
-    // One that cannot be read is said by rustc.
-    let Ok(read) = syn::parse_str::<syn::ItemStruct>(&decl.raw_struct) else {
-        return Vec::new();
-    };
+fn held(
+    decl: &StructDecl,
+    read: &syn::ItemStruct,
+    module: &str,
+    symbols: &Symbols,
+) -> Vec<Diagnostic> {
     let params = param_names(&read.generics);
     let mut said = Vec::new();
     for (idx, field) in read.fields.iter().enumerate() {
@@ -86,6 +105,25 @@ fn held(decl: &StructDecl, module: &str, symbols: &Symbols) -> Vec<Diagnostic> {
         said.push(Diagnostic::new(RsfxCode::E0205, message, line));
     }
     said
+}
+
+/// Said of a ghost that can be made outside of its module: it is seen there, and so is each of its
+/// fields.
+fn open(decl: &StructDecl, read: &syn::ItemStruct, module: &str) -> Option<Diagnostic> {
+    let is_seen_outside = |vis: &syn::Visibility| seen_in(vis, module) != module;
+    if !is_seen_outside(&read.vis) || !read.fields.iter().all(|field| is_seen_outside(&field.vis)) {
+        return None;
+    }
+    let name = &decl.name;
+    let instead = match read.fields.is_empty() {
+        true => format!("give it a private field (`struct {name}(());`)"),
+        false => "make one of its fields private".to_string(),
+    };
+    let message = format!(
+        "ghost `{name}` can be made outside of its module `{module}`, so having one proves nothing: {instead}"
+    );
+    let line = decl.span.line + read.struct_token.span().start().line - 1;
+    Some(Diagnostic::new(RsfxCode::W0407, message, line))
 }
 
 /// Whether a value of this type is known to be nothing at run time.

@@ -11,6 +11,7 @@ and this project adheres to
 ### Added
 
 - `#[linear(ghost)]`, also with `or_error`: a linear struct that holds nothing at run time, such as the proof that a step was taken. `rsfx check` reports a field of it that is something at run time, and an `impl Drop` (`E0205`) (#35).
+- `rsfx check` warns of a `#[linear(ghost)]` struct that can be made outside of its module (`W0407`), as it proves nothing then: it is seen there, and has no field that is not. Give it a private field. Nothing is said of a struct at the root of a crate, or of a plain `#[linear]` one (#63).
 - `rsfx check` warns of a `requires` or `ensures` that says nothing (`W0401`): it is always `true`, is `requires false`, or references no parameter, `self`, `const` generic, or `result`. Such a contract no longer satisfies `#[require_contracts]` (`E0403`) (#30).
 - `#[no_contract = "<reason>"]` as the opt-out of a function or method from `#[require_contracts]` (`E0407`, `W0402`) (#30).
 - `covers <expr>` beside `requires` and `ensures`: `rsfx test` fails (`UNCOVERED`) unless at least one case that passes meets it, and says how many did. It is no promise, so generated Rust and Verus leave it out (#33).
