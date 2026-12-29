@@ -336,6 +336,30 @@ fn verus_proves_what_holds_and_refuses_what_does_not() {
     assert!(!said.contains("error[E"), "{said}");
 }
 
+#[test]
+#[ignore = "needs `verus` in PATH"]
+fn verus_proves_what_an_ensures_says_of_a_mut_argument() {
+    let holds = "fn set(n: &mut u32) ensures *n == 3 { *n = 3; }\n\
+         struct Counter { n: u64 }\n\
+         impl Counter {\n    fn reset(&mut self) ensures self.n == 0 { self.n = 0; }\n}\n\
+         fn add(v: &mut Vec<u64>)\n    ensures v.len() > 0\n{ v.push(1); }\n\
+         fn sets() -> u32 ensures result == 3 { let mut n = 0; set(&mut n); n }\n\
+         fn fills() -> usize ensures result > 0 { let mut v: Vec<u64> = Vec::new(); add(&mut v); v.len() }\n\
+         fn main() {}\n";
+    let wrong = holds.replace("*n == 3", "*n == 4");
+    let dir = write("lent", &[("holds.rsfx", holds), ("wrong.rsfx", &wrong)]);
+    let (ok, said) = verify(&dir, None, "holds.rsfx");
+    assert!(
+        ok && said.ends_with("VERIFIED (5 function(s): set, Counter::reset, add, sets, fills)\n"),
+        "{said}"
+    );
+    let (ok, said) = verify(&dir, None, "wrong.rsfx");
+    assert!(
+        !ok && said.contains("error[VERUS] wrong.rsfx:1: postcondition not satisfied"),
+        "{said}"
+    );
+}
+
 /// Verus asks its own machine about a `#[cfg(..)]`: what is proved there is no proof for another.
 #[cfg(unix)]
 #[test]
