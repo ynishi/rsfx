@@ -29,9 +29,9 @@ menu:
       name: Docs
       pageRef: /docs
       weight: 1
-    - identifier: reference
-      name: Reference
-      url: https://docs.rs/rsfx
+    - identifier: changelog
+      name: Changelog
+      url: https://github.com/ynishi/rsfx/blob/main/CHANGELOG.md
       weight: 2
     - identifier: search
       name: Search

@@ -5,17 +5,26 @@ weight: 1
 
 ## Installation
 
-Install the `rsfx` compiler binary from crates.io (requires a Rust toolchain with `rustc` in `PATH`):
+`rsfx` is built with Rust 1.95 or later, and calls the `rustc` in your `PATH` whenever it checks, builds or tests a program. With `cargo`:
 
 ```sh
-cargo install rsfx
+cargo install rsfx --locked
+```
+
+Or with [mise](https://mise.jdx.dev), which builds it with `cargo`, too. `-g` installs it for yourself. With `--pin`, and without `-g`, mise writes the version into the `mise.toml` of the project, so that everyone who works on it has the same one:
+
+```sh
+mise use -g cargo:rsfx
+mise use --pin cargo:rsfx
 ```
 
 Or build from a local checkout:
 
 ```sh
-cargo install --path .
+cargo install --path . --locked
 ```
+
+`rsfx verify` runs [Verus](https://github.com/verus-lang/verus), which has to be in your `PATH`. No other command needs it.
 
 ## Your first `.rsfx` program
 
@@ -48,5 +57,7 @@ rsfx emit-rust hello.rsfx
 ```sh
 rsfx test examples/pbt_chemistry.rsfx
 ```
+
+The `examples/` are in the [repository](https://github.com/ynishi/rsfx/tree/main/examples).
 
 Use `--cases <n>`, `--seed <u64>`, or `--json` for reproducible CI runs.

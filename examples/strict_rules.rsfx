@@ -1,0 +1,46 @@
+// Rules that hold for all of a module, and one function that is left out of them with a reason.
+
+#[derive(Debug)]
+pub enum Load {
+    Low,
+    Normal,
+    High,
+}
+
+#[require_contracts]
+#[no_swallow]
+#[no_wildcard_match]
+mod settings {
+    use super::Load;
+    use std::num::ParseIntError;
+
+    /// What is no number is given back as an error, and not taken for a 1.
+    pub fn workers(text: &str) -> Result<u32, ParseIntError>
+        ensures result.as_ref().map_or(true, |n| *n >= 1)
+    {
+        let n: u32 = text.trim().parse()?;
+        Ok(n.max(1))
+    }
+
+    /// With `_ => 5`, a variant that is added later would get 5 without a word.
+    pub fn retries(load: &Load) -> u32
+        ensures result <= 5
+    {
+        match load {
+            Load::Low => 0,
+            Load::Normal => 3,
+            Load::High => 5,
+        }
+    }
+
+    #[no_contract = "every number will do"]
+    #[allow_swallow = "the width is a hint, and a bad one is as good as none"]
+    pub fn width(text: &str) -> u32 {
+        text.trim().parse().unwrap_or(80)
+    }
+}
+
+fn main() with { Console } {
+    println!("{:?} {:?}", settings::workers("0"), settings::workers("many").is_err());
+    println!("{} {}", settings::retries(&Load::High), settings::width("wide"));
+}

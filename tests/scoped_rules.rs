@@ -160,3 +160,33 @@ fn main() {}
         &[("main.rsfx", main), ("hot/filed.rsfx", filed)]
     ));
 }
+
+#[test]
+fn the_example_of_the_rules_holds_and_needs_what_it_says() {
+    let example = include_str!("../examples/strict_rules.rsfx");
+    let said = |name: &str, text: &str| check(name, &[("main.rsfx", text)]);
+    assert_eq!(said("example", example), "OK\n");
+
+    let hidden = said(
+        "example_hides",
+        &example.replace("Load::High => 5", "_ => 5"),
+    );
+    assert!(
+        hidden.contains("error[E0410]") && hidden.contains("hides `Load::High`"),
+        "{hidden}"
+    );
+    let without = |mark: &str| -> String {
+        let lines = example.lines().filter(|line| !line.contains(mark));
+        lines.map(|line| format!("{line}\n")).collect()
+    };
+    let bare = said("example_no_reason", &without("#[no_contract"));
+    assert!(
+        bare.contains("error[E0403]") && bare.contains("`width`"),
+        "{bare}"
+    );
+    let bare = said("example_swallows", &without("#[allow_swallow"));
+    assert!(
+        bare.contains("error[E0408]") && bare.contains("`width`"),
+        "{bare}"
+    );
+}

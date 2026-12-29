@@ -23,10 +23,12 @@ layout: hextra-home
 {{< hextra/hero-button text="Get started" link="docs/getting-started" >}}
 </div>
 
-Install from crates.io:
+Install from crates.io, with `cargo` or [mise](https://mise.jdx.dev):
 
 ```sh
-cargo install rsfx
+cargo install rsfx --locked
+# or
+mise use -g cargo:rsfx
 ```
 
 ## Four pillars
@@ -42,11 +44,11 @@ cargo install rsfx
   >}}
   {{< hextra/feature-card
     title="Module Architecture Contracts"
-    subtitle="Enforce dependency direction (`#[deps]`), aggregate ownership roots (`#[owns]`), effect ceilings (`#[allow_effects]`), contract coverage (`#[require_contracts]`), and allocation-free paths (`#[no_alloc]`)."
+    subtitle="Enforce dependency direction (`#[deps]`), aggregate ownership roots (`#[owns]`), fields left to one module (`#[seal_fields]`), effect ceilings (`#[allow_effects]`), contract coverage (`#[require_contracts]`), errors that are not dropped (`#[no_swallow]`), and allocation-free paths (`#[no_alloc]`)."
   >}}
   {{< hextra/feature-card
     title="Gradual Verification"
-    subtitle="Write `requires` and `ensures` in plain Rust: checked at runtime, exercised automatically by `rsfx test` (deterministic PBT with shrinking and `#[mock(Effect)]`), and selectively lowered to Verus."
+    subtitle="Write `requires` and `ensures` in plain Rust, with `old(..)` for what was there before the call: checked at runtime, exercised automatically by `rsfx test` (deterministic PBT with shrinking and `#[mock(Effect)]`), and selectively lowered to Verus."
   >}}
 {{< /hextra/feature-grid >}}
 
@@ -54,7 +56,7 @@ cargo install rsfx
 
 {{< file-example "hello.rsfx" >}}
 
-Run it in one command:
+With a checkout of the repository, run it in one command:
 
 ```sh
 rsfx run examples/hello.rsfx
