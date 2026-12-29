@@ -24,6 +24,8 @@ Or build from a local checkout:
 cargo install --path . --locked
 ```
 
+`rsfx --version` says which one you have.
+
 `rsfx verify` runs [Verus](https://github.com/verus-lang/verus), which has to be in your `PATH`. No other command needs it.
 
 ## Your first `.rsfx` program

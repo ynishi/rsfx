@@ -133,3 +133,16 @@ fn a_mistake_in_types_is_said_beside_one_in_effects() {
     let said = checked("missing", "mod gone;\nfn main() { gone::f(); }\n");
     assert!(said.len() == 1 && said[0].contains("E0583"), "{said:#?}");
 }
+
+#[test]
+fn it_says_its_version() {
+    for flag in ["--version", "-V"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_rsfx"))
+            .arg(flag)
+            .output()
+            .unwrap();
+        let said = String::from_utf8(out.stdout).unwrap();
+        assert!(out.status.success(), "{flag}: {said}");
+        assert_eq!(said, concat!("rsfx ", env!("CARGO_PKG_VERSION"), "\n"));
+    }
+}
