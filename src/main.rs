@@ -17,6 +17,7 @@ use adapter::rustc::SystemRustc;
 use adapter::verus::SystemVerus;
 use app::port::RustCompiler;
 use domain::ast::Diagnostic;
+use domain::judged::Looked;
 use domain::pbt_lower::Asked;
 
 #[derive(Parser)]
@@ -93,6 +94,16 @@ enum Command {
     },
 }
 
+/// What is said of a program beside what it does.
+fn say(diagnostics: &[Diagnostic], looked: &Looked) {
+    for d in diagnostics {
+        eprintln!("{d}");
+    }
+    for line in looked.lines() {
+        eprintln!("{line}");
+    }
+}
+
 fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
     let store = FsStore;
@@ -119,9 +130,7 @@ fn main() -> Result<ExitCode> {
                 eprintln!("{}", render_check_report(&report.check, false));
                 return Ok(ExitCode::FAILURE);
             }
-            for d in &report.check.diagnostics {
-                eprintln!("{d}");
-            }
+            say(&report.check.diagnostics, &report.check.looked);
             if let Some(bin) = report.output_bin {
                 println!("Built {}", bin.display());
             }
@@ -133,9 +142,7 @@ fn main() -> Result<ExitCode> {
                 eprintln!("{}", render_check_report(&report.check, false));
                 return Ok(ExitCode::FAILURE);
             }
-            for d in &report.check.diagnostics {
-                eprintln!("{d}");
-            }
+            say(&report.check.diagnostics, &report.check.looked);
             if let Some(exec) = report.exec {
                 print!("{}", exec.stdout);
                 eprint!("{}", exec.stderr);
@@ -148,30 +155,34 @@ fn main() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::EmitRust { file, force } => {
-            let (code, diagnostics) = app::emit_rust(&store, &file)?;
-            let has_errors = diagnostics.iter().any(Diagnostic::is_error);
-            for d in diagnostics {
-                eprintln!("{d}");
-            }
-            if has_errors && !force {
+            let made = app::emit_rust(&store, compiler.as_ref(), &file)?;
+            say(&made.diagnostics, &made.looked);
+            if made.diagnostics.iter().any(Diagnostic::is_error) && !force {
                 return Ok(ExitCode::FAILURE);
             }
-            print!("{code}");
+            print!("{}", made.code);
             Ok(ExitCode::SUCCESS)
         }
         Command::EmitVerus { file } => {
-            let (lowered, diagnostics) = app::emit_verus(&store, &file)?;
-            for d in diagnostics {
-                eprintln!("{d}");
+            let made = app::emit_verus(&store, compiler.as_ref(), &file)?;
+            say(&made.diagnostics, &made.looked);
+            for (place, lowered) in &made.texts {
+                for one in &lowered.uncovered {
+                    match place {
+                        Some(place) => eprintln!("{one} ({place})"),
+                        None => eprintln!("{one}"),
+                    }
+                }
+                if let Some(place) = place {
+                    println!("// {place}");
+                }
+                print!("{}", lowered.code());
             }
-            for one in &lowered.uncovered {
-                eprintln!("{one}");
-            }
-            print!("{}", lowered.code());
             Ok(ExitCode::SUCCESS)
         }
         Command::Verify { file, json } => {
-            let report = app::verify_source(&store, &verifier, &file, &cli.work_dir)?;
+            let report =
+                app::verify_source(&store, compiler.as_ref(), &verifier, &file, &cli.work_dir)?;
             println!("{}", render_verify_report(&report, json));
             Ok(if report.ok {
                 ExitCode::SUCCESS
@@ -186,7 +197,8 @@ fn main() -> Result<ExitCode> {
             only,
         } => {
             let asked = Asked { cases, seed, only };
-            let (lowered, diagnostics) = app::emit_test(&store, &file, &asked)?;
+            let (lowered, diagnostics) =
+                app::emit_test(&store, compiler.as_ref(), &file, &cli.work_dir, &asked)?;
             for d in diagnostics {
                 eprintln!("{d}");
             }

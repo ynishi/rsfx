@@ -142,3 +142,24 @@ fn other(n: u64) -> u64 ensures result > n { n }
         "{text}"
     );
 }
+
+#[test]
+fn what_a_cfg_chooses_is_what_there_is_on_this_machine() {
+    let of = |uses: [&str; 2]| {
+        format!(
+            "mod small {{ pub struct T {{ pub n: u8 }} }}\nmod big {{ pub struct U {{ pub name: String }} }}\n{}\n#[property]\nfn holds(t: T) -> bool {{ let _ = t; true }}\n",
+            uses.join("\n")
+        )
+    };
+    let (small, big) = (
+        "#[cfg(any(unix, windows))]\nuse small::T;",
+        "#[cfg(not(any(windows, unix)))]\nuse big::U as T;",
+    );
+    let texts = [of([small, big]), of([big, small])];
+    let files = [("first.rsfx", &*texts[0]), ("last.rsfx", &*texts[1])];
+    let dir = write("chosen", &files);
+    for (file, _) in files {
+        let (ok, text) = rsfx(&dir, &["test", file, "--work-dir", "work"]);
+        assert!(ok && text.contains("PASS holds (1000 cases"), "{text}");
+    }
+}

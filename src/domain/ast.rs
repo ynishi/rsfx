@@ -730,6 +730,22 @@ pub struct Diagnostic {
     /// The `.rsfx` file the line is in (`None`: the program was not read from one).
     pub file: Option<String>,
     pub line: usize,
+    #[serde(skip)]
+    pub about: About,
+}
+
+/// What a diagnostic is about: whether it holds of a program that says it only in some of the ways
+/// its `#[cfg(..)]`s can go.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum About {
+    /// What the code does: what is wrong in one way is wrong.
+    #[default]
+    Code,
+    /// A name that leads to nothing, in what rsfx alone reads. It is misspelled where it does so
+    /// in every way.
+    Name,
+    /// Something that is not needed. It is, if one way needs it.
+    Need,
 }
 
 impl Diagnostic {
@@ -740,6 +756,7 @@ impl Diagnostic {
             message: message.into(),
             file: None,
             line,
+            about: About::Code,
         }
     }
 
@@ -750,11 +767,17 @@ impl Diagnostic {
             message: message.into(),
             file: None,
             line,
+            about: About::Code,
         }
     }
 
     pub fn is_error(&self) -> bool {
         self.severity == Severity::Error
+    }
+
+    pub fn about(mut self, about: About) -> Self {
+        self.about = about;
+        self
     }
 
     pub fn in_file(mut self, file: Option<&str>) -> Self {

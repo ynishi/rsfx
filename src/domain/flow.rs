@@ -15,9 +15,10 @@ use syn::spanned::Spanned;
 use syn::{Expr, Pat, Stmt};
 
 use crate::domain::ast::{
-    Diagnostic, Effect, EffectGrade, EffectSet, EffectSpec, FnDecl, StateTransition,
+    About, Diagnostic, Effect, EffectGrade, EffectSet, EffectSpec, FnDecl, StateTransition,
 };
 use crate::domain::body::{Body, parse_body};
+use crate::domain::cfg;
 use crate::domain::pattern::{is_plain, takes_any};
 use crate::domain::std_effects::{io_function, outside, outside_effect, static_effect};
 use crate::domain::symbols::{
@@ -96,6 +97,7 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
         edits: Edits::new(),
         moves: Edits::new(),
         statements_of: BTreeMap::new(),
+        cfgs: BTreeMap::new(),
         reading: read(placed, symbols),
         behind_ref: false,
         frames: Vec::new(),
@@ -374,6 +376,9 @@ struct Walk<'a> {
     /// The start of the statement a value is the first thing of ([`taken_first`]), by the start of
     /// the value.
     statements_of: BTreeMap<usize, usize>,
+    /// The `#[cfg(..)]`s of a statement that has some, by its start: what is put in front of it is
+    /// there when it is.
+    cfgs: BTreeMap<usize, String>,
     reading: Reading,
     /// In a pattern that starts with `&`: nothing is moved there.
     behind_ref: bool,
@@ -549,14 +554,12 @@ impl Walk<'_> {
             if !self.symbols.effects.values().any(|e| *e == using.effect) {
                 let line =
                     func.body_span.line + func.body[..using.header.start].matches('\n').count();
-                self.report(
-                    "E0106",
-                    format!(
-                        "`using {}` names no `#[effect]` trait or struct",
-                        using.effect
-                    ),
-                    line,
+                let message = format!(
+                    "`using {}` names no `#[effect]` trait or struct",
+                    using.effect
                 );
+                self.diagnostics
+                    .push(Diagnostic::new("E0106", message, line).about(About::Name));
             }
         }
         let used = body.usings.values().map(|using| &using.effect);
@@ -668,7 +671,8 @@ impl Walk<'_> {
             Some(&start) => {
                 let is_mut = pats.iter().any(|pat| lends_to_change(pat));
                 let word = if is_mut { "mut " } else { "" };
-                let held = format!("let {word}{TAKEN} = {value}; ");
+                let cfg = self.cfg_at(start);
+                let held = format!("{cfg}let {word}{TAKEN} = {value}; ");
                 (Some((start, held)), TAKEN.to_string())
             }
             None => (None, format!("{{ {value} }}")),
@@ -1542,8 +1546,13 @@ impl Walk<'_> {
     /// Declares the variable that holds a part, in front of the statement that starts at `at`.
     fn hold(&mut self, part: &Part, at: usize) {
         let number = part.number;
-        self.moves
-            .insert((at, at, number), format!("let {HELD}{number}; "));
+        let held = format!("{}let {HELD}{number}; ", self.cfg_at(at));
+        self.moves.insert((at, at, number), held);
+    }
+
+    /// The `#[cfg(..)]`s of the statement that starts at `at`.
+    fn cfg_at(&self, at: usize) -> &str {
+        self.cfgs.get(&at).map_or("", String::as_str)
     }
 
     /// What takes a part apart again, as statements, behind what received it.
@@ -2462,13 +2471,17 @@ impl Walk<'_> {
         let mut value = None;
         let mut gave = false;
         for (idx, stmt) in block.stmts.iter().enumerate() {
+            let start = stmt.span().byte_range().start;
             if let Some(Frame::Block { statement, .. }) = self.frames.last_mut() {
-                *statement = stmt.span().byte_range().start;
+                *statement = start;
+            }
+            let cfg = cfg::text_of(&cfg::attrs_of(stmt));
+            if !cfg.is_empty() {
+                self.cfgs.insert(start, cfg);
             }
             if let Some(value) = taken_first(stmt) {
-                let place = |span: Span| span.byte_range().start;
                 self.statements_of
-                    .insert(place(value.span()), place(stmt.span()));
+                    .insert(value.span().byte_range().start, start);
             }
             let is_last = idx + 1 == block.stmts.len();
             match stmt {

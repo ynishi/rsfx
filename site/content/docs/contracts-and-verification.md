@@ -45,6 +45,8 @@ rsfx test examples/pbt_chemistry.rsfx
 
 A test may pass though every input took the same way, such as a parser that refused them all. `covers <expr>`, written beside `requires` and `ensures`, names a condition that at least one passing case has to meet (`covers result.is_ok()`); when none does, `rsfx test` says `UNCOVERED` and fails. It is a plain Rust expression over the arguments and `result`. It is no promise to callers: it is left out of `emit-rust`, `build`, `run`, and Verus, and does not satisfy `#[require_contracts]`.
 
+`rsfx test` runs on the machine it is called on: it tries what the `#[cfg(...)]`s leave there, with the features that `cargo` would switch on, and says `SKIPPED` of the rest.
+
 ## Selective Verus lowering
 
 Pure functions with `requires` / `ensures` can be selectively lowered into `verus! { ... }` blocks while leaving I/O adapters outside:
@@ -57,3 +59,13 @@ Inspect or run Layer 2 proofs:
 rsfx emit-verus examples/verified_math.rsfx
 rsfx verify examples/verified_math.rsfx
 ```
+
+A contract has to hold wherever the function is compiled. Where the `#[cfg(...)]`s give Verus another program to prove (the page "Effects & Capabilities" says which there are), `rsfx verify` proves each, whatever it is run on, and `rsfx emit-verus` prints each behind a line that says where it is:
+
+```text
+error[VERUS] main.rsfx:12: postcondition not satisfied (where `windows`)
+```
+
+`VERIFIED` is said only of all of them. With too many choices to look at, `rsfx verify` says in how many a proof was found (`PROVED in 20 of at most 2048 ways ..., and not verified`), and fails. Functions with contracts that hang on fewer features, or a `compile_error!` for the choices that are not meant, bring the number down.
+
+A contract that does not hold on a target for which a name of the program is missing fails `rsfx verify`, too, where `rsfx check` only warns of what is wrong there. The message names what is missing. Say with a `compile_error!` which targets the crate is for.

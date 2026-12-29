@@ -24,6 +24,7 @@ use crate::domain::body::parse_body;
 use crate::domain::flow::read;
 use crate::domain::macros::expanded;
 use crate::domain::no_alloc::uses_and_names;
+use crate::domain::std_effects::is_prelude;
 use crate::domain::symbols::{
     Callee, Found, Imports, Placed, Receiver, Symbols, is_std, params_of, submodule,
 };
@@ -716,7 +717,7 @@ impl Scope<'_> {
                 path.join("::")
             )),
             // A macro may have made it.
-            None if (is_type && !PRELUDE.contains(&path[0].as_str()))
+            None if (is_type && !is_prelude(&path[0]))
                 || (is_call
                     && !is_type
                     && path.len() == 1
@@ -1066,7 +1067,7 @@ enum Part {
 }
 
 /// What is left out whatever else holds, with the reason.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Refused {
     /// What Verus could not read, with what it said.
     unread: BTreeMap<Part, String>,
@@ -1304,48 +1305,6 @@ fn is_crate(name: &str) -> bool {
     );
     !is_primitive && name.starts_with(|ch: char| ch.is_lowercase())
 }
-
-/// The names every module has.
-const PRELUDE: [&str; 38] = [
-    "Option",
-    "Some",
-    "None",
-    "Result",
-    "Ok",
-    "Err",
-    "Vec",
-    "String",
-    "Box",
-    "ToString",
-    "ToOwned",
-    "Clone",
-    "Copy",
-    "Default",
-    "PartialEq",
-    "Eq",
-    "PartialOrd",
-    "Ord",
-    "From",
-    "Into",
-    "TryFrom",
-    "TryInto",
-    "AsRef",
-    "AsMut",
-    "Iterator",
-    "IntoIterator",
-    "DoubleEndedIterator",
-    "ExactSizeIterator",
-    "Extend",
-    "FromIterator",
-    "Fn",
-    "FnMut",
-    "FnOnce",
-    "Send",
-    "Sync",
-    "Sized",
-    "Drop",
-    "Self",
-];
 
 /// The words of Rust that may stand before a `(`.
 fn is_word(name: &str) -> bool {

@@ -129,7 +129,8 @@ say() {
     exit 1
 }
 case "$*" in
-    *--no-verify*) say "lost" "cannot find value" '{"code":"E0425"}'; say "odd" "odd is not supported (note: teach it)" null;;
+    # What it would ask of where it runs is settled before it is run.
+    *--no-verify*) say "cfg(" "a cfg is left" null; say "lost" "cannot find value" '{"code":"E0425"}'; say "odd" "odd is not supported (note: teach it)" null;;
     *) say "result == 3" "postcondition not satisfied" null;;
 esac
 exit 0
@@ -305,9 +306,147 @@ fn verus_proves_what_holds_and_refuses_what_does_not() {
         let (ok, said) = verify(&dir, None, file);
         assert!(!ok && said.contains(error), "{file}: {said}");
     }
+    // A function that is there on one platform alone, and one that calls it.
+    let cap = |most: u64| {
+        format!(
+            "pub fn cap(n: u64) -> u64 ensures result <= {most} {{ if n > {most} {{ {most} }} else {{ n }} }}"
+        )
+    };
+    let uses = [
+        "#[cfg(windows)]\nuse wide::cap;\n",
+        "#[cfg(not(windows))]\nuse one::cap;\n",
+    ];
+    for (nth, uses) in [uses.concat(), [uses[1], uses[0]].concat()]
+        .iter()
+        .enumerate()
+    {
+        let text = format!(
+            "pub mod one {{ {} }}\npub mod wide {{ {} }}\n{uses}pub fn f(n: u64) -> u64\n    ensures result <= 10\n{{ cap(n) }}\nfn main() {{}}\n",
+            cap(10),
+            cap(20)
+        );
+        let file = format!("cap{nth}.rsfx");
+        std::fs::write(dir.join(&file), text).unwrap();
+        let (ok, said) = verify(&dir, None, &file);
+        let error = format!("error[VERUS] {file}:8: postcondition not satisfied (where `windows`)");
+        assert!(!ok && said.contains(&error), "{said}");
+    }
     // A program of many modules is read as a whole.
     let (_, said) = verify(&dir, None, "main.rsfx");
     assert!(!said.contains("error[E"), "{said}");
+}
+
+/// Verus asks its own machine about a `#[cfg(..)]`: what is proved there is no proof for another.
+#[cfg(unix)]
+#[test]
+fn what_is_wrong_in_one_way_is_not_verified() {
+    use std::os::unix::fs::PermissionsExt;
+    let of = |cfg: &str| {
+        let [one, other] = [cfg.to_string(), format!("not({cfg})")];
+        // Of the way that is wrong, as of the other, everything has a `#[cfg(..)]` of its own.
+        format!(
+            "struct T {{ #[cfg({one})] n: u64, #[cfg({other})] m: u64 }}\n#[cfg({one})]\nimpl T {{\n    fn a(&self, #[cfg({one})] n: u64) -> u64 ensures result == 3 {{ #[cfg({one})] {{ n }} }}\n}}\n\
+             #[cfg({other})]\nfn b(n: u64) -> u64 ensures result == n {{ n }}\nfn main() {{}}\n"
+        )
+    };
+    let many: String = (0..11)
+        .map(|nth| format!("    #[cfg(feature = \"f{nth}\")]\n    {{ n += 1; }}\n"))
+        .collect();
+    let files = [
+        ("windows.rsfx", of("windows")),
+        ("feature.rsfx", of("feature = \"a\"")),
+        (
+            "same.rsfx",
+            "#[cfg(windows)]\nfn w() {}\nfn a(n: u64) -> u64 ensures result == n { n }\n#[cfg(test)]\nmod tests {}\nfn main() {}\n"
+                .to_string(),
+        ),
+        (
+            "others.rsfx",
+            "#[cfg(unix)]\nfn u() {}\n#[cfg(not(windows))] fn a(n: u64) -> u64 ensures result == 3 { n }\nfn b(n: u64) -> u64 ensures result == n { n }\nfn main() {}\n"
+                .to_string(),
+        ),
+        (
+            "odd.rsfx",
+            "fn a(n: u64) -> u64 ensures result == n { #[cfg(windows)] let odd = n; n }\nfn b(n: u64) -> u64 ensures result == n { n }\nfn main() {}\n"
+                .to_string(),
+        ),
+        (
+            "many.rsfx",
+            format!("fn a() -> u64\n    ensures result <= 11\n{{\n    let mut n = 0;\n{many}    n\n}}\nfn main() {{}}\n"),
+        ),
+        // Of eleven features one is there, so that there are eleven ways and no more.
+        ("one.rsfx", {
+            let all: Vec<String> = (0..11).map(|nth| format!("feature = \"c{nth}\"")).collect();
+            let size = |nth: usize| format!("#[cfg({})]\nconst SIZE: u64 = {nth};\n", all[nth]);
+            let sizes: String = (0..11).map(size).collect();
+            let two = (0..11).flat_map(|a| (0..a).map(move |b| (a, b)));
+            let two = two.map(|(a, b)| format!("#[cfg(all({}, {}))]\ncompile_error!(\"one\");\n", all[a], all[b]));
+            let two: String = two.collect();
+            format!(
+                "{sizes}{two}#[cfg(not(any({})))]\ncompile_error!(\"one\");\nfn a() -> u64 ensures result <= 11 {{ SIZE }}\nfn main() {{}}\n",
+                all.join(", ")
+            )
+        }),
+        // A crate for two platforms, which does not say so.
+        (
+            "third.rsfx",
+            "#[cfg(unix)]\nmod imp { pub fn cap() -> u64 ensures result == 1 { 1 } }\n#[cfg(windows)]\nmod imp { pub fn cap() -> u64 ensures result == 2 { 2 } }\n\
+             #[cfg(not(any(unix, windows)))]\nfn a() -> u64\n    ensures result == 3\n{ 4 }\nfn b(n: u64) -> u64 ensures result == n { let _ = imp::cap(); n }\nfn main() {}\n"
+                .to_string(),
+        ),
+        ("bin/verus", VERUS.to_string()),
+    ];
+    let files = files.each_ref().map(|(file, text)| (*file, text.as_str()));
+    let dir = write("ways", &files);
+    let bin = dir.join("bin");
+    std::fs::set_permissions(bin.join("verus"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    for (file, ok, said) in [
+        (
+            "windows.rsfx",
+            false,
+            "error[VERUS] windows.rsfx:4: postcondition not satisfied (where `windows`)\n",
+        ),
+        (
+            "feature.rsfx",
+            false,
+            "error[VERUS] feature.rsfx:4: postcondition not satisfied (where `feature = \"a\"`)\n",
+        ),
+        ("same.rsfx", true, "VERIFIED (1 function(s): a)\n"),
+        ("one.rsfx", true, "VERIFIED (1 function(s): a)\n"),
+        (
+            "third.rsfx",
+            false,
+            "error[VERUS] third.rsfx:7: postcondition not satisfied (where `not(unix)` and `not(windows)`); there `imp::cap` is missing (third.rsfx:9), so that it is likely to be no program: say so with a `compile_error!`, or mend this\n\
+             NOT COVERED b third.rsfx:9: it uses `imp::cap`, which is of another crate (where `not(unix)` and `not(windows)`); there `imp::cap` is missing (third.rsfx:9), so that it is likely to be no program: say so with a `compile_error!`, or mend this\n",
+        ),
+        // Two platforms have one text, and it is said of both.
+        (
+            "others.rsfx",
+            false,
+            "error[VERUS] others.rsfx:3: postcondition not satisfied (where `not(windows)`)\n",
+        ),
+        (
+            "odd.rsfx",
+            true,
+            "NOT COVERED a odd.rsfx:1: Verus says: odd is not supported (where `windows`)\n\
+             VERIFIED (1 function(s): b), 1 NOT COVERED\n",
+        ),
+    ] {
+        assert_eq!(
+            verify(&dir, Some(&bin), file),
+            (ok, said.to_string()),
+            "{file}"
+        );
+    }
+    // What was not looked at is not said to be proved.
+    let (ok, said) = verify(&dir, Some(&bin), "many.rsfx");
+    assert!(
+        !ok && said.starts_with("PROVED in ")
+            && said.ends_with(
+                " of at most 2048 ways the `#[cfg(..)]`s can go, and not verified (1 function(s): a)\n"
+            ),
+        "{said}"
+    );
 }
 
 /// Verus that stops for a reason it says in plain text, beside what the program makes it say.

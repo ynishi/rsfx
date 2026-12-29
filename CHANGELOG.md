@@ -17,6 +17,9 @@ and this project adheres to
 - `#[no_swallow]` on a module, function, or method: `rsfx check` rejects what silently discards the error of a `Result` (`E0408`), with `#[allow_swallow = "<reason>"]` as the opt-out of a function or method (`E0409`, `W0403`) (#32).
 - `#[no_wildcard_match]` on a module, function, or method: `rsfx check` rejects a catch-all `match` arm that hides variants of an enum of the program, and names them (`E0410`), with `#[allow_wildcard_match = "<reason>"]` as the opt-out of a function or method (`E0411`, `W0404`) (#34).
 - `#[seal_fields(Type::field, ...)]` on a module: `rsfx check` rejects a use of the field of a value, or a pattern that looks at it, outside of that module (`E0412`), and warns where it cannot tell whose field it is (`W0405`). `E0413` reports an attribute that names no field of a struct, or one that another module seals (#36).
+- `rsfx check` warns of code that is in no program (`W0406`), such as behind `#[cfg(all(unix, windows))]` (#54).
+- `rsfx check` refuses a program of which the `#[cfg(..)]`s leave nothing that can be compiled on any target (`E0115`) (#54).
+- `rsfx check --json` and `rsfx verify --json` say in `looked` in how many ways the `#[cfg(..)]`s can go a program was looked at, of how many at most, and which were taken for no program (#54).
 
 ### Changed
 
@@ -29,6 +32,10 @@ and this project adheres to
 - A name that stands for two aliases of one path that are not written the same is `E0103`, where the later one won (#42).
 - A mark (`mut`, `[1]`, `(A -> B)`) beside the name of an effect alias in `with { .. }`, in an effect alias or in `#[allow_effects(..)]` is `E0103`, where it was dropped; write it at the effects in the alias. `with { mut Store }` next to `type Store = { mut Store };` was accepted, as the alias comes first and has the `mut` itself: write `with { Store }` (#47).
 - Two `#[effect]` declarations that stand for one effect are `E0114`, which names both places and is all that `rsfx check` then says: in modules of two paths, written as `Fs` and `FS`, or saying something else in modules of one path. What was known of the later one won, and a program that was accepted so is refused (#48).
+- Where a name needs a capability in one way the `#[cfg(..)]`s can go and none in another, or a struct that is `#[linear]` in one of them alone is taken apart, no one text of Rust fits: this is `E0105`, where Rust that does not compile was generated, or a `#[linear]` struct was not used up. Name the module under a `#[cfg(..)]` at the statement, or write the function once for each (#54).
+- What is wrong only on a target for which a name of the program is missing is a warning, which names it: a crate for unix and windows says so with `#[cfg(not(any(unix, windows)))] compile_error!("..");` (#54).
+- `E0413`, `E0106`, and the `E0103` of a `#[mock(..)]` are warnings where the name is missing in some of the ways the `#[cfg(..)]`s can go and there in others. An opt-out is said to be unnecessary (`W0402`, `W0403`, `W0404`) only where none of them needs it (#54).
+- `rsfx verify` fails, and says in how many ways a proof was found, where the `#[cfg(..)]`s of a program can go so many ways that not every one is looked at. `rsfx emit-verus` prints a text for each of those that differ, behind a line that says where it is (#54).
 - With `--manifest-path`, take the `Cargo.lock` that stands beside the manifest of the workspace, or of a package in no workspace, rather than the nearest one above, and report it when it cannot be copied.
 
 ### Fixed
@@ -45,12 +52,16 @@ and this project adheres to
 - Say that a `#[mock(..)]` that cannot be read is malformed (`E0103`), where it was taken for a mock of nothing, and refuse one with type arguments (`#[mock(Clock<u8>)]`), which were dropped (#40).
 - Report `E0202` for a `#[linear]` struct with an `impl Clone` or `impl Copy` of its own, and for a `derive` of either under another name that a `use` gives it (#51).
 - Report `E0205` for an `impl Drop` of a ghost that is there by `use ..::*`, by a `use .. as` or a `type` inside of a function, in a `const` of an `impl`, or for `(Ghost)`. Report it no longer for a `Drop` of the program that is there by `use ..::*` or declared in a function, for another struct of the same name declared there, or for a field of a ghost that is there by `use ..::*` (#51).
+- Follow a `use` behind a `use ..::*` only where the glob, and every glob before it, can see it, also for a `use ..::*` inside of a function. A private `use` was followed as if it were public, so that an `impl Drop` for a `#[linear(ghost)]` struct was not reported (`E0205`) where such a `use` had a trait of the program named `Drop`, among other places (#54).
+- Look at a program once for each way its `#[cfg(..)]`s can go, on the targets that `rustc` knows and with each choice of the other predicates, where all of it was taken for one program. What is wrong in one of them is said with where it is (``where `unix` ``), whatever `rsfx` is run on; which of two `use`s of one name comes last makes no difference any more, and two modules, functions, types or methods that never are there together are no longer mixed up (#54).
+- `rsfx verify` proves a program in each way its `#[cfg(..)]`s can go. It left them all out before, and said `VERIFIED` of a contract that does not hold on one of the platforms (#54).
+- `rsfx test` takes what the `#[cfg(..)]`s leave on the machine it runs on, where the last of two `use`s of one name won and the test did not compile (#54).
+- Put the `#[cfg(..)]` of a statement before what the generated Rust has ahead of it, too (#54).
 
 ## [0.2.1] - 2026-12-27
 
 ### Fixed
 
-- Follow a `use` behind a `use ..::*` only where the glob, and every glob before it, can see it, also for a `use ..::*` inside of a function. A private `use` was followed as if it were public, so that an `impl Drop` for a `#[linear(ghost)]` struct was not reported (`E0205`) where such a `use` had a trait of the program named `Drop`, among other places (#54).
 - Keep `///` and `/** */` doc comments on the members of `impl` blocks in the Rust that `rsfx` generates, on the public function when a method has contracts (#16).
 - Keep block doc comments (`/** */`, `/*! */`) on items and modules (#17).
 - Keep inner doc comments at the start of an `impl` block, and report an error with its line, instead of dropping the text, for a doc comment there that documents nothing, an inner doc comment behind the members of an `impl` block or behind the outer doc comment of one, and an inner doc comment behind an attribute (#18).

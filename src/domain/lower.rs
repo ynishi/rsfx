@@ -7,8 +7,9 @@ use syn::parse::Parser;
 use syn::spanned::Spanned;
 
 use crate::domain::ast::{Attr, Contract, ContractKind, DocComment, Effect, FnDecl, Item, Program};
+use crate::domain::changes::{Changes, IN_IMPL, Part, in_impl};
 use crate::domain::contract_check::parse_no_contract;
-use crate::domain::flow::{Edits, analyze, capability_param};
+use crate::domain::flow::{Edits, capability_param};
 use crate::domain::no_swallow::parse_allow_swallow;
 use crate::domain::no_wildcard_match::parse_allow_wildcard_match;
 use crate::domain::symbols::{Open, Placed, Symbols, submodule};
@@ -53,8 +54,8 @@ impl LoweredRust {
 /// Lower a checked `.rsfx` program to standard Rust compilable by `rustc`,
 /// expanding `#[effect] trait` capabilities into explicit `&dyn Trait` parameters. It is what the
 /// program runs as: nothing is in it of a `covers`.
-pub fn lower_to_rust(program: &Program) -> LoweredRust {
-    lower_with(program, CoversIn::LeftOut, &BTreeMap::new())
+pub fn lower_to_rust(program: &Program, changes: &Changes) -> LoweredRust {
+    lower_with(program, changes, CoversIn::LeftOut, &BTreeMap::new())
 }
 
 /// What becomes of the `covers` of a function in the Rust it is lowered to.
@@ -114,6 +115,7 @@ pub fn checking_name(func: &FnDecl, covers: CoversIn) -> String {
 /// caller at the end of each module it names.
 pub fn lower_with(
     program: &Program,
+    changes: &Changes,
     covers: CoversIn,
     at_end: &BTreeMap<String, String>,
 ) -> LoweredRust {
@@ -132,6 +134,8 @@ pub fn lower_with(
         program,
         "",
         &symbols,
+        changes,
+        &mut Vec::new(),
         covers,
         at_end,
         &mut out,
@@ -152,6 +156,8 @@ fn lower_items(
     program: &Program,
     module: &str,
     symbols: &Symbols,
+    changes: &Changes,
+    above: &mut Vec<usize>,
     covers: CoversIn,
     at_end: &BTreeMap<String, String>,
     out: &mut String,
@@ -159,7 +165,8 @@ fn lower_items(
     file_map: &mut BTreeMap<usize, Option<String>>,
     out_line: &mut usize,
 ) {
-    for item in &program.items {
+    for (at, item) in program.items.iter().enumerate() {
+        above.push(at);
         match item {
             Item::EffectAlias(_) => {}
             Item::ModDecl {
@@ -203,14 +210,15 @@ fn lower_items(
                 let inner = submodule(module, name);
                 file_map.insert(*out_line, symbols.file_of(&inner).map(str::to_string));
                 lower_items(
-                    sub, &inner, symbols, covers, at_end, out, span_map, file_map, out_line,
+                    sub, &inner, symbols, changes, above, covers, at_end, out, span_map, file_map,
+                    out_line,
                 );
                 file_map.insert(*out_line, symbols.file_of(module).map(str::to_string));
                 out.push_str("}\n\n");
                 *out_line += 2;
             }
             Item::EffectTrait(decl) => {
-                let mut edits = moves_in(&decl.raw_trait, decl.span.line, module, symbols);
+                let mut edits = changes.at(above, Part::Whole).into_owned();
                 for method in &decl.methods {
                     let given = symbols.capabilities(&method.effects, &Open::new());
                     let params: Vec<String> = given
@@ -227,12 +235,9 @@ fn lower_items(
                         };
                         edits.insert((at, at, 0), format!("{comma}{}", params.join(", ")));
                     }
-                    if method.declares
-                        && let Some(body_range) = &method.body_range
-                        && let Some(placed) = symbols.default_method_placed(decl, method, module)
-                        && let Ok(analysis) = analyze(&placed, symbols)
-                    {
-                        for ((start, end, about), replacement) in analysis.edits {
+                    if let Some(body_range) = &method.body_range {
+                        let inner = changes.at(above, Part::Default(method.params_end));
+                        for ((start, end, about), replacement) in inner.into_owned() {
                             edits.insert(
                                 (body_range.start + start, body_range.start + end, about),
                                 replacement,
@@ -261,7 +266,7 @@ fn lower_items(
                 span,
             } => {
                 lower_docs(docs, out, span_map, out_line);
-                let text = apply_edits(text, &moves_in(text, span.line, module, symbols));
+                let text = apply_edits(text, &changes.at(above, Part::Whole));
                 lower_lines(&text, span.line, blanked, out, span_map, out_line);
                 out.push('\n');
                 *out_line += 1;
@@ -272,17 +277,16 @@ fn lower_items(
                 out.push_str(&format!("{} {{\n", block.header));
                 *out_line += block.header.lines().count();
                 lower_docs(&block.inner_docs, out, span_map, out_line);
-                for member in &block.raw_items {
+                for (nth, member) in block.raw_items.iter().enumerate() {
                     lower_docs(&member.docs, out, span_map, out_line);
-                    // It is read as what it is in its `impl`.
-                    let (head, first) = ("impl T {", member.span.line);
-                    let whole = format!("{head}{}}}", member.text);
-                    let text = apply_edits(&whole, &moves_in(&whole, first, module, symbols));
-                    let text = &text[head.len()..text.len() - 1];
+                    let edits = changes.at(above, Part::Member(nth));
+                    let text = apply_edits(&in_impl(&member.text), &edits);
+                    let (text, first) = (&text[IN_IMPL.len()..text.len() - 1], member.span.line);
                     lower_lines(text, first, &BTreeSet::new(), out, span_map, out_line);
                 }
-                for placed in symbols.methods_of(block, module) {
-                    lower_function(&placed, symbols, covers, out, span_map, out_line);
+                for (nth, placed) in symbols.methods_of(block, module).iter().enumerate() {
+                    let edits = changes.at(above, Part::Method(nth));
+                    lower_function(placed, &edits, symbols, covers, out, span_map, out_line);
                     out.push('\n');
                     *out_line += 1;
                 }
@@ -292,6 +296,7 @@ fn lower_items(
             Item::Function(func) => {
                 lower_function(
                     &Placed::function(func, module),
+                    &changes.at(above, Part::Whole),
                     symbols,
                     covers,
                     out,
@@ -302,6 +307,7 @@ fn lower_items(
                 *out_line += 1;
             }
         }
+        above.pop();
     }
     if let Some(text) = at_end.get(module) {
         out.push_str(text);
@@ -348,6 +354,7 @@ fn lower_lines(
 
 fn lower_function(
     placed: &Placed<'_>,
+    edits: &Edits,
     symbols: &Symbols,
     covers: CoversIn,
     out: &mut String,
@@ -449,7 +456,7 @@ fn lower_function(
         code.put(&head(&func.visibility, &func.name, &params), head_line);
         code.docs(&func.inner_docs);
         code.requires(func);
-        code.body(placed, symbols);
+        code.body(func, edits);
         code.put("}\n", func.body_span.line);
         return;
     }
@@ -473,7 +480,7 @@ fn lower_function(
             ("", "")
         };
         code.put(&format!("    #[allow(clippy::redundant_closure_call)]\n    let result = ({is_async}||{returns} {{\n"), head_line);
-        code.body(placed, symbols);
+        code.body(func, edits);
         code.put(&format!("    }})(){wait};\n"), func.body_span.line);
         called.check(&mut code, func, &after, &again);
         code.put("    result\n}\n", func.body_span.line);
@@ -503,7 +510,7 @@ fn lower_function(
         code.put(&head(&inner, &body_name, &params), head_line);
         code.docs(&func.inner_docs);
         code.requires(func);
-        code.body(placed, symbols);
+        code.body(func, edits);
         // It is as public as the function: hide it from rustdoc and satisfy `missing_docs`.
         code.put(
             &format!("}}\n#[doc(hidden)]\n{beside}"),
@@ -548,7 +555,7 @@ fn lower_function(
         if in_body {
             code.requires(func);
         }
-        code.body(placed, symbols);
+        code.body(func, edits);
         code.put("}\n", func.body_span.line);
     }
 }
@@ -697,17 +704,8 @@ impl Code<'_> {
     }
 
     /// The body without its braces.
-    fn body(&mut self, placed: &Placed<'_>, symbols: &Symbols) {
-        let func = &*placed.func;
-        // A body that cannot be read was refused by the parser.
-        let edits = analyze(placed, symbols).map_or_else(
-            |_| Edits::new(),
-            |mut analysis| {
-                analysis.edits.append(&mut analysis.moves);
-                analysis.edits
-            },
-        );
-        let body = apply_edits(&func.body, &edits);
+    fn body(&mut self, func: &FnDecl, edits: &Edits) {
+        let body = apply_edits(&func.body, edits);
         let inner = body
             .strip_prefix('{')
             .and_then(|s| s.strip_suffix('}'))
@@ -948,25 +946,6 @@ pub fn renamed(expr: &str, from: &str, to: &str) -> String {
     text
 }
 
-/// Where linear structs are taken apart in the Rust that is passed on: see [`Analysis::moves`].
-///
-/// [`Analysis::moves`]: crate::domain::flow::Analysis::moves
-fn moves_in(text: &str, line: usize, module: &str, symbols: &Symbols) -> Edits {
-    let mut all = Edits::new();
-    for placed in symbols.functions_in_raw(text, line, module) {
-        let (Some(base), Ok(analysis)) = (placed.raw_at, analyze(&placed, symbols)) else {
-            continue;
-        };
-        let moves = analysis.moves.into_iter();
-        all.extend(
-            moves.map(|((start, end, about), text)| {
-                ((base + start, base + end, base + about), text)
-            }),
-        );
-    }
-    all
-}
-
 /// The text with each edited piece replaced. Edits do not overlap and add no lines.
 fn apply_edits(text: &str, edits: &Edits) -> String {
     let mut out = String::with_capacity(text.len() * 2);
@@ -1109,10 +1088,16 @@ fn augment_fn_trait_bounds(text: &str, dyn_caps: &str) -> String {
 mod tests {
     use super::*;
 
+    fn rust_of(source: &str) -> String {
+        let program = crate::domain::parser::parse_program(source).unwrap();
+        let changes = Changes::of(&program, &Symbols::of(&program));
+        lower_to_rust(&program, &changes).code
+    }
+
     #[test]
     fn keeps_every_item_of_an_impl_block() {
         let src = "struct B;\nimpl B {\n    pub const MAX: u64 = 3;\n    #[must_use]\n    pub(crate) const fn max(&self) -> u64 with {} { Self::MAX }\n}\n";
-        let code = lower_to_rust(&crate::domain::parser::parse_program(src).unwrap()).code;
+        let code = rust_of(src);
         assert!(code.contains("pub const MAX: u64 = 3;"), "{code}");
         assert!(
             code.contains("#[must_use]\npub(crate) const fn max(&self) -> u64 {"),
@@ -1132,7 +1117,7 @@ fn main() with { Console } {
     println!("枝 \n枝 🌳 {} {}", c, read("é枝")); // 注釈
 }
 "#;
-        let code = lower_to_rust(&crate::domain::parser::parse_program(src).unwrap()).code;
+        let code = rust_of(src);
         assert!(code.contains("let c = '枝';"), "{code}");
         assert!(
             code.contains(

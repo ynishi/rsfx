@@ -350,6 +350,35 @@ fn what_is_taken_apart_is_moved_in_the_rust_that_is_made() {
     ");
 }
 
+/// What is held is held where the statement is there, and nowhere else.
+#[test]
+fn what_is_put_in_front_of_a_statement_is_there_when_the_statement_is() {
+    let program = r#"
+#[linear]
+pub struct T { id: u64 }
+fn by_let(t: T) -> u64 {
+    #[cfg(windows)]
+    let T { id } = t;
+    #[cfg(not(windows))]
+    let T { id } = t;
+    id
+}
+fn by_match(t: Option<T>) -> u64 {
+    #[cfg(windows)]
+    let n = match t { Some(T { id }) => id + 1, None => 0 };
+    #[cfg(not(windows))]
+    let n = match t { Some(T { id }) => id, None => 0 };
+    n
+}
+fn main() with { Console } {
+    println!("{} {}", by_let(T { id: 3 }), by_match(Some(T { id: 4 })));
+}
+"#;
+    let n = if cfg!(windows) { 5 } else { 4 };
+    let said = said_by("run", "in-front", program);
+    assert!(said.ends_with(&format!("3 {n}\n")), "{said}");
+}
+
 /// Inside of another pattern, only the way on which it matched moves the value.
 #[test]
 fn what_an_inner_pattern_takes_apart_is_received_by_it() {

@@ -4,9 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use quote::ToTokens;
-use syn::parse::Parser;
 
 use crate::domain::ast::{FnDecl, Item, Program};
+use crate::domain::cfg::{self, Pred};
 use crate::domain::fitted::{Fitted, bounds_on, type_for};
 use crate::domain::macros::expanded;
 use crate::domain::symbols::{Symbols, head_of, names_of, submodule};
@@ -777,7 +777,7 @@ struct Found {
 
 impl Declared {
     fn read(&self, name: &str, makers: &[Maker]) -> Own {
-        let mut own = Own::none(cfgs(&self.attrs), None);
+        let mut own = Own::none(cfg::text_of(&self.attrs), None);
         let refuse = |why: &str| Some(why.to_string());
         let held = Fitted::default();
         if self.is_port {
@@ -956,7 +956,7 @@ impl Found {
                             let method = (
                                 module.to_string(),
                                 header.clone(),
-                                attributes(&func.attr_text()),
+                                cfg::outer(&func.attr_text()),
                                 is_public,
                                 sig,
                             );
@@ -996,7 +996,7 @@ impl Found {
                     let kept = decl
                         .variants
                         .into_iter()
-                        .filter(|variant| cfgs(&variant.attrs).is_empty());
+                        .filter(|variant| Pred::of(&variant.attrs).is_none());
                     let declared = Declared {
                         attrs: decl.attrs,
                         generics: decl.generics,
@@ -1154,7 +1154,7 @@ impl Found {
         let Some((names, asks)) = self.names_in(block, &last.arguments, &key) else {
             return;
         };
-        let kept = cfgs(&block.attrs).is_empty() && cfgs(attrs).is_empty();
+        let kept = Pred::of(&block.attrs).is_none() && Pred::of(attrs).is_none();
         if let Some((_, of_trait, _)) = &block.trait_ {
             if kept && of_trait.is_ident("Default") && sig.ident == "default" {
                 self.makers.entry(key).or_default().push(default_of(&name));
@@ -1284,21 +1284,4 @@ fn signature(func: &FnDecl) -> Option<syn::Signature> {
     let mut sig = syn::parse_str::<syn::ItemFn>(&head_of(func)).ok()?.sig;
     sig.ident = syn::parse_str(&func.name).ok()?;
     Some(sig)
-}
-
-fn attributes(attrs: &str) -> Vec<syn::Attribute> {
-    syn::Attribute::parse_outer
-        .parse_str(attrs)
-        .unwrap_or_default()
-}
-
-/// The `#[cfg(..)]` among some attributes: what is made for an item is there when the item is.
-pub fn cfg_of(attrs: &str) -> String {
-    cfgs(&attributes(attrs))
-}
-
-pub fn cfgs(attrs: &[syn::Attribute]) -> String {
-    let cfgs = attrs.iter().filter(|attr| attr.path().is_ident("cfg"));
-    cfgs.map(|attr| format!("{} ", attr.to_token_stream()))
-        .collect()
 }
