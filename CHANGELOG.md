@@ -8,6 +8,15 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- `#[deps(..)]` holds every path of a module, so a program that was accepted may be refused now (`E0402`): in the head of a function, a type, an `impl`, a contract, a `const`, the arguments of a macro and a `macro_rules!`, in a `use` of any form, and in a `with` that names an alias by its path. A path is followed through the `use`s of the modules around it, and through one that gives such a module another name (`use super as s;`): where the root has `use low::f;`, `crate::f` leads to `low`. List the module that the message names, or go through one that is listed: what that one says again with `pub use` is its own. A `use` that leads outside is reported once, at the `use` (#74).
+- Under `#[deps(..)]`, a struct with a mark of `rsfx` or the head of an `impl` that `rsfx` cannot read is `E0001` (#74).
+
+### Fixed
+
+- `#[deps(..)]` no longer takes the text of a path in a string for a use of the module (#74).
+
 ## [0.3.0] - 2026-12-29
 
 ### Upgrading from 0.2
