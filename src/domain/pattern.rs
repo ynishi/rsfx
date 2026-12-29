@@ -25,3 +25,24 @@ pub fn takes_any(pat: &Pat) -> bool {
 pub fn is_plain(name: &syn::PatIdent) -> bool {
     name.by_ref.is_none() && name.mutability.is_none() && name.subpat.is_none()
 }
+
+/// Whether a part of a pattern is `..`, also as `name @ ..`.
+pub fn is_rest(pat: &Pat) -> bool {
+    match pat {
+        Pat::Rest(_) => true,
+        Pat::Ident(name) => name
+            .subpat
+            .as_ref()
+            .is_some_and(|(_, sub)| matches!(**sub, Pat::Rest(_))),
+        _ => false,
+    }
+}
+
+/// The field that the part at `idx` of `parts` ones in a row stands for, of a value that has
+/// `fields`: what is behind the `..` at `rest` is counted from the end.
+pub fn field_at(idx: usize, rest: Option<usize>, parts: usize, fields: usize) -> usize {
+    match rest {
+        Some(rest) if idx > rest => (fields + idx).saturating_sub(parts),
+        _ => idx,
+    }
+}

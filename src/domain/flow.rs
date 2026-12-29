@@ -19,8 +19,8 @@ use crate::domain::ast::{
 };
 use crate::domain::body::{Body, parse_body};
 use crate::domain::cfg;
-use crate::domain::pattern::{is_plain, takes_any};
-use crate::domain::spent::{Spent, Use, is_rest};
+use crate::domain::pattern::{field_at, is_plain, is_rest, takes_any};
+use crate::domain::spent::{Spent, Step, Use};
 use crate::domain::std_effects::{io_function, outside, outside_effect, static_effect};
 use crate::domain::symbols::{
     ARRAY, Callee, FnSig, Found, Hidden, Imports, Open, Placed, Receiver, Symbols, Ty, any_of,
@@ -490,10 +490,17 @@ struct Site<'p> {
     of: String,
     /// The type of the value it is held against.
     ty: Ty,
-    /// The steps to it from the value the whole pattern is held against, and the number of
-    /// parts at each: see [`Spent`].
-    at: Vec<String>,
-    among: Vec<usize>,
+    /// The steps to it from the value the whole pattern is held against.
+    at: Vec<Step>,
+}
+
+/// Which structs that a pattern takes apart count as linear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Linear {
+    /// Also one that only holds something linear.
+    Held,
+    /// One that is marked `#[linear]` itself.
+    Marked,
 }
 
 /// An outermost linear struct of a pattern.
@@ -722,8 +729,9 @@ impl Walk<'_> {
     /// the way on which `pat` matches, and on no other: the outermost ones. Each receives its
     /// value by a move, unless there is nowhere to write that in (`can_write`, the condition of a
     /// `while`, the guard of an arm), Rust would refuse it or rsfx does not know that it would
-    /// not, or [`Self::part`] gives none: then the place it stands in is kept. Empty where `pat`
-    /// takes no linear struct apart, and of what may be behind a reference.
+    /// not, or [`Self::part`] gives none: then the place it stands in is kept, or, of one that only
+    /// holds linear structs, the places of those that the pattern takes apart in it. Empty where
+    /// `pat` takes no linear struct apart, and of what may be behind a reference.
     fn takings(
         &self,
         pat: &Pat,
@@ -745,7 +753,7 @@ impl Walk<'_> {
         let by = pat.span().byte_range().start;
         let line = self.line(pat.span());
         let mut all = Vec::new();
-        for one in self.outermost(pat, ty) {
+        for one in self.outermost(pat, ty, Linear::Held) {
             let part = if can_move && one.can_move {
                 self.part(&one.sites, &used, expr)
             } else {
@@ -753,22 +761,29 @@ impl Walk<'_> {
             };
             match part {
                 Some(part) => all.push(Taking::Moved(part)),
-                None => all.extend(one.sites.into_iter().map(|site| {
-                    Taking::Kept(Spent {
-                        at: site.at,
-                        among: site.among,
-                        by,
-                        line,
-                    })
-                })),
+                None => {
+                    let places = one.sites.iter().flat_map(|site| self.marked_in(site));
+                    all.extend(places.map(|at| Taking::Kept(Spent { at, by, line })));
+                }
             }
         }
         all
     }
 
-    /// The outermost patterns of a linear struct in `pat`, which is held against a value of `ty`.
-    /// None of a value whose type is not known, which may be a reference.
-    fn outermost<'p>(&self, pat: &'p Pat, ty: Option<&Ty>) -> Vec<Outer<'p>> {
+    /// The steps to the outermost structs that are marked `#[linear]` in what a pattern takes apart
+    /// at `site`: to the struct there, or to those in it, where it only holds them and its other
+    /// fields are used as those of any struct.
+    fn marked_in(&self, site: &Site<'_>) -> Vec<Vec<Step>> {
+        let inner = self.outermost(site.pat, Some(&site.ty), Linear::Marked);
+        let inner = inner.into_iter().flat_map(|one| one.sites);
+        inner
+            .map(|one| site.at.iter().cloned().chain(one.at).collect())
+            .collect()
+    }
+
+    /// The outermost patterns of a struct in `pat` that is `linear`, where `pat` is held against a
+    /// value of `ty`. None of a value whose type is not known, which may be a reference.
+    fn outermost<'p>(&self, pat: &'p Pat, ty: Option<&Ty>, linear: Linear) -> Vec<Outer<'p>> {
         let ty = ty.filter(|ty| ty.is_known()).cloned();
         let read = self.reading.pat(pat.span());
         let read = read.filter(|_| ty.as_ref().is_none_or(|ty| !ty.by_ref));
@@ -787,7 +802,7 @@ impl Walk<'_> {
             all.flat_map(|(idx, part)| {
                 let at = field_at(idx, rest, count, fields);
                 under(
-                    self.outermost(part, type_of(at).as_ref()),
+                    self.outermost(part, type_of(at).as_ref(), linear),
                     &at.to_string(),
                     fields,
                 )
@@ -797,7 +812,11 @@ impl Walk<'_> {
         // The linear struct a path names, and the pattern of it.
         let named = |path: &syn::Path| {
             let of = self.struct_named(path, ty)?;
-            self.is_linear_struct(&of, ty).then_some(of)
+            let is_linear = match linear {
+                Linear::Held => self.is_linear_struct(&of, ty),
+                Linear::Marked => self.symbols.is_marked(&of),
+            };
+            is_linear.then_some(of)
         };
         let site = |path: &syn::Path, of: String| match ty.filter(|ty| ty.name == of) {
             Some(ty) => vec![Outer {
@@ -807,18 +826,17 @@ impl Walk<'_> {
                     of,
                     ty: ty.clone(),
                     at: Vec::new(),
-                    among: Vec::new(),
                 }],
                 can_move: true,
             }],
             None => Vec::new(),
         };
         match pat {
-            Pat::Paren(inner) => self.outermost(&inner.pat, ty),
+            Pat::Paren(inner) => self.outermost(&inner.pat, ty, linear),
             Pat::Type(inner) => {
                 let said = self.ty(&inner.ty);
                 let ty = if said.is_known() { Some(&said) } else { ty };
-                self.outermost(&inner.pat, ty)
+                self.outermost(&inner.pat, ty, linear)
             }
             Pat::Ident(name) if self.is_unit_struct(name) => {
                 let path = syn::Path::from(name.ident.clone());
@@ -835,7 +853,7 @@ impl Walk<'_> {
                     .flat_map(|part| {
                         let member = member_name(&part.member);
                         let of = self.symbols.full_field(&owner, &member, ty);
-                        under(self.outermost(&part.pat, of.as_ref()), &member, 0)
+                        under(self.outermost(&part.pat, of.as_ref(), linear), &member, 0)
                     })
                     .collect();
                 self.in_shape(all, &parts.path, ty)
@@ -861,7 +879,7 @@ impl Walk<'_> {
                 let parts = slice.elems.iter().enumerate();
                 parts
                     .flat_map(|(idx, part)| {
-                        let all = self.outermost(part, item);
+                        let all = self.outermost(part, item, linear);
                         if is_open {
                             all
                         } else {
@@ -873,7 +891,10 @@ impl Walk<'_> {
             // Every case has to receive the same, to be taken apart in one body: where they do
             // not, each is kept by itself.
             Pat::Or(cases) => {
-                let mut all = cases.cases.iter().map(|case| self.outermost(case, ty));
+                let mut all = cases
+                    .cases
+                    .iter()
+                    .map(|case| self.outermost(case, ty, linear));
                 let Some(mut merged) = all.next() else {
                     return Vec::new();
                 };
@@ -1570,17 +1591,21 @@ impl Walk<'_> {
         }
     }
 
-    /// `expr` is used as `uses` say: see [`Self::touch_var`]. Nothing, where it is no place of a
+    /// `expr` is used as `how` says: see [`Self::touch_var`]. Nothing, where it is no place of a
     /// variable.
-    fn touch(&mut self, expr: &Expr, uses: &[Use<'_>]) {
+    fn touch(&mut self, expr: &Expr, how: &Use<'_>) {
         if let Some((var, place)) = self.place_path(expr) {
-            self.touch_var(var, &place, uses, expr.span());
+            let at = match how {
+                Use::By(pat) | Use::Bound(pat) => pat.span(),
+                Use::Whole | Use::Without(_) => expr.span(),
+            };
+            self.touch_var(var, &place, how, at, at.byte_range().start);
         }
     }
 
-    /// `place` in the variable `var` is used at `at` as `uses` say. `E0206`, once for each
-    /// pattern, where that touches what the pattern took apart.
-    fn touch_var(&mut self, var: usize, place: &[String], uses: &[Use<'_>], at: Span) {
+    /// `place` in the variable `var` is used at `at` as `how` says, when the walk has come to the
+    /// byte `when`. `E0206`, once for each pattern, where that touches what the pattern took apart.
+    fn touch_var(&mut self, var: usize, place: &[String], how: &Use<'_>, at: Span, when: usize) {
         if !self.state.reachable {
             return;
         }
@@ -1588,22 +1613,15 @@ impl Walk<'_> {
         let touched: Vec<(usize, usize)> = self.state.vars[var]
             .spent
             .iter()
-            .filter(|spent| {
-                let mut uses = uses.iter();
-                uses.any(|how| spent.is_touched(place, how, &one_of_more))
-            })
+            .filter(|spent| spent.is_touched(place, how, &one_of_more))
             .map(|spent| (spent.by, spent.line))
             .collect();
         for (by, taken_on) in touched {
             if !self.said_spent.insert(by) {
                 continue;
             }
-            // The use stands in front of the pattern, or is what the pattern is held against.
-            let is_next_round = at.byte_range().start <= by
-                || uses.iter().any(
-                    |how| matches!(how, Use::By(pat) if pat.span().byte_range().contains(&by)),
-                );
-            let round = if is_next_round {
+            // The use stands in front of the pattern, or is that pattern again.
+            let round = if when <= by {
                 " in the next round of the loop"
             } else {
                 ""
@@ -1616,13 +1634,10 @@ impl Walk<'_> {
         }
     }
 
-    /// The names a format takes from around it (`"{t:?}"`) use their variables as a whole. Only
-    /// the argument that the macro takes as its format is read, and a name that another argument
-    /// gives (`t = n`) is not one of them.
-    fn touch_shown(&mut self, name: &str, args: &[Expr]) {
-        let Some(format) = format_at(name).and_then(|at| args.get(at)) else {
-            return;
-        };
+    /// The names that `format`, among the arguments `args` of a macro, takes from around it
+    /// (`"{t:?}"`) use their variables as a whole. A name that another argument gives (`t = n`) is
+    /// not one of them.
+    fn touch_shown(&mut self, format: &Expr, args: &[Expr]) {
         let Some(text) = text_of(format) else {
             return;
         };
@@ -1638,13 +1653,14 @@ impl Walk<'_> {
                 continue;
             }
             if let Some(var) = self.var_at(&shown) {
-                self.touch_var(var, &[], &[Use::Whole], format.span());
+                let at = format.span();
+                self.touch_var(var, &[], &Use::Whole, at, at.byte_range().start);
             }
         }
     }
 
-    /// `left` gets a new value: what was taken from there is there again. To put something inside
-    /// of what was taken is a use of it.
+    /// The place `left` gets a new value: what was taken from there is there again. To put
+    /// something inside of what was taken is a use of it.
     fn written_anew(&mut self, left: &Expr) {
         let Some((var, place)) = self.place_path(left) else {
             return;
@@ -1652,7 +1668,7 @@ impl Walk<'_> {
         self.state.vars[var]
             .spent
             .retain(|spent| !spent.is_replaced_by(&place));
-        self.touch_var(var, &place, &[Use::Whole], left.span());
+        self.touch(left, &Use::Whole);
     }
 
     /// Keeps in the variable at `place` what a pattern took from it without Rust being told.
@@ -1662,10 +1678,10 @@ impl Walk<'_> {
         }
     }
 
-    /// A value that patterns are held against, without moving it: `uses` say what they look at.
-    /// What an arm binds is only looked at in its guard.
-    fn scrutinee(&mut self, expr: &Expr, uses: &[Use<'_>]) -> (Option<Ty>, Place) {
-        self.touch(expr, uses);
+    /// A value that patterns are held against, without moving it. What of it they use is asked
+    /// where each of them is come to ([`Use::By`]). What an arm binds is only looked at in its
+    /// guard.
+    fn scrutinee(&mut self, expr: &Expr) -> (Option<Ty>, Place) {
         match self.place_quietly(expr) {
             (ty, Place::Var(var)) if self.is_guarded(var) => (ty, Place::Inside),
             answer => answer,
@@ -2035,6 +2051,8 @@ impl Walk<'_> {
         self.next_var += 1;
     }
 
+    /// The last variable of a name, also one that a function in the body does not see: what the name
+    /// stands for says [`Self::root`], and nobody else asks here.
     fn var(&self, name: &str) -> Option<usize> {
         self.state.vars.iter().rposition(|var| var.name == name)
     }
@@ -2396,7 +2414,7 @@ impl Walk<'_> {
     /// The effect a path names where a value stands.
     fn capability_named(&self, path: &syn::ExprPath) -> Option<(String, Effect)> {
         let names = names_of_expr(path);
-        if names.len() == 1 && self.var(&names[0]).is_some() {
+        if names.len() == 1 && self.root(&names[0]).is_some() {
             return None;
         }
         self.expand(&names).iter().find_map(|found| {
@@ -2872,7 +2890,8 @@ impl Walk<'_> {
             return;
         }
         let base = self.state.vars.len();
-        let (ty, place) = self.scrutinee(&init.expr, &[Use::By(&local.pat)]);
+        self.touch(&init.expr, &Use::By(&local.pat));
+        let (ty, place) = self.scrutinee(&init.expr);
         if let Some((_, otherwise)) = &init.diverge {
             let bound = self.state.clone();
             self.not_matched(&local.pat, ty.as_ref(), place, line);
@@ -3196,7 +3215,8 @@ impl Walk<'_> {
                 }
             }
             Expr::Let(guard) => {
-                let (ty, place) = self.scrutinee(&guard.expr, &[Use::By(&guard.pat)]);
+                self.touch(&guard.expr, &Use::By(&guard.pat));
+                let (ty, place) = self.scrutinee(&guard.expr);
                 let before = self.state.clone();
                 let moved = self.cannot_fail(&guard.pat)
                     && self.move_out(&[&guard.pat], &guard.expr, ty.as_ref());
@@ -3276,7 +3296,7 @@ impl Walk<'_> {
     /// The variable an expression names, if it is a container of linear values.
     fn container_var(&self, expr: &Expr) -> Option<usize> {
         let Expr::Path(path) = expr else { return None };
-        let idx = self.var(&path.path.get_ident()?.to_string())?;
+        let idx = self.var_at(&path.path.get_ident()?.to_string())?;
         let ty = self.state.vars[idx].ty.as_ref()?;
         (is_container(&ty.name) && self.symbols.is_linear(ty)).then_some(idx)
     }
@@ -3381,8 +3401,9 @@ impl Walk<'_> {
 
     fn choice(&mut self, choice: &syn::ExprMatch, tail: bool) -> Option<Ty> {
         let base = self.state.vars.len();
-        let uses: Vec<Use<'_>> = choice.arms.iter().map(|arm| Use::By(&arm.pat)).collect();
-        let (scrutinee, place) = self.scrutinee(&choice.expr, &uses);
+        // An arm may bind a name like that of the variable: which one it is, is told in front.
+        let held_in = self.place_path(&choice.expr);
+        let (scrutinee, place) = self.scrutinee(&choice.expr);
         // Where an arm takes nothing (`_`), the value is still there.
         let arms: Vec<&Pat> = choice.arms.iter().map(|arm| &arm.pat).collect();
         let takes = |pat: &&Pat| self.takes_apart(pat) || binds_by_value(pat);
@@ -3393,8 +3414,13 @@ impl Walk<'_> {
         let mut ty = None;
         let mut taken = Vec::new();
         for arm in &choice.arms {
-            let line = self.line(arm.pat.span());
+            let at = arm.pat.span();
+            let line = self.line(at);
             self.state = before.clone();
+            // The guard of an arm before may have taken what the pattern looks at.
+            if let Some((var, steps)) = &held_in {
+                self.touch_var(*var, steps, &Use::By(&arm.pat), at, at.byte_range().start);
+            }
             let mut kept = Vec::new();
             if !moved {
                 let guard = arm.guard.as_ref().map(|(_, guard)| &**guard);
@@ -3415,7 +3441,6 @@ impl Walk<'_> {
             } else {
                 self.bind_pat(&arm.pat, scrutinee.as_ref(), place);
             }
-            self.keep(kept, place);
             let is_none = matches!(&arm.pat, Pat::Ident(name) if name.ident == "None")
                 || matches!(&arm.pat, Pat::Path(name) if name.path.is_ident("None"));
             let some_taken = taken
@@ -3443,7 +3468,13 @@ impl Walk<'_> {
                 }
                 before = self.join(before, not, line);
                 self.state = held;
+                // The pattern takes only now, and the guard may have taken the same.
+                if let Some((var, steps)) = &held_in {
+                    let end = guard.span().byte_range().end;
+                    self.touch_var(*var, steps, &Use::Bound(&arm.pat), at, end);
+                }
             }
+            self.keep(kept, place);
             if matches!(&*arm.body, Expr::Block(_)) {
                 self.enter_body();
             }
@@ -3482,7 +3513,7 @@ impl Walk<'_> {
     /// The type of an expression and where its value is, without moving it. A place of a
     /// variable is used here as a whole, asked once for the outermost one.
     fn place(&mut self, expr: &Expr) -> (Option<Ty>, Place) {
-        self.touch(expr, &[Use::Whole]);
+        self.touch(expr, &Use::Whole);
         self.place_quietly(expr)
     }
 
@@ -3624,7 +3655,7 @@ impl Walk<'_> {
                 None
             }
             Expr::Assign(assign) => {
-                let ty = self.value(&assign.right, false);
+                let ty = self.assigned(&assign.left, &assign.right);
                 self.assign(&assign.left, ty, line);
                 None
             }
@@ -3667,7 +3698,7 @@ impl Walk<'_> {
                         .iter()
                         .map(|field| member_name(&field.member))
                         .collect();
-                    self.touch(rest, &[Use::Without(&written)]);
+                    self.touch(rest, &Use::Without(&written));
                     let from = self.look_quietly(rest);
                     if holds_ports {
                         self.hand_on(from.as_ref(), self.line(rest.span()));
@@ -3785,17 +3816,117 @@ impl Walk<'_> {
         (None, Place::Temp)
     }
 
+    /// The value that `left` gets, moved to it. Where `left` takes a variable apart
+    /// (`T { id: n } = t`), Rust moves no more than a pattern would, and is not told to: what it
+    /// takes is kept.
+    fn assigned(&mut self, left: &Expr, value: &Expr) -> Option<Ty> {
+        let pat = self.place_path(value).and_then(|_| pattern_assigned(left));
+        let Some(pat) = pat else {
+            return self.value(value, false);
+        };
+        self.touch(value, &Use::By(&pat));
+        let (ty, place) = self.scrutinee(value);
+        let (_, kept) = sorted(self.takings(&pat, value, ty.as_ref(), None, false));
+        self.take(place);
+        self.keep(kept, place);
+        ty
+    }
+
+    /// `left` gets a value of `ty`: where it takes that apart (`(x, _) = ..`), each place in it by
+    /// itself.
     fn assign(&mut self, left: &Expr, ty: Option<Ty>, line: usize) {
-        if let Expr::Infer(_) = left {
-            self.discard(ty.as_ref(), line);
-            return;
+        let parts = match left {
+            Expr::Infer(_) => {
+                self.discard(ty.as_ref(), line);
+                return;
+            }
+            // `..`
+            Expr::Range(range) if range.start.is_none() && range.end.is_none() => return,
+            Expr::Paren(inner) => return self.assign(&inner.expr, ty, line),
+            Expr::Group(inner) => return self.assign(&inner.expr, ty, line),
+            _ => self.parts_assigned(left, ty.as_ref()),
+        };
+        match parts {
+            Some(parts) => {
+                for (part, ty) in parts {
+                    self.assign(part, ty, line);
+                }
+            }
+            None => self.assign_place(left, ty, line),
         }
+    }
+
+    /// The parts of what stands on the left of a `=` that takes a value of `ty` apart, each with the
+    /// type of what it gets, where `ty` tells. `None` of one place.
+    fn parts_assigned<'e>(
+        &self,
+        left: &'e Expr,
+        ty: Option<&Ty>,
+    ) -> Option<Vec<(&'e Expr, Option<Ty>)>> {
+        let whole = ty.filter(|ty| ty.is_known());
+        let row = |parts: &'e Punctuated<Expr, syn::Token![,]>,
+                   type_of: &dyn Fn(usize) -> Option<Ty>,
+                   fields: usize| {
+            let rest = parts.iter().position(|part| matches!(part, Expr::Range(_)));
+            let count = parts.len();
+            let all = parts.iter().enumerate();
+            all.map(|(idx, part)| (part, type_of(field_at(idx, rest, count, fields))))
+                .collect::<Vec<_>>()
+        };
+        let field = |owner: &str, field: &str| {
+            let ty = self.symbols.field(owner, field, Some(whole?));
+            ty.filter(Ty::is_known)
+        };
+        match left {
+            Expr::Tuple(tuple) => {
+                let whole = whole.filter(|ty| ty.is_tuple());
+                let part = |at: usize| {
+                    let ty = self.field_of(whole?, &at.to_string());
+                    ty.filter(Ty::is_known)
+                };
+                let count = whole.map_or(0, |ty| ty.args.len());
+                Some(row(&tuple.elems, &part, count))
+            }
+            Expr::Array(array) => {
+                let whole = whole.filter(|ty| ty.name == ARRAY);
+                let item = |_: usize| {
+                    let whole = whole?;
+                    let mut item = whole.args.first().filter(|ty| ty.is_known())?.clone();
+                    item.by_ref |= whole.by_ref;
+                    Some(item)
+                };
+                Some(row(&array.elems, &item, 0))
+            }
+            // A tuple struct, or the one variant of an `enum`: no other call stands there.
+            Expr::Call(call) => {
+                let Expr::Path(path) = &*call.func else {
+                    return None;
+                };
+                let owner = self.shape_named(&path.path, whole);
+                let part = |at: usize| field(&owner, &at.to_string());
+                let count = self.symbols.fields_of(&owner).len();
+                Some(row(&call.args, &part, count))
+            }
+            Expr::Struct(made) => {
+                let owner = self.shape_named(&made.path, whole);
+                let fields = made.fields.iter();
+                let parts = fields.map(|part| {
+                    let ty = field(&owner, &member_name(&part.member));
+                    (&part.expr, ty)
+                });
+                Some(parts.collect())
+            }
+            _ => None,
+        }
+    }
+
+    fn assign_place(&mut self, left: &Expr, ty: Option<Ty>, line: usize) {
         // What was made here has no ports but those asked for, and stays so.
         let into = match left {
             Expr::Field(field) => root_name(&field.base),
             _ => root_name(left),
         };
-        let into = into.and_then(|name| self.var(&name));
+        let into = into.and_then(|name| self.var_at(&name));
         let into = into.and_then(|idx| self.state.vars[idx].ty.as_ref());
         if into.is_some_and(Ty::holds_made) {
             self.hand_on(ty.as_ref(), line);
@@ -3839,10 +3970,11 @@ impl Walk<'_> {
         let last = names.last().map(String::as_str).unwrap_or_default();
 
         if let [name] = names.as_slice()
-            && self.var(name).is_some()
+            && self.root(name).is_some()
         {
             self.values(&call.args);
-            if self.closure_params.contains(name) {
+            // A parameter of a function in the body is not the closure of its name around it.
+            if self.var_at(name).is_some() && self.closure_params.contains(name) {
                 let own = self.symbols.capabilities(&self.func.effects, &self.open);
                 let own = own.into_iter().map(|(effect, is_mut)| Given {
                     effect,
@@ -4383,46 +4515,32 @@ impl Walk<'_> {
             self.opaque_macro(&name, mac, line);
             return None;
         };
-        let only_looks = matches!(
-            name.as_str(),
-            "println"
-                | "print"
-                | "eprintln"
-                | "eprint"
-                | "format"
-                | "write"
-                | "writeln"
-                | "panic"
-                | "assert"
-                | "assert_eq"
-                | "assert_ne"
-                | "debug_assert"
-                | "debug_assert_eq"
-                | "debug_assert_ne"
-                | "unreachable"
-                | "todo"
-                | "unimplemented"
-                | "matches"
-                | "bail"
-                | "ensure"
-                | "anyhow"
-        );
+        let looks = looks_of(&name);
+        let only_looks = looks.is_some();
         let mut value = None;
         if only_looks {
             for text in args.iter().filter_map(text_of) {
                 for shown in names_shown(&text) {
                     let names = [shown];
-                    if self.var(&names[0]).is_none()
+                    if self.root(&names[0]).is_none()
                         && self.names_state(&names, &self.expand(&names))
                     {
                         self.use_static(&names[0], line);
                     }
                 }
             }
-            self.touch_shown(&name, &args);
         }
-        // The value of `matches!` is held against its pattern, as that of a `match` is.
-        let matched = (name == "matches").then(|| matches_args(mac)).flatten();
+        let mut matched = None;
+        match looks {
+            Some(Looks::Format(at)) => {
+                if let Some(format) = args.get(at) {
+                    self.touch_shown(format, &args);
+                }
+            }
+            // The value is held against its pattern, as that of a `match` is.
+            Some(Looks::Pattern) => matched = matches_args(mac),
+            None => {}
+        }
         for (at, arg) in args.iter().enumerate() {
             // `name = value` names an argument of a format.
             let arg = match arg {
@@ -4432,7 +4550,8 @@ impl Walk<'_> {
             if only_looks {
                 let ty = match &matched {
                     Some(matched) if at == 0 => {
-                        let (ty, place) = self.scrutinee(arg, &[Use::By(&matched.pat)]);
+                        self.touch(arg, &Use::By(&matched.pat));
+                        let (ty, place) = self.scrutinee(arg);
                         self.looked_at(ty.as_ref(), place, self.line(arg.span()));
                         ty
                     }
@@ -4468,7 +4587,7 @@ impl Walk<'_> {
         let mut names = Vec::new();
         idents(mac.tokens.clone(), &mut names);
         let linear = names.into_iter().find(|name| {
-            self.var(name)
+            self.var_at(name)
                 .is_some_and(|idx| self.state.vars[idx].holds != Holds::Nothing)
         });
         hidden.needs_capability = hidden.needs_capability.or(linear);
@@ -4523,10 +4642,13 @@ impl Walk<'_> {
         let left = std::mem::replace(&mut self.left, vec![BTreeSet::new(); base]);
         let value = walk(self);
         self.leave_scope(base);
-        // What was taken on a way that left by `return` or `?` is taken behind it, too.
+        // What was taken on a way that left by `return` or `?` is taken behind it, too, and so is
+        // what was taken in front of it: that a new value is given in it may never happen.
         let left = std::mem::replace(&mut self.left, left);
-        for (var, spent) in self.state.vars.iter_mut().zip(left) {
-            var.spent.extend(spent);
+        let ways = left.into_iter().zip(&before.vars);
+        for (var, (left, before)) in self.state.vars.iter_mut().zip(ways) {
+            var.spent.extend(left);
+            var.spent.extend(before.spent.iter().cloned());
         }
         self.loops = loops;
         self.floor = floor;
@@ -4956,19 +5078,12 @@ fn start_of(block: &syn::Block) -> usize {
     }
 }
 
-/// The field a part of a tuple pattern stands for: what is behind `..` is counted from the end.
-pub(crate) fn field_at(idx: usize, rest: Option<usize>, parts: usize, fields: usize) -> usize {
-    match rest {
-        Some(rest) if idx > rest => (fields + idx).saturating_sub(parts),
-        _ => idx,
-    }
-}
-
-/// The same structs, one step further in: at `step`, which has `among` parts beside it.
-fn under<'p>(mut all: Vec<Outer<'p>>, step: &str, among: usize) -> Vec<Outer<'p>> {
+/// The same structs, one step further in: at the field or variant `name`, `among` as [`Step`] has
+/// it.
+fn under<'p>(mut all: Vec<Outer<'p>>, name: &str, among: usize) -> Vec<Outer<'p>> {
     for site in all.iter_mut().flat_map(|one| &mut one.sites) {
-        site.at.insert(0, step.to_string());
-        site.among.insert(0, among);
+        let name = name.to_string();
+        site.at.insert(0, Step { name, among });
     }
     all
 }
@@ -4988,25 +5103,35 @@ fn sorted(all: Vec<Taking>) -> (Vec<Part>, Vec<Spent>) {
 
 /// Makes the variable of a scrutinee what it is where the guard of an arm does not hold: `after`
 /// is it behind the guard, `bound` behind the pattern of the arm, and `before` in front of both.
-/// What the pattern took is there again; what the guard did stays.
+/// What the pattern took is there again; what the guard did stays. (What the pattern leaves for the
+/// walk to refuse is kept only where the guard holds, so that `after` has none of it.)
 fn not_taken(after: &mut Var, before: &Var, bound: &Var) {
-    let mut spent = before.spent.clone();
-    let guards_own = after.spent.iter().filter(|one| !bound.spent.contains(one));
-    spent.extend(guards_own.cloned());
     if after.holds == bound.holds {
-        *after = before.clone();
+        *after = Var {
+            spent: std::mem::take(&mut after.spent),
+            ..before.clone()
+        };
     }
-    after.spent = spent;
 }
 
-/// Where the format stands among the arguments of a macro of the standard library that has one,
-/// or of `anyhow`.
-fn format_at(name: &str) -> Option<usize> {
+/// What a macro that only looks at its arguments looks at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Looks {
+    /// Values, and what the format shows that stands at this place among the arguments.
+    Format(usize),
+    /// A value that is held against a pattern.
+    Pattern,
+}
+
+/// The macros of the standard library, and those of `anyhow`, that only look at their arguments
+/// (`None`: it is none of them, and takes what it is given).
+fn looks_of(name: &str) -> Option<Looks> {
     match name {
-        "println" | "print" | "eprintln" | "eprint" | "format" | "panic" | "unreachable"
-        | "todo" | "unimplemented" | "bail" | "anyhow" => Some(0),
-        "write" | "writeln" | "assert" | "debug_assert" | "ensure" => Some(1),
-        "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => Some(2),
+        "println" | "print" | "eprintln" | "eprint" | "format" | "format_args" | "panic"
+        | "unreachable" | "todo" | "unimplemented" | "bail" | "anyhow" => Some(Looks::Format(0)),
+        "write" | "writeln" | "assert" | "debug_assert" | "ensure" => Some(Looks::Format(1)),
+        "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => Some(Looks::Format(2)),
+        "matches" => Some(Looks::Pattern),
         _ => None,
     }
 }
@@ -5115,6 +5240,34 @@ fn lends_to_change(pat: &Pat) -> bool {
         Pat::TupleStruct(parts) => parts.elems.iter().any(lends_to_change),
         Pat::Struct(parts) => parts.fields.iter().any(|part| lends_to_change(&part.pat)),
         _ => false,
+    }
+}
+
+/// What stands on the left of a `=` that takes a value apart, as the pattern it is, in which each
+/// place that gets something (`x.a`, `*x`) is a name. `None` of one place.
+fn pattern_assigned(left: &Expr) -> Option<Pat> {
+    fn name_places(left: &mut Expr) {
+        match left {
+            Expr::Tuple(tuple) => tuple.elems.iter_mut().for_each(name_places),
+            Expr::Array(array) => array.elems.iter_mut().for_each(name_places),
+            Expr::Call(call) => call.args.iter_mut().for_each(name_places),
+            Expr::Struct(made) => {
+                let fields = made.fields.iter_mut();
+                fields.for_each(|field| name_places(&mut field.expr));
+            }
+            Expr::Paren(inner) => name_places(&mut inner.expr),
+            Expr::Path(_) | Expr::Infer(_) | Expr::Range(_) => {}
+            place => *place = syn::parse_quote_spanned!(place.span()=> place),
+        }
+    }
+    match left {
+        Expr::Paren(inner) => pattern_assigned(&inner.expr),
+        Expr::Tuple(_) | Expr::Array(_) | Expr::Call(_) | Expr::Struct(_) => {
+            let mut left = left.clone();
+            name_places(&mut left);
+            Pat::parse_single.parse2(left.to_token_stream()).ok()
+        }
+        _ => None,
     }
 }
 

@@ -11,9 +11,9 @@ This holds also where the pattern may fail or stands inside of another one, such
 
 A closure that takes a linear struct of its surroundings apart can be called once only (`FnOnce`).
 
-Such an inner pattern is left as it is where `rsfx` does not know that Rust would allow the move, and that nothing is dropped sooner: in the condition of a `while let` or behind a `ref mut`, for example. There `rsfx check` refuses a second use itself (`E0206`), such as in the next round of the loop. To name another part of the value, or `let _ = token;`, is no use of what was taken apart, and a new value may be used again.
+Such an inner pattern is left as it is where `rsfx` does not know that Rust would allow the move, and that nothing is dropped sooner: in the condition of a `while let`, behind a `ref mut`, or in an assignment (`Token { id: n } = token;`), for example. There `rsfx check` refuses a second use itself (`E0206`), such as in the next round of the loop. To name another part of the value, or `let _ = token;`, is no use of what was taken apart, and a new value may be used again.
 
-Some patterns only look at a value: those of `matches!(..)`, of an indexed place (`v[0]`), of a `static`, of what is behind a pointer other than a `Box`, and, in the guard of an arm, of a name that the arm binds. A value that a variable holds is still in it afterwards, and is to be used once; what is in a `static` or behind such a pointer is not the variable's, and nothing is asked of it. In `matches!(..)` and on an indexed place, take a field that is not `Copy` with `ref` or `..`, since Rust moves it where a name binds it.
+Some patterns only look at a value: those of `matches!(..)`, of an indexed place (`v[0]`), of a `static`, of what is behind a pointer other than a `Box`, and, in the guard of an arm, of a name that the arm binds. A value that a variable holds is still in it afterwards, and is to be used once; what is in a `static` or behind such a pointer is not the variable's, and nothing is asked of it. Take a field that is not `Copy` with `ref` or `..` there: a name for it in `matches!(..)` moves it out of the value, and Rust refuses one on an indexed place (`E0508`).
 
 A second use is not refused yet:
 

@@ -372,6 +372,87 @@ fn a_use_after_a_pattern_that_cannot_move_is_refused() {
             "pub struct A; pub trait Run { fn run(&self, t: Option<T>) -> u64; } impl Run for A { fn run(&self, t: Option<T>) -> u64 { let mut n = 0; while let Some(T { id }) = t { n += id; if n > 9 { break; } } n } }",
             "main.rsfx:10: ",
         ),
+        (
+            "fn f(x: Option<T>) -> u64 { let mut n = 0; while let Some(T { id }) = x { n = id; break; } if matches!(x, Some(_)) { n += 1; } n }",
+            "main.rsfx:10: ",
+        ),
+        (
+            "fn f(x: Option<T>) -> u64 { let mut n = 0; while let Some(T { id }) = x { n = id; break; } assert!(n > 0, \"{x:?}\"); n }",
+            "main.rsfx:10: ",
+        ),
+        (
+            "fn f(x: Option<T>) -> u64 { let mut n = 0; while let Some(T { id }) = x { n = id; break; } assert_eq!(n, 1, \"{x:?}\"); n }",
+            "main.rsfx:10: ",
+        ),
+        (
+            "fn f(x: Option<T>) -> u64 with { Console } { let mut n = 0; while let Some(T { id }) = x { n = id; break; } println!(\"{}\", format_args!(\"{x:?}\")); n }",
+            "main.rsfx:10: ",
+        ),
+        (
+            "pub struct W { t: Option<T>, k: u64 } fn f(w: W) -> (u64, W) { let mut n = 0; while let W { t: Some(T { id }), .. } = w { n = id; break; } (n, W { k: 1, ..w }) }",
+            "main.rsfx:10: ",
+        ),
+        (
+            "fn f(mut p: (T, u64)) -> u64 { let mut n = 0; while let (T { id }, _) = p { n = id; break; } (p.0.id, n) = (1, n + 1); n + p.1 }",
+            "main.rsfx:10: ",
+        ),
+        // Behind a `let`, with and without an `else`.
+        (
+            "fn f(mut p: (T, u64)) -> u64 { let (T { ref mut id }, _) = p; *id += 1; let k = *id; k + eat(p.0) }",
+            "main.rsfx:10: linear value `p` in function `f` is used again, but the pattern on line 10 took it apart",
+        ),
+        (
+            "fn f(mut x: Option<T>) -> u64 { let Some(T { ref mut id }) = x else { return 0; }; *id += 1; let k = *id; k + u(x) }",
+            "main.rsfx:10: linear value `x` in function `f` is used again, but the pattern on line 10 took it apart",
+        ),
+        // An assignment takes it apart, also where a place in it is no name.
+        (
+            "fn f(t: T) -> u64 { let n; T { id: n } = t; n + eat(t) }",
+            "main.rsfx:10: linear value `t` in function `f` is used again, but the pattern on line 10 took it apart",
+        ),
+        (
+            "fn f(p: (T, u64)) -> u64 { let mut a = (0, 0); (T { id: a.0 }, a.1) = p; a.0 + a.1 + eat(p.0) }",
+            "main.rsfx:10: linear value `p` in function `f` is used again, but the pattern on line 10 took it apart",
+        ),
+        (
+            "fn f(t: T) -> u64 { let mut n; let mut s = 0; loop { T { id: n } = t; s += n; if s > 9 { return s; } } }",
+            "main.rsfx:10: linear value `t` in function `f` is used again in the next round of the loop, but the pattern on line 10 took it apart",
+        ),
+        // The guard of an arm took it: a later arm, whatever it does with it, and the arm itself.
+        (
+            "fn f(t: Option<T>) -> u64 {\n    match t {\n        Some(_) if (if let Some(T { id }) = t { id > 5 } else { false }) => 1,\n        Some(T { id }) => id,\n        None => 0,\n    }\n}",
+            "main.rsfx:13: linear value `t` in function `f` is used again, but the pattern on line 12 took it apart",
+        ),
+        (
+            "fn f(t: Option<T>) -> u64 { match t { Some(_) if (if let Some(T { id }) = t { id > 5 } else { false }) => 1, Some(t) => eat(t), None => 0 } }",
+            "main.rsfx:10: linear value `t` in function `f` is used again, but the pattern on line 10 took it apart",
+        ),
+        (
+            "fn f(t: Option<T>) -> u64 { match t { Some(_) if (if let Some(T { id }) = t { id > 5 } else { false }) => 1, Some(T { ref id }) => *id, None => 0 } }",
+            "main.rsfx:10: linear value `t` in function `f` is used again, but the pattern on line 10 took it apart",
+        ),
+        (
+            "fn f(t: Option<T>) -> u64 { match t { Some(_) if let Some(T { id }) = t && id > 5 => id, t => u(t) } }",
+            "main.rsfx:10: linear value `t` in function `f` is used again, but the pattern on line 10 took it apart",
+        ),
+        (
+            "fn f(t: Option<T>) -> u64 { match t { Some(T { id }) if (if let Some(T { id: k }) = t { k > 5 } else { false }) => id, _ => 0 } }",
+            "main.rsfx:10: linear value `t` in function `f` is used again, but the pattern on line 10 took it apart",
+        ),
+        // A closure or an `async` block that gives a new value may never run.
+        (
+            "fn f(mut x: Option<T>, k: u64) -> u64 { let mut n = 0; while let Some(T { id }) = x { n = id; break; } { let mut g = || { x = None; }; if k > 9 { g(); } } n + u(x) }",
+            "main.rsfx:10: linear value `x` in function `f` is used again, but the pattern on line 10 took it apart",
+        ),
+        (
+            "fn f(mut x: Option<T>) -> u64 { let mut n = 0; while let Some(T { id }) = x { n = id; break; } { let g = async { x = None; }; } n + u(x) }",
+            "main.rsfx:10: linear value `x` in function `f` is used again, but the pattern on line 10 took it apart",
+        ),
+        // A loop gives it a new value, but only behind the first use.
+        (
+            "fn next(n: u64) -> Option<T> { if n > 0 { Some(T { id: n }) } else { None } } fn f(mut x: Option<T>) -> u64 { let mut n = 0; while let Some(T { id }) = x { n = id; break; } loop { n += u(x); if n > 9 { return n; } x = next(n); } }",
+            "main.rsfx:10: linear value `x` in function `f` is used again, but the pattern on line 10 took it apart",
+        ),
     ]
     .iter()
     .enumerate()
@@ -401,13 +482,41 @@ fn what_was_not_taken_apart_may_be_used() {
         "#[allow(irrefutable_let_patterns)]\nfn f(mut p: (T, u64)) -> (u64, (T, u64)) { let mut n = 0; while let (T { id }, _) = p { n += id; break; } p.0 = T { id: 1 }; (n, p) }",
         "fn f(mut x: Option<T>) -> (u64, Option<T>) { let mut n = 0; while let Some(T { id }) = x { n += id; break; } x = None; (n, x) }",
         "fn f(mut x: Option<T>) -> u64 { let mut n = 0; while let Some(T { id }) = x { n += id; x = if n < 3 { Some(T { id: n + 1 }) } else { None }; } n }",
+        // A new value for each place of a pattern on the left of a `=`.
+        "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(mut x: Option<T>) -> u64 { let mut n = 0; while let Some(T { id }) = x { n += id; break; } (x, n) = (None, n + 1); n + u(x) }",
+        "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(mut x: Option<T>) -> u64 { let mut n = 0; while let Some(T { id }) = x { n += id; break; } (x, _) = (None, 1); n + u(x) }",
+        "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(mut x: Option<T>) -> u64 { let mut n = 0; while let Some(T { id }) = x { n += id; break; } (.., x) = (1, 2, None); n + u(x) }",
+        "fn next(n: u64) -> Option<T> { if n < 9 { Some(T { id: n + 1 }) } else { None } }\nfn f(mut x: Option<T>) -> u64 { let mut n = 0; while let Some(T { id }) = x { (n, x) = (n + id, next(n)); } n }",
+        "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(mut x: Option<T>, mut y: Option<T>) -> u64 { let mut n = u(y); while let Some(T { id }) = x { n += id; break; } [x, y] = [None, None]; n + u(x) + u(y) }",
+        "pub struct P { a: Option<T>, b: u64 }\nfn mk() -> P { P { a: None, b: 1 } }\nfn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(mut x: Option<T>) -> u64 { let mut n = 0; let k; while let Some(T { id }) = x { n += id; break; } P { a: x, b: k } = mk(); n + k + u(x) }",
+        "pub struct P(Option<T>, u64);\nfn mk() -> P { P(None, 1) }\nfn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(mut x: Option<T>) -> u64 { let mut n = 0; let k; while let Some(T { id }) = x { n += id; break; } P(x, k) = mk(); n + k + u(x) }",
+        // What an assignment does not take apart, and what it takes once.
+        "fn f(t: T) -> u64 { let n; T { id: n } = t; n }",
+        "fn f(p: (T, u64)) -> u64 { let n; (T { id: n }, _) = p; n + p.1 }",
+        "#[allow(irrefutable_let_patterns)]\nfn f(p: (T, u64)) -> u64 { let mut n = 0; while let (T { id }, _) = p { n += id; break; } let k; (.., k) = p; n + k }",
+        // The other fields of a struct that only holds a linear one.
+        "pub struct W { t: Option<T>, k: u64 }\nfn uw(w: W) -> u64 { let W { t, k } = w; t.map_or(k, eat) }\nfn f(w: W) -> u64 { while let W { t: Some(T { id }), .. } = w { return id + w.k; } uw(w) }",
+        "#[linear]\npub struct S { id: u64, name: String }\npub struct W { s: Option<S>, k: u64 }\nfn us(s: Option<S>) -> u64 { s.map_or(0, |s| { let S { id, name } = s; id + name.len() as u64 }) }\nfn uw(w: W) -> u64 { let W { s, k } = w; us(s) + k }\nfn f(w: W) -> u64 { loop { if let W { s: Some(S { id, .. }), .. } = w { return uw(W { s: None, ..w }) + id; } else { return uw(w); } } }",
+        "pub struct K { t: T, b: u64 }\nfn uk(k: K) -> u64 { let K { t, b } = k; eat(t) + b }\nfn f(mut k: K) -> u64 { let mut n = 0; while let K { t: T { id }, b: 0..=9 } = k { n += id; k.t = T { id: 1 }; k.b += 5; } n + uk(k) }",
         // Once, and on the ways on which the pattern did not match.
         "fn f(x: Option<T>) -> u64 { let mut n = 0; while let Some(T { id }) = x { n += id; break; } n }",
         "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(mut x: Option<T>) -> u64 { match x { Some(T { ref mut id }) => { *id += 1; *id } _ => u(x) } }",
         "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(x: Option<T>) -> u64 { match x { Some(T { ref id }) if *id > 3 => *id, _ => u(x) } }",
+        // The guard of an arm looks at the value before the pattern of the arm takes it.
+        "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(t: Option<T>) -> u64 { match t { Some(T { ref id }) if t.is_some() && *id > 3 => *id, _ => u(t) } }",
+        "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(t: Option<T>) -> u64 { match t { Some(T { ref id }) if matches!(t, Some(T { id: 3 })) => *id, _ => u(t) } }",
+        "#[linear]\npub struct S { id: u64, name: String }\nfn us(s: Option<S>) -> u64 { s.map_or(0, |s| { let S { id, name } = s; id + name.len() as u64 }) }\nfn f(t: Option<S>) -> u64 { match t { Some(S { id, ref name }) if t.is_some() && !name.is_empty() => id, _ => us(t) } }",
+        "pub enum E { A(T), B }\nimpl E { fn ok(&self) -> bool { true } }\nimpl Drop for E { fn drop(&mut self) {} }\nfn f(e: E) -> (u64, Option<E>) { match e { E::A(T { id }) if e.ok() => (id, None), _ => (0, Some(e)) } }",
+        "#[linear]\npub struct D { id: u64 }\nfn w(x: Result<T, D>) -> u64 { match x { Ok(t) => eat(t), Err(d) => { let D { id } = d; id } } }\nfn f(x: Result<T, D>) -> u64 { match x { Ok(T { id }) | Err(D { id }) if x.is_ok() && id > 1 => id, _ => w(x) } }",
+        "#[linear]\npub struct D { id: u64 }\nimpl Drop for D { fn drop(&mut self) {} }\nfn f(t: Option<D>) -> (u64, Option<D>) { loop { return match t { Some(D { id }) if t.is_some() && id > 1 => (id, None), _ => (0, t) }; } }",
+        // The guard takes it for an arm that itself takes nothing, and leaves it on the other way.
+        "fn f(t: Option<T>) -> u64 { match t { Some(_) if let Some(T { id }) = t => id, Some(t) => eat(t), None => 0 } }",
+        "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(t: Option<T>) -> u64 { match t { Some(_) if matches!(t, Some(T { id: 3 })) => u(t), Some(T { id }) => id, None => 0 } }",
         // A function in a body has its own variables.
         "fn f(x: Option<T>) -> u64 { let mut n = 0; while let Some(T { id }) = x { n += id; break; } fn g(x: u64) -> u64 { x + 1 } g(n) }",
         "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(x: Option<T>) -> u64 { fn g(x: Option<T>) -> u64 { let mut n = 0; while let Some(T { id }) = x { n += id; break; } n } g(None) + u(x) }",
+        "macro_rules! m { ($a:ident => $b:expr) => { $a + $b } }\nfn f(t: T) -> u64 { fn g(t: u64) -> u64 { m!(t => 1) } g(1) + eat(t) }",
+        "#[effect]\npub trait Clock { fn now(&self) -> u64; }\nfn f(step: impl Fn() -> u64, t: T) -> u64 with { Clock } { fn g(step: fn() -> u64) -> u64 { step() } fn one() -> u64 { 1 } g(one) + step() + eat(t) }",
         // Only looked at, and used once afterwards.
         "fn f(t: T) -> u64 { let three = matches!(t, T { id: 3 }); eat(t) + u64::from(three) }",
         "fn f(v: [T; 1]) -> u64 { let n = match v[0] { T { id } => id }; let [t] = v; eat(t) + n }",
@@ -423,11 +532,15 @@ fn what_was_not_taken_apart_may_be_used() {
     }
 }
 
-/// A use of another variable of the same name, and a look alone, use no value up.
+/// A use of another variable of the same name, a new value in its place, and a look alone, use no
+/// value up.
 #[test]
 fn a_look_at_a_value_does_not_use_it() {
     for (at, code) in [
         "fn f(t: T) -> u64 { fn g(t: u64) -> u64 { t } g(1) }",
+        "fn f(v: Vec<T>) -> u64 { fn g(v: Vec<u64>) -> u64 { assert!(v.is_empty()); 1 } g(Vec::new()) }",
+        "fn f(v: Vec<T>) -> u64 { fn g(v: Vec<u64>) -> u64 { if v.len() > 0 { return 1; } 2 } g(Vec::new()) }",
+        "fn f(mut t: Option<T>) -> u64 { let mut n = 0; (t, n) = (None, n + 1); n + t.map_or(0, eat) }",
         "fn f(t: T) -> bool { matches!(t, T { id: 3 }) }",
         "fn f(v: [T; 1]) -> u64 { match v[0] { T { id } => id } }",
     ]
