@@ -28,6 +28,7 @@ and this project adheres to
 - In `{ .. }`, an effect of the program, or one `rsfx` gives to the standard library, comes before an alias of its name in a module that is not around the place (#42).
 - A name that stands for two aliases of one path that are not written the same is `E0103`, where the later one won (#42).
 - A mark (`mut`, `[1]`, `(A -> B)`) beside the name of an effect alias in `with { .. }`, in an effect alias or in `#[allow_effects(..)]` is `E0103`, where it was dropped; write it at the effects in the alias. `with { mut Store }` next to `type Store = { mut Store };` was accepted, as the alias comes first and has the `mut` itself: write `with { Store }` (#47).
+- Two `#[effect]` declarations that stand for one effect are `E0114`, which names both places and is all that `rsfx check` then says: in modules of two paths, written as `Fs` and `FS`, or saying something else in modules of one path. What was known of the later one won, and a program that was accepted so is refused (#48).
 - With `--manifest-path`, take the `Cargo.lock` that stands beside the manifest of the workspace, or of a package in no workspace, rather than the nearest one above, and report it when it cannot be copied.
 
 ### Fixed

@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::app::port::{ExecOutput, RustCompiler, SourceStore, VerusVerifier};
 use crate::domain::ast::{Diagnostic, Item, Program};
-use crate::domain::effect_check::check_effects;
+use crate::domain::effect_check::{check_effects, effects_declared_twice};
 use crate::domain::effect_names;
 use crate::domain::lower::{CoversIn, LoweredRust, lower_to_rust, lower_with};
 use crate::domain::parser::read_source;
@@ -212,7 +212,9 @@ pub fn check_source(
                 .collect()
         }
     };
-    let Some(wrong) = wrong else {
+    // rustc would speak of effects that are mixed up, too. The line does not tell: an operation
+    // with a body may stand on that of its declaration.
+    let Some(wrong) = wrong.filter(|_| effects_declared_twice(&program).is_empty()) else {
         return Ok(CheckReport {
             ok: false,
             diagnostics: said,
@@ -428,6 +430,19 @@ pub fn verify_source(
 ) -> Result<VerifyReport> {
     let program = load_program(store, input)?;
     let said = check_effects(&program);
+    // Nothing is proved of a mixture of effects.
+    if !effects_declared_twice(&program).is_empty() {
+        return Ok(VerifyReport {
+            ok: false,
+            proved: false,
+            verified_functions: Vec::new(),
+            unseen: Vec::new(),
+            uncovered: Vec::new(),
+            diagnostics: said,
+            verus_stdout: String::new(),
+            verus_stderr: String::new(),
+        });
+    }
     let report = |lowered: LoweredVerus,
                   went_well: bool,
                   more: Vec<Diagnostic>,
