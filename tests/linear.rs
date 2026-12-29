@@ -888,10 +888,99 @@ fn a_ghost_holds_nothing_at_run_time() {
     }
 }
 
+#[test]
+fn a_ghost_that_can_be_made_outside_of_its_module_is_warned_of() {
+    let program = |held: &str| {
+        format!(
+            "mod top {{\n#[linear(ghost)]\npub struct Q(());\npub mod a {{\nuse super::*;\n{held}\n}}\n}}\nfn main() {{}}\n"
+        )
+    };
+    let field = "make one of its fields private";
+    let unit = "give it a private field (`struct G(());`)";
+    for (at, (held, line, instead)) in [
+        ("#[linear(ghost)] pub struct G;", 6, unit),
+        ("#[linear(ghost)] pub struct G {}", 6, unit),
+        ("#[linear(ghost)] pub struct G();", 6, unit),
+        ("#[linear(ghost)] pub(crate) struct G;", 6, unit),
+        ("#[linear(ghost)] pub(super) struct G;", 6, unit),
+        ("#[linear(ghost)] pub(in crate::top) struct G;", 6, unit),
+        ("#[linear(ghost)] #[non_exhaustive] pub struct G;", 6, unit),
+        ("#[linear(ghost, or_error)] pub struct G;", 6, unit),
+        ("#[linear(ghost)] pub struct G { pub n: () }", 6, field),
+        ("#[linear(ghost)] pub struct G(pub(crate) ());", 6, field),
+        (
+            "#[linear(ghost)] pub struct G(pub (), pub(super) ());",
+            6,
+            field,
+        ),
+        (
+            "#[linear(ghost)] pub struct G<T>(pub std::marker::PhantomData<T>);",
+            6,
+            field,
+        ),
+        // Who has a `Q` has not taken the step that `G` stands for.
+        ("#[linear(ghost)] pub struct G { pub q: Q }", 6, field),
+        // It is said of the line of the struct, and not of its marks.
+        ("#[linear(ghost)]\n#[must_use]\npub struct G;", 8, unit),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let said = said_by("check", &format!("open-{at}"), &program(held));
+        let expected = format!(
+            "warning[W0407] main.rsfx:{line}: ghost `G` can be made outside of its module `top::a`, so having one proves nothing: {instead}\nOK\n"
+        );
+        assert_eq!(said, expected, "{held}");
+    }
+
+    for (at, held) in [
+        "#[linear(ghost)] pub struct G(());",
+        "#[linear(ghost)] pub struct G { n: () }",
+        "#[linear(ghost)] pub struct G(pub (), ());",
+        "#[linear(ghost)] pub struct G(pub(self) ());",
+        "#[linear(ghost)] pub struct G(pub(in crate::top::a) ());",
+        "#[linear(ghost)] struct G;",
+        "#[linear(ghost)] pub(self) struct G;",
+        // It may be meant to be made anywhere, and only used up.
+        "#[linear] pub struct G { pub n: u64 }",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let said = said_by("check", &format!("closed-{at}"), &program(held));
+        assert_eq!(said, "OK\n", "{held}");
+    }
+
+    // Every module sees the private fields of what is at the root.
+    let root = "#[linear(ghost)]\npub struct G;\nfn main() {}\n";
+    assert_eq!(said_by("check", "open-root", root), "OK\n");
+
+    // The one does not hide the other.
+    let holds = program("#[linear(ghost)] pub struct G { pub n: u64 }");
+    let said = said_by("check", "open-holds", &holds);
+    assert!(
+        said.contains("error[E0205] main.rsfx:6: ")
+            && said.contains("warning[W0407] main.rsfx:6: "),
+        "{said}"
+    );
+}
+
+/// Where only some of the ways a `#[cfg(..)]` can go have the private field, it is said of the rest.
+#[test]
+fn a_ghost_that_is_open_in_one_way_is_said_to_be_so_there() {
+    let program =
+        "mod a {\n#[linear(ghost)]\npub struct G {\n#[cfg(unix)]\nn: (),\n}\n}\nfn main() {}\n";
+    let said = said_by("check", "open-way", program);
+    assert!(
+        said.starts_with("warning[W0407] main.rsfx:3: ") && said.contains("(where `not(unix)`)"),
+        "{said}"
+    );
+}
+
 /// A name alone does not say which struct or trait it is.
 #[test]
 fn a_ghost_is_told_from_what_has_its_name_in_another_module() {
-    let ghost = "mod a { #[linear(ghost)] pub struct Q; }\nmod b {\n    pub struct Q(pub u64);\n    #[linear(ghost)] pub struct X(pub Q);\n}\nfn main() {}\n";
+    let ghost = "mod a { #[linear(ghost)] pub struct Q(()); }\nmod b {\n    pub struct Q(pub u64);\n    #[linear(ghost)] pub struct X(pub Q);\n}\nfn main() {}\n";
     let said = said_by("check", "own-ghost", ghost);
     assert!(
         said.contains("error[E0205] main.rsfx:4: ghost `X` holds `Q` in `0`"),
@@ -913,7 +1002,7 @@ fn a_ghost_is_told_from_what_has_its_name_in_another_module() {
         ),
         (
             "far-ghost",
-            "mod a { #[linear(ghost)] pub struct Q; }\nmod b { use super::a::Q as R; #[linear(ghost)] pub struct X { r: R, q: crate::a::Q } }\nfn main() {}\n",
+            "mod a { #[linear(ghost)] pub struct Q(()); }\nmod b { use super::a::Q as R; #[linear(ghost)] pub struct X { r: R, q: crate::a::Q } }\nfn main() {}\n",
         ),
         (
             "glob-ghost",
