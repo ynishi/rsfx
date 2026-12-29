@@ -1,13 +1,14 @@
 [package]
 name = "rsfx"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
+rust-version = "1.95"
 description = "Pure Rust-based language with typed effects, linear resources, and verifiable contracts"
 license = "MIT OR Apache-2.0"
 authors = ["Yutaka Nishimura <ytk.nishimura@gmail.com>"]
 repository = "https://github.com/ynishi/rsfx"
-homepage = "https://github.com/ynishi/rsfx"
-documentation = "https://docs.rs/rsfx"
+homepage = "https://ynishi.github.io/rsfx/"
+documentation = "https://ynishi.github.io/rsfx/docs/"
 readme = "README.md"
 keywords = ["compiler", "effects", "linear-types", "verification", "rust"]
 categories = ["compilers", "development-tools"]
