@@ -9,7 +9,7 @@ use syn::spanned::Spanned;
 
 use crate::domain::ast::{
     Attr, Contract, ContractKind, DocComment, Effect, EffectAliasDecl, EffectGrade, EffectMethod,
-    EffectSet, EffectSpec, EffectTraitDecl, FnDecl, ImplBlock, Item, LinearMark, MockDecl,
+    EffectSet, EffectSpec, EffectTraitDecl, FnDecl, ImplBlock, Item, LinearMark, MockDecl, MockOf,
     ModuleContract, Program, RawMember, SealedField, Span, StateTransition, StructDecl,
 };
 use crate::domain::body::parse_body;
@@ -59,16 +59,9 @@ fn note_mocks(program: &mut Program) {
                         _ => continue,
                     };
                     for mark in attrs.iter().filter(|attr| attr.path().is_ident("mock")) {
-                        type Names = syn::punctuated::Punctuated<syn::Path, syn::Token![,]>;
-                        let names = mark
-                            .parse_args_with(Names::parse_terminated)
-                            .unwrap_or_default();
-                        let last = |path: &syn::Path| {
-                            path.segments.last().map(|last| last.ident.to_string())
-                        };
                         mocks.push(MockDecl {
                             ty: name.to_string(),
-                            effects: names.iter().filter_map(last).collect(),
+                            of: read_mock(mark),
                             cfg: crate::domain::own_types::cfgs(attrs),
                             span: Span::new(span.line + mark.span().start().line - 1),
                         });
@@ -80,6 +73,28 @@ fn note_mocks(program: &mut Program) {
         }
     }
     program.mocks.extend(mocks);
+}
+
+/// What a `#[mock(..)]` says.
+fn read_mock(mark: &syn::Attribute) -> MockOf {
+    if let syn::Meta::Path(_) = mark.meta {
+        return MockOf::Nothing;
+    }
+    let paths =
+        match mark.parse_args_with(Punctuated::<syn::Path, syn::Token![,]>::parse_terminated) {
+            Ok(paths) => paths,
+            Err(error) => return MockOf::Malformed(error.to_string()),
+        };
+    let mut segments = paths.iter().flat_map(|path| &path.segments);
+    if segments.any(|segment| !segment.arguments.is_none()) {
+        return MockOf::Malformed("an effect takes no type arguments".to_string());
+    }
+    let last = |path: &syn::Path| path.segments.last().map(|last| last.ident.to_string());
+    let names: Vec<String> = paths.iter().filter_map(last).collect();
+    match names.is_empty() {
+        true => MockOf::Nothing,
+        false => MockOf::Effects(names),
+    }
 }
 
 /// Which way a doc comment documents: what follows it, or what it stands in.

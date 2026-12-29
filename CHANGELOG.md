@@ -27,6 +27,8 @@ and this project adheres to
 - `E0103` is also said of an effect with a path (`with { ports::Store }`), which is written by its name alone, and of a type parameter of an `impl` or a trait; one of the function is still an effect (#42).
 - In `{ .. }`, an effect of the program, or one `rsfx` gives to the standard library, comes before an alias of its name in a module that is not around the place (#42).
 - A name that stands for two aliases of one path that are not written the same is `E0103`, where the later one won (#42).
+- A mark (`mut`, `[1]`, `(A -> B)`) beside the name of an effect alias in `with { .. }`, in an effect alias or in `#[allow_effects(..)]` is `E0103`, where it was dropped; write it at the effects in the alias. `with { mut Store }` next to `type Store = { mut Store };` was accepted, as the alias comes first and has the `mut` itself: write `with { Store }` (#47).
+- Two `#[effect]` declarations that stand for one effect are `E0114`, which names both places and is all that `rsfx check` then says: in modules of two paths, written as `Fs` and `FS`, or saying something else in modules of one path. What was known of the later one won, and a program that was accepted so is refused (#48).
 - With `--manifest-path`, take the `Cargo.lock` that stands beside the manifest of the workspace, or of a package in no workspace, rather than the nearest one above, and report it when it cannot be copied.
 
 ### Fixed
@@ -40,6 +42,9 @@ and this project adheres to
 - Let lint attributes, `#[target_feature]` and `#[track_caller]` hold for the body of a function with `ensures`, too, which stands in a generated function (#22).
 - Show what Verus says in plain text, and its errors about no line, when `rsfx verify` fails (#23).
 - With `--manifest-path`, accept dependencies and an edition that a package inherits from its workspace, a crate listed in both `[dependencies]` and `[dev-dependencies]`, `[dependencies.<name>]` tables, and names that contain `path` (#25).
+- Say that a `#[mock(..)]` that cannot be read is malformed (`E0103`), where it was taken for a mock of nothing, and refuse one with type arguments (`#[mock(Clock<u8>)]`), which were dropped (#40).
+- Report `E0202` for a `#[linear]` struct with an `impl Clone` or `impl Copy` of its own, and for a `derive` of either under another name that a `use` gives it (#51).
+- Report `E0205` for an `impl Drop` of a ghost that is there by `use ..::*`, by a `use .. as` or a `type` inside of a function, in a `const` of an `impl`, or for `(Ghost)`. Report it no longer for a `Drop` of the program that is there by `use ..::*` or declared in a function, for another struct of the same name declared there, or for a field of a ghost that is there by `use ..::*` (#51).
 
 ## [0.2.1] - 2026-12-27
 

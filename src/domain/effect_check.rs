@@ -1,5 +1,12 @@
+use std::cell::LazyCell;
+use std::collections::{BTreeMap, BTreeSet};
+
+use quote::{ToTokens, format_ident, quote};
+use syn::visit_mut::VisitMut;
+
 use crate::domain::ast::{
-    ContractKind, Diagnostic, Effect, EffectGrade, EffectSet, Item, Program, UnresolvedEffect,
+    ContractKind, Diagnostic, Effect, EffectSet, EffectTraitDecl, Item, Mark, MockOf, Program,
+    StateTransition, StructDecl, UnresolvedEffect,
 };
 use crate::domain::contract_check::{ContractSubstance, VacuousReason, classify_contract};
 use crate::domain::flow::analyze;
@@ -10,7 +17,8 @@ use crate::domain::no_alloc::check_no_alloc;
 use crate::domain::no_swallow::check_no_swallow;
 use crate::domain::no_wildcard_match::check_no_wildcard_match;
 use crate::domain::seal_fields::check_seal_fields;
-use crate::domain::symbols::{Placed, Symbols};
+use crate::domain::symbols::{Home, Placed, Symbols, Ty, names_of, submodule};
+use crate::domain::trait_impls::{StdTrait, TraitImpl, derived, impls_for_linear};
 
 /// Verify effect containment, STM isolation, linear resource consumption (1-to-1), that a
 /// `#[linear(ghost)]` holds nothing at run time ([`ghost`](crate::domain::ghost)),
@@ -21,11 +29,19 @@ use crate::domain::symbols::{Placed, Symbols};
 /// and vacuous contract warnings (`W0401`: `requires`/`ensures`/`covers` that are always `true`,
 /// `requires false` and `covers false`, those that reference no parameter, `self`, `const` generic,
 /// or `result`, and a `covers` that references only the verdict of a `#[property]`).
+///
+/// Where [`effects_declared_twice`] reports anything, that is all that is said.
 pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
+    // What would be said of effects that are mixed up is not to be trusted.
+    let twice = effects_declared_twice(program);
+    if !twice.is_empty() {
+        return twice;
+    }
     let symbols = Symbols::of(program);
     let mut diagnostics = Vec::new();
-    check_linear_not_copied(program, None, &mut diagnostics);
-    check_ghosts(program, &symbols, &mut diagnostics);
+    let impls = impls_for_linear(program, &symbols);
+    check_linear_not_copied(program, &symbols, &impls, &mut diagnostics);
+    check_ghosts(program, &symbols, &impls, &mut diagnostics);
     check_declared_names(program, None, &mut diagnostics);
     check_mocks(program, None, &symbols, &mut diagnostics);
     check_module_contracts(program, &symbols, &mut diagnostics);
@@ -42,7 +58,7 @@ pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
         let func = &*placed.func;
         let file = symbols.file_of(&placed.module);
         let from = diagnostics.len();
-        // A name of its `with` that stands for no effect (`with UnknownPolicy`).
+        // A name of its `with` that is refused (`with UnknownPolicy`, `with { Alias[1] }`).
         for UnresolvedEffect { name, why } in &func.unresolved {
             if let Some(why) = why.said(name) {
                 let message = format!(
@@ -114,6 +130,247 @@ pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
     diagnostics
 }
 
+/// Two `#[effect]` declarations that stand for one [`Effect`] and are not the same (`E0114`): each
+/// is said at the later one, with the place of the first.
+///
+/// An effect is known by its name alone, so what is known of one of the two would be said of the
+/// other. They are not the same where they are in modules of two paths, are written with two names
+/// (`Fs` and `FS`), or say something else of the effect: its operations, but for their bodies, its
+/// supertraits, or the generics and fields of an `#[effect] struct`. Two that are the same in all
+/// of this, as where a `#[cfg(..)]` chooses one of them, are one. To mend it, give one effect a
+/// name of its own, keep one of the declarations, or write both the same where a `#[cfg(..)]`
+/// chooses one.
+pub fn effects_declared_twice(program: &Program) -> Vec<Diagnostic> {
+    // Only for the types of two operations of one name, which few programs have.
+    let symbols = LazyCell::new(|| Symbols::of(program));
+    let mut all = Vec::new();
+    declared_effects(program, "", None, &mut all);
+    let mut firsts: BTreeMap<&Effect, &DeclaredEffect<'_>> = BTreeMap::new();
+    let mut diagnostics = Vec::new();
+    for later in &all {
+        let first = *firsts.entry(&later.effect).or_insert(later);
+        let (name, first_name) = (later.name, first.name);
+        let module = module_said(&first.module);
+        let place = first.place();
+        let message = if name != first_name {
+            format!(
+                "effect `{name}` is the same built-in effect as `{first_name}`, which is declared in {module} ({place}): keep one of them"
+            )
+        } else if later.module != first.module {
+            format!(
+                "effect `{name}` is declared in {module}, too ({place}): rsfx knows an effect by its name alone, so give one of them another"
+            )
+        } else if later.known != first.known
+            || !later
+                .known
+                .gives_types_of(&first.known, |ty| symbols.settle(ty.clone(), &first.module))
+        {
+            format!(
+                "effect `{name}` is declared in {module} more than once, and not the same each time ({place}): keep one of them, or write both the same where a `#[cfg(..)]` chooses one"
+            )
+        } else {
+            continue;
+        };
+        let said = Diagnostic::new("E0114", message, later.line);
+        diagnostics.push(said.in_file(later.file));
+    }
+    diagnostics
+}
+
+/// One `#[effect]` declaration, and where it is.
+struct DeclaredEffect<'a> {
+    effect: Effect,
+    name: &'a str,
+    module: String,
+    file: Option<&'a str>,
+    line: usize,
+    known: KnownEffect<'a>,
+}
+
+impl DeclaredEffect<'_> {
+    fn place(&self) -> String {
+        match self.file {
+            Some(file) => format!("{file}:{}", self.line),
+            None => format!("line {}", self.line),
+        }
+    }
+}
+
+/// What rsfx knows of an effect from one declaration of it. What cannot be read, which rustc says,
+/// is compared by its text.
+#[derive(PartialEq)]
+enum KnownEffect<'a> {
+    Trait {
+        ops: BTreeMap<&'a str, KnownOp<'a>>,
+        supers: Result<BTreeSet<Vec<String>>, &'a str>,
+    },
+    Struct(Result<KnownPorts, &'a str>),
+}
+
+#[derive(PartialEq)]
+struct KnownOp<'a> {
+    takes_mut: bool,
+    returns: Option<Result<Ty, &'a str>>,
+    transition: Option<&'a StateTransition>,
+    given: &'a EffectSet,
+    unresolved: &'a [UnresolvedEffect],
+}
+
+#[derive(PartialEq)]
+struct KnownPorts {
+    /// The bounds of a type parameter say what port a field of it is.
+    generics: String,
+    /// The name and the type of each field.
+    fields: Vec<(Option<String>, String)>,
+}
+
+impl<'a> KnownEffect<'a> {
+    fn of_trait(decl: &'a EffectTraitDecl) -> Self {
+        let ops = decl.methods.iter().map(|method| {
+            let returns = method.return_type.as_deref();
+            let op = KnownOp {
+                takes_mut: method.takes_mut,
+                returns: returns.map(|text| Ty::parse_full(text).ok_or(text)),
+                transition: method.transition.as_ref(),
+                given: &method.effects,
+                unresolved: &method.unresolved,
+            };
+            (method.name.as_str(), op)
+        });
+        let supers = match syn::parse_str::<syn::ItemTrait>(&decl.raw_trait) {
+            Ok(read) => {
+                let traits = read.supertraits.iter().filter_map(|bound| match bound {
+                    syn::TypeParamBound::Trait(bound) => Some(names_of(&bound.path)),
+                    _ => None,
+                });
+                Ok(traits.collect())
+            }
+            Err(_) => Err(decl.raw_trait.as_str()),
+        };
+        Self::Trait {
+            ops: ops.collect(),
+            supers,
+        }
+    }
+
+    /// Whether the operations, which are equal, give types that the program declares at the same
+    /// places: two [`Ty`] of one name are equal wherever they are from. `settle` follows the names
+    /// in a type.
+    fn gives_types_of(&self, other: &Self, settle: impl Fn(&Ty) -> Ty) -> bool {
+        let (Self::Trait { ops, .. }, Self::Trait { ops: others, .. }) = (self, other) else {
+            return true;
+        };
+        ops.values()
+            .zip(others.values())
+            .all(|(op, other)| match (&op.returns, &other.returns) {
+                (Some(Ok(ty)), Some(Ok(other))) => {
+                    are_of_the_same_places(&settle(ty), &settle(other))
+                }
+                _ => true,
+            })
+    }
+
+    fn of_struct(decl: &'a StructDecl) -> Self {
+        let Ok(mut read) = syn::parse_str::<syn::ItemStruct>(&decl.raw_struct) else {
+            return Self::Struct(Err(&decl.raw_struct));
+        };
+        NumberLifetimes::default().visit_item_struct_mut(&mut read);
+        let (generics, bounds) = (&read.generics, &read.generics.where_clause);
+        let fields = read.fields.iter().map(|field| {
+            let name = field.ident.as_ref().map(ToString::to_string);
+            (name, field.ty.to_token_stream().to_string())
+        });
+        Self::Struct(Ok(KnownPorts {
+            generics: quote!(#generics #bounds).to_string(),
+            fields: fields.collect(),
+        }))
+    }
+}
+
+/// Whether two settled types, and those in them, are declared at the same places of the program.
+/// One that is not declared in it (`io::Result`, `std::io::Result`) is known by its name alone.
+fn are_of_the_same_places(one: &Ty, other: &Ty) -> bool {
+    fn place(ty: &Ty) -> Option<&Home> {
+        Some(&ty.home).filter(|home| matches!(home, Home::Own { .. }))
+    }
+    place(one) == place(other)
+        && one.args.len() == other.args.len()
+        && one
+            .args
+            .iter()
+            .zip(&other.args)
+            .all(|(one, other)| are_of_the_same_places(one, other))
+}
+
+/// Names each lifetime of a struct by its number, in the order they are declared: `App<'a>` and
+/// `App<'b>` say the same.
+#[derive(Default)]
+struct NumberLifetimes(Vec<syn::Ident>);
+
+impl VisitMut for NumberLifetimes {
+    fn visit_lifetime_mut(&mut self, lifetime: &mut syn::Lifetime) {
+        let name = &lifetime.ident;
+        if name == "static" || name == "_" {
+            return;
+        }
+        // The generics are visited before the fields, so the first use is the declaration.
+        let known = self.0.iter().position(|one| one == name);
+        let number = known.unwrap_or(self.0.len());
+        if known.is_none() {
+            self.0.push(name.clone());
+        }
+        lifetime.ident = format_ident!("l{}", number);
+    }
+}
+
+/// The `#[effect]` declarations of a program, in the order they are written.
+fn declared_effects<'a>(
+    program: &'a Program,
+    module: &str,
+    within: Option<&'a str>,
+    all: &mut Vec<DeclaredEffect<'a>>,
+) {
+    let file = program.file.as_deref().or(within);
+    for item in &program.items {
+        let (effect, name, span, known) = match item {
+            Item::EffectTrait(decl) => (
+                decl.effect.clone(),
+                &decl.name,
+                decl.span,
+                KnownEffect::of_trait(decl),
+            ),
+            Item::EffectStruct(decl) => (
+                Effect::parse(&decl.name),
+                &decl.name,
+                decl.span,
+                KnownEffect::of_struct(decl),
+            ),
+            Item::ModInline { name, program, .. } => {
+                declared_effects(program, &submodule(module, name), file, all);
+                continue;
+            }
+            _ => continue,
+        };
+        all.push(DeclaredEffect {
+            effect,
+            name,
+            module: module.to_string(),
+            file,
+            line: span.line,
+            known,
+        });
+    }
+}
+
+/// A module as a message names it.
+fn module_said(module: &str) -> String {
+    if module.is_empty() {
+        "the root of the program".to_string()
+    } else {
+        format!("`{module}`")
+    }
+}
+
 /// Whoever calls a method of a trait sees the `with` of the trait alone: a handler has the same,
 /// and a method of any other trait has none.
 fn check_handler(placed: &Placed<'_>, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
@@ -148,16 +405,17 @@ fn check_handler(placed: &Placed<'_>, symbols: &Symbols, diagnostics: &mut Vec<D
 
 fn say(effects: &EffectSet) -> String {
     let specs = effects.specs().map(|spec| {
-        let mutable = if spec.is_mut { "mut " } else { "" };
-        let grade = match spec.grade {
-            EffectGrade::Exact(n) => format!("[{n}]"),
-            EffectGrade::Any => String::new(),
-        };
-        let step = spec.transition.as_ref();
-        let step = step.map_or_else(String::new, |step| {
-            format!("({} -> {})", step.from, step.to)
-        });
-        format!("{mutable}{}{grade}{step}", spec.effect)
+        let mut front = String::new();
+        let mut behind = String::new();
+        if let Some(marks) = spec.marks() {
+            for mark in marks.iter() {
+                match mark {
+                    Mark::Mut => front = format!("{mark} "),
+                    Mark::Grade(_) | Mark::Step(_) => behind.push_str(&mark.to_string()),
+                }
+            }
+        }
+        format!("{front}{}{behind}", spec.effect)
     });
     specs.collect::<Vec<_>>().join(", ")
 }
@@ -171,24 +429,26 @@ fn check_mocks(
 ) {
     let file = program.file.as_deref().or(within);
     for mock in &program.mocks {
-        let unknown = mock
-            .effects
-            .iter()
-            .filter(|name| !symbols.effects.contains_key(*name));
-        let mut said: Vec<String> = unknown
-            .map(|name| {
-                format!(
-                    "`{}` is marked as a mock of `{name}`, which is no `#[effect] trait`",
-                    mock.ty
-                )
-            })
-            .collect();
-        if mock.effects.is_empty() {
-            said.push(format!(
+        let said: Vec<String> = match &mock.of {
+            MockOf::Nothing => vec![format!(
                 "`{}` is marked as a mock of nothing: write `#[mock(Effect)]`",
                 mock.ty
-            ));
-        }
+            )],
+            MockOf::Effects(names) => names
+                .iter()
+                .filter(|name| !symbols.effects.contains_key(*name))
+                .map(|name| {
+                    format!(
+                        "`{}` is marked as a mock of `{name}`, which is no `#[effect] trait`",
+                        mock.ty
+                    )
+                })
+                .collect(),
+            MockOf::Malformed(why) => vec![format!(
+                "`#[mock(..)]` on `{}` cannot be read ({why}): write `#[mock(Effect)]`, or `#[mock(One, Two)]`",
+                mock.ty
+            )],
+        };
         let said = said
             .into_iter()
             .map(|said| Diagnostic::new("E0103", said, mock.span.line).in_file(file));
@@ -265,10 +525,32 @@ fn check_port_structs(
     }
 }
 
-/// A `#[linear]` struct that derives `Clone` or `Copy` could be spent more than once.
+/// A `#[linear]` struct that has `Clone` or `Copy`, by `derive` or by an `impl` in `impls`,
+/// could be spent more than once.
 fn check_linear_not_copied(
     program: &Program,
+    symbols: &Symbols,
+    impls: &[TraitImpl],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    check_linear_not_derived(program, "", None, symbols, diagnostics);
+    for one in impls.iter().filter(|one| one.of.makes_a_second()) {
+        let message = format!(
+            "linear struct `{}` must not implement `{}`: its value could be used more than once",
+            one.name,
+            one.of.name()
+        );
+        let said = Diagnostic::new("E0202", message, one.line);
+        diagnostics.push(said.in_file(one.file.as_deref()));
+    }
+}
+
+/// The same of the `derive`s, for the linear structs of a module and of those inside of it.
+fn check_linear_not_derived(
+    program: &Program,
+    module: &str,
     within: Option<&str>,
+    symbols: &Symbols,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let file = program.file.as_deref().or(within);
@@ -276,9 +558,12 @@ fn check_linear_not_copied(
         match item {
             Item::LinearStruct(decl, _) => {
                 // One that cannot be read is said by rustc.
-                let derived = syn::parse_str::<syn::ItemStruct>(&decl.raw_struct)
-                    .is_ok_and(|read| read.attrs.iter().any(|attr| derives_copy(&attr.meta)));
-                if derived {
+                let read = syn::parse_str::<syn::ItemStruct>(&decl.raw_struct);
+                let has_derive = read.is_ok_and(|read| {
+                    let mut attrs = read.attrs.iter();
+                    attrs.any(|attr| derives_copy(&attr.meta, module, symbols))
+                });
+                if has_derive {
                     let said = Diagnostic::new(
                         "E0202",
                         format!(
@@ -290,8 +575,9 @@ fn check_linear_not_copied(
                     diagnostics.push(said.in_file(file));
                 }
             }
-            Item::ModInline { program, .. } => {
-                check_linear_not_copied(program, file, diagnostics);
+            Item::ModInline { name, program, .. } => {
+                let module = submodule(module, name);
+                check_linear_not_derived(program, &module, file, symbols, diagnostics);
             }
             _ => {}
         }
@@ -360,7 +646,7 @@ fn check_vacuous_contracts(placed: &Placed<'_>, diagnostics: &mut Vec<Diagnostic
 }
 
 /// Whether an attribute derives `Clone` or `Copy`, by itself or under a `cfg_attr`.
-fn derives_copy(attr: &syn::Meta) -> bool {
+fn derives_copy(attr: &syn::Meta, module: &str, symbols: &Symbols) -> bool {
     type Metas = syn::punctuated::Punctuated<syn::Meta, syn::Token![,]>;
     let syn::Meta::List(list) = attr else {
         return false;
@@ -369,13 +655,14 @@ fn derives_copy(attr: &syn::Meta) -> bool {
         return false;
     };
     if list.path.is_ident("derive") {
-        given.iter().any(|derived| {
-            let last = derived.path().segments.last();
-            last.is_some_and(|name| name.ident == "Clone" || name.ident == "Copy")
+        given.iter().any(|one| {
+            let of = derived(one.path(), module, symbols);
+            of.is_some_and(StdTrait::makes_a_second)
         })
     } else {
         // The first of a `cfg_attr` is its condition.
-        list.path.is_ident("cfg_attr") && given.iter().skip(1).any(derives_copy)
+        let mut given = given.iter().skip(1);
+        list.path.is_ident("cfg_attr") && given.any(|one| derives_copy(one, module, symbols))
     }
 }
 
