@@ -476,12 +476,41 @@ pub struct Symbols {
     /// names a `use ..::*` brings (none for a path that is written as it is).
     #[allow(clippy::type_complexity)]
     led: RefCell<HashMap<(String, Vec<String>, usize), Vec<Found>>>,
+    /// The same of [`Symbols::reach`]: by those, by who asked and by what the last name may be.
+    #[allow(clippy::type_complexity)]
+    reached: RefCell<HashMap<(String, Vec<String>, usize, String, Last), Reach>>,
+    /// What each module declares that a path can name, by module and name, with the module it can
+    /// be seen in.
+    items: HashMap<(String, String), String>,
     /// The functions of `extern "C" { .. }`, with the module they are in.
     foreign: Vec<(String, String)>,
     /// What is `safe` there, which `syn` does not read. Only [`Self::is_called`] asks for it.
     foreign_safe: BTreeSet<(String, String)>,
     /// [`Program::taken`].
     taken: BTreeMap<Effect, String>,
+}
+
+/// Where a path written in a module leads to, as seen by who asks of `home`: the modules inside of
+/// it and around it are free ([`Symbols::reach`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reach {
+    Free,
+    /// The first module it leads into that is not free.
+    Outside {
+        module: String,
+        /// Whether a `use` that stands outside of `home` leads there, and not the path itself.
+        by_use: bool,
+    },
+    /// Nothing that rsfx knows has the name.
+    Unknown,
+}
+
+/// What the last name of a path may be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Last {
+    Item,
+    /// A module, too: the path of a `use` or of a glob.
+    Module,
 }
 
 /// What a `use` of a module leads to.
@@ -539,6 +568,12 @@ impl Imports {
             here.to_string()
         };
         self.names.insert(here, path);
+    }
+
+    /// What a name stands for here, with the name as its `use` writes it: with an `r#` or without.
+    fn named(&self, name: &str) -> Option<(&String, &Vec<String>)> {
+        let as_written = self.names.get_key_value(name);
+        as_written.or_else(|| self.names.get_key_value(&respelled(name)?))
     }
 }
 
@@ -821,6 +856,7 @@ impl Symbols {
                     let read = syn::parse_str::<syn::ItemTrait>(&decl.raw_trait);
                     let vis = read.map_or(syn::Visibility::Inherited, |read| read.vis);
                     self.declare(decl.name.clone(), module, &vis, None);
+                    self.note_item(module, decl.name.clone(), seen_in(&vis, module));
                     for method in &decl.methods {
                         self.ops.insert(
                             (decl.effect.clone(), method.name.clone()),
@@ -851,11 +887,33 @@ impl Symbols {
                     self.collect_raw_names(&decl.raw_struct, module);
                 }
                 Item::RawRust { text, .. } => self.collect_raw_names(text, module),
+                Item::Function(func) => {
+                    let seen_in = match &func.visibility {
+                        Visibility::Private => module.to_string(),
+                        Visibility::Public => String::new(),
+                        Visibility::Limited(limit) => {
+                            syn::parse_str::<syn::Visibility>(&format!("pub{limit}"))
+                                .ok()
+                                .map_or_else(|| module.to_string(), |vis| seen_in(&vis, module))
+                        }
+                    };
+                    self.note_item(module, func.name.clone(), seen_in);
+                }
                 Item::ModInline { name, program, .. } => {
                     self.collect_names(program, &submodule(module, name), file);
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Note something a module declares that a path can name.
+    fn note_item(&mut self, module: &str, name: String, seen_in: String) {
+        let key = (module.to_string(), name);
+        let known = self.items.entry(key).or_insert_with(|| seen_in.clone());
+        // Two of one name, as of a type and a value: the one that is seen the furthest.
+        if is_within(known, &seen_in) {
+            *known = seen_in;
         }
     }
 
@@ -907,6 +965,9 @@ impl Symbols {
 
     fn collect_raw_names(&mut self, raw: &str, module: &str) {
         for item in read_items(raw).unwrap_or_default() {
+            if let Some((name, vis)) = declared_by(&item) {
+                self.note_item(module, name.to_string(), seen_in(vis, module));
+            }
             match item {
                 syn::Item::Struct(decl) => {
                     let name = decl.ident.to_string();
@@ -942,15 +1003,28 @@ impl Symbols {
                 syn::Item::ForeignMod(item) => {
                     for item in &item.items {
                         match item {
-                            syn::ForeignItem::Fn(item) => self
-                                .foreign
-                                .push((module.to_string(), item.sig.ident.to_string())),
+                            syn::ForeignItem::Fn(item) => {
+                                let name = item.sig.ident.to_string();
+                                let seen_in = seen_in(&item.vis, module);
+                                self.note_item(module, name.clone(), seen_in);
+                                self.foreign.push((module.to_string(), name));
+                            }
                             syn::ForeignItem::Static(item) => {
-                                let key = (module.to_string(), item.ident.to_string());
+                                let name = item.ident.to_string();
+                                let seen_in = seen_in(&item.vis, module);
+                                self.note_item(module, name.clone(), seen_in);
+                                let key = (module.to_string(), name);
                                 self.written_statics.insert(key, None);
                             }
                             syn::ForeignItem::Verbatim(item) => {
                                 let name = safe_name(item);
+                                if let Some(name) = &name {
+                                    // `syn` does not read its visibility: a `pub` stands first.
+                                    let first = item.clone().into_iter().next();
+                                    let is_pub = matches!(first, Some(TokenTree::Ident(word)) if word == "pub");
+                                    let seen_in = if is_pub { "" } else { module };
+                                    self.note_item(module, name.clone(), seen_in.to_string());
+                                }
                                 let key = name.map(|name| (module.to_string(), name));
                                 self.foreign_safe.extend(key);
                             }
@@ -987,7 +1061,9 @@ impl Symbols {
                 }
                 syn::Item::Macro(item) => {
                     for item in thread_locals(&item.mac) {
-                        let key = (module.to_string(), item.ident.to_string());
+                        let name = item.ident.to_string();
+                        self.note_item(module, name.clone(), seen_in(&item.vis, module));
+                        let key = (module.to_string(), name);
                         self.written_statics.insert(key, static_type(&item));
                     }
                     if let Some(name) = &item.ident {
@@ -1667,7 +1743,16 @@ impl Symbols {
             ..Way::default()
         };
         let mut found = Vec::new();
-        self.follow(path, module, way, &mut BTreeSet::new(), &mut found);
+        // It stays `Unknown`: no `home` is asked for.
+        let mut reach = Reach::Unknown;
+        self.follow(
+            path,
+            module,
+            way,
+            &mut BTreeSet::new(),
+            &mut found,
+            &mut reach,
+        );
         found
     }
 
@@ -1700,16 +1785,205 @@ impl Symbols {
         Some(ty.with_args(params.map_or(&[][..], Vec::as_slice), args, true))
     }
 
+    /// Where a path written in `module` leads to, as far as `#[deps(..)]` of `home` asks: the
+    /// first module it leads into that is not free. Free are the modules inside of `home` and those
+    /// around it.
+    ///
+    /// The `use`s on the way are followed, but not one that stands inside of `home` and leads
+    /// outside itself: that is said at the `use`, and what it brings is `Free`. `uses`: those of
+    /// the body the path stands in.
+    pub fn reach(
+        &self,
+        path: &[String],
+        module: &str,
+        uses: &Imports,
+        home: &str,
+        last: Last,
+    ) -> Reach {
+        match self.opened(path, module, uses, home, last) {
+            Some(path) => self.reach_opened(&path, module, uses, home, last),
+            None => Reach::Free,
+        }
+    }
+
+    /// The path with what it starts with written out, where a `use` of the body brings that by its
+    /// name; `None` where that `use` leads outside.
+    fn opened(
+        &self,
+        path: &[String],
+        module: &str,
+        uses: &Imports,
+        home: &str,
+        last: Last,
+    ) -> Option<Vec<String>> {
+        let Some((first, rest)) = path.split_first() else {
+            return Some(Vec::new());
+        };
+        // `use low;` brings nothing that the path did not say without it. The `low` of
+        // `use low::low;` is the module, and so is that of `low::f` behind it.
+        let is_longer = !rest.is_empty() || last == Last::Module;
+        let named = uses.named(first).filter(|(_, target)| {
+            let is_itself = target.as_slice() == std::slice::from_ref(first);
+            !(is_itself || is_longer && target.first() == Some(first))
+        });
+        let Some((name, target)) = named else {
+            return Some(path.to_vec());
+        };
+        // It may start with what another `use` brings, but not with what it brings itself.
+        let mut others = uses.clone();
+        others.names.remove(name);
+        let target = self.opened(target, module, &others, home, Last::Module)?;
+        let own = self.reach_opened(&target, module, &others, home, Last::Module);
+        let is_said = matches!(own, Reach::Outside { .. });
+        (!is_said).then(|| [target.as_slice(), rest].concat())
+    }
+
+    /// [`Self::reach`] of a path that starts with no name a `use` of the body brings, but for those
+    /// that its globs do.
+    fn reach_opened(
+        &self,
+        path: &[String],
+        module: &str,
+        uses: &Imports,
+        home: &str,
+        last: Last,
+    ) -> Reach {
+        let mut reach = self.reach_once(None, path, module, home, last);
+        for glob in &uses.globs {
+            if reach != Reach::Unknown {
+                break;
+            }
+            // One that leads outside is said at the `use`, and not again by what it brings.
+            let Some(glob) = self.opened(glob, module, uses, home, Last::Module) else {
+                continue;
+            };
+            let own = self.reach_once(None, &glob, module, home, Last::Module);
+            if !matches!(own, Reach::Outside { .. }) {
+                reach = self.reach_once(Some(&glob), path, module, home, last);
+            }
+        }
+        reach
+    }
+
+    /// Follow a path for [`Self::reach`], and keep the answer for who asks again.
+    fn reach_once(
+        &self,
+        glob: Option<&[String]>,
+        path: &[String],
+        module: &str,
+        home: &str,
+        last: Last,
+    ) -> Reach {
+        let whole = [glob.unwrap_or_default(), path].concat();
+        let brought = glob.map_or(0, |_| path.len());
+        let asked = (
+            module.to_string(),
+            whole.clone(),
+            brought,
+            home.to_string(),
+            last,
+        );
+        if let Some(known) = self.reached.borrow().get(&asked) {
+            return known.clone();
+        }
+        // A glob may lead to itself: who asks again on the way is told nothing.
+        self.reached
+            .borrow_mut()
+            .insert(asked.clone(), Reach::Unknown);
+        let way = Way {
+            len: whole.len(),
+            to_alias: true,
+            brought: glob
+                .map(|_| (path.len(), module.to_string()))
+                .into_iter()
+                .collect(),
+            asked: Some(Asked {
+                home,
+                last,
+                outside: None,
+                used: false,
+            }),
+            ..Way::default()
+        };
+        let mut reach = Reach::Unknown;
+        self.follow(
+            whole,
+            module,
+            way,
+            &mut BTreeSet::new(),
+            &mut Vec::new(),
+            &mut reach,
+        );
+        self.reached.borrow_mut().insert(asked, reach.clone());
+        reach
+    }
+
+    /// What [`Self::reach`] says of a place a path was followed to (`Unknown`: nothing yet, or it
+    /// is not asked).
+    fn judged(&self, module: &str, path: &[String], way: &Way<'_>) -> Reach {
+        match &way.asked {
+            Some(asked) if self.is_there(module, path, way) => asked.answer(),
+            _ => Reach::Unknown,
+        }
+    }
+
+    /// The name of a path as `module` knows it, where that is the other way to write it: `low` for
+    /// `r#low`, or the other way round.
+    fn known_as(&self, module: &str, name: &str) -> Option<String> {
+        let imports = self.imports.get(module);
+        let knows = |name: &str| {
+            self.modules.contains_key(&submodule(module, name))
+                || imports.is_some_and(|imports| imports.names.contains_key(name))
+                || self
+                    .items
+                    .contains_key(&(module.to_string(), name.to_string()))
+        };
+        respelled(name).filter(|other| knows(other) && !knows(name))
+    }
+
+    /// Whether `module` declares the first name of `path` that a `use ..::*` on the way brings (the
+    /// first name of all, where none does), and whether the globs can see it. What stands behind
+    /// that name is not asked about.
+    fn is_there(&self, module: &str, path: &[String], way: &Way<'_>) -> bool {
+        let longest = way.brought.keys().next_back();
+        let at = longest.map_or(0, |length| path.len().saturating_sub(*length));
+        let declared = |name: &String| self.items.get(&(module.to_string(), name.clone()));
+        let seen_in = match (path.get(..at), path.get(at)) {
+            (Some([]), Some(name)) => declared(name),
+            // `use low::Kind::*;` brings the variants of `Kind`.
+            (Some([of]), Some(name)) if self.has_variant(of, name) => declared(of),
+            _ => None,
+        };
+        seen_in.is_some_and(|seen_in| way.sees(seen_in, path.len() - at))
+    }
+
     fn follow(
         &self,
-        path: Vec<String>,
+        mut path: Vec<String>,
         module: &str,
-        way: Way,
-        seen: &mut BTreeSet<(String, Vec<String>, Brought)>,
+        way: Way<'_>,
+        seen: &mut BTreeSet<Seen>,
         found: &mut Vec<Found>,
+        reached: &mut Reach,
     ) {
+        // `reach` has its answer.
+        if *reached != Reach::Unknown {
+            return;
+        }
+        if way.asked.is_some()
+            && let Some(first) = path.first_mut()
+            && let Some(known) = self.known_as(module, first)
+        {
+            *first = known;
+        }
         // Who comes by other globs may see more here.
-        if !seen.insert((module.to_string(), path.clone(), way.brought.clone())) {
+        let been = (
+            module.to_string(),
+            path.clone(),
+            way.brought.clone(),
+            way.asked.as_ref().and_then(|asked| asked.outside.clone()),
+        );
+        if !seen.insert(been) {
             return;
         }
         let mut next = Way {
@@ -1726,10 +2000,12 @@ impl Symbols {
             return;
         };
         if way.steps > MOST_STEPS {
+            *reached = self.judged(module, &path, &next);
             found.push(here(path));
             return;
         }
-        if !rest.is_empty() {
+        let last = next.asked.as_ref().map(|asked| asked.last);
+        if !rest.is_empty() || last == Some(Last::Module) {
             let from = match first.as_str() {
                 "crate" => Some(String::new()),
                 "self" => Some(module.to_string()),
@@ -1748,7 +2024,17 @@ impl Symbols {
                         ..next
                     };
                 }
-                self.follow(rest.to_vec(), &from, next, seen, found);
+                next.enter(&from);
+                if let Some(certain) = next.certain() {
+                    *reached = certain;
+                    return;
+                }
+                // The path is that of a module, and of a free one.
+                if rest.is_empty() {
+                    *reached = Reach::Free;
+                    return;
+                }
+                self.follow(rest.to_vec(), &from, next, seen, found, reached);
                 return;
             }
         }
@@ -1757,20 +2043,43 @@ impl Symbols {
                 .aliases
                 .contains_key(&(module.to_string(), first.clone()))
         {
+            *reached = self.judged(module, &path, &next);
             found.push(here(path));
             return;
         }
         let imports = self.imports.get(module);
-        let named = imports.and_then(|imports| imports.names.get(first));
+        // `use anyhow::anyhow;`: `anyhow::Result` is of the crate still. Of `mod f;` with
+        // `use f::f;`, `reach` asks about the module.
+        let starts_with_itself = |one: &&Use| {
+            let of_own_module =
+                next.asked.is_some() && self.modules.contains_key(&submodule(module, first));
+            one.path.first() == Some(first) && !of_own_module
+        };
+        // The `low` of `use low::low;` may be the module that a glob brings: `reach` looks there.
+        let is_longer = !rest.is_empty() || last == Some(Last::Module);
+        let named = imports
+            .and_then(|imports| imports.names.get(first))
+            .filter(|one| next.asked.is_none() || !is_longer || !starts_with_itself(one));
         // What is declared here by the name may still be meant: it may be of another namespace.
         let is_hidden = named.is_some_and(|one| !next.sees(&one.seen_in, path.len()));
         if let Some(one) = named
             && !is_hidden
             && one.path.as_slice() != std::slice::from_ref(first)
         {
+            if let Some(asked) = &mut next.asked {
+                if !is_within(module, asked.home) {
+                    asked.used = true;
+                } else if matches!(
+                    self.reach_once(None, &one.path, module, asked.home, Last::Module),
+                    Reach::Outside { .. }
+                ) {
+                    // It is said at the `use`, and not again by what it brings.
+                    *reached = Reach::Free;
+                    return;
+                }
+            }
             let whole: Vec<String> = one.path.iter().chain(rest).cloned().collect();
-            // `use anyhow::anyhow;`: `anyhow::Result` is of the crate still.
-            if one.path.first() == Some(first) {
+            if next.asked.is_none() && one.path.first() == Some(first) {
                 found.push(match rest {
                     [] => Found {
                         by_use: true,
@@ -1790,7 +2099,12 @@ impl Symbols {
                 by_use: by_use || rest.is_empty(),
                 ..next
             };
-            self.follow(whole, module, next, seen, found);
+            // Past an outside module, a `use` that names what a glob brought shows that it is there.
+            if let Some(certain) = next.certain() {
+                *reached = certain;
+                return;
+            }
+            self.follow(whole, module, next, seen, found, reached);
             return;
         }
         // What a glob names may itself come through a glob, and that is all: every glob behind
@@ -1807,8 +2121,9 @@ impl Symbols {
             return;
         }
         let whole = path.clone();
+        *reached = self.judged(module, &path, &next);
         found.push(here(path));
-        if is_std || is_hidden {
+        if is_std || is_hidden || *reached != Reach::Unknown {
             return;
         }
         for glob in imports.into_iter().flat_map(|imports| &imports.globs) {
@@ -1816,9 +2131,20 @@ impl Symbols {
                 continue;
             }
             let mut next = next.clone();
+            if let Some(asked) = &mut next.asked {
+                if !is_within(module, asked.home) {
+                    asked.used = true;
+                } else if matches!(
+                    self.reach_once(None, &glob.path, module, asked.home, Last::Module),
+                    Reach::Outside { .. }
+                ) {
+                    // It is said at the `use`, and not again by what it brings.
+                    continue;
+                }
+            }
             next.bring(module, whole.len());
             let through = glob.path.iter().chain(&whole).cloned().collect();
-            self.follow(through, module, next, seen, found);
+            self.follow(through, module, next, seen, found, reached);
         }
     }
 
@@ -2792,8 +3118,12 @@ impl RawCode<'_> {
                 declares: false,
                 effect_aliases: Vec::new(),
                 unresolved: Vec::new(),
+                alias_uses: Vec::new(),
                 contracts: Vec::new(),
                 body,
+                params_span: span,
+                return_span: span,
+                where_span: None,
                 body_span: span,
                 head_span: span,
                 span,
@@ -2979,6 +3309,22 @@ fn may_change(ty: &syn::Type, names: &[String]) -> bool {
     !shared || names.iter().any(|name| name == "mut")
 }
 
+/// The name and the visibility of an item that a path can name.
+fn declared_by(item: &syn::Item) -> Option<(&syn::Ident, &syn::Visibility)> {
+    match item {
+        syn::Item::Const(item) => Some((&item.ident, &item.vis)),
+        syn::Item::Enum(item) => Some((&item.ident, &item.vis)),
+        syn::Item::Fn(item) => Some((&item.sig.ident, &item.vis)),
+        syn::Item::Static(item) => Some((&item.ident, &item.vis)),
+        syn::Item::Struct(item) => Some((&item.ident, &item.vis)),
+        syn::Item::Trait(item) => Some((&item.ident, &item.vis)),
+        syn::Item::TraitAlias(item) => Some((&item.ident, &item.vis)),
+        syn::Item::Type(item) => Some((&item.ident, &item.vis)),
+        syn::Item::Union(item) => Some((&item.ident, &item.vis)),
+        _ => None,
+    }
+}
+
 /// The items of a piece of Rust.
 fn read_items(text: &str) -> syn::Result<Vec<syn::Item>> {
     if text.trim() == ";" {
@@ -2993,9 +3339,41 @@ fn read_items(text: &str) -> syn::Result<Vec<syn::Item>> {
 /// the ways through a program few.
 type Brought = BTreeMap<usize, String>;
 
+/// What [`Symbols::follow`] has been to: module, path, the globs on the way, and what
+/// [`Asked::outside`] says.
+type Seen = (String, Vec<String>, Brought, Option<(String, bool)>);
+
+/// What [`Symbols::reach`] asks of the way, with what is known of it so far.
+#[derive(Clone)]
+struct Asked<'h> {
+    /// Who asks: the modules inside of it and around it are free.
+    home: &'h str,
+    last: Last,
+    /// The first module on the way that is not free, with whether a `use` outside of `home` led
+    /// there.
+    outside: Option<(String, bool)>,
+    /// Whether a `use` outside of `home` was followed.
+    used: bool,
+}
+
+impl Asked<'_> {
+    /// Where the way leads to, if it ends here.
+    fn answer(&self) -> Reach {
+        match &self.outside {
+            Some((module, by_use)) => Reach::Outside {
+                module: module.clone(),
+                by_use: *by_use,
+            },
+            None => Reach::Free,
+        }
+    }
+}
+
 /// How far a name was followed.
 #[derive(Default, Clone)]
-struct Way {
+struct Way<'h> {
+    /// `None` where it is not [`Symbols::reach`] that asks.
+    asked: Option<Asked<'h>>,
     steps: usize,
     /// How long the path was when its beginning was last known, or guessed.
     len: usize,
@@ -3009,7 +3387,27 @@ struct Way {
     brought: Brought,
 }
 
-impl Way {
+impl Way<'_> {
+    /// Note that the path has led into `module`.
+    fn enter(&mut self, module: &str) {
+        let Some(asked) = &mut self.asked else {
+            return;
+        };
+        let is_free = is_within(module, asked.home) || is_within(asked.home, module);
+        if !is_free && asked.outside.is_none() {
+            asked.outside = Some((module.to_string(), asked.used));
+        }
+    }
+
+    /// The answer, where an outside module was entered and no name is left that a glob brought:
+    /// the path itself leads there. With such a name, it is not sure that the glob brings it from
+    /// there.
+    fn certain(&self) -> Option<Reach> {
+        let asked = self.asked.as_ref()?;
+        let is_certain = asked.outside.is_some() && self.brought.is_empty();
+        is_certain.then(|| asked.answer())
+    }
+
     /// Note a glob, written in `module`, that brings the first name of a path of this length.
     fn bring(&mut self, module: &str, length: usize) {
         let common = self.brought.entry(length);
@@ -3062,6 +3460,23 @@ pub fn seen_in(vis: &syn::Visibility, module: &str) -> String {
                     name => submodule(&at, name),
                 })
         }
+    }
+}
+
+/// A name without an `r#` that it does not need: `r#low` is `low`, and `r#match` is no `match`.
+pub fn bare(name: &str) -> &str {
+    match name.strip_prefix("r#") {
+        Some(rest) if syn::parse_str::<syn::Ident>(rest).is_ok() => rest,
+        _ => name,
+    }
+}
+
+/// The other way to write a name, with an `r#` or without; a keyword has none.
+fn respelled(name: &str) -> Option<String> {
+    let bare = bare(name);
+    match name.starts_with("r#") {
+        true => (bare != name).then(|| bare.to_string()),
+        false => Some(format!("r#{name}")),
     }
 }
 
@@ -3212,4 +3627,171 @@ pub fn params_of(func: &FnDecl) -> Params {
         }
     }
     params
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Imports, Last, Reach, Symbols};
+    use crate::domain::parser::parse_program;
+
+    const PROGRAM: &str = r#"
+mod low {
+    pub struct T;
+    pub fn f() {}
+    pub enum Way { Few }
+    pub mod kinds { pub struct Kind; }
+    use std::io::Result;
+    fn private() {}
+}
+mod face { pub use crate::low::f; }
+mod act { pub fn act() {} }
+mod out {
+    pub fn g() {}
+    pub mod low { pub fn h() {} }
+    pub mod app {}
+}
+pub use act::act;
+pub use low::f;
+pub type Id = low::T;
+use low::*;
+use low::kinds::*;
+use low::Way::*;
+mod app {
+    use super::*;
+    pub fn own() {}
+}
+"#;
+
+    fn outside(module: &str, by_use: bool) -> Reach {
+        Reach::Outside {
+            module: module.to_string(),
+            by_use,
+        }
+    }
+
+    fn names(path: &str) -> Vec<String> {
+        path.split("::").map(str::to_string).collect()
+    }
+
+    #[test]
+    fn a_path_is_followed_to_the_first_module_that_is_not_free() {
+        let symbols = Symbols::of(&parse_program(PROGRAM).unwrap());
+        for (path, home, want) in [
+            ("crate::low::f", "app", outside("low", false)),
+            ("super::low::T", "app", outside("low", false)),
+            // By `use super::*;`, which brings the module.
+            ("low::T", "app", outside("low", false)),
+            // By a `use` of the root.
+            ("crate::f", "app", outside("low", true)),
+            ("f", "app", outside("low", true)),
+            // Of the module it has the name of.
+            ("crate::act", "app", outside("act", true)),
+            // By a glob of the root.
+            ("T", "app", outside("low", true)),
+            ("Way::Few", "app", outside("low", true)),
+            ("Few", "app", outside("low", true)),
+            ("Kind", "app", outside("low", true)),
+            // A module that says it again has it.
+            ("crate::face::f", "app", outside("face", false)),
+            // What the root declares is its own, an alias, too.
+            ("crate::Id", "app", Reach::Free),
+            ("crate::app::own", "app", Reach::Free),
+            ("self::own", "app", Reach::Free),
+            // No glob of the root can see these.
+            ("private", "app", Reach::Unknown),
+            ("Result", "app", Reach::Unknown),
+            // Nothing of the program.
+            ("u8", "app", Reach::Unknown),
+            ("Some", "app", Reach::Unknown),
+            ("std::io::Read", "app", Reach::Unknown),
+            ("serde::Serialize", "app", Reach::Unknown),
+            ("crate::out::g", "out::app", Reach::Free),
+            ("crate::out::low::h", "out::app", outside("out::low", false)),
+            ("super::low::h", "out::app", outside("out::low", false)),
+        ] {
+            let said = symbols.reach(&names(path), home, &Imports::default(), home, Last::Item);
+            assert_eq!(said, want, "`{path}` as seen from `{home}`");
+        }
+    }
+
+    #[test]
+    fn a_use_that_starts_with_the_name_it_brings() {
+        let program = "mod low { pub fn low() {} pub fn f() {} }\n\
+            mod app { use super::*; use low::low; use anyhow::anyhow; }";
+        let symbols = Symbols::of(&parse_program(program).unwrap());
+        for (path, last, want) in [
+            // The `use` itself: its `low` is the module that the glob brings.
+            ("low::low", Last::Module, outside("low", false)),
+            ("low::f", Last::Item, outside("low", false)),
+            // It is said at the `use`.
+            ("low", Last::Item, Reach::Free),
+            ("anyhow::anyhow", Last::Module, Reach::Unknown),
+            ("anyhow::Result", Last::Item, Reach::Unknown),
+            ("anyhow", Last::Item, Reach::Unknown),
+        ] {
+            let none = Imports::default();
+            let said = symbols.reach(&names(path), "app", &none, "app", last);
+            assert_eq!(said, want, "`{path}`");
+        }
+    }
+
+    #[test]
+    fn the_last_name_of_a_use_may_be_a_module() {
+        let symbols = Symbols::of(&parse_program(PROGRAM).unwrap());
+        for (path, want) in [
+            ("crate::low", outside("low", false)),
+            ("super", Reach::Free),
+            ("crate::app", Reach::Free),
+        ] {
+            let none = Imports::default();
+            let said = symbols.reach(&names(path), "app", &none, "app", Last::Module);
+            assert_eq!(said, want, "`{path}`");
+        }
+    }
+
+    #[test]
+    fn a_use_inside_is_followed_unless_it_leads_outside_itself() {
+        let program = r#"
+mod low { pub fn f() {} }
+mod r#deep { pub fn f() {} }
+mod app {
+    use super as s;
+    use s::low::f;
+    use crate::low;
+}
+"#;
+        let symbols = Symbols::of(&parse_program(program).unwrap());
+        let none = Imports::default();
+        for (path, want) in [
+            ("s::low::f", outside("low", false)),
+            ("f", Reach::Free),
+            ("low::f", Reach::Free),
+            ("crate::r#low::f", outside("low", false)),
+            ("crate::deep::f", outside("r#deep", false)),
+        ] {
+            let said = symbols.reach(&names(path), "app", &none, "app", Last::Item);
+            assert_eq!(said, want, "`{path}`");
+        }
+    }
+
+    #[test]
+    fn what_a_use_of_a_body_brings_is_said_at_the_use() {
+        let symbols = Symbols::of(&parse_program(PROGRAM).unwrap());
+        let mut uses = Imports::default();
+        uses.names.insert("f".to_string(), names("crate::low::f"));
+        uses.globs.push(names("super"));
+        uses.globs.push(names("crate::low::kinds"));
+        // `out::app` has no `use` of its own.
+        for (path, want) in [
+            ("f", Reach::Free),
+            // `use super::*;` is followed to what is around.
+            ("g", Reach::Free),
+            ("low::h", outside("out::low", false)),
+            // The other glob leads outside, and is not followed.
+            ("Kind", Reach::Unknown),
+        ] {
+            let said = symbols.reach(&names(path), "out::app", &uses, "out::app", Last::Item);
+            assert_eq!(said, want, "`{path}`");
+        }
+    }
 }

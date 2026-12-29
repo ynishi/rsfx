@@ -411,7 +411,19 @@ pub struct EffectAliasDecl {
     pub effects: EffectSet,
     /// The names in it that are refused, each with its [`Why`].
     pub unresolved: Vec<UnresolvedEffect>,
+    /// The names in it that are written with a path and stand for an alias.
+    pub alias_uses: Vec<AliasUse>,
     pub span: Span,
+}
+
+/// A name in a `with` or in an alias that is written with a path (`with crate::low::A`) and stands
+/// for an alias: [`deps`](crate::domain::deps) holds the path to `#[deps(..)]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AliasUse {
+    /// The name as it is written.
+    pub written: String,
+    /// The module that declares the alias it stands for.
+    pub module: String,
 }
 
 /// A name in a `with`, an `#[allow_effects(..)]` or an alias that stands for no effect and no one
@@ -609,6 +621,8 @@ pub struct EffectMethod {
     pub effect_aliases: Vec<String>,
     /// The names of its `with` that are refused, each with its [`Why`].
     pub unresolved: Vec<UnresolvedEffect>,
+    /// The names of its `with` that are written with a path and stand for an alias.
+    pub alias_uses: Vec<AliasUse>,
     /// Where in `raw_trait` the capabilities go: the `)` of its parameters.
     pub params_end: usize,
     /// Whether this method declared an explicit `with` clause.
@@ -753,8 +767,18 @@ pub struct FnDecl {
     pub effect_aliases: Vec<String>,
     /// The names of its `with` that are refused, each with its [`Why`].
     pub unresolved: Vec<UnresolvedEffect>,
+    /// The names of its `with` that are written with a path and stand for an alias.
+    pub alias_uses: Vec<AliasUse>,
     pub contracts: Vec<Contract>,
     pub body: String,
+    /// The line the `(` of the parameters is on.
+    pub params_span: Span,
+    /// The line the type behind the `->` starts on (that of the head, where there is none).
+    pub return_span: Span,
+    /// The line of a `where` that stands apart from the type that is returned: with no type before
+    /// it, or behind a clause of the head. `None` also where the `where` is read as part of the
+    /// type, whose lines it then has.
+    pub where_span: Option<Span>,
     /// The line the body's `{` is on (a header may take several lines).
     pub body_span: Span,
     /// The line the head starts on, behind the attributes.

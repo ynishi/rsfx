@@ -13,6 +13,14 @@ use crate::domain::symbols::Symbols;
 /// How deep a macro may make calls of macros.
 const MOST_DEPTH: usize = 8;
 
+/// The macros that give tokens back as they are: what stands in them is no code here.
+pub fn is_quote(name: &str) -> bool {
+    matches!(
+        name,
+        "quote" | "quote_spanned" | "parse_quote" | "parse_quote_spanned" | "stringify"
+    )
+}
+
 /// The program with the items its macros make in place of the calls. A call that cannot be
 /// followed stays. What is made counts as on the line of the call.
 pub fn expanded(program: &Program, symbols: &Symbols) -> Program {

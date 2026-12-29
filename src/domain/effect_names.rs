@@ -61,7 +61,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::domain::ast::{
-    Effect, EffectSet, EffectSpec, FnDecl, Given, Item, Program, UnresolvedEffect, Why, param_names,
+    AliasUse, Effect, EffectSet, EffectSpec, FnDecl, Given, Item, Program, UnresolvedEffect, Why,
+    param_names,
 };
 use crate::domain::symbols::{parent, submodule};
 
@@ -141,9 +142,25 @@ enum Form {
 struct Read {
     effects: EffectSet,
     unresolved: Vec<UnresolvedEffect>,
+    /// The names among those written here, and not in the aliases they open, that have a path and
+    /// stand for an alias.
+    alias_uses: Vec<AliasUse>,
 }
 
 impl Read {
+    fn note_alias(&mut self, name: &str, alias: &Alias) {
+        if !name.contains("::") {
+            return;
+        }
+        let one = AliasUse {
+            written: name.to_string(),
+            module: alias.key.0.clone(),
+        };
+        if !self.alias_uses.contains(&one) {
+            self.alias_uses.push(one);
+        }
+    }
+
     fn refuse(&mut self, name: &str, why: Why) {
         let name = name.to_string();
         let one = UnresolvedEffect { name, why };
@@ -244,6 +261,7 @@ impl Names {
                         );
                         method.effects = read.effects;
                         method.unresolved = read.unresolved;
+                        method.alias_uses = read.alias_uses;
                     }
                 }
                 Item::EffectAlias(decl) => {
@@ -255,6 +273,7 @@ impl Names {
                     let read = self.in_braces(&decl.effects, &scope, expanded);
                     decl.effects = read.effects;
                     decl.unresolved = read.unresolved;
+                    decl.alias_uses = read.alias_uses;
                 }
                 Item::ModInline {
                     name,
@@ -292,6 +311,7 @@ impl Names {
         let read = self.with_clauses(&func.effects, &mut func.effect_aliases, &scope, expanded);
         func.effects = read.effects;
         func.unresolved = read.unresolved;
+        func.alias_uses = read.alias_uses;
     }
 
     /// Every `with` of one head: the names in braces, and those without.
@@ -307,6 +327,7 @@ impl Names {
             match self.named(&name, scope, Form::Bare) {
                 // Without braces there is no place for a mark.
                 Named::Alias(alias) => {
+                    read.note_alias(&name, alias);
                     self.take(alias, &name, scope.within, &mut read, expanded);
                 }
                 Named::Effect(effect) => {
@@ -329,6 +350,7 @@ impl Names {
                     ..spec.clone()
                 }),
                 Named::Alias(alias) => {
+                    read.note_alias(name, alias);
                     let taken = self.take(alias, name, scope.within, &mut read, expanded);
                     // What is written beside an alias would not be held to. One that cannot be
                     // opened says that alone.
