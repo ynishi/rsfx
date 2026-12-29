@@ -942,7 +942,7 @@ impl Found {
         for item in &program.items {
             match item {
                 Item::RawRust { text, .. } => self.raw(text, module, false),
-                Item::LinearStruct(decl) => self.raw(&decl.raw_struct, module, false),
+                Item::LinearStruct(decl, _) => self.raw(&decl.raw_struct, module, false),
                 Item::EffectStruct(decl) => self.raw(&decl.raw_struct, module, true),
                 Item::ImplBlock(block) => {
                     let Ok(header) =

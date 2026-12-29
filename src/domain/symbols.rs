@@ -370,9 +370,15 @@ pub struct Symbols {
     /// The types a value of which must be consumed, with whether it may be dropped where a
     /// function leaves by an error (`#[linear(or_error)]`).
     linear: BTreeMap<String, bool>,
+    /// The structs marked `#[linear(ghost)]`, by module and name. What holds one is linear, and
+    /// no ghost by that.
+    ghosts: BTreeSet<(String, String)>,
     /// The fields of each struct, and of each variant (`Enum::Variant`), in order.
     shapes: BTreeMap<String, Vec<String>>,
     variants: HashMap<String, Vec<String>>,
+    /// The structs without fields that are written without braces (`struct Name;`), by module and
+    /// name: their name is a value, too, and a pattern.
+    units: BTreeSet<(String, String)>,
     /// The type parameters of each type, with those it holds a value of.
     params: HashMap<String, Vec<String>>,
     holds_params: BTreeSet<(String, usize)>,
@@ -452,6 +458,18 @@ pub struct Found {
     pub path: Vec<String>,
 }
 
+/// What a type is, as far as a `#[linear(ghost)]` asks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeAt {
+    /// Of the standard library, by its path there (`marker::PhantomData`).
+    Std(String),
+    /// A `#[linear(ghost)]` struct of this name.
+    Ghost(String),
+    /// `()`.
+    Unit,
+    Other,
+}
+
 /// A variant of an enum of the program, written `Enum::Variant`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Variant {
@@ -496,6 +514,8 @@ pub struct Placed<'a> {
     pub nameless: bool,
     /// A contract of a function: its name is that of the function.
     pub is_contract: bool,
+    /// Where its body starts in the Rust it was found in, which rsfx passes on.
+    pub raw_at: Option<usize>,
 }
 
 impl Placed<'_> {
@@ -559,6 +579,7 @@ impl<'a> Placed<'a> {
             lowered: true,
             nameless: false,
             is_contract: false,
+            raw_at: None,
         }
     }
 }
@@ -705,8 +726,11 @@ impl Symbols {
                         );
                     }
                 }
-                Item::LinearStruct(decl) => {
-                    self.linear.insert(decl.name.clone(), decl.or_error);
+                Item::LinearStruct(decl, mark) => {
+                    self.linear.insert(decl.name.clone(), mark.or_error);
+                    if mark.ghost {
+                        self.ghosts.insert((module.to_string(), decl.name.clone()));
+                    }
                     self.collect_raw_names(&decl.raw_struct, module);
                 }
                 Item::EffectStruct(decl) => {
@@ -729,6 +753,9 @@ impl Symbols {
             match item {
                 syn::Item::Struct(decl) => {
                     let name = decl.ident.to_string();
+                    if matches!(decl.fields, syn::Fields::Unit) {
+                        self.units.insert((module.to_string(), name.clone()));
+                    }
                     self.collect_fields(name.clone(), &decl.fields, module);
                     self.params
                         .insert(name.clone(), type_params(&decl.generics));
@@ -931,6 +958,61 @@ impl Symbols {
     /// is that of no enum of it).
     pub fn variants_of(&self, name: &str) -> Option<&[String]> {
         self.variants.get(name).map(Vec::as_slice)
+    }
+
+    /// Whether it is a struct of the program (and no enum or variant).
+    pub fn is_struct(&self, name: &str) -> bool {
+        self.shapes.contains_key(name) && !name.contains("::")
+    }
+
+    /// What a path to a type leads to, through `use` and `type`.
+    pub fn type_at(&self, path: &[String], module: &str) -> TypeAt {
+        let mut path = path.to_vec();
+        let mut module = module.to_string();
+        for _ in 0..MOST_STEPS {
+            let found = self.expand(&path, &module);
+            let Some(first) = found.first() else { break };
+            let is_std = first.path.first().is_some_and(|first| is_std(first));
+            if let [_, inside @ ..] = first.path.as_slice()
+                && is_std
+            {
+                return TypeAt::Std(inside.join("::"));
+            }
+            let own = found.iter().find_map(|found| match found.path.as_slice() {
+                [name] => Some((found.module.clone(), name.clone())),
+                _ => None,
+            });
+            let Some(own) = own else { break };
+            let Some(target) = self.aliases.get(&own) else {
+                return if self.ghosts.contains(&own) {
+                    TypeAt::Ghost(own.1)
+                } else {
+                    TypeAt::Other
+                };
+            };
+            if target.by_ref {
+                break;
+            }
+            if target.is_tuple() && target.args.is_empty() {
+                return TypeAt::Unit;
+            }
+            (path, module) = (vec![target.name.clone()], own.0);
+        }
+        TypeAt::Other
+    }
+
+    pub fn has_ghosts(&self) -> bool {
+        !self.ghosts.is_empty()
+    }
+
+    /// Whether a name leads to a `struct Name;` of the program: as a pattern it binds nothing, and
+    /// is what that struct is taken apart with. (`struct Name {}` is no value, and the pattern
+    /// `Name` a new variable.)
+    pub fn is_unit_struct(&self, found: &[Found]) -> bool {
+        found.iter().any(|found| match found.path.as_slice() {
+            [name] => self.units.contains(&(found.module.clone(), name.clone())),
+            _ => false,
+        })
     }
 
     /// The variant the first of these paths that names one does. `owner` is the type `Self`
@@ -1720,6 +1802,14 @@ impl Symbols {
             .collect()
     }
 
+    /// The functions in the Rust that rsfx passes on.
+    pub fn functions_in_raw(&self, text: &str, line: usize, module: &str) -> Vec<Placed<'_>> {
+        let mut code = Vec::new();
+        // What cannot be read is said by the check.
+        self.collect_raw_code(text, line, module, &mut code, &mut Vec::new());
+        code
+    }
+
     /// The effects the head of a function hands it by its parameters: it has no `with`, and
     /// takes ports as ordinary arguments.
     /// Build a `Placed` for a default method with `with { .. }` inside an `#[effect] trait`.
@@ -2109,18 +2199,23 @@ impl RawCode<'_> {
             lowered: false,
             nameless: true,
             is_contract: false,
+            raw_at: None,
         }
     }
 
     fn value(&self, name: &impl Spanned, value: &impl Spanned) -> Placed<'static> {
         let body = format!("{{ {} }}", self.slice(value.span()));
-        self.code(self.slice(name.span()), body, value.span())
+        let mut placed = self.code(self.slice(name.span()), body, value.span());
+        // It has a `{ ` that the text has not.
+        placed.raw_at = value.span().byte_range().start.checked_sub(2);
+        placed
     }
 
     fn method(&self, sig: &syn::Signature, block: &syn::Block) -> Placed<'static> {
         let body = block.brace_token.span.join();
         let mut placed = self.code(sig.ident.to_string(), self.slice(body), body);
         placed.nameless = false;
+        placed.raw_at = Some(body.byte_range().start);
         let func = placed.func.to_mut();
         func.span = Span::new(self.line + sig.ident.span().start().line - 1);
         func.head_span = func.span;

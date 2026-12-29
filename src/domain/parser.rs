@@ -7,8 +7,8 @@ use syn::spanned::Spanned;
 
 use crate::domain::ast::{
     Attr, Contract, ContractKind, DocComment, Effect, EffectAliasDecl, EffectGrade, EffectMethod,
-    EffectSet, EffectSpec, EffectTraitDecl, FnDecl, ImplBlock, Item, MockDecl, ModuleContract,
-    Program, RawMember, Span, StateTransition, StructDecl,
+    EffectSet, EffectSpec, EffectTraitDecl, FnDecl, ImplBlock, Item, LinearMark, MockDecl,
+    ModuleContract, Program, RawMember, Span, StateTransition, StructDecl,
 };
 use crate::domain::body::parse_body;
 
@@ -166,11 +166,14 @@ impl<'a> Parser<'a> {
             } else if self.looks_like_effect_alias() {
                 Item::EffectAlias(self.parse_effect_alias(start_line)?)
             } else if self.looks_like_effect_struct() {
-                Item::EffectStruct(self.parse_marked_struct(start_line, "#[effect]")?)
+                Item::EffectStruct(self.parse_marked_struct(start_line, "#[effect]")?.0)
             } else if self.looks_like_effect_trait() {
                 Item::EffectTrait(self.parse_effect_trait()?)
             } else if self.looks_like_linear_struct() {
-                Item::LinearStruct(self.parse_marked_struct(start_line, "#[linear")?)
+                {
+                    let (decl, mark) = self.parse_marked_struct(start_line, "#[linear")?;
+                    Item::LinearStruct(decl, mark)
+                }
             } else if self.looks_like_inherent_impl() || self.looks_like_rsfx_trait_impl() {
                 Item::ImplBlock(self.parse_impl(start_line)?)
             } else if self.looks_like_fn_decl() {
@@ -644,7 +647,12 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_marked_struct(&mut self, start_line: usize, mark: &str) -> Result<StructDecl> {
+    /// With what its `#[linear(..)]` says, where it has one.
+    fn parse_marked_struct(
+        &mut self,
+        start_line: usize,
+        mark: &str,
+    ) -> Result<(StructDecl, LinearMark)> {
         let start = self.pos;
         // Each with where it stands in the text that starts here.
         let mut attrs = Vec::new();
@@ -663,18 +671,18 @@ impl<'a> Parser<'a> {
                 attr == mark
             }
         };
-        let mut or_error = false;
+        let mut linear = LinearMark::default();
         for (attr, _) in attrs
             .iter()
             .filter(|(attr, _)| is_mark(attr) && mark == "#[linear")
         {
-            match attr.split_whitespace().collect::<String>().as_str() {
-                "#[linear]" => {}
-                "#[linear(or_error)]" => or_error = true,
-                _ => bail!(
-                    "line {start_line}: `{attr}` is neither `#[linear]` nor `#[linear(or_error)]`"
-                ),
-            }
+            let Some(said) = linear_mark(attr) else {
+                bail!(
+                    "line {start_line}: `{attr}` is no mark of a linear struct: write `#[linear]`, or with `or_error`, `ghost` or both, as `#[linear(ghost, or_error)]`"
+                );
+            };
+            linear.or_error |= said.or_error;
+            linear.ghost |= said.ghost;
         }
         if attrs
             .iter()
@@ -714,14 +722,14 @@ impl<'a> Parser<'a> {
         for (_, at) in attrs.iter().filter(|(attr, _)| is_mark(attr)) {
             blank_mark(&mut raw_struct, at.clone(), &mut blanked);
         }
-        Ok(StructDecl {
+        let decl = StructDecl {
             docs: Vec::new(),
             name,
             raw_struct,
-            or_error,
             blanked,
             span: Span::new(start_line),
-        })
+        };
+        Ok((decl, linear))
     }
 
     /// Detect inherent `impl Type { ... }` (excluding trait impls `impl Trait for Type { ... }`).
@@ -1383,7 +1391,7 @@ fn prepend_docs(item: &mut Item, mut docs: Vec<DocComment>) {
             docs
         }
         Item::EffectTrait(decl) => &mut decl.docs,
-        Item::LinearStruct(decl) | Item::EffectStruct(decl) => &mut decl.docs,
+        Item::LinearStruct(decl, _) | Item::EffectStruct(decl) => &mut decl.docs,
         Item::ImplBlock(block) => &mut block.docs,
         Item::Function(func) => &mut func.docs,
         // An alias is not in the Rust.
@@ -1705,6 +1713,27 @@ fn is_linear_mark(attr: &str) -> bool {
         .is_some_and(|rest| rest.starts_with([']', '(', ' ']))
 }
 
+/// What a mark that [`is_linear_mark`] says; `None`: a word there is not known, or stands twice.
+fn linear_mark(attr: &str) -> Option<LinearMark> {
+    let text: String = attr.split_whitespace().collect();
+    let mut mark = LinearMark::default();
+    if text == "#[linear]" {
+        return Some(mark);
+    }
+    let words = text.strip_prefix("#[linear(")?.strip_suffix(")]")?;
+    for word in words.strip_suffix(',').unwrap_or(words).split(',') {
+        let said = match word {
+            "or_error" => &mut mark.or_error,
+            "ghost" => &mut mark.ghost,
+            _ => return None,
+        };
+        if std::mem::replace(said, true) {
+            return None;
+        }
+    }
+    Some(mark)
+}
+
 fn is_ident_start(ch: char) -> bool {
     unicode_ident::is_xid_start(ch) || ch == '_'
 }
@@ -1718,17 +1747,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_linear_mark_is_one_of_two() {
-        let or_error = |mark: &str| match &parse_program(&format!("{mark}\nstruct P;\n")) {
+    fn a_linear_mark_says_what_its_struct_is() {
+        let mark = |marks: &str| match &parse_program(&format!("{marks}\nstruct P;\n")) {
             Ok(program) => match program.items.as_slice() {
-                [Item::LinearStruct(decl)] => Some(decl.or_error),
+                [Item::LinearStruct(_, mark)] => Some((mark.or_error, mark.ghost)),
                 _ => None,
             },
             Err(_) => None,
         };
-        assert_eq!(or_error("#[linear]"), Some(false));
-        assert_eq!(or_error("#[linear(or_error)]"), Some(true));
-        assert_eq!(or_error("#[linear(sometimes)]"), None);
-        assert_eq!(or_error("#[linear]\n#[effect]"), None);
+        assert_eq!(mark("#[linear]"), Some((false, false)));
+        assert_eq!(mark("#[linear(or_error)]"), Some((true, false)));
+        assert_eq!(mark("#[linear(ghost)]"), Some((false, true)));
+        for both in [
+            "#[linear(ghost, or_error)]",
+            "#[linear(or_error, ghost,)]",
+            "#[linear(ghost)]\n#[linear(or_error)]",
+        ] {
+            assert_eq!(mark(both), Some((true, true)), "{both}");
+        }
+        for wrong in [
+            "#[linear(sometimes)]",
+            "#[linear(ghost, sometimes)]",
+            "#[linear(ghost, ghost)]",
+            "#[linear()]",
+            "#[linear(,)]",
+            "#[linear]\n#[effect]",
+        ] {
+            assert_eq!(mark(wrong), None, "{wrong}");
+        }
     }
 }

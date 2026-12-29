@@ -14,6 +14,7 @@ use syn::{Expr, Pat, Stmt};
 use crate::domain::ast::FnDecl;
 use crate::domain::body::parse_body;
 use crate::domain::flow::macro_args;
+use crate::domain::pattern::is_plain;
 use crate::domain::symbols::{
     ARRAY, Found, Imports, Receiver, SLICE, Symbols, Ty, names_of, names_of_expr, params_of,
 };
@@ -318,11 +319,15 @@ impl Reader<'_> {
         let ty = known(ty);
         match pat {
             Pat::Ident(name) => {
-                let is_variant = name.ident == "None"
+                let is_value = name.ident == "None"
                     || ty.as_ref().is_some_and(|ty| {
                         self.symbols.has_variant(&ty.name, &name.ident.to_string())
-                    });
-                if is_variant {
+                    })
+                    || (is_plain(name)
+                        && self
+                            .symbols
+                            .is_unit_struct(&self.expand(&[name.ident.to_string()])));
+                if is_value {
                     return;
                 }
                 if let Some((_, inner)) = &name.subpat {

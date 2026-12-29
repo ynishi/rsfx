@@ -18,7 +18,7 @@ use crate::domain::ast::{
 };
 use crate::domain::body::{Body, parse_body};
 use crate::domain::no_alloc::uses_and_names;
-use crate::domain::pattern::takes_any;
+use crate::domain::pattern::{is_plain, takes_any};
 use crate::domain::std_effects::{io_function, outside, outside_effect, static_effect};
 use crate::domain::symbols::{
     ARRAY, Callee, FnSig, Found, Hidden, Imports, Open, Placed, Receiver, Symbols, Ty,
@@ -32,6 +32,17 @@ pub type Edits = BTreeMap<(usize, usize), String>;
 pub struct Analysis {
     pub diagnostics: Vec<Diagnostic>,
     pub edits: Edits,
+    /// What moves a linear struct out where it is taken apart: for Rust, a pattern that binds only
+    /// what is `Copy` moves nothing, and the value could be used again. The value is held up to
+    /// the end of the block, so that its `Drop` does not run at once:
+    ///
+    /// ```text
+    /// let T { id } = t;       let __rsfx_taken = t; let T { id } = __rsfx_taken;
+    /// go(match t { .. })      go(match { t } { .. })      no statement to stand before
+    /// ```
+    ///
+    /// These hold for the Rust that is passed on, too.
+    pub moves: Edits,
 }
 
 pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
@@ -69,6 +80,8 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
         diagnostics: Vec::new(),
         lacks: Vec::new(),
         edits: Edits::new(),
+        moves: Edits::new(),
+        statements_of: BTreeMap::new(),
         reading: read(placed, symbols),
         behind_ref: false,
     };
@@ -78,6 +91,7 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
     Ok(Analysis {
         diagnostics,
         edits: walk.edits,
+        moves: walk.moves,
     })
 }
 
@@ -352,6 +366,11 @@ struct Walk<'a> {
     diagnostics: Vec<Diagnostic>,
     lacks: Vec<(Diagnostic, Effect)>,
     edits: Edits,
+    /// See [`Analysis::moves`].
+    moves: Edits,
+    /// The start of the statement a value is the first thing of ([`taken_first`]), by the start of
+    /// the value.
+    statements_of: BTreeMap<usize, usize>,
     reading: Reading,
     /// In a pattern that starts with `&`: nothing is moved there.
     behind_ref: bool,
@@ -490,6 +509,63 @@ impl Walk<'_> {
 
     fn edit(&mut self, range: Range<usize>, text: String) {
         self.edits.insert((range.start, range.end), text);
+    }
+
+    /// The value of `expr` is taken apart by `pat`, which cannot fail: it is moved out, if it is
+    /// a linear struct that stands in a variable or a field.
+    fn move_out(&mut self, pats: &[&Pat], expr: &Expr, ty: Option<&Ty>) {
+        let read = self.reading.expr(expr.span());
+        let read = read.filter(|_| ty.is_none_or(|ty| !ty.by_ref));
+        let ty = self.or_linear(ty.cloned(), read);
+        // Of a value whose type is not known, the pattern says it. (It may be behind a reference
+        // then, which is moved as well as looked through.)
+        let ty = ty.filter(Ty::is_known);
+        let ty = ty.or_else(|| pats.iter().find_map(|pat| self.struct_of(pat)));
+        let is_struct = ty.is_some_and(|ty| {
+            self.symbols.is_linear(&ty) && !ty.by_ref && self.symbols.is_struct(&ty.name)
+        });
+        if is_struct && is_place(expr) && pats.iter().any(|pat| self.takes_apart(pat)) {
+            let at = expr.span().byte_range();
+            let value = &self.func.body[at.clone()];
+            let (held, taken) = match self.statements_of.get(&at.start) {
+                Some(&start) => {
+                    let is_mut = pats.iter().any(|pat| lends_to_change(pat));
+                    let word = if is_mut { "mut " } else { "" };
+                    let held = format!("let {word}{TAKEN} = {value}; ");
+                    (Some((start, held)), TAKEN.to_string())
+                }
+                None => (None, format!("{{ {value} }}")),
+            };
+            self.moves.insert((at.start, at.end), taken);
+            if let Some((start, held)) = held {
+                self.moves.insert((start, start), held);
+            }
+        }
+    }
+
+    /// The struct a pattern takes apart, by its name there.
+    fn struct_of(&self, pat: &Pat) -> Option<Ty> {
+        let path = match pat {
+            Pat::Struct(parts) => &parts.path,
+            Pat::TupleStruct(parts) => &parts.path,
+            Pat::Path(path) => &path.path,
+            Pat::Paren(inner) => return self.struct_of(&inner.pat),
+            Pat::Or(cases) => return cases.cases.iter().find_map(|case| self.struct_of(case)),
+            _ => return None,
+        };
+        self.type_named(&self.expand(&names_of(path)))
+    }
+
+    /// Whether a pattern of a struct names the struct, and not only the value or nothing.
+    fn takes_apart(&self, pat: &Pat) -> bool {
+        match pat {
+            Pat::Struct(_) | Pat::TupleStruct(_) | Pat::Path(_) => true,
+            Pat::Ident(name) => self.is_unit_struct(name),
+            Pat::Paren(inner) => self.takes_apart(&inner.pat),
+            Pat::Type(inner) => self.takes_apart(&inner.pat),
+            Pat::Or(cases) => cases.cases.iter().any(|case| self.takes_apart(case)),
+            _ => false,
+        }
     }
 
     // ---- names ----
@@ -1274,6 +1350,11 @@ impl Walk<'_> {
         let mut value = None;
         let mut gave = false;
         for (idx, stmt) in block.stmts.iter().enumerate() {
+            if let Some(value) = taken_first(stmt) {
+                let place = |span: Span| span.byte_range().start;
+                self.statements_of
+                    .insert(place(value.span()), place(stmt.span()));
+            }
             let is_last = idx + 1 == block.stmts.len();
             match stmt {
                 Stmt::Local(local) => self.local(local),
@@ -1382,6 +1463,9 @@ impl Walk<'_> {
             self.value(otherwise, false);
             self.state = bound;
         }
+        if init.diverge.is_none() || self.cannot_fail(&local.pat) {
+            self.move_out(&[&local.pat], &init.expr, ty.as_ref());
+        }
         self.bind_pat_at(&local.pat, ty.as_ref(), place, line);
         if makes_empty(&init.expr) {
             for idx in base..self.state.vars.len() {
@@ -1397,6 +1481,11 @@ impl Walk<'_> {
     fn bind_pat(&mut self, pat: &Pat, ty: Option<&Ty>, place: Place) {
         let line = self.line(pat.span());
         self.bind_pat_at(pat, ty, place, line);
+    }
+
+    fn is_unit_struct(&self, name: &syn::PatIdent) -> bool {
+        let names = [name.ident.to_string()];
+        is_plain(name) && self.symbols.is_unit_struct(&self.expand(&names))
     }
 
     /// The names of a pattern that matched the value of type `ty` at `place`. A pattern that
@@ -1415,6 +1504,7 @@ impl Walk<'_> {
             {
                 self.take(place);
             }
+            Pat::Ident(ident) if self.is_unit_struct(ident) => self.take(place),
             Pat::Ident(ident) => {
                 if let Some((_, inner)) = &ident.subpat {
                     self.bind_pat_at(inner, None, Place::Inside, line);
@@ -1579,19 +1669,74 @@ impl Walk<'_> {
         variant.map(|variant| variant.to_string())
     }
 
+    /// Whether every value of its type matches `pat`: also one that takes a struct apart, which
+    /// [`takes_any`] does not know of.
+    fn cannot_fail(&self, pat: &Pat) -> bool {
+        let is_struct = |path: &syn::Path| self.symbols.is_struct(&self.owner_of(path, None));
+        match pat {
+            Pat::Ident(name) if self.is_unit_struct(name) => true,
+            Pat::Path(path) => is_struct(&path.path),
+            Pat::TupleStruct(parts) => {
+                is_struct(&parts.path) && parts.elems.iter().all(|part| self.cannot_fail(part))
+            }
+            Pat::Struct(parts) => {
+                let mut fields = parts.fields.iter();
+                is_struct(&parts.path) && fields.all(|part| self.cannot_fail(&part.pat))
+            }
+            Pat::Paren(inner) => self.cannot_fail(&inner.pat),
+            Pat::Type(inner) => self.cannot_fail(&inner.pat),
+            Pat::Reference(inner) => self.cannot_fail(&inner.pat),
+            Pat::Tuple(tuple) => tuple.elems.iter().all(|part| self.cannot_fail(part)),
+            Pat::Or(cases) => cases.cases.iter().any(|case| self.cannot_fail(case)),
+            _ => takes_any(pat),
+        }
+    }
+
+    /// Whether every value that is this variant matches `pat`.
+    fn takes_way(&self, pat: &Pat, way: &str) -> bool {
+        let is_way = |path: &syn::Path| path.segments.last().is_some_and(|last| last.ident == way);
+        match pat {
+            Pat::TupleStruct(parts) => {
+                is_way(&parts.path) && parts.elems.iter().all(|part| self.cannot_fail(part))
+            }
+            Pat::Struct(parts) => {
+                is_way(&parts.path) && parts.fields.iter().all(|part| self.cannot_fail(&part.pat))
+            }
+            Pat::Paren(inner) => self.takes_way(&inner.pat, way),
+            Pat::Or(cases) => cases.cases.iter().any(|case| self.takes_way(case, way)),
+            _ => false,
+        }
+    }
+
+    /// Whether what does not match `pat` holds no payload: `Ok(x)` leaves only the `Err`s.
+    fn takes_all_payload(&self, pat: &Pat) -> bool {
+        match pat {
+            Pat::TupleStruct(parts) => {
+                parts
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|last| last.ident == "Ok" || last.ident == "Some")
+                    && parts.elems.iter().all(|part| self.cannot_fail(part))
+            }
+            Pat::Paren(inner) => self.takes_all_payload(&inner.pat),
+            _ => self.cannot_fail(pat),
+        }
+    }
+
     /// Whether a value of `ty` that none of these patterns took holds nothing linear.
     fn rest_is_free(&self, ty: Option<&Ty>, taken: &[&Pat]) -> bool {
         let Some(ways) = ty.and_then(|ty| self.symbols.ways(ty)) else {
             return false;
         };
         let mut linear = ways.iter().filter(|(_, is_linear)| *is_linear);
-        linear.all(|(way, _)| taken.iter().any(|pat| takes_way(pat, way)))
+        linear.all(|(way, _)| taken.iter().any(|pat| self.takes_way(pat, way)))
     }
 
     /// The way on which `pat` did not match: a value that is an `Err` or a `None` there holds
     /// nothing linear any more.
     fn not_matched(&mut self, pat: &Pat, ty: Option<&Ty>, place: Place, line: usize) {
-        if takes_all_payload(pat) || self.rest_is_free(ty, &[pat]) {
+        if self.takes_all_payload(pat) || self.rest_is_free(ty, &[pat]) {
             self.take(place);
         } else {
             self.looked_at(ty, place, line);
@@ -1628,6 +1773,9 @@ impl Walk<'_> {
             Expr::Let(guard) => {
                 let (ty, place) = self.place(&guard.expr);
                 let before = self.state.clone();
+                if self.cannot_fail(&guard.pat) {
+                    self.move_out(&[&guard.pat], &guard.expr, ty.as_ref());
+                }
                 self.not_matched(&guard.pat, ty.as_ref(), place, line);
                 self.none_left(&guard.pat, &guard.expr);
                 let not = std::mem::replace(&mut self.state, before);
@@ -1695,7 +1843,7 @@ impl Walk<'_> {
 
     /// `pat` took every `Some` and did not match: what `expr` (`v.pop()`) took from is empty.
     fn none_left(&mut self, pat: &Pat, expr: &Expr) {
-        if takes_all_payload(pat) {
+        if self.takes_all_payload(pat) {
             self.nothing_in(expr);
         }
     }
@@ -1784,6 +1932,12 @@ impl Walk<'_> {
     fn choice(&mut self, choice: &syn::ExprMatch, tail: bool) -> Option<Ty> {
         let base = self.state.vars.len();
         let (scrutinee, place) = self.place(&choice.expr);
+        // Where an arm takes nothing (`_`), the value is still there.
+        let arms: Vec<&Pat> = choice.arms.iter().map(|arm| &arm.pat).collect();
+        let takes = |pat: &&Pat| self.takes_apart(pat) || binds_by_value(pat);
+        if arms.iter().all(takes) {
+            self.move_out(&arms, &choice.expr, scrutinee.as_ref());
+        }
         let mut before = self.state.clone();
         let mut after = Vec::new();
         let mut ty = None;
@@ -1803,7 +1957,7 @@ impl Walk<'_> {
                 || matches!(&arm.pat, Pat::Path(name) if name.path.is_ident("None"));
             let some_taken = taken
                 .iter()
-                .any(|pat| !takes_any(pat) && takes_all_payload(pat));
+                .any(|pat| !takes_any(pat) && self.takes_all_payload(pat));
             if is_none || (takes_any(&arm.pat) && some_taken) {
                 self.nothing_in(&choice.expr);
             }
@@ -3230,33 +3384,64 @@ fn is_error(expr: &Expr) -> bool {
     }
 }
 
-/// Whether every value that is this variant matches `pat`.
-fn takes_way(pat: &Pat, way: &str) -> bool {
-    let is_way = |path: &syn::Path| path.segments.last().is_some_and(|last| last.ident == way);
-    match pat {
-        Pat::TupleStruct(parts) => is_way(&parts.path) && parts.elems.iter().all(takes_any),
-        Pat::Struct(parts) => {
-            is_way(&parts.path) && parts.fields.iter().all(|part| takes_any(&part.pat))
+/// The variable that holds a value which is taken apart.
+const TAKEN: &str = "__rsfx_taken";
+
+/// What a statement takes apart, if it does so before all else: it can be moved to a variable in
+/// front of the statement.
+fn taken_first(stmt: &Stmt) -> Option<&Expr> {
+    fn of_expr(expr: &Expr) -> Option<&Expr> {
+        match expr {
+            Expr::Match(choice) => Some(&choice.expr),
+            Expr::If(branch) => match &*branch.cond {
+                Expr::Let(guard) => Some(&guard.expr),
+                _ => None,
+            },
+            _ => None,
         }
-        Pat::Paren(inner) => takes_way(&inner.pat, way),
-        Pat::Or(cases) => cases.cases.iter().any(|case| takes_way(case, way)),
+    }
+    match stmt {
+        Stmt::Local(local) => {
+            let value = &*local.init.as_ref()?.expr;
+            of_expr(value).or(Some(value))
+        }
+        Stmt::Expr(expr, _) => of_expr(expr),
+        _ => None,
+    }
+}
+
+/// Whether a pattern has a `ref mut` in it.
+fn lends_to_change(pat: &Pat) -> bool {
+    match pat {
+        Pat::Ident(name) => name.by_ref.is_some() && name.mutability.is_some(),
+        Pat::Paren(inner) => lends_to_change(&inner.pat),
+        Pat::Type(inner) => lends_to_change(&inner.pat),
+        Pat::Or(cases) => cases.cases.iter().any(lends_to_change),
+        Pat::Tuple(tuple) => tuple.elems.iter().any(lends_to_change),
+        Pat::TupleStruct(parts) => parts.elems.iter().any(lends_to_change),
+        Pat::Struct(parts) => parts.fields.iter().any(|part| lends_to_change(&part.pat)),
         _ => false,
     }
 }
 
-/// Whether what does not match `pat` holds no payload: `Ok(x)` leaves only the `Err`s.
-fn takes_all_payload(pat: &Pat) -> bool {
+/// Whether an expression is a value where it stands: a variable, a field of one, or what is in a
+/// `Box` (of a reference, the type says that it is one).
+fn is_place(expr: &Expr) -> bool {
+    match expr {
+        Expr::Path(_) => true,
+        Expr::Field(field) => is_place(&field.base),
+        Expr::Paren(inner) => is_place(&inner.expr),
+        Expr::Unary(inner) => matches!(inner.op, syn::UnOp::Deref(_)) && is_place(&inner.expr),
+        _ => false,
+    }
+}
+
+/// Whether a pattern is a name for the whole value, which is moved to it.
+fn binds_by_value(pat: &Pat) -> bool {
     match pat {
-        Pat::TupleStruct(parts) => {
-            parts
-                .path
-                .segments
-                .last()
-                .is_some_and(|last| last.ident == "Ok" || last.ident == "Some")
-                && parts.elems.iter().all(takes_any)
-        }
-        Pat::Paren(inner) => takes_all_payload(&inner.pat),
-        _ => takes_any(pat),
+        Pat::Ident(name) => name.by_ref.is_none(),
+        Pat::Paren(inner) => binds_by_value(&inner.pat),
+        _ => false,
     }
 }
 

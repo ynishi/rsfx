@@ -150,7 +150,7 @@ fn extract_ownership_edges(
     for item in &program.items {
         let raw = match item {
             Item::RawRust { text, .. } => text.as_str(),
-            Item::LinearStruct(decl) => decl.raw_struct.as_str(),
+            Item::LinearStruct(decl, _) => decl.raw_struct.as_str(),
             _ => continue,
         };
         let Ok(parsed) = syn::parse_str::<syn::Item>(raw) else {

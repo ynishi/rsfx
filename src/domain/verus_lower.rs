@@ -300,7 +300,7 @@ impl Scope<'_> {
         for item in &program.items {
             match item {
                 Item::RawRust { text, .. } => self.collect_raw(text, module),
-                Item::LinearStruct(decl) => self.collect_raw(&decl.raw_struct, module),
+                Item::LinearStruct(decl, _) => self.collect_raw(&decl.raw_struct, module),
                 Item::EffectStruct(decl) => {
                     self.add(module, &decl.name, Kind::Other("struct of ports"))
                 }
@@ -889,7 +889,7 @@ impl Output<'_> {
                         .filter_map(name_of)
                         .for_each(|name| self.item(module, &name, out));
                 }
-                Item::LinearStruct(decl) => self.item(module, &decl.name, out),
+                Item::LinearStruct(decl, _) => self.item(module, &decl.name, out),
                 Item::Function(func) => {
                     let key = key_of(&Placed::function(func, module));
                     if self.functions.contains(&key) {

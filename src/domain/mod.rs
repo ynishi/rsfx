@@ -5,6 +5,7 @@ pub mod effect_check;
 pub mod effect_names;
 pub mod fitted;
 pub mod flow;
+pub mod ghost;
 pub mod lower;
 pub mod macros;
 pub mod module_contract;
