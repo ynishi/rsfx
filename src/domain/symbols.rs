@@ -448,7 +448,7 @@ pub struct Symbols {
     /// The fields as their structs write them, until every alias is known.
     written_fields: HashMap<(String, String), Written>,
     /// The `use`s of each module.
-    imports: HashMap<String, Imports>,
+    imports: HashMap<String, ModuleImports>,
     /// The modules, with the file each is in.
     modules: BTreeMap<String, Option<String>>,
     /// `type Name = Target;`, by module and name.
@@ -460,11 +460,27 @@ pub struct Symbols {
     written_statics: HashMap<(String, String), Option<Ty>>,
     /// The `static`s and `const`s, by module and name, with whether they are state that changes.
     statics: HashMap<(String, String), bool>,
-    /// Where the paths asked for so far lead, by module and path.
+    /// Where the paths asked for so far lead, by module and path, and by how many of its last
+    /// names a `use ..::*` brings (none for a path that is written as it is).
     #[allow(clippy::type_complexity)]
-    led: RefCell<HashMap<(String, Vec<String>), Vec<Found>>>,
+    led: RefCell<HashMap<(String, Vec<String>, usize), Vec<Found>>>,
     /// The functions of `extern "C" { .. }`, with the module they are in.
     foreign: Vec<(String, String)>,
+}
+
+/// What a `use` of a module leads to.
+struct Use {
+    path: Vec<String>,
+    /// The module it can be seen in, with all inside of it.
+    seen_in: String,
+}
+
+/// What `use` brings into a module, for who is inside of it and who takes it by a `use ..::*`.
+#[derive(Default)]
+struct ModuleImports {
+    /// By the name it has there.
+    names: HashMap<String, Use>,
+    globs: Vec<Use>,
 }
 
 /// What `use` brings into a module or a block.
@@ -901,11 +917,7 @@ impl Symbols {
                 syn::Item::Trait(decl) => {
                     self.declare(decl.ident.to_string(), module, &decl.vis, None);
                 }
-                syn::Item::Use(item) => self
-                    .imports
-                    .entry(module.to_string())
-                    .or_default()
-                    .add(&item.tree, &mut Vec::new()),
+                syn::Item::Use(item) => self.import_all(module, &item.tree, &item.vis),
                 syn::Item::ForeignMod(item) => {
                     for item in &item.items {
                         match item {
@@ -922,7 +934,7 @@ impl Symbols {
                 }
                 syn::Item::ExternCrate(item) => {
                     if let Some((_, name)) = &item.rename {
-                        self.import(module, name, vec![item.ident.to_string()]);
+                        self.import(module, name, vec![item.ident.to_string()], &item.vis);
                     }
                 }
                 syn::Item::Type(item) => {
@@ -932,6 +944,7 @@ impl Symbols {
                             module,
                             &item.ident,
                             path.map(|s| s.ident.to_string()).collect(),
+                            &item.vis,
                         );
                     }
                     let key = (module.to_string(), item.ident.to_string());
@@ -1194,13 +1207,16 @@ impl Symbols {
     }
 
     /// What a path to a type leads to, through `use` and `type`: of the places it may lead to,
-    /// the first that the program declares.
-    pub fn type_at(&self, path: &[String], module: &str) -> TypeAt {
+    /// the first that the program declares. `glob`: the path of the `use ..::*`, written in
+    /// `module`, that brings the path in.
+    pub fn type_at(&self, path: &[String], module: &str, mut glob: Option<&[String]>) -> TypeAt {
         let mut path = path.to_vec();
         let mut module = module.to_string();
         for _ in 0..MOST_STEPS {
+            // What a `type` leads on to is written at the `type`, and comes by no glob of ours.
+            let glob = glob.take();
             // Up to a `type`: what it stands for may be private where the `type` is not.
-            let found = self.expand_to_alias(&path, &module);
+            let found = self.lead(glob, &path, &module, true);
             let Some(first) = found.first() else { break };
             let is_std = first.path.first().is_some_and(|first| is_std(first));
             if let [_, inside @ ..] = first.path.as_slice()
@@ -1208,7 +1224,7 @@ impl Symbols {
             {
                 return TypeAt::Std(inside.join("::"));
             }
-            let own = self.own_among(&found, &module, false);
+            let own = self.own_among(&found, &module, glob.is_some());
             let Some(own) = own else { break };
             let Some(target) = self.aliases.get(&own) else {
                 return match self.marked.get(&own) {
@@ -1232,10 +1248,10 @@ impl Symbols {
     }
 
     /// Whether a path leads to a type or a trait that the program declares, as seen from `module`.
-    /// `by_glob`: the path itself was put together from a `use ..::*`.
-    pub fn is_own(&self, path: &[String], module: &str, by_glob: bool) -> bool {
-        let found = self.expand_to_alias(path, module);
-        self.own_among(&found, module, by_glob).is_some()
+    /// `glob`: the path of the `use ..::*`, written in `module`, that brings the path in.
+    pub fn is_own(&self, path: &[String], module: &str, glob: Option<&[String]>) -> bool {
+        let found = self.lead(glob, path, module, true);
+        self.own_among(&found, module, glob.is_some()).is_some()
     }
 
     /// The first of these places where the program declares a type or a trait, by module and name.
@@ -1398,9 +1414,36 @@ impl Symbols {
         }
     }
 
-    fn import(&mut self, module: &str, here: &syn::Ident, path: Vec<String>) {
+    /// Note what a `use` of a module brings in.
+    fn import_all(&mut self, module: &str, tree: &syn::UseTree, vis: &syn::Visibility) {
+        let mut written = Imports::default();
+        written.add(tree, &mut Vec::new());
+        let seen_in = seen_in(vis, module);
+        let of = |path| Use {
+            path,
+            seen_in: seen_in.clone(),
+        };
         let imports = self.imports.entry(module.to_string()).or_default();
-        imports.names.insert(here.to_string(), path);
+        let names = written.names.into_iter();
+        imports
+            .names
+            .extend(names.map(|(here, path)| (here, of(path))));
+        imports.globs.extend(written.globs.into_iter().map(of));
+    }
+
+    /// Note one name that an item of a module stands for another by.
+    fn import(
+        &mut self,
+        module: &str,
+        here: &syn::Ident,
+        path: Vec<String>,
+        vis: &syn::Visibility,
+    ) {
+        let seen_in = seen_in(vis, module);
+        let imports = self.imports.entry(module.to_string()).or_default();
+        imports
+            .names
+            .insert(here.to_string(), Use { path, seen_in });
     }
 
     /// Follow the aliases in the types of fields and operations, now that all are known.
@@ -1543,33 +1586,61 @@ impl Symbols {
 
     /// Where a path may lead, the likeliest first (the others come through `use ..::*`).
     pub fn expand(&self, path: &[String], module: &str) -> Vec<Found> {
-        let asked = (module.to_string(), path.to_vec());
+        self.lead_once(None, path, module)
+    }
+
+    /// Where `path` may lead when `use glob::*;`, written in `module`, brings in its first name.
+    /// A `use` of a module on the way, of a name or of a glob, is followed only where all the
+    /// globs that bring the name can see it. A `use` of a name that they cannot see still hides
+    /// what the globs of its module have by that name.
+    ///
+    /// A name is one here, whatever its namespace: where a `use` that cannot be seen has the name
+    /// of something of another namespace that a `pub use ..::*` of the same module brings, rustc
+    /// takes the latter, and it is not followed here.
+    pub fn expand_glob(&self, glob: &[String], path: &[String], module: &str) -> Vec<Found> {
+        self.lead_once(Some(glob), path, module)
+    }
+
+    /// As [`Self::expand`], up to the first `type Name = ..;` on the way, if one is there.
+    pub fn expand_to_alias(&self, path: &[String], module: &str) -> Vec<Found> {
+        self.lead(None, path, module, true)
+    }
+
+    /// Follow a path, and keep where it leads for who asks again.
+    fn lead_once(&self, glob: Option<&[String]>, path: &[String], module: &str) -> Vec<Found> {
+        let whole = [glob.unwrap_or_default(), path].concat();
+        let brought = glob.map_or(0, |_| path.len());
+        let asked = (module.to_string(), whole, brought);
         if let Some(found) = self.led.borrow().get(&asked) {
             return found.clone();
         }
-        let mut found = Vec::new();
-        let way = Way {
-            len: path.len(),
-            ..Way::default()
-        };
-        self.follow(path.to_vec(), module, way, &mut BTreeSet::new(), &mut found);
+        let found = self.lead(glob, path, module, false);
         self.led.borrow_mut().insert(asked, found.clone());
         found
     }
 
-    /// The same, up to the first `type Name = ..;` on the way, if one is there.
-    pub fn expand_to_alias(&self, path: &[String], module: &str) -> Vec<Found> {
-        let mut found = Vec::new();
+    /// Follow a path from `module`; with `glob`, one that `use glob::*;` there brings in.
+    fn lead(
+        &self,
+        glob: Option<&[String]>,
+        path: &[String],
+        module: &str,
+        to_alias: bool,
+    ) -> Vec<Found> {
+        let brought = glob.map(|_| (path.len(), module.to_string()));
+        let path = [glob.unwrap_or_default(), path].concat();
         let way = Way {
             len: path.len(),
-            to_alias: true,
+            to_alias,
+            brought: brought.into_iter().collect(),
             ..Way::default()
         };
-        self.follow(path.to_vec(), module, way, &mut BTreeSet::new(), &mut found);
+        let mut found = Vec::new();
+        self.follow(path, module, way, &mut BTreeSet::new(), &mut found);
         found
     }
 
-    /// The same in a body that has `use`s of its own.
+    /// As [`Self::expand`], in a body that has `use`s of its own.
     pub fn expand_with(&self, path: &[String], module: &str, uses: &Imports) -> Vec<Found> {
         let mut path = path.to_vec();
         if let Some(target) = path.first().and_then(|first| uses.names.get(first)) {
@@ -1577,8 +1648,7 @@ impl Symbols {
         }
         let mut found = self.expand(&path, module);
         for glob in &uses.globs {
-            let through: Vec<String> = glob.iter().chain(&path).cloned().collect();
-            found.extend(self.expand(&through, module));
+            found.extend(self.expand_glob(glob, &path, module));
         }
         found
     }
@@ -1604,10 +1674,11 @@ impl Symbols {
         path: Vec<String>,
         module: &str,
         way: Way,
-        seen: &mut BTreeSet<(String, Vec<String>)>,
+        seen: &mut BTreeSet<(String, Vec<String>, Brought)>,
         found: &mut Vec<Found>,
     ) {
-        if !seen.insert((module.to_string(), path.clone())) {
+        // Who comes by other globs may see more here.
+        if !seen.insert((module.to_string(), path.clone(), way.brought.clone())) {
             return;
         }
         let mut next = Way {
@@ -1635,6 +1706,8 @@ impl Symbols {
             if let Some(from) = from {
                 // The path is shorter then: that comes to an end by itself.
                 next.steps = way.steps;
+                // The names that are gone from the path hold no more for what stands at their place.
+                next.brought.retain(|behind, _| *behind <= rest.len());
                 if !matches!(first.as_str(), "crate" | "self" | "super") {
                     next = Way {
                         len: rest.len(),
@@ -1655,15 +1728,22 @@ impl Symbols {
             return;
         }
         let imports = self.imports.get(module);
-        if let Some(target) = imports.and_then(|imports| imports.names.get(first))
-            && target.as_slice() != std::slice::from_ref(first)
+        let named = imports.and_then(|imports| imports.names.get(first));
+        // What is declared here by the name may still be meant: it may be of another namespace.
+        let is_hidden = named.is_some_and(|one| !next.sees(&one.seen_in, path.len()));
+        if let Some(one) = named
+            && !is_hidden
+            && one.path.as_slice() != std::slice::from_ref(first)
         {
-            let whole: Vec<String> = target.iter().chain(rest).cloned().collect();
+            let whole: Vec<String> = one.path.iter().chain(rest).cloned().collect();
             // `use anyhow::anyhow;`: `anyhow::Result` is of the crate still.
-            if target.first() == Some(first) {
+            if one.path.first() == Some(first) {
                 found.push(here(if rest.is_empty() { whole } else { path }));
                 return;
             }
+            // The `use` writes where the name is, and rustc says whether that can be seen.
+            let length = path.len();
+            next.brought.retain(|behind, _| *behind < length);
             next = Way {
                 len: whole.len(),
                 guesses: 0,
@@ -1687,11 +1767,16 @@ impl Symbols {
         }
         let whole = path.clone();
         found.push(here(path));
-        if is_std {
+        if is_std || is_hidden {
             return;
         }
         for glob in imports.into_iter().flat_map(|imports| &imports.globs) {
-            let through = glob.iter().chain(&whole).cloned().collect();
+            if !next.sees(&glob.seen_in, whole.len()) {
+                continue;
+            }
+            let mut next = next.clone();
+            next.bring(module, whole.len());
+            let through = glob.path.iter().chain(&whole).cloned().collect();
             self.follow(through, module, next, seen, found);
         }
     }
@@ -2752,8 +2837,14 @@ fn read_items(text: &str) -> syn::Result<Vec<syn::Item>> {
     syn::parse_str::<syn::File>(text).map(|file| file.items)
 }
 
+/// The globs a name is followed through, by how many of the last names of the path there were from
+/// the name each brings on: the innermost module that has all the modules they are written in.
+/// All of them are inside of a module just when that one is, and one module for each length keeps
+/// the ways through a program few.
+type Brought = BTreeMap<usize, String>;
+
 /// How far a name was followed.
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 struct Way {
     steps: usize,
     /// How long the path was when its beginning was last known, or guessed.
@@ -2762,6 +2853,26 @@ struct Way {
     guesses: usize,
     /// Whether an alias ends it.
     to_alias: bool,
+    /// Those on the way.
+    brought: Brought,
+}
+
+impl Way {
+    /// Note a glob, written in `module`, that brings the first name of a path of this length.
+    fn bring(&mut self, module: &str, length: usize) {
+        let common = self.brought.entry(length);
+        let common = common.or_insert_with(|| module.to_string());
+        while !is_within(module, common) {
+            *common = parent(common).to_string();
+        }
+    }
+
+    /// Whether a `use` that can be seen in `seen_in` may be followed for the first name of a path
+    /// of this length: all the globs that bring that name must be able to see it.
+    fn sees(&self, seen_in: &str, length: usize) -> bool {
+        let common = self.brought.get(&length);
+        common.is_none_or(|common| is_within(common, seen_in))
+    }
 }
 
 /// How far a name is followed through `use`s: enough for any program, and an end for a circle.

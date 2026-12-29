@@ -1681,8 +1681,7 @@ impl Walk<'_> {
         }
         let mut found = self.symbols.expand(&names, self.module);
         for glob in self.local_uses.iter().flat_map(|uses| &uses.globs) {
-            let through: Vec<String> = glob.iter().chain(&names).cloned().collect();
-            found.extend(self.symbols.expand(&through, self.module));
+            found.extend(self.symbols.expand_glob(glob, &names, self.module));
         }
         found
     }

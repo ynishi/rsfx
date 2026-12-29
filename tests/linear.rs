@@ -876,3 +876,152 @@ fn an_impl_drop_for_a_ghost_is_found_by_the_names_where_it_stands() {
         assert_eq!(said, "OK\n", "{code}");
     }
 }
+
+/// A `use ..::*` brings a `use` only where every glob on the way to it can see that one.
+#[test]
+fn a_glob_brings_a_use_only_where_it_can_be_seen() {
+    let ghost = "#[linear(ghost)]\npub struct G;\nmod a { pub trait Drop {} }\n";
+    for (at, (code, line)) in [
+        (
+            "mod m { use super::a::Drop; }\nuse m::*;\nimpl Drop for G { fn drop(&mut self) {} }",
+            6,
+        ),
+        (
+            "mod m { use super::a::*; }\nuse m::*;\nimpl Drop for G { fn drop(&mut self) {} }",
+            6,
+        ),
+        (
+            "mod m { use super::a::Drop; }\nfn f() {\n    use m::*;\n    impl Drop for G { fn drop(&mut self) {} }\n}",
+            7,
+        ),
+        (
+            "mod m { use super::a::*; }\nfn f() {\n    use m::*;\n    impl Drop for G { fn drop(&mut self) {} }\n}",
+            7,
+        ),
+        // The first glob on the way cannot see what the last one can.
+        (
+            "mod m { mod i { pub(super) use crate::a::Drop; } pub use i::*; }\nuse m::*;\nimpl Drop for G { fn drop(&mut self) {} }",
+            6,
+        ),
+        (
+            "mod m { mod i { pub use crate::a::Drop; } use i::*; }\nuse m::*;\nimpl Drop for G { fn drop(&mut self) {} }",
+            6,
+        ),
+        // The last glob on the way cannot see what the first one can.
+        (
+            "mod m { pub use crate::i::*; }\nmod i { use crate::a::Drop; pub mod c {\n    use crate::m::*;\n    impl Drop for crate::G { fn drop(&mut self) {} }\n} }",
+            7,
+        ),
+        // The private `use` hides what the glob beside it has by the name.
+        (
+            "mod m { use z::Drop; pub use super::a::*; mod z { pub trait Drop {} } }\nuse m::*;\nimpl Drop for G { fn drop(&mut self) {} }",
+            6,
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let program = format!("{ghost}{code}\nfn main() {{}}\n");
+        let said = said_by("check", &format!("glob-hidden-{at}"), &program);
+        let start = format!("error[E0205] main.rsfx:{line}: ghost `G` has an `impl Drop`");
+        assert!(said.starts_with(&start), "{code}: {said}");
+    }
+
+    for (at, code) in [
+        "mod m { pub use super::a::Drop; }\nuse m::*;\nimpl Drop for G {}",
+        "mod m { pub(crate) use super::a::Drop; }\nuse m::*;\nimpl Drop for G {}",
+        "mod m {\n    use super::a::Drop;\n    mod n {\n        use super::*;\n        impl Drop for crate::G {}\n    }\n}",
+        // `m` is reached first where its `use` cannot be seen, and then where it can.
+        "mod r { pub use super::m::*; }\nmod m {\n    use super::a::Drop;\n    mod c {\n        use crate::r::*;\n        use super::*;\n        impl Drop for crate::G {}\n    }\n}",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let program = format!("{ghost}{code}\nfn main() {{}}\n");
+        let said = said_by("check", &format!("glob-seen-{at}"), &program);
+        assert_eq!(said, "OK\n", "{code}");
+    }
+
+    // A `use` that cannot be seen hides no function of its name.
+    let program = "mod a { pub mod say {} }\nmod m {\n    use super::a::say;\n    pub fn say() with { Console } { println!(\"said\"); }\n}\nuse m::*;\nfn main() { say(); }\n";
+    let said = said_by("check", "glob-other-namespace", program);
+    assert!(said.starts_with("error[E0101]"), "{said}");
+
+    let start =
+        "mod a { #[linear] pub struct T; }\nmod m { use super::a::T; }\nmod o { pub struct T; }\n";
+    let clone = "impl Clone for T { fn clone(&self) -> Self { T } }";
+    for (at, code) in [
+        format!("mod n {{\n    use crate::m::*;\n    use crate::o::*;\n    {clone}\n}}"),
+        format!("fn f() {{\n    use m::*;\n    use o::*;\n    {clone}\n}}"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let program = format!("{start}{code}\nfn main() {{}}\n");
+        let said = said_by("check", &format!("glob-not-linear-{at}"), &program);
+        assert_eq!(said, "OK\n", "{code}");
+    }
+}
+
+/// What a glob cannot see no longer counts once the name it brings is gone from the path: a glob
+/// further in may follow a private `use` of its own module at the same length.
+#[test]
+fn a_glob_holds_only_for_the_name_it_brings() {
+    let run = "mod z { pub fn run() with { Console } { println!(\"said\"); } }\n";
+    let inner = "mod m { pub mod x { use crate::z; pub use z::*; } }\n";
+    let linear = "mod z { #[linear] pub struct T; }\n";
+    for (at, (first, code, start)) in [
+        (run, "use m::*;\nfn main() { x::run(); }", "error[E0101]"),
+        (run, "fn main() { use m::*; x::run(); }", "error[E0101]"),
+        (
+            linear,
+            "use m::*;\nimpl Clone for x::T { fn clone(&self) -> Self { todo!() } }\nfn main() {}",
+            "error[E0202] main.rsfx:4: linear struct `T` must not implement `Clone`",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let program = format!("{first}{inner}{code}\n");
+        let said = said_by("check", &format!("glob-inner-{at}"), &program);
+        assert!(said.starts_with(start), "{code}: {said}");
+    }
+}
+
+/// Modules that take each other by globs are still followed in a short time: the ways through them
+/// must not grow with each set of globs that there is.
+#[test]
+fn modules_that_take_each_other_by_globs_are_checked() {
+    let globs: String = (0..20)
+        .map(|at| format!("pub use m{at}::*;\nmod m{at} {{ pub(crate) use super::*; }}\n"))
+        .collect();
+    let program = format!("{globs}pub fn said() {{}}\nfn main() {{ said(); }}\n");
+    assert_eq!(said_by("check", "glob-circle", &program), "OK\n");
+}
+
+/// A `use ..::*` inside of a function brings no private `use` either, for what a call may mean.
+#[test]
+fn a_glob_in_a_function_calls_no_private_use() {
+    let rest = "mod m { use crate::z::run; }\n";
+    for (at, (z, o, attribute)) in [
+        (
+            "pub fn run() with { Console } { println!(\"said\"); }",
+            "pub fn run() {}",
+            "",
+        ),
+        (
+            "pub fn run() -> Vec<u64> { vec![1] }",
+            "pub fn run() {}",
+            "#[no_alloc]\n",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let program = format!(
+            "mod z {{ {z} }}\nmod o {{ {o} }}\n{rest}{attribute}fn f() {{ use m::*; use o::*; run(); }}\nfn main() {{ f(); }}\n"
+        );
+        let said = said_by("check", &format!("glob-call-{at}"), &program);
+        assert_eq!(said, "OK\n", "{program}");
+    }
+}

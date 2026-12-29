@@ -50,6 +50,7 @@ and this project adheres to
 
 ### Fixed
 
+- Follow a `use` behind a `use ..::*` only where the glob, and every glob before it, can see it, also for a `use ..::*` inside of a function. A private `use` was followed as if it were public, so that an `impl Drop` for a `#[linear(ghost)]` struct was not reported (`E0205`) where such a `use` had a trait of the program named `Drop`, among other places (#54).
 - Keep `///` and `/** */` doc comments on the members of `impl` blocks in the Rust that `rsfx` generates, on the public function when a method has contracts (#16).
 - Keep block doc comments (`/** */`, `/*! */`) on items and modules (#17).
 - Keep inner doc comments at the start of an `impl` block, and report an error with its line, instead of dropping the text, for a doc comment there that documents nothing, an inner doc comment behind the members of an `impl` block or behind the outer doc comment of one, and an inner doc comment behind an attribute (#18).
