@@ -453,11 +453,7 @@ impl Scope<'_> {
         if placed.of_trait {
             return Err("it is a method of a trait".to_string());
         }
-        if func
-            .visibility
-            .split_whitespace()
-            .any(|word| word == "async")
-        {
+        if func.qualifiers.is_async {
             return Err("it is `async`".to_string());
         }
         Ok(())
@@ -980,7 +976,7 @@ fn emit_fn(func: &FnDecl, file: Option<&str>, out: &mut Text) {
         in_contract,
     };
     let head = func.head_span.line;
-    let visibility = &func.visibility;
+    let (visibility, qualifiers) = (&func.visibility, func.qualifiers);
     let is_seen = func.promises().next().is_some();
     if !is_seen {
         out.push("#[verifier::external_body]\n");
@@ -996,7 +992,7 @@ fn emit_fn(func: &FnDecl, file: Option<&str>, out: &mut Text) {
     };
     out.from(
         &format!(
-            "{visibility}fn {}{}{params}{ret}\n",
+            "{visibility}{qualifiers}fn {}{}{params}{ret}\n",
             func.name, func.generics
         ),
         at(head, false),

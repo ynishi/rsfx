@@ -569,7 +569,7 @@ fn check_fn_against_module_contract(
     }
 
     // 3. Layer 2 contract obligation (`#[require_contracts]` -> E0403) and `#[no_contract]` (E0407, W0402)
-    let is_e0403_target = require_contracts && func.visibility.trim_start().starts_with("pub");
+    let is_e0403_target = require_contracts && func.visibility.is_public();
     let has_substantive_contract = func
         .promises()
         .any(|c| matches!(classify_contract(func, c), ContractSubstance::Substantive));

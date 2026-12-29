@@ -599,6 +599,63 @@ pub fn param_names(generics: &syn::Generics) -> Vec<String> {
     params.map(|param| param.ident.to_string()).collect()
 }
 
+/// Who may name an item, as it is written.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Visibility {
+    #[default]
+    Private,
+    /// `pub`
+    Public,
+    /// `pub(..)`, with what stands behind the `pub`: `(crate)`, `(in crate::a)`.
+    Limited(String),
+}
+
+impl Visibility {
+    /// Whether it says `pub`: `pub(crate)`, `pub(super)` and `pub(self)` count as public, too.
+    pub fn is_public(&self) -> bool {
+        match self {
+            Self::Private => false,
+            Self::Public | Self::Limited(_) => true,
+        }
+    }
+}
+
+/// The text of the head, with a space behind it, or nothing.
+impl fmt::Display for Visibility {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Private => Ok(()),
+            Self::Public => f.write_str("pub "),
+            Self::Limited(limit) => write!(f, "pub{limit} "),
+        }
+    }
+}
+
+/// The words between the visibility of a function and its `fn`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Qualifiers {
+    pub is_const: bool,
+    pub is_async: bool,
+    pub is_unsafe: bool,
+}
+
+/// The words in the order Rust takes them, each with a space behind it.
+impl fmt::Display for Qualifiers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let words = [
+            (self.is_const, "const "),
+            (self.is_async, "async "),
+            (self.is_unsafe, "unsafe "),
+        ];
+        for (is_there, word) in words {
+            if is_there {
+                f.write_str(word)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Parsed top-level function declaration in `.rsfx`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FnDecl {
@@ -608,8 +665,8 @@ pub struct FnDecl {
     /// Its attributes (`#[must_use]`, ...), passed through to Rust. Behind the outer ones are the
     /// inner ones of the body, which has blanks in their place, as outer ones.
     pub attrs: Vec<Attr>,
-    /// Visibility and qualifiers before `fn` (`pub(crate) const `), with a trailing space.
-    pub visibility: String,
+    pub visibility: Visibility,
+    pub qualifiers: Qualifiers,
     pub name: String,
     pub generics: String,
     pub params: String,
@@ -684,7 +741,7 @@ pub enum Item {
     ModDecl {
         docs: Vec<DocComment>,
         attrs: String,
-        visibility: String,
+        visibility: Visibility,
         name: String,
         contract: ModuleContract,
         /// Why the file it names was not read, where it was looked for.
@@ -694,7 +751,7 @@ pub enum Item {
     ModInline {
         docs: Vec<DocComment>,
         attrs: String,
-        visibility: String,
+        visibility: Visibility,
         name: String,
         contract: ModuleContract,
         program: Program,
@@ -883,6 +940,41 @@ impl fmt::Display for Diagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_visibility_is_written_as_it_was_and_says_whether_it_is_public() {
+        let limited = |limit: &str| Visibility::Limited(limit.to_string());
+        for (visibility, written, is_public) in [
+            (Visibility::Public, "pub ", true),
+            (limited("(crate)"), "pub(crate) ", true),
+            (limited("(in crate::a)"), "pub(in crate::a) ", true),
+            (Visibility::Private, "", false),
+        ] {
+            assert_eq!(visibility.to_string(), written);
+            assert_eq!(visibility.is_public(), is_public, "{written}");
+        }
+    }
+
+    #[test]
+    fn qualifiers_are_written_in_the_order_rust_takes_them() {
+        for (is_const, is_async, is_unsafe, written) in [
+            (false, false, false, ""),
+            (true, false, false, "const "),
+            (false, true, false, "async "),
+            (false, false, true, "unsafe "),
+            (true, true, false, "const async "),
+            (true, false, true, "const unsafe "),
+            (false, true, true, "async unsafe "),
+            (true, true, true, "const async unsafe "),
+        ] {
+            let qualifiers = Qualifiers {
+                is_const,
+                is_async,
+                is_unsafe,
+            };
+            assert_eq!(qualifiers.to_string(), written);
+        }
+    }
 
     #[test]
     fn an_effect_is_read_by_the_name_it_is_written_with() {

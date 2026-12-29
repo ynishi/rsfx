@@ -619,12 +619,11 @@ impl Walk<'_> {
         if !self.asked.has(&name) {
             return Ok(None);
         }
-        let words: Vec<&str> = func.visibility.split_whitespace().collect();
         let why = if placed.of_trait {
             Some("it is of an `impl Trait for ..`")
-        } else if words.contains(&"async") {
+        } else if func.qualifiers.is_async {
             Some("it is `async`")
-        } else if words.contains(&"unsafe") {
+        } else if func.qualifiers.is_unsafe {
             Some("it is `unsafe`")
         } else {
             None

@@ -14,7 +14,8 @@ use syn::visit::Visit;
 
 use crate::domain::ast::{
     Contract, ContractKind, Diagnostic, Effect, EffectMethod, EffectSet, EffectTraitDecl, FnDecl,
-    Given, ImplBlock, Item, LinearMark, Program, Span, StateTransition, UnresolvedEffect, Why,
+    Given, ImplBlock, Item, LinearMark, Program, Qualifiers, Span, StateTransition,
+    UnresolvedEffect, Visibility, Why,
 };
 use crate::domain::body::parse_body;
 use crate::domain::effect_names::declared_as;
@@ -2731,7 +2732,8 @@ impl RawCode<'_> {
                 docs: Vec::new(),
                 inner_docs: Vec::new(),
                 attrs: Vec::new(),
-                visibility: String::new(),
+                visibility: Visibility::default(),
+                qualifiers: Qualifiers::default(),
                 name,
                 generics: String::new(),
                 params: "()".to_string(),

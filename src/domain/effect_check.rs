@@ -97,8 +97,7 @@ pub fn check_with(program: &Program, symbols: &Symbols) -> Vec<Diagnostic> {
         }
 
         // Async / Blocking exclusion: async functions cannot declare `Blocking` directly.
-        let is_async = declared(Effect::Async).is_some()
-            || func.visibility.split_whitespace().any(|w| w == "async");
+        let is_async = declared(Effect::Async).is_some() || func.qualifiers.is_async;
         if is_async && let Some(blocking) = declared(Effect::Blocking) {
             let open = symbols.open_effects(func, &placed.module);
             let blocking = symbols.shown(blocking, &open);

@@ -19,14 +19,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use proc_macro2::TokenStream;
 use quote::{ToTokens, quote};
 use serde::Serialize;
-use syn::parse::{ParseStream, Parser};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 
-use crate::domain::ast::{FnDecl, Item, Program};
+use crate::domain::ast::{FnDecl, Item, Program, Visibility};
 use crate::domain::body::parse_body;
 use crate::domain::cfg::{Atom, On, Pred};
 use crate::domain::cfg_solve::{Found, Lit, Solver};
@@ -643,15 +641,17 @@ impl Space {
 }
 
 /// The module that what is written so in `module` can be seen in.
-fn seen_of(visibility: &str, module: &str) -> String {
-    let read = |input: ParseStream<'_>| {
-        let vis = input.parse::<syn::Visibility>()?;
-        // `const `, `async `.
-        input.parse::<TokenStream>()?;
-        Ok(vis)
+fn seen_of(visibility: &Visibility, module: &str) -> String {
+    let public = || syn::Visibility::Public(Default::default());
+    let vis = match visibility {
+        Visibility::Private => syn::Visibility::Inherited,
+        Visibility::Public => public(),
+        // What syn cannot read (`pub(a::b)`) is refused by rustc, and counts as `pub`.
+        Visibility::Limited(_) => {
+            syn::parse_str(&visibility.to_string()).unwrap_or_else(|_| public())
+        }
     };
-    let vis = read.parse_str(visibility);
-    seen_in(&vis.unwrap_or(syn::Visibility::Inherited), module)
+    seen_in(&vis, module)
 }
 
 fn vis_of(item: &syn::Item) -> &syn::Visibility {
@@ -1204,6 +1204,15 @@ mod tests {
         items
             .map(|(nth, pred)| format!("#[cfg({pred})]\nfn f{nth}() {{}}\n"))
             .collect()
+    }
+
+    #[test]
+    fn a_visibility_that_syn_cannot_read_is_seen_as_pub() {
+        let unreadable = Visibility::Limited("(a::b)".to_string());
+        assert_eq!(
+            seen_of(&unreadable, "m::n"),
+            seen_of(&Visibility::Public, "m::n")
+        );
     }
 
     #[test]
