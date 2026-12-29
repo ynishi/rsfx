@@ -26,7 +26,7 @@ use crate::domain::macros::expanded;
 use crate::domain::no_alloc::uses_and_names;
 use crate::domain::std_effects::is_prelude;
 use crate::domain::symbols::{
-    Callee, Found, Imports, Placed, Receiver, Symbols, is_std, params_of, submodule,
+    Callee, Found, Imports, Open, Placed, Receiver, Symbols, is_std, params_of, submodule,
 };
 use crate::domain::types::Reading;
 
@@ -446,6 +446,8 @@ impl Scope<'_> {
             return Err(why.clone());
         }
         if let Some(effect) = func.effects.iter().next() {
+            let open = self.symbols.open_effects(func, &placed.module);
+            let effect = self.symbols.shown(effect, &open);
             return Err(format!("it has the effect `{effect}`"));
         }
         if placed.of_trait {
@@ -569,9 +571,13 @@ impl Scope<'_> {
             Callee::Ambiguous => Err(format!(
                 "it calls `{called}`, of which there is more than one"
             )),
-            Callee::Std(effect) => Err(format!(
-                "it calls `{called}`, which has the effect `{effect}`"
-            )),
+            Callee::Std(effect) => {
+                // What calls it has no `with`, and so no type parameter in one.
+                let effect = self.symbols.shown(&effect, &Open::new());
+                Err(format!(
+                    "it calls `{called}`, which has the effect `{effect}`"
+                ))
+            }
             Callee::Unknown => {
                 let on = on.pointee();
                 let derived = matches!(
@@ -1533,6 +1539,15 @@ fn proved(n: u64) -> u64 ensures result == n {{ n }}
             (
                 "fn f(n: u64) -> u64 with { Clock } ensures result >= n { n + Clock::now() }",
                 "it has the effect `Clock`",
+            ),
+            // The program has an effect of that name, which these are not.
+            (
+                "fn f(n: u64) -> u64 with { std::Clock } ensures result == n { n }",
+                "it has the effect `std::Clock`",
+            ),
+            (
+                "fn f(t: &std::time::Instant) requires true { t.elapsed(); }",
+                "it calls `elapsed`, which has the effect `std::Clock`",
             ),
             ("fn f(n: u64) -> u64 ensures result == n { plain(n) }", ""),
             ("fn f(o: &Own) -> u64 ensures result == o.n { o.get() }", ""),

@@ -284,15 +284,37 @@ fn main() {{
     })
 }
 
-/// The effects there is a mock for: a `Clock` and a `Draw` with the one method the mock has.
-fn mocked_effects(program: &Program) -> BTreeMap<Effect, bool> {
-    fn collect(program: &Program, mocked: &mut BTreeMap<Effect, bool>) {
+/// A handler `rsfx test` has of its own: a `Clock` or a `Draw` with the one method it has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuiltInMock {
+    Clock,
+    Draw,
+}
+
+impl BuiltInMock {
+    /// Its `impl`, to stand beside the trait.
+    fn handler(self) -> &'static str {
+        match self {
+            Self::Clock => {
+                "\nimpl Clock for crate::__RsfxSimClock {\n    fn now(&self) -> u64 { self.0 }\n}\n"
+            }
+            Self::Draw => {
+                "\nimpl Draw for crate::__RsfxSimDraw {\n    fn next_u64(&mut self) -> u64 { self.0.next_u64() }\n}\n"
+            }
+        }
+    }
+}
+
+/// Which built-in mock each effect trait of the program has.
+fn mocked_effects(program: &Program) -> BTreeMap<Effect, Option<BuiltInMock>> {
+    fn collect(program: &Program, mocked: &mut BTreeMap<Effect, Option<BuiltInMock>>) {
         for item in &program.items {
             match item {
                 Item::EffectTrait(decl) => {
-                    let fits = mock_of(decl).is_some();
-                    let all_fit = mocked.entry(decl.effect.clone()).or_insert(true);
-                    *all_fit &= fits;
+                    let fits = mock_of(decl);
+                    let known = mocked.entry(decl.effect.clone()).or_insert(fits);
+                    // Of one that is declared more than once, each has to fit.
+                    *known = known.and(fits);
                 }
                 Item::ModInline { program, .. } => collect(program, mocked),
                 _ => {}
@@ -304,8 +326,8 @@ fn mocked_effects(program: &Program) -> BTreeMap<Effect, bool> {
     mocked
 }
 
-/// The handler `rsfx test` gives for an effect trait, to stand beside the trait.
-fn mock_of(decl: &EffectTraitDecl) -> Option<&'static str> {
+/// The built-in mock that can handle an effect trait.
+fn mock_of(decl: &EffectTraitDecl) -> Option<BuiltInMock> {
     let [method] = decl.methods.as_slice() else {
         return None;
     };
@@ -338,12 +360,8 @@ fn mock_of(decl: &EffectTraitDecl) -> Option<&'static str> {
         return None;
     }
     match (decl.name.as_str(), method.name.as_str(), method.takes_mut) {
-        ("Clock", "now", false) => Some(
-            "\nimpl Clock for crate::__RsfxSimClock {\n    fn now(&self) -> u64 { self.0 }\n}\n",
-        ),
-        ("Draw", "next_u64", true) => Some(
-            "\nimpl Draw for crate::__RsfxSimDraw {\n    fn next_u64(&mut self) -> u64 { self.0.next_u64() }\n}\n",
-        ),
+        ("Clock", "now", false) => Some(BuiltInMock::Clock),
+        ("Draw", "next_u64", true) => Some(BuiltInMock::Draw),
         _ => None,
     }
 }
@@ -357,8 +375,8 @@ struct Walk<'a> {
     /// The types of the program that inputs are made of.
     needed: BTreeSet<(String, String)>,
     asked: &'a Asked,
-    /// Whether each effect trait of the program has a mock.
-    mocked: BTreeMap<Effect, bool>,
+    /// The built-in mock of each effect trait of the program.
+    mocked: BTreeMap<Effect, Option<BuiltInMock>>,
     properties: Vec<String>,
     /// The properties that cannot be run, and why.
     skipped: Vec<(String, String)>,
@@ -522,7 +540,9 @@ impl Walk<'_> {
         let mut calls = String::new();
         for item in &program.items {
             match item {
-                Item::EffectTrait(decl) => end.push_str(mock_of(decl).unwrap_or_default()),
+                Item::EffectTrait(decl) => {
+                    end.push_str(mock_of(decl).map_or("", BuiltInMock::handler));
+                }
                 Item::Function(func) => {
                     let placed = Placed::function(func, module);
                     if let Some((runner, name, kind)) =
@@ -690,13 +710,17 @@ impl Walk<'_> {
         Ok(Some((runner, name, kind)))
     }
 
+    /// Whether there is something to handle an effect with: a built-in mock, or a marked type.
+    fn has_mock(&self, effect: &Effect) -> bool {
+        let built_in = self.mocked.get(effect).copied().flatten();
+        built_in.is_some() || self.mock_for(effect).is_some()
+    }
+
     /// Why a function is not tried whose mock is there in another way.
     fn without_its_mock(&self, func: &FnDecl) -> Option<String> {
         let is_left_out = |effect: &&Effect| {
             let mocks = self.left_out.mocks.iter().flatten();
-            let has_mock =
-                self.mocked.get(effect) == Some(&true) || self.mock_for(effect).is_some();
-            !has_mock && mocks.into_iter().any(|of| self.symbols.covers(of, effect))
+            !self.has_mock(effect) && mocks.into_iter().any(|of| self.symbols.covers(of, effect))
         };
         let effect = func.effects.iter().find(is_left_out);
         effect.map(|_| "the `cfg` of its mock leaves it out".to_string())
@@ -704,14 +728,12 @@ impl Walk<'_> {
 
     /// Why a function that nobody asked to be tested is not: it would reach outside.
     fn not_unasked(&self, func: &FnDecl) -> Option<String> {
-        let has_mock = |effect: &&Effect| {
-            self.mocked.get(effect) == Some(&true) || self.mock_for(effect).is_some()
-        };
-        let effect = func.effects.iter().find(|effect| !has_mock(effect))?;
+        let effect = func.effects.iter().find(|effect| !self.has_mock(effect))?;
         let mark = match self.declared.contains_key(effect) {
             true => format!(" (`#[mock({effect})]` marks a type as one)"),
             false => String::new(),
         };
+        let effect = self.symbols.shown(effect, &Open::new());
         Some(format!(
             "it has the effect `{effect}`, for which there is no mock{mark}"
         ))
@@ -776,7 +798,7 @@ fn emit_property_runner(
     property: &Property<'_>,
     program: &Program,
     symbols: &Symbols,
-    mocked: &BTreeMap<Effect, bool>,
+    mocked: &BTreeMap<Effect, Option<BuiltInMock>>,
     out: &mut String,
 ) -> Result<()> {
     let &Property {
@@ -814,16 +836,16 @@ fn emit_property_runner(
             cap_args.push(format!("{borrow} *__rsfx_mock_{}", mock.id));
             continue;
         }
-        match (&effect, mocked.get(&effect)) {
-            (Effect::Clock, Some(true)) => {
+        match mocked.get(&effect).copied().flatten() {
+            Some(BuiltInMock::Clock) => {
                 cap_setup.push_str("        let mut __sim_clock = __RsfxSimClock(case_rng.next_u64() % 10_000_000);\n");
                 cap_args.push(format!("{borrow} __sim_clock"));
             }
-            (_, Some(true)) => {
+            Some(BuiltInMock::Draw) => {
                 cap_setup.push_str("        let mut __sim_draw = __RsfxSimDraw(__RsfxRng::new(case_seed ^ 0x9E37_79B9_7F4A_7C15));\n");
                 cap_args.push(format!("{borrow} __sim_draw"));
             }
-            _ => bail!(
+            None => bail!(
                 "property `{name}` requires effect `{effect}`, which has no mock: mark a type that handles it with `#[mock({effect})]` (built in are a `Clock` with `fn now(&self) -> u64` alone and a `Draw` with `fn next_u64(&mut self) -> u64` alone)"
             ),
         }

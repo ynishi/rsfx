@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use anyhow::{Result, bail};
@@ -25,6 +25,7 @@ pub fn read_source(source: &str) -> Result<Program> {
         file: None,
         items,
         mocks: Vec::new(),
+        taken: BTreeMap::new(),
     };
     note_mocks(&mut program);
     Ok(program)
@@ -339,6 +340,7 @@ impl<'a> Parser<'a> {
                 file: None,
                 items,
                 mocks: Vec::new(),
+                taken: BTreeMap::new(),
             },
             span: Span::new(start_line),
         })
@@ -656,7 +658,7 @@ impl<'a> Parser<'a> {
 
         Ok(EffectTraitDecl {
             docs,
-            effect: Effect::parse(&name),
+            effect: Effect::Custom(name.clone()),
             name,
             raw_trait,
             methods,

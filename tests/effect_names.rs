@@ -288,7 +288,7 @@ fn too(at: &str, name: &str, module: &str, first: &str) -> String {
 /// What `E0114` says of `Fs` and `FS`.
 fn built_in(at: &str, name: &str, first_name: &str, module: &str, first: &str) -> String {
     format!(
-        "error[E0114] {at}: effect `{name}` is the same built-in effect as `{first_name}`, which is declared in {module} ({first}): keep one of them"
+        "error[E0114] {at}: effect `{name}` has the name of the same built-in effect as `{first_name}`, which is declared in {module} ({first}): keep one of them"
     )
 }
 
@@ -538,4 +538,66 @@ fn a_second_effect_on_the_line_of_a_body_keeps_rustc_and_verus_out() {
 fn an_effect_may_have_the_name_of_an_alias_or_of_a_plain_trait() {
     let main = "mod a { #[effect] pub trait Store { fn put(&self); } }\nmod b { pub type Store = { Console }; }\nmod c { pub trait Store {} }\nfn main() {}\n";
     assert_eq!(checked("not-twice", &[("main.rsfx", main)]), ["OK"]);
+}
+
+/// The lines of what was said that name an error.
+fn errors(said: &[String]) -> Vec<&str> {
+    let lines = said.iter().map(String::as_str);
+    lines.filter(|line| line.starts_with("error[")).collect()
+}
+
+#[test]
+fn an_effect_of_the_program_named_clock_and_the_one_of_rsfx_run_side_by_side() {
+    let main = "#[effect]\ntrait Clock { fn now(&self) -> u64; }\nstruct Fixed;\nimpl Clock for Fixed { fn now(&self) -> u64 { 7 } }\nfn stamp() -> u64 with { Clock } { Clock::now() }\nfn main() with { Console, std::Clock } {\n    using Clock = Fixed;\n    let _ = std::time::SystemTime::now();\n    println!(\"stamp {}\", stamp());\n}\n";
+    let said = said_by("run", "own-clock", &[("main.rsfx", main)]);
+    assert!(said.iter().any(|line| line == "stamp 7"), "{said:#?}");
+}
+
+#[test]
+fn an_effect_of_the_program_is_provided_under_the_other_name_of_the_built_in_one() {
+    let main = "#[effect]\ntrait Fs { fn read(&self) -> u8; }\nstruct Mem;\nimpl Fs for Mem { fn read(&self) -> u8 { 1 } }\nfn load() -> u8 with { FS } { Fs::read() }\nfn main() with { Console } {\n    using FS = Mem;\n    println!(\"load {}\", load());\n}\n";
+    let said = said_by("run", "own-fs", &[("main.rsfx", main)]);
+    assert!(said.iter().any(|line| line == "load 1"), "{said:#?}");
+}
+
+#[test]
+fn a_using_stands_for_the_same_effect_as_a_with_where_a_cfg_leaves_out_its_declaration() {
+    let main = "#[cfg(unix)]\nmod ports { #[effect] pub trait Fs { fn read(&self) -> u8; } }\nstruct M;\n#[cfg(unix)]\nimpl ports::Fs for M { fn read(&self) -> u8 { 1 } }\nfn load() -> u8 with { FS } { 1 }\nfn main() with { Console } {\n    using FS = M;\n    println!(\"{}\", load());\n}\n";
+    let said = checked("cfg-using", &[("main.rsfx", main)]);
+    assert!(
+        !said.iter().any(|line| line.contains("[E0101]")),
+        "{said:#?}"
+    );
+    // The way without the declaration was looked at, and the name is said as it is written.
+    let missing = "warning[E0106] main.rsfx:8: `using FS` names no `#[effect]` trait or struct";
+    assert!(
+        said.iter().any(|line| line.starts_with(missing)),
+        "{said:#?}"
+    );
+}
+
+#[test]
+fn a_name_a_cfg_takes_is_taken_in_every_way_of_the_program() {
+    let clock = "#[cfg(unix)]\nmod ports { #[effect] pub trait Clock { fn now(&self) -> u64; } }\n";
+    let main = format!(
+        "{clock}fn stamp() -> std::time::SystemTime with {{}} {{ std::time::SystemTime::now() }}\nfn main() {{}}\n"
+    );
+    let said = checked("cfg-clock", &[("main.rsfx", &main)]);
+    assert_eq!(
+        errors(&said),
+        [
+            "error[E0101] main.rsfx:3: function `stamp` calls function `std::time::SystemTime::now` requiring effect `std::Clock`, which is not declared in `with { ... }`; `Clock` is an `#[effect]` of the program, and does not stand for it"
+        ],
+        "{said:#?}"
+    );
+
+    let main = format!(
+        "{clock}fn stamp() -> std::time::SystemTime with {{ std::Clock }} {{ std::time::SystemTime::now() }}\n#[cfg(not(unix))]\nfn bad() with {{}} {{ let _ = std::fs::read(\"x\"); }}\nfn main() {{}}\n"
+    );
+    let said = checked("cfg-std-clock", &[("main.rsfx", &main)]);
+    let errors = errors(&said);
+    assert!(
+        errors.len() == 1 && errors[0].contains("error[E0101]") && errors[0].contains("`bad`"),
+        "{said:#?}"
+    );
 }

@@ -17,6 +17,7 @@ use crate::domain::ast::{
     Given, ImplBlock, Item, LinearMark, Program, Span, StateTransition, UnresolvedEffect, Why,
 };
 use crate::domain::body::parse_body;
+use crate::domain::effect_names::declared_as;
 use crate::domain::std_effects::{
     is_cell, outside_effect, static_effect, std_effect, std_method_effect,
 };
@@ -352,6 +353,15 @@ pub enum Receiver {
 /// the effects they are bound by. Its caller says which effect each is.
 pub type Open = BTreeMap<Effect, Vec<Effect>>;
 
+/// What has the name of an effect of rsfx, by its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Taker<'a> {
+    /// A type parameter of the function.
+    TypeParam(&'a str),
+    /// An `#[effect]` of the program.
+    Declared(&'a str),
+}
+
 #[derive(Debug, Clone)]
 pub struct FnSig {
     pub module: String,
@@ -466,6 +476,8 @@ pub struct Symbols {
     led: RefCell<HashMap<(String, Vec<String>, usize), Vec<Found>>>,
     /// The functions of `extern "C" { .. }`, with the module they are in.
     foreign: Vec<(String, String)>,
+    /// [`Program::taken`].
+    taken: BTreeMap<Effect, String>,
 }
 
 /// What a `use` of a module leads to.
@@ -692,7 +704,10 @@ impl Symbols {
     }
 
     pub fn of(program: &Program) -> Self {
-        let mut symbols = Self::default();
+        let mut symbols = Self {
+            taken: program.taken.clone(),
+            ..Self::default()
+        };
         symbols.collect_names(program, "", None);
         symbols.collect_drops(program, "");
         symbols.settle_types();
@@ -824,7 +839,7 @@ impl Symbols {
                     self.collect_raw_names(&decl.raw_struct, module);
                 }
                 Item::EffectStruct(decl) => {
-                    let effect = Effect::parse(&decl.name);
+                    let effect = Effect::Custom(decl.name.clone());
                     self.effects.insert(decl.name.clone(), effect.clone());
                     self.port_structs.insert(effect, PortStruct::default());
                     self.collect_raw_names(&decl.raw_struct, module);
@@ -1981,7 +1996,7 @@ impl Symbols {
         let bounds = bounds_of(&head.sig.generics);
         let params = func.type_params().into_iter();
         params
-            .map(|name| (Effect::parse(&name), name))
+            .map(|name| (Effect::Custom(name.clone()), name))
             .filter(|(effect, _)| func.effects.contains(effect))
             .map(|(effect, name)| {
                 let bound = bounds.get(&name).into_iter();
@@ -2044,7 +2059,8 @@ impl Symbols {
                         is_generic: read.generics.type_params().next().is_some()
                             || read.generics.const_params().next().is_some(),
                     };
-                    self.port_structs.insert(Effect::parse(&decl.name), known);
+                    self.port_structs
+                        .insert(Effect::Custom(decl.name.clone()), known);
                 }
                 Item::ModInline { name, program, .. } => {
                     self.collect_held(program, &submodule(module, name));
@@ -2462,6 +2478,39 @@ impl Symbols {
 
     pub fn is_capability(&self, effect: &Effect, open: &Open) -> bool {
         open.contains_key(effect) || self.effects.values().any(|known| known == effect)
+    }
+
+    /// The effect `using <name> = ..` hands a handler for: one of the program, which the name
+    /// stands for as in a `with`, and never one of rsfx.
+    pub fn used_as(&self, name: &str) -> Effect {
+        let here = declared_as(name, self.effects.keys().map(String::as_str));
+        // A `with` is settled on the whole program. Where a `#[cfg(..)]` leaves the declaration
+        // out of this way of it, the name still stands for the same one.
+        let anywhere = || declared_as(name, self.taken.values().map(String::as_str));
+        let declared = here.or_else(anywhere).unwrap_or(name);
+        Effect::Custom(declared.to_string())
+    }
+
+    /// Who has the name of this effect of rsfx where a function has these type parameters in its
+    /// `with`, so that the name alone does not stand for it.
+    pub fn taker<'a>(&'a self, effect: &Effect, open: &'a Open) -> Option<Taker<'a>> {
+        if matches!(effect, Effect::Custom(_)) {
+            return None;
+        }
+        let mut params = open.keys();
+        let param = params.find(|param| Effect::of_rsfx(param.name()).as_ref() == Some(effect));
+        match param {
+            Some(param) => Some(Taker::TypeParam(param.name())),
+            None => self.taken.get(effect).map(|name| Taker::Declared(name)),
+        }
+    }
+
+    /// The name of an effect as it is said: `std::Clock` for one of rsfx whose name is taken.
+    pub fn shown(&self, effect: &Effect, open: &Open) -> String {
+        match self.taker(effect, open) {
+            Some(_) => format!("std::{effect}"),
+            None => effect.to_string(),
+        }
     }
 
     /// The effects of a set that are passed as capabilities, with whether they are `mut`.

@@ -170,8 +170,11 @@ impl Finder<'_> {
     }
 
     fn lacks_effect(&self, effect: &Effect) -> bool {
-        let name = effect.to_string();
-        self.anywhere.names.effects.contains(&name) && !self.there.effects.contains(&name)
+        // One of rsfx is there in every way, whatever trait of its name another way has.
+        let Effect::Custom(name) = effect else {
+            return false;
+        };
+        self.anywhere.names.effects.contains(name) && !self.there.effects.contains(name)
     }
 
     fn first_of(
@@ -257,9 +260,11 @@ impl Finder<'_> {
         }
         let line = |at: usize| first + func.body[..at].matches('\n').count();
         for using in body.usings.values() {
-            if self.lacks_effect(&using.effect) {
+            // Which effect it is where every way is looked at.
+            let effect = self.anywhere.symbols.used_as(&using.name);
+            if self.lacks_effect(&effect) {
                 let line = line(using.header.start);
-                return Some(doubt(using.effect.to_string(), file, line));
+                return Some(doubt(effect.to_string(), file, line));
             }
         }
         let reading = flow::read(placed, self.symbols);
@@ -560,6 +565,12 @@ mod tests {
                 "#[cfg(a)] mod m { #[effect] pub trait P { fn go(&self); } }\nfn f() with { P } {}"
                     .to_string(),
                 "P",
+            ),
+            // `FS` and `Fs` are one name, also where the effect is not there.
+            (
+                "#[cfg(a)] mod m { #[effect] pub trait Fs { fn go(&self); } }\nstruct M;\nfn f() { using FS = M; }"
+                    .to_string(),
+                "Fs",
             ),
             (
                 "fn f() { #[cfg(a)] let n = 1; g(n) }\nfn g(n: u8) {}".to_string(),
