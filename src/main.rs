@@ -23,6 +23,7 @@ use domain::pbt_lower::Asked;
 #[derive(Parser)]
 #[command(
     name = "rsfx",
+    version,
     about = "Minimal Pure-Rust-based effect, linear, and Verus contract compiler"
 )]
 struct Cli {

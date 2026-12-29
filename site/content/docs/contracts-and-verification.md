@@ -25,6 +25,32 @@ Fields are told apart by the type of the value, not by their name: `note.raw` of
 
 Code that `#[derive(...)]` makes is not looked at. A `macro_rules!` counts as code of the module that defines it.
 
+## Rules for the functions of a module
+
+Three more attributes hold for every function and method of a module, and of the modules inside of it. A function that has a reason to be left out says so with an attribute that gives the reason:
+
+{{< file-example "strict_rules.rsfx" >}}
+
+| Rule | What `rsfx check` refuses | Opt-out |
+|---|---|---|
+| `#[require_contracts]` | a public function without a `requires` or `ensures` that says something (`E0403`) | `#[no_contract = "<reason>"]` |
+| `#[no_swallow]` | what drops the error of a `Result` without a word (`E0408`) | `#[allow_swallow = "<reason>"]` |
+| `#[no_wildcard_match]` | a catch-all arm that hides variants of an enum of the program (`E0410`) | `#[allow_wildcard_match = "<reason>"]` |
+
+`#[no_swallow]` and `#[no_wildcard_match]` may also stand at a single function or method. An opt-out without a reason is an error (`E0407`, `E0409`, `E0411`), and one that is not needed gives a warning (`W0402`, `W0403`, `W0404`), so that none is left behind.
+
+### Contracts that say nothing
+
+`ensures true` is no contract. `rsfx check` warns (`W0401`) of a clause that is always `true`, of `requires false`, and of one that speaks of no argument, `self`, `const` generic, or `result`. Such a clause does not satisfy `#[require_contracts]`.
+
+### Errors that are dropped (`#[no_swallow]`)
+
+These are refused of a `Result`: `.ok()`, `.unwrap_or(..)`, `.unwrap_or_default()`, `.unwrap_or_else(..)`, `let _ = ..`, a `match` with an arm that passes over the error (`Err(_) => 0`), and an `if let Ok(..) = ..` without an `else`. Hand the error on with `?`, or do something with it in `Err(e) => ..`. The same of an `Option` is free.
+
+### Catch-all arms (`#[no_wildcard_match]`)
+
+Rust asks for every variant of an enum in a `match`, until there is a `_ => ..`: a variant that is added later goes there without a word. The error names the variants that the arm hides; write them out. This holds for enums of the program, and not for those of other crates. An arm with a guard, a `_` in a part of a pattern (`(Token::Ident, _)`), `if let` and `matches!` are free.
+
 ## Allocation-free hot paths (`#[no_alloc]`)
 
 Mark performance-critical modules or functions with `#[no_alloc]` to reject heap allocations statically:
@@ -42,6 +68,8 @@ Run it with:
 ```sh
 rsfx test examples/pbt_chemistry.rsfx
 ```
+
+A function that ran without a panic, but has nothing that could have failed, is no `PASS`. `rsfx test` says `SMOKE` of it, and counts it apart: give it an `ensures`, let the `#[property]` return a `bool`, or write an `assert!` in it.
 
 A test may pass though every input took the same way, such as a parser that refused them all. `covers <expr>`, written beside `requires` and `ensures`, names a condition that at least one passing case has to meet (`covers result.is_ok()`); when none does, `rsfx test` says `UNCOVERED` and fails. It is a plain Rust expression over the arguments and `result`, in which `old(...)` may stand, too. It is no promise to callers: it is left out of `emit-rust`, `build`, `run`, and Verus, and does not satisfy `#[require_contracts]`.
 
