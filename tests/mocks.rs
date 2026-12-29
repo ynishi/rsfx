@@ -26,6 +26,20 @@ fn rsfx(name: &str, command: &str, program: &str) -> (bool, String) {
     )
 }
 
+/// The Rust made of the `main.rsfx` that [`rsfx`] left under `name`, also where there are errors.
+fn emitted(name: &str) -> String {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("mocks")
+        .join(name);
+    let args = ["--work-dir", "work", "emit-rust", "--force", "main.rsfx"];
+    let out = Command::new(env!("CARGO_BIN_EXE_rsfx"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
 const BANK: &str = r#"
 mod ports {
     #[effect] pub trait Read { fn balance(&self, of: &str) -> Option<u64>; }
@@ -137,4 +151,52 @@ fn a_mock_that_cannot_stand_for_its_effect_is_said() {
         &format!("{ports}\n#[mock(\n  C)]\nstruct M;\nfn x() {{ let n: u64 = \"\"; }}"),
     );
     assert!(!ok && text.contains("error[E0103] main.rsfx:4: `M` is marked as a mock of `C`, which is no `#[effect] trait`"), "{text}");
+}
+
+#[test]
+fn what_a_mark_names_is_read_or_said_to_be_unreadable() {
+    let nothing = "`Fixed` is marked as a mock of nothing: write `#[mock(Effect)]`";
+    // No effect is declared, so that each name that is read is said.
+    let clock = "`Fixed` is marked as a mock of `Clock`, which is no `#[effect] trait`";
+    let store = "`Fixed` is marked as a mock of `Store`, which is no `#[effect] trait`";
+    // Why it cannot be read is in the words of `syn`, but for the type arguments.
+    let unreadable = "`#[mock(..)]` on `Fixed` cannot be read (";
+    let typed = "`#[mock(..)]` on `Fixed` cannot be read (an effect takes no type arguments): write `#[mock(Effect)]`, or `#[mock(One, Two)]`";
+    let behind = "#[derive(Debug)]\n#[allow(dead_code)]\n#[mock(\"Clock\")]";
+    for (at, (mark, line, said)) in [
+        ("#[mock]", 2, &[nothing][..]),
+        ("#[mock()]", 2, &[nothing]),
+        ("#[mock(Clock)]", 2, &[clock]),
+        ("#[mock(a::Clock, Store,)]", 2, &[clock, store]),
+        ("#[mock{Clock}]", 2, &[clock]),
+        ("#[mock = \"Clock\"]", 2, &[unreadable]),
+        ("#[mock(1 + 2)]", 2, &[unreadable]),
+        ("#[mock(\"Clock\")]", 2, &[unreadable]),
+        ("#[mock(Clock Store)]", 2, &[unreadable]),
+        ("#[mock(Clock<u8>)]", 2, &[typed]),
+        (behind, 4, &[unreadable]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("mark-{at}");
+        let (ok, text) = rsfx(&name, "check", &format!("\n{mark}\nstruct Fixed;"));
+        assert!(!ok, "{mark}: {text}");
+        for said in said {
+            let said = format!("error[E0103] main.rsfx:{line}: {said}");
+            assert!(text.contains(&said), "{mark}: {text}");
+            // The reason is there, whatever its words, and the form to write behind it.
+            if let Some((_, reason)) = text.split_once(unreadable) {
+                assert!(!reason.starts_with(')'), "{mark}: {text}");
+                let form = "): write `#[mock(Effect)]`, or `#[mock(One, Two)]`\n";
+                assert!(reason.contains(form), "{mark}: {text}");
+            }
+        }
+        assert_eq!(text.matches("error[").count(), said.len(), "{mark}: {text}");
+        let rust = emitted(&name);
+        assert!(
+            rust.contains("struct Fixed") && !rust.contains("mock"),
+            "{mark}: {rust}"
+        );
+    }
 }
