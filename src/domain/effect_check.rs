@@ -1,5 +1,10 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use quote::{ToTokens, quote};
+
 use crate::domain::ast::{
-    ContractKind, Diagnostic, Effect, EffectGrade, EffectSet, Item, Program, UnresolvedEffect,
+    ContractKind, Diagnostic, Effect, EffectGrade, EffectSet, EffectTraitDecl, Item, Program,
+    StateTransition, StructDecl, UnresolvedEffect,
 };
 use crate::domain::contract_check::{ContractSubstance, VacuousReason, classify_contract};
 use crate::domain::flow::analyze;
@@ -10,7 +15,7 @@ use crate::domain::no_alloc::check_no_alloc;
 use crate::domain::no_swallow::check_no_swallow;
 use crate::domain::no_wildcard_match::check_no_wildcard_match;
 use crate::domain::seal_fields::check_seal_fields;
-use crate::domain::symbols::{Placed, Symbols};
+use crate::domain::symbols::{Placed, Symbols, Ty, names_of, submodule};
 
 /// Verify effect containment, STM isolation, linear resource consumption (1-to-1), that a
 /// `#[linear(ghost)]` holds nothing at run time ([`ghost`](crate::domain::ghost)),
@@ -21,7 +26,14 @@ use crate::domain::symbols::{Placed, Symbols};
 /// and vacuous contract warnings (`W0401`: `requires`/`ensures`/`covers` that are always `true`,
 /// `requires false` and `covers false`, those that reference no parameter, `self`, `const` generic,
 /// or `result`, and a `covers` that references only the verdict of a `#[property]`).
+///
+/// Where [`effects_declared_twice`] reports anything, that is all that is said.
 pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
+    // What would be said of effects that are mixed up is not to be trusted.
+    let twice = effects_declared_twice(program);
+    if !twice.is_empty() {
+        return twice;
+    }
     let symbols = Symbols::of(program);
     let mut diagnostics = Vec::new();
     check_linear_not_copied(program, None, &mut diagnostics);
@@ -112,6 +124,186 @@ pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
     }
 
     diagnostics
+}
+
+/// Two `#[effect]` declarations that stand for one [`Effect`] and are not the same (`E0114`): each
+/// is said at the later one, with the place of the first.
+///
+/// An effect is known by its name alone, so what is known of one of the two would be said of the
+/// other. They are not the same where they are in modules of two paths, are written with two names
+/// (`Fs` and `FS`), or say something else of the effect: its operations, but for their bodies, its
+/// supertraits, or the generics and fields of an `#[effect] struct`. Two that are the same in all
+/// of this, as where a `#[cfg(..)]` chooses one of them, are one. To mend it, give one effect a
+/// name of its own, or write both declarations the same.
+pub fn effects_declared_twice(program: &Program) -> Vec<Diagnostic> {
+    let mut all = Vec::new();
+    declared_effects(program, "", None, &mut all);
+    let mut firsts: BTreeMap<&Effect, &DeclaredEffect<'_>> = BTreeMap::new();
+    let mut diagnostics = Vec::new();
+    for later in &all {
+        let first = *firsts.entry(&later.effect).or_insert(later);
+        let (name, first_name) = (later.name, first.name);
+        let module = module_said(&first.module);
+        let place = first.place();
+        let message = if name != first_name {
+            format!(
+                "effect `{name}` is the same built-in effect as `{first_name}`, which is declared in {module} ({place}): keep one of them"
+            )
+        } else if later.module != first.module {
+            format!(
+                "effect `{name}` is declared in {module}, too ({place}): rsfx knows an effect by its name alone, so give one of them another"
+            )
+        } else if later.known != first.known {
+            format!(
+                "effect `{name}` is declared in {module} more than once, and not the same each time ({place}): write both the same"
+            )
+        } else {
+            continue;
+        };
+        let said = Diagnostic::new("E0114", message, later.line);
+        diagnostics.push(said.in_file(later.file));
+    }
+    diagnostics
+}
+
+/// One `#[effect]` declaration, and where it is.
+struct DeclaredEffect<'a> {
+    effect: Effect,
+    name: &'a str,
+    module: String,
+    file: Option<&'a str>,
+    line: usize,
+    known: KnownEffect<'a>,
+}
+
+impl DeclaredEffect<'_> {
+    fn place(&self) -> String {
+        match self.file {
+            Some(file) => format!("{file}:{}", self.line),
+            None => format!("line {}", self.line),
+        }
+    }
+}
+
+/// What rsfx knows of an effect from one declaration of it. What cannot be read, which rustc says,
+/// is compared by its text.
+#[derive(PartialEq)]
+enum KnownEffect<'a> {
+    Trait {
+        ops: BTreeMap<&'a str, KnownOp<'a>>,
+        supers: Result<BTreeSet<Vec<String>>, &'a str>,
+    },
+    Struct(Result<KnownPorts, &'a str>),
+}
+
+#[derive(PartialEq)]
+struct KnownOp<'a> {
+    takes_mut: bool,
+    returns: Option<Result<Ty, &'a str>>,
+    transition: Option<&'a StateTransition>,
+    given: &'a EffectSet,
+    unresolved: &'a [UnresolvedEffect],
+}
+
+#[derive(PartialEq)]
+struct KnownPorts {
+    /// The bounds of a type parameter say what port a field of it is.
+    generics: String,
+    /// The name and the type of each field.
+    fields: Vec<(Option<String>, String)>,
+}
+
+impl<'a> KnownEffect<'a> {
+    fn of_trait(decl: &'a EffectTraitDecl) -> Self {
+        let ops = decl.methods.iter().map(|method| {
+            let returns = method.return_type.as_deref();
+            let op = KnownOp {
+                takes_mut: method.takes_mut,
+                returns: returns.map(|text| Ty::parse_full(text).ok_or(text)),
+                transition: method.transition.as_ref(),
+                given: &method.effects,
+                unresolved: &method.unresolved,
+            };
+            (method.name.as_str(), op)
+        });
+        let supers = match syn::parse_str::<syn::ItemTrait>(&decl.raw_trait) {
+            Ok(read) => {
+                let traits = read.supertraits.iter().filter_map(|bound| match bound {
+                    syn::TypeParamBound::Trait(bound) => Some(names_of(&bound.path)),
+                    _ => None,
+                });
+                Ok(traits.collect())
+            }
+            Err(_) => Err(decl.raw_trait.as_str()),
+        };
+        Self::Trait {
+            ops: ops.collect(),
+            supers,
+        }
+    }
+
+    fn of_struct(decl: &'a StructDecl) -> Self {
+        let Ok(read) = syn::parse_str::<syn::ItemStruct>(&decl.raw_struct) else {
+            return Self::Struct(Err(&decl.raw_struct));
+        };
+        let (generics, bounds) = (&read.generics, &read.generics.where_clause);
+        let fields = read.fields.iter().map(|field| {
+            let name = field.ident.as_ref().map(ToString::to_string);
+            (name, field.ty.to_token_stream().to_string())
+        });
+        Self::Struct(Ok(KnownPorts {
+            generics: quote!(#generics #bounds).to_string(),
+            fields: fields.collect(),
+        }))
+    }
+}
+
+/// The `#[effect]` declarations of a program, in the order they are written.
+fn declared_effects<'a>(
+    program: &'a Program,
+    module: &str,
+    within: Option<&'a str>,
+    all: &mut Vec<DeclaredEffect<'a>>,
+) {
+    let file = program.file.as_deref().or(within);
+    for item in &program.items {
+        let (effect, name, span, known) = match item {
+            Item::EffectTrait(decl) => (
+                decl.effect.clone(),
+                &decl.name,
+                decl.span,
+                KnownEffect::of_trait(decl),
+            ),
+            Item::EffectStruct(decl) => (
+                Effect::parse(&decl.name),
+                &decl.name,
+                decl.span,
+                KnownEffect::of_struct(decl),
+            ),
+            Item::ModInline { name, program, .. } => {
+                declared_effects(program, &submodule(module, name), file, all);
+                continue;
+            }
+            _ => continue,
+        };
+        all.push(DeclaredEffect {
+            effect,
+            name,
+            module: module.to_string(),
+            file,
+            line: span.line,
+            known,
+        });
+    }
+}
+
+/// A module as a message names it.
+fn module_said(module: &str) -> String {
+    if module.is_empty() {
+        "the root of the program".to_string()
+    } else {
+        format!("`{module}`")
+    }
 }
 
 /// Whoever calls a method of a trait sees the `with` of the trait alone: a handler has the same,
