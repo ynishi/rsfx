@@ -568,7 +568,7 @@ pub enum Misused {
     InAnother,
     /// Not one expression is in its parentheses.
     NotOne,
-    /// It speaks of this name, which a pattern of the contract binds.
+    /// It speaks of this name, which the contract itself binds outside of it.
     OfBound(String),
     /// It stands among the arguments of this macro, which cannot be read.
     InMacro(String),

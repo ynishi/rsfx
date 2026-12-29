@@ -164,6 +164,7 @@ fn below(all: &[u32], n: &mut u32)
     ensures all.iter().all(|one| *one >= old(*n))
 { *n += 9; }
 fn comma(n: &mut u32) ensures *n == old(*n,) + 1 { *n += 1; }
+fn tight(n: &mut u32) ensures *n as u64 == old(*n)as u64 { let _ = n; }
 
 fn ready<T>(one: impl Future<Output = T>) -> T {
     let mut one = std::pin::pin!(one);
@@ -213,6 +214,7 @@ fn main() with { Console } {
     let was = next(&mut a);
     below(&[5], &mut b);
     comma(&mut b);
+    tight(&mut b);
     println!("{a} {was:?} {b} {}", Of(vec!["a"]).finish());
 }
 "##;
@@ -227,6 +229,49 @@ fn in_every_shape_it_is_found_once_and_behind_the_requires() {
     assert!(ok && text.contains(&printed), "{text}");
 }
 
+/// Where its body is a closure, it is no other than that of a function.
+#[test]
+fn a_body_may_give_away_what_it_was_lent() {
+    let program = "fn all((a, _): (u32, u32), v: &mut Vec<u32>)
+    ensures v.len() == old(v.len()) && v.iter().all(|one| *one >= a)
+{
+    #![allow(clippy::explicit_iter_loop)]
+    for one in v { *one += a; }
+}
+fn both((n, more, _): (&mut u32, u32, String), mut m: &mut u32)
+    ensures *n == old(*n) + more && *m == old(*m) + more
+{
+    let to = n;
+    *to += more;
+    let from = m;
+    m = from;
+    *m += more;
+}
+trait Step { fn step(&mut self, n: &mut u32); }
+struct Walk(u32);
+impl Step for Walk {
+    fn step(&mut self, n: &mut u32) ensures *n == old(*n) + self.0 { let to = n; *to += self.0; }
+}
+fn main() with { Console } {
+    let (mut v, mut n, mut m) = (vec![1, 2], 1, 2);
+    all((3, 0), &mut v);
+    both((&mut n, 2, String::new()), &mut m);
+    Walk(5).step(&mut n);
+    println!(\"{v:?} {n} {m}\");
+}
+";
+    let (ok, text) = said_of("given_away", "run", program);
+    assert!(ok && text.contains("[4, 5] 8 4\n"), "{text}");
+    let (ok, text) = said_of("given_away", "check", program);
+    assert!(ok, "{text}");
+    let wrong = program.replace("*m += more", "*m += 1");
+    let (ok, text) = said_of("given_away_wrong", "run", &wrong);
+    assert!(
+        !ok && text.contains("rsfx ensures failed: *n == old(*n) + more"),
+        "{text}"
+    );
+}
+
 #[test]
 fn the_lines_behind_it_are_said_where_they_stand() {
     let program = "fn f(n: &mut u32)\n    ensures *n == old(\n        *n\n    ) + 1\n        && \"x\"\n{ *n += 1; }\nfn g(n: &mut u32)\n    ensures *n == old(\n        missing\n    )\n{ *n += 0; }\nfn main() {}\n";
@@ -238,7 +283,7 @@ fn the_lines_behind_it_are_said_where_they_stand() {
 
 #[test]
 fn one_that_stands_for_nothing_is_refused() {
-    let of_n = "speaks of `n`, which a pattern in the contract binds: give it another name there";
+    let of_n = "speaks of `n`, which the contract itself binds: give it another name there";
     for (name, clause, contract, why) in [
         (
             "in_requires",
@@ -333,6 +378,11 @@ fn an_old_of_the_program_is_called_as_before() {
         (
             "made",
             "macro_rules! make { ($name:ident) => { fn $name(n: u32) -> u32 { n + 1 } }; }\nmake!(old);\nfn f(n: u32) -> u32 ensures CONTRACT { n + 1 }\n",
+            "result == old(n)",
+        ),
+        (
+            "static",
+            "fn twice(n: u32) -> u32 { n * 2 }\nstatic old: fn(u32) -> u32 = twice;\nfn f(n: u32) -> u32 ensures CONTRACT { n * 2 }\n",
             "result == old(n)",
         ),
         (

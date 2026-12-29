@@ -478,6 +478,8 @@ pub struct Symbols {
     led: RefCell<HashMap<(String, Vec<String>, usize), Vec<Found>>>,
     /// The functions of `extern "C" { .. }`, with the module they are in.
     foreign: Vec<(String, String)>,
+    /// What is `safe` there, which `syn` does not read. Only [`Self::is_called`] asks for it.
+    foreign_safe: BTreeSet<(String, String)>,
     /// [`Program::taken`].
     taken: BTreeMap<Effect, String>,
 }
@@ -946,6 +948,11 @@ impl Symbols {
                             syn::ForeignItem::Static(item) => {
                                 let key = (module.to_string(), item.ident.to_string());
                                 self.written_statics.insert(key, None);
+                            }
+                            syn::ForeignItem::Verbatim(item) => {
+                                let name = safe_name(item);
+                                let key = name.map(|name| (module.to_string(), name));
+                                self.foreign_safe.extend(key);
                             }
                             _ => {}
                         }
@@ -2569,8 +2576,9 @@ impl Symbols {
     }
 
     /// Whether `name(..)` in `module` is a call of what the program has by that name: a function, a
-    /// `struct Name(..);`, a variant of an enum, or what a `use` names. What only a `use krate::*;`
-    /// may bring from another crate is not known, and not counted.
+    /// `struct Name(..);`, a variant of an enum, a `const` or a `static` that holds one, or what a
+    /// `use` names. What only a `use krate::*;` may bring from another crate is not known, and not
+    /// counted.
     pub fn is_called(&self, name: &str, module: &str) -> bool {
         let found = self.expand(&[name.to_string()], module);
         found.iter().any(|found| match found.path.as_slice() {
@@ -2579,11 +2587,16 @@ impl Symbols {
                 let is_function = |sig: &FnSig| {
                     sig.owner.is_none() && sig.module == found.module && sig.name == *name
                 };
-                let fields = self.declared.get(&(found.module.clone(), name.clone()));
+                let key = (found.module.clone(), name.clone());
+                let fields = self.declared.get(&key);
                 let is_tuple = fields
                     .and_then(|fields| fields.as_ref()?.first())
                     .is_some_and(|first| first == "0");
-                is_tuple || self.fns.iter().any(is_function)
+                is_tuple
+                    || self.fns.iter().any(is_function)
+                    || self.is_constant(std::slice::from_ref(found))
+                    || self.foreign.contains(&key)
+                    || self.foreign_safe.contains(&key)
             }
             _ => self
                 .variant_among(std::slice::from_ref(found), None)
@@ -3153,6 +3166,19 @@ fn closure_type_params_of(generics: &syn::Generics) -> BTreeSet<String> {
         }
     }
     set
+}
+
+/// The name of a `safe fn` or a `safe static` of an `extern "C" { .. }`.
+pub fn safe_name(item: &TokenStream) -> Option<String> {
+    let mut tokens = item.clone().into_iter();
+    tokens.find(
+        |token| matches!(token, TokenTree::Ident(word) if word == "fn" || word == "static"),
+    )?;
+    let mut names = tokens.filter_map(|token| match token {
+        TokenTree::Ident(name) if name != "mut" => Some(name.to_string()),
+        _ => None,
+    });
+    names.next()
 }
 
 pub fn params_of(func: &FnDecl) -> Params {

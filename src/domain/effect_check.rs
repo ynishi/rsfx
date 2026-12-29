@@ -618,7 +618,7 @@ fn check_olds(placed: &Placed<'_>, diagnostics: &mut Vec<Diagnostic>) {
                 "stands in another one, which is from before the call already".to_string()
             }
             Misused::OfBound(name) => format!(
-                "speaks of `{name}`, which a pattern in the contract binds: give it another name there"
+                "speaks of `{name}`, which the contract itself binds: give it another name there"
             ),
             Misused::InMacro(name) => format!(
                 "stands in `{name}!`, whose arguments rsfx cannot read: take it out of the macro"

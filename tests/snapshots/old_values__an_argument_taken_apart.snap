@@ -12,6 +12,7 @@ fn apart((a, more): (u32, u32), n: &mut u32) -> u32 {
     let __rsfx_old_1 = a;
     #[allow(clippy::redundant_closure_call)]
     let result = (|| -> u32 {
+    let n = &mut *n;
     *n += more;
     a
     })();

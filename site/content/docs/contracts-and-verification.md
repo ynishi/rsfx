@@ -57,7 +57,7 @@ Of a `&mut` argument, and of a field of `&mut self`, an `ensures` sees what the 
 
 Only the value of `<expr>` is kept, so an argument that `old(...)` alone speaks of needs no `Clone`. Write what can be kept:
 
-- `old(n)` of an `n: &mut T`, or `old(whole)` of a value without `Clone`, takes away what the body needs, and rustc refuses it (`E0382`). Write `old(*n)`, or `old(whole.len())`.
+- `old(n)` of an `n: &mut T`, or `old(whole)` of a value that is not `Copy`, takes away what the body needs, and rustc refuses it (`E0382`). Write `old(*n)`, `old(whole.len())`, or `old(whole.clone())`.
 - It is evaluated each time the function is entered, whatever stands beside it. `v.is_empty() || old(v[0]) == 1` panics when `v` is empty: write `old(v.first().copied())`.
 
 `E0414` reports an `old(...)` that stands for no such value:
@@ -65,10 +65,12 @@ Only the value of `<expr>` is kept, so an argument that `old(...)` alone speaks 
 - in a `requires`, which is looked at before the call anyway;
 - around `result`, or around another `old(...)`;
 - around no expression, or more than one;
-- around a name that a pattern in the same contract binds (`Some(n) if n == old(n)`): give it another name there;
+- around a name that the same contract binds outside of it (`Some(n) if n == old(n)`): give it another name there;
 - in a macro whose arguments `rsfx` cannot read.
 
-A function, a tuple struct, or an argument of the program that is named `old` keeps its meaning, as does what a `use` names so, and then there is no `old(...)` of `rsfx` in that place. `rsfx` does not see an `old` that only a `use krate::*;` brings from another crate, or that a macro makes which it cannot expand, such as one of another crate.
+A function, a tuple struct, a variant, a `const`, a `static`, or an argument of the program that is named `old` keeps its meaning, as does what a `use` names so, and then there is no `old(...)` of `rsfx` in that place. `rsfx` does not see an `old` that only a `use krate::*;` brings from another crate, or that a macro makes which it cannot expand, such as one of another crate.
+
+A function that takes an argument apart in its head (`(a, b): (u32, u32)`) runs its body in a closure when it has an `old(...)`. A closure cannot give back what it borrows from an argument: `E0113` says so of a `&mut`, and rustc of the rest (`captured variable cannot escape`). Take the argument by a name there.
 
 Verus gets the same meaning: `old(v.len())` is handed to it as `(old(v).len())`, and a `&mut` argument outside of an `old(...)` as `final(v)`. An argument that holds a `&mut` inside of its type (`Option<&mut T>`) has no such form: a function with an `old(...)` of one is `NOT COVERED`.
 

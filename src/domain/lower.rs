@@ -509,6 +509,7 @@ fn lower_function(
             ("", "")
         };
         code.put(&format!("    #[allow(clippy::redundant_closure_call)]\n    let result = ({is_async}||{returns} {{\n"), head_line);
+        called.lend(&mut code, head_line);
         code.body(func, edits);
         code.put(&format!("    }})(){wait};\n"), func.body_span.line);
         called.check(&mut code, func, &after, &again);
@@ -837,6 +838,9 @@ struct Called {
     /// `::<T, N>`
     generics: String,
     kept: Vec<Kept>,
+    /// The names that are a `&mut` and that a contract speaks of, with whether they are `mut`
+    /// themselves. None where there is no `old(..)`.
+    lent: Vec<(String, bool)>,
 }
 
 /// An argument that a contract speaks of.
@@ -863,7 +867,9 @@ impl Called {
             args: Vec::new(),
             generics: generics_given(&func.generics),
             kept: Vec::new(),
+            lent: Vec::new(),
         };
+        let has_olds = after.iter().any(|looked| !looked.before.is_empty());
         let mut heads = Vec::new();
         for (at, text) in split_params_top_level(inner)
             .into_iter()
@@ -890,6 +896,9 @@ impl Called {
                     let mut bound = Vec::new();
                     idents(pat.parse().unwrap_or_default(), &mut bound);
                     bound.retain(|name| speaks_of(name));
+                    if has_olds {
+                        lent_names(&param.pat, &param.ty, &mut called.lent);
+                    }
                     if !bound.is_empty() {
                         called.kept.push(Kept {
                             is_taken: !stays(&param.ty),
@@ -904,6 +913,7 @@ impl Called {
                 Err(_) => {}
             }
         }
+        called.lent.retain(|(name, _)| speaks_of(name));
         called.params = format!("({})", heads.join(", "));
         called
     }
@@ -932,6 +942,15 @@ impl Called {
         again
     }
 
+    /// At the start of a body that is a closure: it may give a `&mut` away, which the contract needs
+    /// behind it.
+    fn lend(&self, code: &mut Code<'_>, line: usize) {
+        for (name, is_mut) in &self.lent {
+            let word = if *is_mut { "mut " } else { "" };
+            code.put(&format!("    let {word}{name} = &mut *{name};\n"), line);
+        }
+    }
+
     /// The same where the body is in the function itself: it may change its arguments, too.
     fn keep_names(&self, code: &mut Code<'_>, line: usize) -> Vec<String> {
         let mut again = Vec::new();
@@ -940,7 +959,8 @@ impl Called {
             .iter()
             .filter(|kept| kept.is_taken || kept.pat.contains("mut "))
         {
-            for name in &kept.names {
+            let is_lent = |name: &&String| self.lent.iter().any(|(lent, _)| lent == *name);
+            for name in kept.names.iter().filter(|name| !is_lent(name)) {
                 if name == "self" {
                     code.keep(&kept.pat, name, line);
                 } else {
@@ -975,6 +995,27 @@ impl Called {
             }
         }
         code.put("    }\n", func.body_span.line);
+    }
+}
+
+/// The names a pattern gives to what is a `&mut` as a whole, with whether they are `mut` themselves.
+fn lent_names(pat: &syn::Pat, ty: &syn::Type, out: &mut Vec<(String, bool)>) {
+    match (pat, ty) {
+        (syn::Pat::Paren(pat), _) => lent_names(&pat.pat, ty, out),
+        (_, syn::Type::Paren(ty)) => lent_names(pat, &ty.elem, out),
+        (syn::Pat::Ident(name), syn::Type::Reference(ty))
+            if ty.mutability.is_some() && name.by_ref.is_none() && name.subpat.is_none() =>
+        {
+            out.push((name.ident.to_string(), name.mutability.is_some()));
+        }
+        (syn::Pat::Tuple(pats), syn::Type::Tuple(types)) => {
+            let is_rest = |pat: &syn::Pat| matches!(pat, syn::Pat::Rest(_));
+            if !pats.elems.iter().any(is_rest) {
+                let both = pats.elems.iter().zip(&types.elems);
+                both.for_each(|(pat, ty)| lent_names(pat, ty, out));
+            }
+        }
+        _ => {}
     }
 }
 

@@ -17,7 +17,8 @@
 //!   ([`Symbols::is_called`]), also what a macro of the program makes there. There is one answer for
 //!   the whole program, and not one for each way its `#[cfg(..)]`s can go
 //! - an argument of the function
-//! - a pattern in the contract
+//! - the contract itself: a pattern, or an item in a block. What a `use ..::*` there brings is not
+//!   asked, and the word is taken for a name it brings: where it does not, rustc finds no `old`
 //!
 //! Only `old(..)` itself is looked at: `x.old(..)`, `of::old(..)` and an `old` that is not called are
 //! Rust like any other.
@@ -30,7 +31,7 @@
 //! | `NotOne` | give it one expression |
 //! | `OfResult` | take `result` out of it: there is none before the call |
 //! | `InAnother` | leave out the inner one |
-//! | `OfBound` | give what the pattern binds another name: the value is found where no pattern is |
+//! | `OfBound` | give what the contract binds another name: the value is found outside of the contract |
 //! | `InMacro` | take it out of the macro, whose arguments cannot be read |
 
 use std::collections::BTreeSet;
@@ -42,7 +43,7 @@ use syn::visit::Visit;
 use crate::domain::ast::{ContractKind, FnDecl, Item, Misused, Old, Olds, Program};
 use crate::domain::flow::{Matches, macro_args, matches_args, names_shown};
 use crate::domain::macros::expanded;
-use crate::domain::symbols::{Symbols, params_of, submodule};
+use crate::domain::symbols::{Symbols, params_of, safe_name, submodule};
 use crate::domain::verus_lower::names;
 
 /// Tells what the `old(..)`s of every contract stand for. Once, on the whole program, when the names
@@ -90,7 +91,7 @@ fn resolve_of(func: &mut FnDecl) {
     for param in params_of(func).typed {
         args.visit_pat(&param.pat);
     }
-    let args = args.0;
+    let args = args.names;
     if args.contains(Old::WORD) {
         return;
     }
@@ -110,19 +111,21 @@ fn olds_of(kind: ContractKind, expr: &str, args: &BTreeSet<String>) -> Olds {
     };
     let mut bound = Bound::default();
     bound.visit_expr(&expr);
-    if bound.0.contains(Old::WORD) {
+    if bound.has_glob || bound.names.contains(Old::WORD) || bound.items.contains(Old::WORD) {
         return Olds::default();
     }
     // A pattern does not bind the name of a constant. Where it is no constant, rustc finds nothing by
     // that name before the call, unless an argument has it.
     let is_capital = |name: &String| name.starts_with(|ch: char| ch.is_uppercase());
     bound
-        .0
+        .names
         .retain(|name| !is_capital(name) || args.contains(name));
+    bound.names.append(&mut bound.items);
     let mut finder = Finder {
         kind,
         args,
-        bound: &bound.0,
+        bound: &bound.names,
+        own: BTreeSet::new(),
         is_inside: false,
         before: Vec::new(),
         misused: None,
@@ -165,15 +168,61 @@ fn is_old(call: &syn::ExprCall) -> bool {
         if path.qself.is_none() && path.path.is_ident(Old::WORD))
 }
 
-/// The names that patterns bind, but for those in an `old(..)`: nothing outside of it sees them, and
-/// they are there when it is found. One that starts with a capital may be a constant.
+/// The names an expression binds, but for those in an `old(..)`: nothing outside of it sees them, and
+/// they are there when it is found.
 #[derive(Default)]
-struct Bound(BTreeSet<String>);
+struct Bound {
+    /// Those of patterns. One that starts with a capital may be a constant.
+    names: BTreeSet<String>,
+    /// Those of the functions and values in a block, and what a `use` there names.
+    items: BTreeSet<String>,
+    /// Whether a `use ..::*` is there.
+    has_glob: bool,
+}
 
 impl<'ast> Visit<'ast> for Bound {
     fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
-        self.0.insert(pat.ident.to_string());
+        self.names.insert(pat.ident.to_string());
         syn::visit::visit_pat_ident(self, pat);
+    }
+
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        let name = match item {
+            syn::Item::Fn(item) => Some(&item.sig.ident),
+            syn::Item::Const(item) => Some(&item.ident),
+            syn::Item::Static(item) => Some(&item.ident),
+            syn::Item::Struct(item) => Some(&item.ident),
+            _ => None,
+        };
+        self.items.extend(name.map(|name| name.to_string()));
+        syn::visit::visit_item(self, item);
+    }
+
+    fn visit_foreign_item_fn(&mut self, item: &'ast syn::ForeignItemFn) {
+        self.items.insert(item.sig.ident.to_string());
+    }
+
+    fn visit_foreign_item(&mut self, item: &'ast syn::ForeignItem) {
+        if let syn::ForeignItem::Verbatim(item) = item {
+            self.items.extend(safe_name(item));
+        }
+        syn::visit::visit_foreign_item(self, item);
+    }
+
+    fn visit_foreign_item_static(&mut self, item: &'ast syn::ForeignItemStatic) {
+        self.items.insert(item.ident.to_string());
+    }
+
+    fn visit_use_name(&mut self, name: &'ast syn::UseName) {
+        self.items.insert(name.ident.to_string());
+    }
+
+    fn visit_use_rename(&mut self, name: &'ast syn::UseRename) {
+        self.items.insert(name.rename.to_string());
+    }
+
+    fn visit_use_glob(&mut self, _: &'ast syn::UseGlob) {
+        self.has_glob = true;
     }
 
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
@@ -198,8 +247,10 @@ struct Finder<'n> {
     kind: ContractKind,
     /// The names of the arguments of the function.
     args: &'n BTreeSet<String>,
-    /// The names that the patterns of the contract bind outside of an `old(..)`.
+    /// The names that the contract binds outside of an `old(..)`.
     bound: &'n BTreeSet<String>,
+    /// Those that are bound in the `old(..)` that is looked at.
+    own: BTreeSet<String>,
     /// Whether what is looked at stands in an `old(..)`.
     is_inside: bool,
     before: Vec<Old>,
@@ -228,6 +279,9 @@ impl Finder<'_> {
             whole: call.func.span().byte_range().start..parens.close().byte_range().end,
             inner: parens.open().byte_range().end..inner.span().byte_range().end,
         });
+        let mut own = Bound::default();
+        own.visit_expr(inner);
+        self.own = own.names;
         self.is_inside = true;
         self.visit_expr(inner);
         self.is_inside = false;
@@ -235,7 +289,12 @@ impl Finder<'_> {
 
     /// A name in an `old(..)`.
     fn name(&mut self, name: &str) {
-        if name == "result" && !self.args.contains(name) {
+        let is_arg = self.args.contains(name);
+        if self.own.contains(name) && !is_arg {
+            // Where it is not the one that is bound there, rustc finds nothing by that name.
+            return;
+        }
+        if name == "result" && !is_arg {
             self.misuse(Misused::OfResult);
         } else if self.bound.contains(name) {
             self.misuse(Misused::OfBound(name.to_string()));
@@ -373,6 +432,15 @@ mod tests {
                 "ensures matches!(result, Some(MOST) if old(*n) == MOST) || old(MOST) == 1",
                 &["*n", "MOST"],
             ),
+            (
+                "ensures all.iter().all(|one| *one == 1) || old(all.iter().any(|one| *one == 1))",
+                &["all.iter().any(|one| *one == 1)"],
+            ),
+            (
+                "ensures old(all.iter().any(|result| *result == 1))",
+                &["all.iter().any(|result| *result == 1)"],
+            ),
+            ("ensures either!(all.old(1), all::old(1))", &[]),
             // Rust like any other.
             ("ensures n.old(1) == 1", &[]),
             ("ensures all::old(1) == 1", &[]),
@@ -409,8 +477,25 @@ mod tests {
                 bound("n"),
             ),
             (
-                "ensures all.iter().all(|one| old(all.iter().any(|one| *one == 1)))",
+                "ensures all.iter().all(|n| old(all.iter().any(|n| *n == 1)))",
+                bound("n"),
+            ),
+            (
+                "ensures all.iter().all(|one| old(either!(one => 1)))",
                 bound("one"),
+            ),
+            ("ensures old(either!(result => 1))", Misused::OfResult),
+            (
+                "ensures either!(0..old(*n) => 1)",
+                Misused::InMacro("either".to_string()),
+            ),
+            (
+                "ensures ({ use a::twice; old(twice(*n)) == 1 })",
+                bound("twice"),
+            ),
+            (
+                "ensures ({ const MOST: u32 = 1; old(MOST) == 1 })",
+                bound("MOST"),
             ),
             (
                 "ensures either!(*n => old(*n))",
@@ -439,6 +524,11 @@ mod tests {
             "mod a { pub fn old(n: u32) -> u32 { n } }\nuse a::*;",
             "mod a { pub fn past(n: u32) -> u32 { n } }\nuse a::past as old;",
             "enum E { old(u32) }\nuse E::*;",
+            "static old: fn(u32) -> u32 = twice;",
+            "const old: fn(u32) -> u32 = twice;",
+            "unsafe extern \"C\" { safe fn old(n: u32) -> u32; }",
+            "unsafe extern \"C\" { fn old(n: u32) -> u32; }",
+            "mod a { pub static old: fn(u32) -> u32 = super::twice; }\nuse a::*;",
             "use krate::old;",
             "use krate::old;\nuse krate::*;",
             "mod a { pub use krate::old; }\nuse a::*;",
@@ -458,6 +548,17 @@ mod tests {
                 Ok(vec!["n".to_string()]),
                 "{elsewhere}"
             );
+        }
+        for there in [
+            "use a::old;",
+            "use a::twice as old;",
+            "use a::{b::*, c};",
+            "fn old(n: u32) -> u32 { n }",
+            "static old: fn(u32) -> u32 = twice;",
+            "unsafe extern \"C\" { safe fn old(n: u32) -> u32; }",
+        ] {
+            let contract = format!("ensures ({{ {there} old(*n) == 1 }})");
+            assert_eq!(of(&contract), Ok(vec![]), "{contract}");
         }
         let argument = "fn f(old: fn(u32) -> u32) ensures old(1) == 1 {}";
         assert_eq!(read(argument), Ok(vec![]));
