@@ -8,6 +8,7 @@ pub mod cfg_ways;
 pub mod changes;
 pub mod code;
 pub mod contract_check;
+pub mod deps;
 pub mod effect_check;
 pub mod effect_names;
 pub mod fitted;

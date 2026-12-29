@@ -10,6 +10,7 @@ use crate::domain::ast::{
 };
 use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::{ContractSubstance, VacuousReason, classify_contract};
+use crate::domain::deps::check_deps;
 use crate::domain::flow::analyze;
 use crate::domain::ghost::check_ghosts;
 use crate::domain::lower::{CoversIn, body_in_closure, checked_after};
@@ -51,6 +52,7 @@ pub fn check_with(program: &Program, symbols: &Symbols) -> Vec<Diagnostic> {
     check_declared_names(program, None, &mut diagnostics);
     check_mocks(program, None, symbols, &mut diagnostics);
     check_module_contracts(program, symbols, &mut diagnostics);
+    check_deps(program, symbols, &mut diagnostics);
     check_no_alloc(program, symbols, &mut diagnostics);
     check_no_swallow(program, symbols, &mut diagnostics);
     check_no_wildcard_match(program, symbols, &mut diagnostics);

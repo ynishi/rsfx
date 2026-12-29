@@ -520,6 +520,7 @@ impl<'a> Parser<'a> {
             name,
             effects,
             unresolved: Vec::new(),
+            alias_uses: Vec::new(),
             span: Span::new(start_line),
         })
     }
@@ -861,14 +862,20 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `impl .. for ..`, up to its `{`, without the comments in it.
+    /// `impl .. for ..`, up to its `{`, without the comments in it: of one, the ends of its lines
+    /// stay, so that what is behind it is on the line it was on.
     fn consume_impl_header(&mut self) -> String {
         let mut header = String::new();
         while let Some(ch) = self.peek_char().filter(|ch| *ch != '{') {
             let start = self.pos;
             if self.consume_opaque().unwrap_or(false) {
                 let text = &self.src[start..self.pos];
-                header.push_str(if text.starts_with('/') { " " } else { text });
+                if text.starts_with('/') {
+                    header.push(' ');
+                    header.extend(text.chars().filter(|ch| *ch == '\n'));
+                } else {
+                    header.push_str(text);
+                }
                 continue;
             }
             self.bump();
@@ -1033,12 +1040,17 @@ impl<'a> Parser<'a> {
         } else {
             String::new()
         };
+        self.skip_ws_and_comments();
+        let params_line = self.line;
         let params = self.consume_balanced('(', ')')?;
         self.skip_ws_and_comments();
 
+        let mut return_line = head_line;
         let mut return_type = if self.rest().starts_with("->") {
             self.bump();
             self.bump();
+            self.skip_ws_and_comments();
+            return_line = self.line;
             Some(self.consume_until_header_clause(true)?)
         } else {
             None
@@ -1048,6 +1060,7 @@ impl<'a> Parser<'a> {
         let mut declares = false;
         let mut effect_aliases = Vec::new();
         let mut contracts = Vec::new();
+        let mut where_line = None;
 
         loop {
             self.skip_ws_and_comments();
@@ -1055,6 +1068,7 @@ impl<'a> Parser<'a> {
                 declares = true;
             } else if self.starts_with_keyword("where") {
                 // It is kept behind the type that is returned, also where none is written.
+                where_line.get_or_insert(self.line);
                 let bounds = self.consume_until_header_clause(true)?;
                 let returns = return_type.as_deref().unwrap_or("()");
                 return_type = Some(format!("{returns} {bounds}"));
@@ -1089,8 +1103,12 @@ impl<'a> Parser<'a> {
             declares,
             effect_aliases,
             unresolved: Vec::new(),
+            alias_uses: Vec::new(),
             contracts,
             body,
+            params_span: Span::new(params_line),
+            return_span: Span::new(return_line),
+            where_span: where_line.map(Span::new),
             body_span: Span::new(body_start_line),
             head_span: Span::new(head_line),
             span: Span::new(start_line),
@@ -1766,6 +1784,7 @@ fn read_effect_trait(
             effects,
             effect_aliases,
             unresolved: Vec::new(),
+            alias_uses: Vec::new(),
             params_end,
             declares,
             body_range,

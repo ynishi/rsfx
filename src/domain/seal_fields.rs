@@ -47,6 +47,7 @@ use crate::domain::ast::{About, Diagnostic, FnDecl, Item, Program, SealedField, 
 use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
 use crate::domain::flow::{Matches, macro_args, matches_args};
+use crate::domain::macros::is_quote;
 use crate::domain::no_alloc::ProgramReturns;
 use crate::domain::parser::{is_seal_fields, seal_fields};
 use crate::domain::symbols::{
@@ -631,14 +632,6 @@ enum Part {
     Skipped,
     /// `..`
     Rest,
-}
-
-/// The macros that give tokens back as they are: a `.field` in them is no use of a field here.
-fn is_quote(name: &str) -> bool {
-    matches!(
-        name,
-        "quote" | "quote_spanned" | "parse_quote" | "parse_quote_spanned" | "stringify"
-    )
 }
 
 /// The macros of the standard library that take expressions, and no pattern.

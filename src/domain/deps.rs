@@ -1,0 +1,881 @@
+//! `#[deps(a, b)]` on a `mod`: the other modules of the program that the module, and those inside
+//! of it, may use ([`E0402`](crate::domain::code::RsfxCode::E0402)). `#[deps()]` allows none. A
+//! module inside that has a `#[deps(..)]` of its own is held to that one.
+//!
+//! What counts is the first module a path leads into that is not free; free are the module of the
+//! attribute, those inside of it and those around it, up to the root. The list names a module by
+//! its last name. Where the path leads, through the `use`s on the way, is told by
+//! [`Symbols::reach`](crate::domain::symbols::Symbols::reach):
+//!
+//! ```text
+//! a path in the module --> where does it lead? --+-- free, std, another crate --> free
+//!                                                +-- a name nothing has ------> not said
+//!                                                +-- module M ---+-- listed --> free
+//!                                                                +-- else ----> E0402
+//! ```
+//!
+//! ## What is looked at
+//!
+//! Every `use`; the paths in types, expressions, patterns and bounds, wherever they stand: the
+//! heads and bodies of functions, contracts, structs, enums, traits, `impl`s, `type`s, `const`s
+//! and `static`s; a `with`, and an alias, that names an alias by its path; the arguments of
+//! macros; and `macro_rules!`, which counts as code of the module it stands in.
+//!
+//! A `use` that leads outside is said once, at the `use`, and not where the name it brings is
+//! used. One that leads to a free module is followed: `s::low::f` behind `use super as s;` leads to
+//! `low`. So are the `use`s of the modules around: `crate::f`, where the root has `use low::f;`,
+//! leads to `low`, and so does what `use super::*;` brings from there. A listed module that says
+//! something again (`pub use`) has it as its own.
+//!
+//! A name of one word is left alone where it is a value of the function (`let low = ..`), or a
+//! function, a constant or a `static` declared in a body. A type parameter and another item
+//! declared in a body stand for themselves, also at the start of a longer path. What a block
+//! declares, and what a `use` in it brings, holds in that block. A name with a capital letter in a
+//! pattern is that of a constant or of a unit struct.
+//!
+//! ## What is not looked at
+//!
+//! The name of an effect (`with { Store }`), of its states and of an alias without a path, which
+//! say no module; attributes and `pub(in ..)`; what `quote!` and its like are given; paths that
+//! start with `::`, or with the name of an `extern crate self as me;`; and what only a macro of
+//! another crate makes.
+//!
+//! The names that a macro of the program makes are not known either. Where `make!(f);` makes a
+//! function `f`, and `use super::*;` brings an `f` that the root has from another module, `f()` is
+//! taken for the latter. A `use` that names what it brings, in place of the `*`, mends that.
+//!
+//! ## Fix
+//!
+//! Go through a module that is listed, or list the module the message names.
+
+use std::collections::BTreeSet;
+
+use proc_macro2::{Delimiter, Group, Spacing, Span, TokenStream, TokenTree};
+use syn::visit::Visit;
+
+use crate::domain::ast::{AliasUse, Diagnostic, FnDecl, Item, Program};
+use crate::domain::body::parse_body;
+use crate::domain::code::RsfxCode;
+use crate::domain::flow::{Matches, macro_args, matches_args};
+use crate::domain::macros::is_quote;
+use crate::domain::symbols::{Imports, Last, Reach, Symbols, bare, submodule};
+
+/// Enforce `#[deps(..)]` across the program.
+pub fn check_deps(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
+    check_module(program, "", None, symbols, diagnostics);
+}
+
+/// The `#[deps(..)]` that holds for some code: the module it stands on, and what it lists.
+#[derive(Clone, Copy)]
+struct Deps<'a> {
+    home: &'a str,
+    listed: &'a BTreeSet<String>,
+}
+
+fn check_module(
+    program: &Program,
+    module: &str,
+    deps: Option<Deps<'_>>,
+    symbols: &Symbols,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if let Some(deps) = deps {
+        let mut walk = Walk {
+            symbols,
+            module,
+            deps,
+            file: symbols.file_of(module),
+            uses: Imports::default(),
+            line: 1,
+            declared: Vec::new(),
+            values: Vec::new(),
+            bound: Vec::new(),
+            usings: BTreeSet::new(),
+            said: BTreeSet::new(),
+            diagnostics: &mut *diagnostics,
+        };
+        program.items.iter().for_each(|item| walk.item(item));
+    }
+    for item in &program.items {
+        if let Item::ModInline {
+            name,
+            contract,
+            program: sub,
+            ..
+        } = item
+        {
+            let child = submodule(module, name);
+            let own = contract.allowed_deps.as_ref().map(|listed| Deps {
+                home: &child,
+                listed,
+            });
+            check_module(sub, &child, own.or(deps), symbols, diagnostics);
+        }
+    }
+}
+
+/// Whether `#[deps(..)]` lists the module: by its last name.
+fn is_listed(module: &str, listed: &BTreeSet<String>) -> bool {
+    let name = bare(last_name(module));
+    listed.iter().any(|one| bare(one) == name)
+}
+
+fn last_name(module: &str) -> &str {
+    module.rsplit("::").next().unwrap_or(module)
+}
+
+/// A name as it is compared here ([`bare`]).
+fn name_of(ident: &syn::Ident) -> String {
+    bare(&ident.to_string()).to_string()
+}
+
+/// A name of a path, with the line of the file it is on.
+type Name = (String, usize);
+
+/// Reads the code of one module.
+struct Walk<'a> {
+    symbols: &'a Symbols,
+    module: &'a str,
+    deps: Deps<'a>,
+    file: Option<&'a str>,
+    /// The `use`s of the blocks around what is read.
+    uses: Imports,
+    /// The line of the file that the first line of what is read is on.
+    line: usize,
+    /// The names that stand for themselves at the start of a path here: type parameters, and the
+    /// items declared in the blocks around, but for [`Self::values`].
+    declared: Vec<String>,
+    /// The functions, constants and `static`s declared in the blocks around: they stand for
+    /// themselves where a value does, and are no beginning of a longer path.
+    values: Vec<String>,
+    /// The names that values are bound to.
+    bound: Vec<String>,
+    /// The place of each `let` of the body that is a `using`.
+    usings: BTreeSet<usize>,
+    /// Once for each line: by line and message.
+    said: BTreeSet<(usize, String)>,
+    diagnostics: &'a mut Vec<Diagnostic>,
+}
+
+impl Walk<'_> {
+    fn item(&mut self, item: &Item) {
+        match item {
+            // What cannot be read of these two is said by the check of their code.
+            Item::RawRust { text, span, .. } => {
+                self.line = span.line;
+                if let Ok(file) = syn::parse_str::<syn::File>(text) {
+                    self.visit_file(&file);
+                }
+            }
+            Item::EffectTrait(decl) => {
+                self.line = decl.span.line;
+                if let Ok(file) = syn::parse_str::<syn::File>(&decl.raw_trait) {
+                    self.visit_file(&file);
+                }
+                for method in &decl.methods {
+                    self.line = method.span.line;
+                    self.alias_uses(&method.alias_uses);
+                }
+            }
+            Item::LinearStruct(decl, _) | Item::EffectStruct(decl) => {
+                self.line = decl.span.line;
+                match syn::parse_str::<syn::File>(&decl.raw_struct) {
+                    Ok(file) => self.visit_file(&file),
+                    Err(error) => self.unreadable(&error),
+                }
+            }
+            Item::ImplBlock(block) => {
+                self.line = block.span.line;
+                let mark = self.declared.len();
+                match syn::parse_str::<syn::ItemImpl>(&format!("{} {{}}", block.header)) {
+                    Ok(header) => {
+                        self.visit_item_impl(&header);
+                        self.declare_params(&header.generics);
+                    }
+                    Err(error) => self.unreadable(&error),
+                }
+                for member in &block.raw_items {
+                    self.line = member.span.line;
+                    let text = format!("impl T {{ {} }}", member.text);
+                    // What cannot be read is said by the check of its code.
+                    if let Ok(read) = syn::parse_str::<syn::ItemImpl>(&text) {
+                        read.items
+                            .iter()
+                            .for_each(|item| self.visit_impl_item(item));
+                    }
+                }
+                block
+                    .methods
+                    .iter()
+                    .for_each(|method| self.function_decl(method));
+                self.declared.truncate(mark);
+            }
+            Item::Function(func) => self.function_decl(func),
+            Item::EffectAlias(decl) => {
+                self.line = decl.span.line;
+                self.alias_uses(&decl.alias_uses);
+            }
+            // A module inside is read on its own.
+            Item::ModDecl { .. } | Item::ModInline { .. } => {}
+        }
+    }
+
+    /// A function that rsfx reads itself: its head is kept in parts, each with the line it starts
+    /// on. `rustc` says what is wrong with a part that cannot be read.
+    fn function_decl(&mut self, func: &FnDecl) {
+        let (declared, bound) = (self.declared.len(), self.bound.len());
+        self.line = func.head_span.line;
+        let generics = format!("fn f{}() {{}}", func.generics);
+        if let Ok(read) = syn::parse_str::<syn::ItemFn>(&generics) {
+            self.declare_params(&read.sig.generics);
+            self.visit_generics(&read.sig.generics);
+        }
+        self.alias_uses(&func.alias_uses);
+        self.line = func.params_span.line;
+        let params = format!("fn f{} {{}}", func.params);
+        if let Ok(read) = syn::parse_str::<syn::ItemFn>(&params) {
+            read.sig
+                .inputs
+                .iter()
+                .for_each(|input| self.visit_fn_arg(input));
+        }
+        if let Some(returns) = &func.return_type
+            && let Ok(read) = syn::parse_str::<syn::ItemFn>(&format!("fn f() -> {returns} {{}}"))
+        {
+            self.line = func.return_span.line;
+            self.visit_return_type(&read.sig.output);
+            if let Some(clause) = &read.sig.generics.where_clause {
+                // One that was read apart has a line of its own, which the text does not tell.
+                if let Some(apart) = func.where_span {
+                    let at = clause.where_token.span.start().line;
+                    self.line = apart.line.saturating_sub(at.saturating_sub(1));
+                }
+                self.visit_where_clause(clause);
+            }
+        }
+        // A contract may speak of `result`.
+        self.bound.push("result".to_string());
+        for contract in &func.contracts {
+            self.line = contract.span.line;
+            if let Ok(expr) = syn::parse_str::<syn::Expr>(&contract.read_through()) {
+                self.visit_expr(&expr);
+            }
+        }
+        self.bound.pop();
+        self.line = func.body_span.line;
+        // The parser has read each body.
+        if let Ok(body) = parse_body(&func.body, func.body_span.line) {
+            self.usings = body.usings.keys().copied().collect();
+            self.visit_block(&body.block);
+            self.usings.clear();
+        }
+        self.declared.truncate(declared);
+        self.bound.truncate(bound);
+    }
+
+    /// Note an item that stands in a block: what it declares there, or what its `use` brings.
+    fn declare_item(&mut self, item: &syn::Item) {
+        let name = match item {
+            syn::Item::Const(item) => return self.values.push(name_of(&item.ident)),
+            syn::Item::Fn(item) => return self.values.push(name_of(&item.sig.ident)),
+            syn::Item::Static(item) => return self.values.push(name_of(&item.ident)),
+            // `use ::name;` is of another crate.
+            syn::Item::Use(item) if item.leading_colon.is_none() => {
+                return self.uses.add(&item.tree, &mut Vec::new());
+            }
+            syn::Item::Enum(item) => &item.ident,
+            syn::Item::Mod(item) => &item.ident,
+            syn::Item::Struct(item) => &item.ident,
+            syn::Item::Trait(item) => &item.ident,
+            syn::Item::TraitAlias(item) => &item.ident,
+            syn::Item::Type(item) => &item.ident,
+            syn::Item::Union(item) => &item.ident,
+            _ => return,
+        };
+        self.declared.push(name_of(name));
+    }
+
+    /// Note the parameters of some generics, which stand for themselves.
+    fn declare_params(&mut self, generics: &syn::Generics) {
+        let types = generics.type_params().map(|param| name_of(&param.ident));
+        let consts = generics.const_params().map(|param| name_of(&param.ident));
+        self.declared.extend(types.chain(consts));
+    }
+
+    /// Read what has these generics.
+    fn under(&mut self, generics: &syn::Generics, read: impl FnOnce(&mut Self)) {
+        let mark = self.declared.len();
+        self.declare_params(generics);
+        read(self);
+        self.declared.truncate(mark);
+    }
+
+    /// `with crate::low::A`: the path to the alias it stands for.
+    fn alias_uses(&mut self, uses: &[AliasUse]) {
+        for one in uses {
+            let module = one.module.split("::").filter(|name| !name.is_empty());
+            let path = std::iter::once("crate")
+                .chain(module)
+                .chain([last_name(&one.written)]);
+            let names: Vec<Name> = path.map(|name| (name.to_string(), self.line)).collect();
+            self.references(&names);
+        }
+    }
+
+    fn line_of(&self, span: Span) -> usize {
+        self.line + span.start().line.saturating_sub(1)
+    }
+
+    fn say(&mut self, code: RsfxCode, message: String, line: usize) {
+        if self.said.insert((line, message.clone())) {
+            let said = Diagnostic::new(code, message, line);
+            self.diagnostics.push(said.in_file(self.file));
+        }
+    }
+
+    /// An item that no other check reads.
+    fn unreadable(&mut self, error: &syn::Error) {
+        let message = format!("rsfx cannot read this item, so it cannot check it: {error}");
+        let line = self.line_of(error.span());
+        self.say(RsfxCode::E0001, message, line);
+    }
+
+    /// The module a path leads into that is not listed, with whether a `use` leads there.
+    fn forbidden(&self, names: &[Name], last: Last) -> Option<(String, bool)> {
+        let path: Vec<String> = names.iter().map(|(name, _)| name.clone()).collect();
+        let home = self.deps.home;
+        match self
+            .symbols
+            .reach(&path, self.module, &self.uses, home, last)
+        {
+            Reach::Outside { module, by_use } if !is_listed(&module, self.deps.listed) => {
+                Some((module, by_use))
+            }
+            Reach::Outside { .. } | Reach::Free | Reach::Unknown => None,
+        }
+    }
+
+    /// Say `E0402` of a path, at the line of the name of the module, or else of its first name.
+    fn refuse(&mut self, verb: &str, names: &[Name], module: &str, by_use: bool) {
+        let here = last_name(self.module);
+        let short = last_name(module);
+        let leads = if by_use {
+            let written: Vec<&str> = names.iter().map(|(name, _)| name.as_str()).collect();
+            format!(", where `{}` leads", written.join("::"))
+        } else {
+            String::new()
+        };
+        let list = if short == module {
+            String::new()
+        } else {
+            format!("; list it as `{short}`")
+        };
+        let message = format!(
+            "module `{here}` {verb} forbidden module `{module}`{leads} (not listed in `#[deps(...)]`{list})"
+        );
+        let named = names.iter().find(|(name, _)| name == bare(short));
+        let line = named
+            .or_else(|| names.first())
+            .map_or(self.line, |(_, line)| *line);
+        self.say(RsfxCode::E0402, message, line);
+    }
+
+    /// Hold a path that is no `use` to the list.
+    fn references(&mut self, names: &[Name]) {
+        if let Some((module, by_use)) = self.forbidden(names, Last::Item) {
+            self.refuse("references", names, &module, by_use);
+        }
+    }
+
+    /// Hold a path as `syn` reads it. `is_value`: it stands where a value does.
+    fn hold(&mut self, path: &syn::Path, is_value: bool) {
+        // `::name` is of another crate.
+        if path.leading_colon.is_some() {
+            return;
+        }
+        let names: Vec<Name> = path
+            .segments
+            .iter()
+            .map(|segment| {
+                let ident = &segment.ident;
+                (name_of(ident), self.line_of(ident.span()))
+            })
+            .collect();
+        let Some((first, _)) = names.first() else {
+            return;
+        };
+        let alone = names.len() == 1;
+        if alone && (first == "self" || first == "Self") {
+            return;
+        }
+        let is_value = alone && is_value;
+        if self.declared.contains(first)
+            || (is_value && (self.bound.contains(first) || self.values.contains(first)))
+        {
+            return;
+        }
+        self.references(&names);
+    }
+
+    /// A path that may have a `<..>` before it: `<T>::name` is found by the type, and is no path.
+    fn qualified<'ast>(
+        &mut self,
+        qself: Option<&'ast syn::QSelf>,
+        path: &'ast syn::Path,
+        is_value: bool,
+    ) {
+        if let Some(qself) = qself {
+            self.visit_type(&qself.ty);
+        }
+        if qself.is_none_or(|qself| qself.position > 0) {
+            self.hold(path, is_value);
+        }
+        syn::visit::visit_path(self, path);
+    }
+
+    /// Each path of a `use`, with each module said once.
+    fn use_tree(&mut self, tree: &syn::UseTree) {
+        let mut leaves = Vec::new();
+        leaves_of(tree, &mut Vec::new(), &mut leaves);
+        let mut said = BTreeSet::new();
+        for leaf in leaves {
+            let names: Vec<Name> = leaf
+                .iter()
+                .map(|ident| (name_of(ident), self.line_of(ident.span())))
+                .collect();
+            if names
+                .first()
+                .is_none_or(|(first, _)| self.declared.contains(first))
+            {
+                continue;
+            }
+            if let Some((module, by_use)) = self.forbidden(&names, Last::Module)
+                && said.insert(module.clone())
+            {
+                self.refuse("imports", &names, &module, by_use);
+            }
+        }
+    }
+
+    /// What is read as no code: the `use`s and the paths of two names or more in these tokens.
+    fn tokens(&mut self, tokens: TokenStream) {
+        let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+        let mut at = 0;
+        while let Some(token) = tokens.get(at) {
+            at += 1;
+            match token {
+                TokenTree::Group(group) => self.tokens(group.stream()),
+                // An attribute is not looked at.
+                TokenTree::Punct(hash) if hash.as_char() == '#' => {
+                    let bang = usize::from(is_punct(tokens.get(at), '!'));
+                    if matches!(tokens.get(at + bang), Some(TokenTree::Group(said)) if said.delimiter() == Delimiter::Bracket)
+                    {
+                        at += bang + 1;
+                    }
+                }
+                TokenTree::Ident(word) if word == "pub" => {
+                    if matches!(tokens.get(at), Some(TokenTree::Group(group)) if is_pub_in(group)) {
+                        at += 1;
+                    }
+                }
+                TokenTree::Ident(word) if word == "use" => at += self.use_in_tokens(&tokens[at..]),
+                TokenTree::Ident(word)
+                    if is_quote(&word.to_string()) && is_punct(tokens.get(at), '!') =>
+                {
+                    at += 2;
+                }
+                TokenTree::Ident(_) => at = self.path_in_tokens(&tokens, at - 1),
+                _ => {}
+            }
+        }
+    }
+
+    /// The `use` behind which these tokens stand: how many of them it takes (none, where they are
+    /// no tree of a `use`, and are read as other tokens).
+    fn use_in_tokens(&mut self, rest: &[TokenTree]) -> usize {
+        let Some(end) = rest.iter().position(|token| is_punct(Some(token), ';')) else {
+            return 0;
+        };
+        // `use ::name;` is of another crate.
+        if is_punct(rest.first(), ':') {
+            return end + 1;
+        }
+        // `$crate` is `crate`.
+        let tree: TokenStream = rest[..end]
+            .iter()
+            .enumerate()
+            .filter(|(at, token)| {
+                !(is_punct(Some(token), '$')
+                    && matches!(rest.get(at + 1), Some(TokenTree::Ident(word)) if word == "crate"))
+            })
+            .map(|(_, token)| token.clone())
+            .collect();
+        match syn::parse2::<syn::UseTree>(tree) {
+            Ok(tree) => {
+                self.use_tree(&tree);
+                end + 1
+            }
+            Err(_) => 0,
+        }
+    }
+
+    /// The path `a::b::..` that starts at `start`: where the tokens go on behind it.
+    fn path_in_tokens(&mut self, tokens: &[TokenTree], start: usize) -> usize {
+        let mut names: Vec<Name> = Vec::new();
+        let mut at = start;
+        while let Some(TokenTree::Ident(name)) = tokens.get(at) {
+            names.push((name_of(name), self.line_of(name.span())));
+            at += 1;
+            if !is_separator(tokens, at) || !matches!(tokens.get(at + 2), Some(TokenTree::Ident(_)))
+            {
+                break;
+            }
+            at += 2;
+        }
+        // Behind a `::` it is of another crate, or goes on from what is not read; behind a `$` it
+        // is a name of the rule, but for `$crate`.
+        let behind_separator = start >= 2 && is_separator(tokens, start - 2);
+        let is_fragment = start >= 1
+            && is_punct(tokens.get(start - 1), '$')
+            && names.first().is_some_and(|(first, _)| first != "crate");
+        let is_path = names.len() > 1 && !behind_separator && !is_fragment;
+        if is_path
+            && names
+                .first()
+                .is_some_and(|(first, _)| !self.declared.contains(first))
+        {
+            self.references(&names);
+        }
+        at
+    }
+}
+
+fn is_punct(token: Option<&TokenTree>, ch: char) -> bool {
+    matches!(token, Some(TokenTree::Punct(p)) if p.as_char() == ch)
+}
+
+/// Whether a `::` stands at `at`.
+fn is_separator(tokens: &[TokenTree], at: usize) -> bool {
+    let joined = matches!(tokens.get(at), Some(TokenTree::Punct(p)) if p.as_char() == ':' && p.spacing() == Spacing::Joint);
+    joined && is_punct(tokens.get(at + 1), ':')
+}
+
+/// Whether it is the `(in ..)` of a `pub`.
+fn is_pub_in(group: &Group) -> bool {
+    let first = group.stream().into_iter().next();
+    group.delimiter() == Delimiter::Parenthesis
+        && matches!(first, Some(TokenTree::Ident(word)) if word == "in")
+}
+
+/// Every path of a `use`: `{..}` opened, `*` and `self` as the path before them, and the name a
+/// thing has where it is, not the one behind `as`.
+fn leaves_of(tree: &syn::UseTree, prefix: &mut Vec<syn::Ident>, leaves: &mut Vec<Vec<syn::Ident>>) {
+    let named = |prefix: &[syn::Ident], name: &syn::Ident| {
+        let mut leaf = prefix.to_vec();
+        if name != "self" {
+            leaf.push(name.clone());
+        }
+        leaf
+    };
+    match tree {
+        syn::UseTree::Path(path) => {
+            prefix.push(path.ident.clone());
+            leaves_of(&path.tree, prefix, leaves);
+            prefix.pop();
+        }
+        syn::UseTree::Name(name) => leaves.push(named(prefix, &name.ident)),
+        syn::UseTree::Rename(name) => leaves.push(named(prefix, &name.ident)),
+        syn::UseTree::Glob(_) => leaves.push(prefix.clone()),
+        syn::UseTree::Group(group) => {
+            for tree in &group.items {
+                leaves_of(tree, prefix, leaves);
+            }
+        }
+    }
+}
+
+impl Walk<'_> {
+    /// A function as `syn` reads it: what it binds holds in it alone.
+    fn function<'ast>(&mut self, sig: &'ast syn::Signature, block: Option<&'ast syn::Block>) {
+        self.under(&sig.generics, |walk| {
+            let outer = std::mem::take(&mut walk.bound);
+            walk.visit_signature(sig);
+            if let Some(block) = block {
+                walk.visit_block(block);
+            }
+            walk.bound = outer;
+        });
+    }
+}
+
+impl<'ast> Visit<'ast> for Walk<'_> {
+    fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
+
+    fn visit_visibility(&mut self, _: &'ast syn::Visibility) {}
+
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        self.hold(path, false);
+        syn::visit::visit_path(self, path);
+    }
+
+    fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
+        self.qualified(expr.qself.as_ref(), &expr.path, true);
+    }
+
+    fn visit_type_path(&mut self, ty: &'ast syn::TypePath) {
+        self.qualified(ty.qself.as_ref(), &ty.path, false);
+    }
+
+    fn visit_expr_struct(&mut self, expr: &'ast syn::ExprStruct) {
+        self.qualified(expr.qself.as_ref(), &expr.path, false);
+        for field in &expr.fields {
+            self.visit_expr(&field.expr);
+        }
+        if let Some(rest) = &expr.rest {
+            self.visit_expr(rest);
+        }
+    }
+
+    fn visit_pat_struct(&mut self, pat: &'ast syn::PatStruct) {
+        self.qualified(pat.qself.as_ref(), &pat.path, false);
+        for field in &pat.fields {
+            self.visit_pat(&field.pat);
+        }
+    }
+
+    fn visit_pat_tuple_struct(&mut self, pat: &'ast syn::PatTupleStruct) {
+        self.qualified(pat.qself.as_ref(), &pat.path, false);
+        for part in &pat.elems {
+            self.visit_pat(part);
+        }
+    }
+
+    fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
+        let name = name_of(&pat.ident);
+        // A constant or a unit struct, as `verus_lower` reads it, and no new value.
+        if name.starts_with(char::is_uppercase) {
+            if !self.declared.contains(&name) && !self.values.contains(&name) {
+                let line = self.line_of(pat.ident.span());
+                self.references(&[(name, line)]);
+            }
+        } else {
+            self.bound.push(name);
+        }
+        if let Some((_, pat)) = &pat.subpat {
+            self.visit_pat(pat);
+        }
+    }
+
+    /// What stands in the block holds in all of it, also before it stands there, and not behind it.
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        let (bound, declared) = (self.bound.len(), self.declared.len());
+        let values = self.values.len();
+        let items = block.stmts.iter().filter_map(|stmt| match stmt {
+            syn::Stmt::Item(item) => Some(item),
+            _ => None,
+        });
+        let has_use = items.clone().any(|item| matches!(item, syn::Item::Use(_)));
+        let outer = has_use.then(|| self.uses.clone());
+        items.for_each(|item| self.declare_item(item));
+        syn::visit::visit_block(self, block);
+        self.bound.truncate(bound);
+        self.declared.truncate(declared);
+        self.values.truncate(values);
+        if let Some(outer) = outer {
+            self.uses = outer;
+        }
+    }
+
+    fn visit_local(&mut self, local: &'ast syn::Local) {
+        // What the value says is said before the names are bound.
+        if let Some(init) = &local.init {
+            self.visit_expr(&init.expr);
+            if let Some((_, diverge)) = &init.diverge {
+                self.visit_expr(diverge);
+            }
+        }
+        // `using Effect = ..;`: the name of an effect says no module.
+        if !self
+            .usings
+            .contains(&local.let_token.span.byte_range().start)
+        {
+            self.visit_pat(&local.pat);
+        }
+    }
+
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        let mark = self.bound.len();
+        syn::visit::visit_arm(self, arm);
+        self.bound.truncate(mark);
+    }
+
+    fn visit_expr_closure(&mut self, expr: &'ast syn::ExprClosure) {
+        let mark = self.bound.len();
+        syn::visit::visit_expr_closure(self, expr);
+        self.bound.truncate(mark);
+    }
+
+    fn visit_expr_let(&mut self, expr: &'ast syn::ExprLet) {
+        self.visit_expr(&expr.expr);
+        self.visit_pat(&expr.pat);
+    }
+
+    fn visit_expr_if(&mut self, expr: &'ast syn::ExprIf) {
+        let mark = self.bound.len();
+        self.visit_expr(&expr.cond);
+        self.visit_block(&expr.then_branch);
+        self.bound.truncate(mark);
+        if let Some((_, other)) = &expr.else_branch {
+            self.visit_expr(other);
+        }
+    }
+
+    fn visit_expr_while(&mut self, expr: &'ast syn::ExprWhile) {
+        let mark = self.bound.len();
+        self.visit_expr(&expr.cond);
+        self.visit_block(&expr.body);
+        self.bound.truncate(mark);
+    }
+
+    fn visit_expr_for_loop(&mut self, expr: &'ast syn::ExprForLoop) {
+        self.visit_expr(&expr.expr);
+        let mark = self.bound.len();
+        self.visit_pat(&expr.pat);
+        self.visit_block(&expr.body);
+        self.bound.truncate(mark);
+    }
+
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        // `use ::name;` is of another crate.
+        if item.leading_colon.is_none() {
+            self.use_tree(&item.tree);
+        }
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        self.function(&item.sig, Some(&item.block));
+    }
+
+    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+        self.function(&item.sig, Some(&item.block));
+    }
+
+    fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
+        self.function(&item.sig, item.default.as_ref());
+    }
+
+    fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
+        self.under(&item.generics, |walk| {
+            syn::visit::visit_item_struct(walk, item);
+        });
+    }
+
+    fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
+        self.under(&item.generics, |walk| {
+            syn::visit::visit_item_enum(walk, item);
+        });
+    }
+
+    fn visit_item_union(&mut self, item: &'ast syn::ItemUnion) {
+        self.under(&item.generics, |walk| {
+            syn::visit::visit_item_union(walk, item);
+        });
+    }
+
+    fn visit_item_trait(&mut self, item: &'ast syn::ItemTrait) {
+        self.under(&item.generics, |walk| {
+            syn::visit::visit_item_trait(walk, item);
+        });
+    }
+
+    fn visit_item_type(&mut self, item: &'ast syn::ItemType) {
+        self.under(&item.generics, |walk| {
+            syn::visit::visit_item_type(walk, item);
+        });
+    }
+
+    fn visit_trait_item_type(&mut self, item: &'ast syn::TraitItemType) {
+        self.under(&item.generics, |walk| {
+            syn::visit::visit_trait_item_type(walk, item);
+        });
+    }
+
+    fn visit_impl_item_type(&mut self, item: &'ast syn::ImplItemType) {
+        self.under(&item.generics, |walk| {
+            syn::visit::visit_impl_item_type(walk, item);
+        });
+    }
+
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        self.under(&item.generics, |walk| {
+            syn::visit::visit_item_impl(walk, item);
+        });
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        let name = mac.path.segments.last();
+        let name = name.map(|last| last.ident.to_string()).unwrap_or_default();
+        // A name of one word may be a macro of any crate.
+        if mac.path.segments.len() > 1 {
+            self.hold(&mac.path, false);
+        }
+        if is_quote(&name) {
+            return;
+        }
+        if name == "macro_rules" {
+            self.tokens(mac.tokens.clone());
+            return;
+        }
+        if name == "matches"
+            && let Some(Matches { value, pat, guard }) = matches_args(mac)
+        {
+            self.visit_expr(&value);
+            let mark = self.bound.len();
+            self.visit_pat(&pat);
+            if let Some(guard) = &guard {
+                self.visit_expr(guard);
+            }
+            self.bound.truncate(mark);
+            return;
+        }
+        match macro_args(&name, mac) {
+            Some(args) => args.iter().for_each(|arg| self.visit_expr(arg)),
+            None => self.tokens(mac.tokens.clone()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::domain::code::RsfxCode;
+    use crate::domain::effect_check::check_effects;
+    use crate::domain::parser::parse_program;
+
+    #[test]
+    fn enforces_module_deps_direction_contract() {
+        let src = r#"
+mod domain {
+    pub struct Order { pub id: u64 }
+}
+
+mod adapter {
+    pub fn save(_id: u64) {}
+}
+
+#[deps(domain)]
+mod app {
+    use crate::domain::Order;
+    use crate::adapter::save;
+
+    pub fn run(o: Order) {
+        save(o.id);
+    }
+}
+"#;
+        let program = parse_program(src).unwrap();
+        let diags = check_effects(&program);
+        assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
+        assert_eq!(diags[0].code, RsfxCode::E0402);
+        assert!(diags[0].message.contains("adapter"));
+    }
+}

@@ -7,7 +7,6 @@ use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::{ContractSubstance, NO_CONTRACT_ATTR, classify_contract};
 use crate::domain::opt_out::{self, OptOut, OptOutRule};
-use crate::domain::parser::is_ident_continue;
 use crate::domain::symbols::{Placed, Symbols, is_within, submodule};
 
 /// `#[no_contract = "..."]`, the opt-out of `#[require_contracts]`.
@@ -20,8 +19,6 @@ const NO_CONTRACT: OptOutRule = OptOutRule {
 /// Enforce module-level architecture contracts:
 /// - [`E0401`](crate::domain::code::RsfxCode::E0401): the signature of a function or method, and
 ///   the ports it takes
-/// - [`E0402`](crate::domain::code::RsfxCode::E0402): the imports and the bodies of a module,
-///   against its sibling modules
 /// - [`E0403`](crate::domain::code::RsfxCode::E0403): a contract of substance is a `requires` or
 ///   an `ensures`; `#[no_contract = "..."]` lets a function off
 /// - [`E0405`](crate::domain::code::RsfxCode::E0405): a child type that is made directly
@@ -29,14 +26,13 @@ const NO_CONTRACT: OptOutRule = OptOutRule {
 /// - [`E0407`](crate::domain::code::RsfxCode::E0407): malformed, or an empty reason string
 /// - [`W0402`](crate::domain::code::RsfxCode::W0402): outside `#[require_contracts]`, private,
 ///   redundant with a substantive contract, or duplicated
+///
+/// `#[deps(..)]` is held by [`deps`](crate::domain::deps).
 pub fn check_module_contracts(
     program: &Program,
     symbols: &Symbols,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let mut known_modules = BTreeSet::new();
-    collect_module_names(program, &mut known_modules);
-
     // Build owned child-type table across all `#[owns(...)]` modules and validate DAG + unique root.
     let mut owned_children: BTreeMap<String, String> = BTreeMap::new();
     check_ownership_graphs(
@@ -53,9 +49,7 @@ pub fn check_module_contracts(
         "",
         root_file,
         None,
-        None,
         false,
-        &known_modules,
         &owned_children,
         symbols,
         diagnostics,
@@ -270,30 +264,13 @@ fn dfs_cycle<'a>(
     None
 }
 
-fn collect_module_names(program: &Program, out: &mut BTreeSet<String>) {
-    for item in &program.items {
-        match item {
-            Item::ModDecl { name, .. } => {
-                out.insert(name.clone());
-            }
-            Item::ModInline { name, program, .. } => {
-                out.insert(name.clone());
-                collect_module_names(program, out);
-            }
-            _ => {}
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn walk_module(
     program: &Program,
     mod_path: &str,
     within_file: Option<&str>,
     effect_ceiling: Option<&EffectSet>,
-    allowed_deps: Option<&BTreeSet<String>>,
     require_contracts: bool,
-    known_modules: &BTreeSet<String>,
     owned_children: &BTreeMap<String, String>,
     symbols: &Symbols,
     diagnostics: &mut Vec<Diagnostic>,
@@ -321,7 +298,6 @@ fn walk_module(
                 }
 
                 let next_ceiling = narrow_effect_ceiling(effect_ceiling, contract);
-                let next_deps = contract.allowed_deps.as_ref().or(allowed_deps);
                 let next_req = require_contracts || contract.require_contracts;
                 let next_path = submodule(mod_path, name);
 
@@ -330,9 +306,7 @@ fn walk_module(
                     &next_path,
                     file,
                     next_ceiling.as_ref().or(effect_ceiling),
-                    next_deps,
                     next_req,
-                    known_modules,
                     owned_children,
                     symbols,
                     diagnostics,
@@ -345,9 +319,7 @@ fn walk_module(
                     mod_path,
                     file,
                     effect_ceiling,
-                    allowed_deps,
                     require_contracts,
-                    known_modules,
                     owned_children,
                     symbols,
                     diagnostics,
@@ -361,24 +333,9 @@ fn walk_module(
                         mod_path,
                         file,
                         effect_ceiling,
-                        allowed_deps,
                         require_contracts,
-                        known_modules,
                         owned_children,
                         symbols,
-                        diagnostics,
-                    );
-                }
-            }
-            Item::RawRust { text, span, .. } => {
-                if let Some(allowed) = allowed_deps {
-                    check_use_dependencies(
-                        text,
-                        span.line,
-                        mod_name,
-                        file,
-                        allowed,
-                        known_modules,
                         diagnostics,
                     );
                 }
@@ -510,9 +467,7 @@ fn check_fn_against_module_contract(
     mod_path: &str,
     file: Option<&str>,
     effect_ceiling: Option<&EffectSet>,
-    allowed_deps: Option<&BTreeSet<String>>,
     require_contracts: bool,
-    known_modules: &BTreeSet<String>,
     owned_children: &BTreeMap<String, String>,
     symbols: &Symbols,
     diagnostics: &mut Vec<Diagnostic>,
@@ -559,20 +514,7 @@ fn check_fn_against_module_contract(
         }
     }
 
-    // 2. Module dependency ceiling inside function body (`#[deps(...)]` -> E0402)
-    if let Some(allowed) = allowed_deps {
-        check_body_dependencies(
-            &func.body,
-            func.body_span.line,
-            mod_name,
-            file,
-            allowed,
-            known_modules,
-            diagnostics,
-        );
-    }
-
-    // 3. Layer 2 contract obligation (`#[require_contracts]` -> E0403) and `#[no_contract]` (E0407, W0402)
+    // 2. Layer 2 contract obligation (`#[require_contracts]` -> E0403) and `#[no_contract]` (E0407, W0402)
     let is_e0403_target = require_contracts && func.visibility.is_public();
     let has_substantive_contract = func
         .promises()
@@ -601,7 +543,7 @@ fn check_fn_against_module_contract(
         };
         diagnostics.push(Diagnostic::new(RsfxCode::E0403, message, func.span.line).in_file(file));
     }
-    // 4. External construction of owned child entities (`#[owns(...)]` -> E0405)
+    // 3. External construction of owned child entities (`#[owns(...)]` -> E0405)
     if !owned_children.is_empty() {
         check_external_owned_construction(func, mod_path, file, owned_children, diagnostics);
     }
@@ -737,111 +679,6 @@ fn scan_expr_for_owned_construct(
     }
 }
 
-fn check_use_dependencies(
-    text: &str,
-    start_line: usize,
-    mod_name: &str,
-    file: Option<&str>,
-    allowed: &BTreeSet<String>,
-    known_modules: &BTreeSet<String>,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    for (offset, line) in text.lines().enumerate() {
-        let code = line.split("//").next().unwrap_or("").trim();
-        let rest = if let Some(r) = code.strip_prefix("pub use ") {
-            r
-        } else if let Some(r) = code.strip_prefix("use ") {
-            r
-        } else {
-            continue;
-        };
-        let target = extract_referenced_module(rest);
-        if let Some(dep) = target
-            && is_forbidden_dep(&dep, mod_name, allowed, known_modules)
-        {
-            diagnostics.push(
-                Diagnostic::new(
-                    RsfxCode::E0402,
-                    format!(
-                        "module `{mod_name}` imports forbidden module `{dep}` (not listed in `#[deps(...)]`)"
-                    ),
-                    start_line + offset,
-                )
-                .in_file(file),
-            );
-        }
-    }
-}
-
-fn check_body_dependencies(
-    body: &str,
-    body_start_line: usize,
-    mod_name: &str,
-    file: Option<&str>,
-    allowed: &BTreeSet<String>,
-    known_modules: &BTreeSet<String>,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    for (offset, line) in body.lines().enumerate() {
-        let code = line.split("//").next().unwrap_or("");
-        for prefix in ["crate::", "super::"] {
-            let mut rest = code;
-            while let Some(pos) = rest.find(prefix) {
-                let after = &rest[pos + prefix.len()..];
-                let seg_end = after
-                    .find(|c: char| !is_ident_continue(c))
-                    .unwrap_or(after.len());
-                let seg = &after[..seg_end];
-                if !seg.is_empty() && is_forbidden_dep(seg, mod_name, allowed, known_modules) {
-                    diagnostics.push(
-                        Diagnostic::new(
-                            RsfxCode::E0402,
-                            format!(
-                                "module `{mod_name}` references forbidden module `{seg}` (not listed in `#[deps(...)]`)"
-                            ),
-                            body_start_line + offset,
-                        )
-                        .in_file(file),
-                    );
-                }
-                rest = &after[seg_end..];
-            }
-        }
-    }
-}
-
-fn extract_referenced_module(use_path: &str) -> Option<String> {
-    let mut path = use_path.trim().trim_end_matches(';').trim();
-    if let Some(after) = path.strip_prefix("crate::") {
-        path = after;
-    } else if let Some(after) = path.strip_prefix("super::") {
-        path = after;
-    } else {
-        return None;
-    }
-    let seg_end = path
-        .find(|c: char| !is_ident_continue(c))
-        .unwrap_or(path.len());
-    let seg = &path[..seg_end];
-    if seg.is_empty() {
-        None
-    } else {
-        Some(seg.to_string())
-    }
-}
-
-fn is_forbidden_dep(
-    dep: &str,
-    current_mod: &str,
-    allowed: &BTreeSet<String>,
-    known_modules: &BTreeSet<String>,
-) -> bool {
-    if dep == current_mod || dep == "self" || dep == "super" {
-        return false;
-    }
-    known_modules.contains(dep) && !allowed.contains(dep)
-}
-
 #[cfg(test)]
 mod tests {
     use crate::domain::code::RsfxCode;
@@ -896,34 +733,6 @@ mod low {
             diags[0].message.contains("declares effect `std::Clock`"),
             "{diags:?}"
         );
-    }
-
-    #[test]
-    fn enforces_module_deps_direction_contract() {
-        let src = r#"
-mod domain {
-    pub struct Order { pub id: u64 }
-}
-
-mod adapter {
-    pub fn save(_id: u64) {}
-}
-
-#[deps(domain)]
-mod app {
-    use crate::domain::Order;
-    use crate::adapter::save;
-
-    pub fn run(o: Order) {
-        save(o.id);
-    }
-}
-"#;
-        let program = parse_program(src).unwrap();
-        let diags = check_effects(&program);
-        assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
-        assert_eq!(diags[0].code, RsfxCode::E0402);
-        assert!(diags[0].message.contains("adapter"));
     }
 
     #[test]
