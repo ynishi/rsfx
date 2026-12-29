@@ -21,6 +21,8 @@ Linear tokens pair naturally with Rust newtypes and phantom state types:
 
 {{< file-example "order_domain.rsfx" >}}
 
+A `#[linear]` struct has no `Clone` and no `Copy`, by `derive` or by hand (`E0202`). `rsfx` does not see a method of your own that makes a second value. Give the struct a private field, as in `pub struct Proof(());`, and only its own module can make one.
+
 ## Proof tokens that cost nothing
 
 `#[linear(ghost)]` marks a linear struct that holds nothing at run time: the proof that a step was taken, or that something is still to be done. It is consumed once, as any `#[linear]` value, and `rsfx check` reports (`E0205`) a field that is something at run time, or an `impl Drop`. It may hold `()`, `PhantomData<..>` and other `#[linear(ghost)]` structs.

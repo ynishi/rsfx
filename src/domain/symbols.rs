@@ -13,7 +13,7 @@ use syn::spanned::Spanned;
 
 use crate::domain::ast::{
     Contract, ContractKind, Diagnostic, Effect, EffectMethod, EffectSet, EffectTraitDecl, FnDecl,
-    Given, ImplBlock, Item, Program, Span, StateTransition, UnresolvedEffect, Why,
+    Given, ImplBlock, Item, LinearMark, Program, Span, StateTransition, UnresolvedEffect, Why,
 };
 use crate::domain::std_effects::{
     is_cell, outside_effect, static_effect, std_effect, std_method_effect,
@@ -415,9 +415,9 @@ pub struct Symbols {
     /// The types a value of which must be consumed, with whether it may be dropped where a
     /// function leaves by an error (`#[linear(or_error)]`).
     linear: BTreeMap<String, bool>,
-    /// The structs marked `#[linear(ghost)]`, by module and name. What holds one is linear, and
-    /// no ghost by that.
-    ghosts: BTreeSet<(String, String)>,
+    /// The structs marked `#[linear]`, by module and name, with their mark. What holds one is
+    /// linear, and not marked by that.
+    marked: BTreeMap<(String, String), LinearMark>,
     /// The fields of each struct, and of each variant (`Enum::Variant`), in order.
     shapes: BTreeMap<String, Vec<String>>,
     variants: HashMap<String, Vec<String>>,
@@ -507,13 +507,13 @@ pub struct Found {
     pub path: Vec<String>,
 }
 
-/// What a type is, as far as a `#[linear(ghost)]` asks.
+/// What a type is, as far as who asks for a `#[linear]` struct needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeAt {
     /// Of the standard library, by its path there (`marker::PhantomData`).
     Std(String),
-    /// A `#[linear(ghost)]` struct of this name.
-    Ghost(String),
+    /// A `#[linear]` struct of this name, with its mark.
+    Linear(String, LinearMark),
     /// `()`.
     Unit,
     Other,
@@ -786,9 +786,11 @@ impl Symbols {
                 }
                 Item::LinearStruct(decl, mark) => {
                     self.linear.insert(decl.name.clone(), mark.or_error);
-                    if mark.ghost {
-                        self.ghosts.insert((module.to_string(), decl.name.clone()));
-                    }
+                    // Two of one name under a `#[cfg(..)]` are one.
+                    let key = (module.to_string(), decl.name.clone());
+                    let held = self.marked.entry(key).or_default();
+                    held.ghost |= mark.ghost;
+                    held.or_error = mark.or_error;
                     self.collect_raw_names(&decl.raw_struct, module);
                 }
                 Item::EffectStruct(decl) => {
@@ -1036,7 +1038,8 @@ impl Symbols {
         self.shapes.contains_key(name) && !name.contains("::")
     }
 
-    /// What a path to a type leads to, through `use` and `type`.
+    /// What a path to a type leads to, through `use` and `type`: of the places it may lead to,
+    /// the first that the program declares.
     pub fn type_at(&self, path: &[String], module: &str) -> TypeAt {
         let mut path = path.to_vec();
         let mut module = module.to_string();
@@ -1050,15 +1053,19 @@ impl Symbols {
                 return TypeAt::Std(inside.join("::"));
             }
             let own = found.iter().find_map(|found| match found.path.as_slice() {
-                [name] => Some((found.module.clone(), name.clone())),
+                [name] => {
+                    let key = (found.module.clone(), name.clone());
+                    let is_declared =
+                        self.declared.contains_key(&key) || self.aliases.contains_key(&key);
+                    is_declared.then_some(key)
+                }
                 _ => None,
             });
             let Some(own) = own else { break };
             let Some(target) = self.aliases.get(&own) else {
-                return if self.ghosts.contains(&own) {
-                    TypeAt::Ghost(own.1)
-                } else {
-                    TypeAt::Other
+                return match self.marked.get(&own) {
+                    Some(mark) => TypeAt::Linear(own.1, *mark),
+                    None => TypeAt::Other,
                 };
             };
             if target.by_ref {
@@ -1136,7 +1143,18 @@ impl Symbols {
     }
 
     pub fn has_ghosts(&self) -> bool {
-        !self.ghosts.is_empty()
+        self.marked.values().any(|mark| mark.ghost)
+    }
+
+    /// Whether a struct of the program is marked `#[linear]`.
+    pub fn has_marked(&self) -> bool {
+        !self.marked.is_empty()
+    }
+
+    /// Whether a module declares a type or a trait of this name.
+    pub fn is_declared(&self, module: &str, name: &str) -> bool {
+        let key = (module.to_string(), name.to_string());
+        self.declared.contains_key(&key)
     }
 
     /// Whether a name leads to a `struct Name;` of the program: as a pattern it binds nothing, and
@@ -2519,7 +2537,7 @@ struct Way {
 }
 
 /// How far a name is followed through `use`s: enough for any program, and an end for a circle.
-const MOST_STEPS: usize = 8;
+pub const MOST_STEPS: usize = 8;
 
 pub fn submodule(module: &str, name: &str) -> String {
     if module.is_empty() {

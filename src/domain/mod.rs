@@ -23,5 +23,6 @@ pub mod seal_fields;
 pub mod std_effects;
 pub mod symbols;
 pub mod test_code;
+pub mod trait_impls;
 pub mod types;
 pub mod verus_lower;
