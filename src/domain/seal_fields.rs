@@ -1,7 +1,7 @@
 //! `#[seal_fields(Type::field, ..)]` on a `mod`: only that module, and those inside of it, use the
-//! field of a value (`E0412`). Rust ties the visibility of a field to the module of its struct;
-//! this leaves a field to another one, such as the text of an attribute to the module that says
-//! what it means.
+//! field of a value ([`E0412`](crate::domain::code::RsfxCode::E0412)). Rust ties the visibility of
+//! a field to the module of its struct; this leaves a field to another one, such as the text of an
+//! attribute to the module that says what it means.
 //!
 //! ```text
 //! x.text                    uses it: to read, to borrow, to assign, to call a method on
@@ -17,17 +17,18 @@
 //! A pattern says so by its path. For `x.text` the type of `x` is read as far as that goes
 //! without the compiler (`types`), and followed to the module that declares it, so a field of
 //! the same name of another struct is told apart, also where the two structs have one name.
-//! `E0412` is said where the struct is known to be the sealed one, and nothing where it is known
-//! to be another. Between the two, `W0405` says that it is not known.
+//! [`E0412`](crate::domain::code::RsfxCode::E0412) is said where the struct is known to be the
+//! sealed one, and nothing where it is known to be another. Between the two,
+//! [`W0405`](crate::domain::code::RsfxCode::W0405) is said.
 //!
 //! ## Diagnostics
 //!
-//! - `E0412`: a sealed field is used outside of its module. Fix by asking the module: call a
-//!   function of it.
-//! - `E0413`: `#[seal_fields(..)]` names no field of a struct of the program, or one that another
-//!   module seals, or stands on something other than a module.
-//! - `W0405`: a field of the name of a sealed one is used of a value of a type that is not known.
-//!   Fix by writing the type (`let x: Type = ..`).
+//! - [`E0412`](crate::domain::code::RsfxCode::E0412): fix by asking the module: call a function
+//!   of it.
+//! - [`E0413`](crate::domain::code::RsfxCode::E0413): fix by naming a field of a struct of the
+//!   program (`Type::field`), on a `mod`, and in one module alone.
+//! - [`W0405`](crate::domain::code::RsfxCode::W0405): fix by writing the type
+//!   (`let x: Type = ..`).
 //!
 //! ## Limitations
 //!
@@ -44,6 +45,7 @@ use syn::{Expr, Pat};
 
 use crate::domain::ast::{About, Diagnostic, FnDecl, Item, Program, SealedField, Span};
 use crate::domain::body::parse_body;
+use crate::domain::code::RsfxCode;
 use crate::domain::flow::{Matches, macro_args, matches_args};
 use crate::domain::no_alloc::ProgramReturns;
 use crate::domain::parser::{is_seal_fields, seal_fields};
@@ -104,7 +106,7 @@ fn read_seals(
 ) {
     let file = symbols.file_of(module);
     let mut say = |about: About, message: String, line: usize| {
-        let said = Diagnostic::new("E0413", message, line);
+        let said = Diagnostic::new(RsfxCode::E0413, message, line);
         diagnostics.push(said.in_file(file).about(about));
     };
     for item in &program.items {
@@ -360,9 +362,9 @@ impl<'a> Scan<'a> {
         let file = self.symbols.file_of(self.module);
         for (line, is_sure, message) in self.said {
             let said = if is_sure {
-                Diagnostic::new("E0412", message, line)
+                Diagnostic::new(RsfxCode::E0412, message, line)
             } else {
-                Diagnostic::warning("W0405", message, line)
+                Diagnostic::new(RsfxCode::W0405, message, line)
             };
             diagnostics.push(said.in_file(file));
         }

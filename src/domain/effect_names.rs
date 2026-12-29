@@ -43,7 +43,7 @@
 //! parameter has a name in its function alone, so it is not in there:
 //! [`Symbols::taker`](crate::domain::symbols::Symbols::taker) looks at those of each function.
 //!
-//! # `E0103`
+//! # [`E0103`](crate::domain::code::RsfxCode::E0103)
 //!
 //! A name that stands for nothing, or for more than one thing, is left out of its
 //! [`EffectSet`] and kept with the [`Why`] of it, which says how to mend it.
@@ -53,8 +53,10 @@
 //! set, and it is kept with its [`Why`] all the same.
 //!
 //! What a set with a name kept like this was meant to hold is not all known, so that something is
-//! lacking in it is not said on top (`E0101`, `E0104`, `E0109`), and an `#[allow_effects(..)]` with
-//! such a name is no ceiling (`E0401`).
+//! lacking in it is not said on top ([`E0101`](crate::domain::code::RsfxCode::E0101),
+//! [`E0104`](crate::domain::code::RsfxCode::E0104),
+//! [`E0109`](crate::domain::code::RsfxCode::E0109)), and an `#[allow_effects(..)]` with such a
+//! name is no ceiling ([`E0401`](crate::domain::code::RsfxCode::E0401)).
 
 use std::collections::{BTreeMap, BTreeSet};
 

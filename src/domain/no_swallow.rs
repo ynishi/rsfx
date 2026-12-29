@@ -1,6 +1,8 @@
-//! `#[no_swallow]`: static rejection of silent error-discarding patterns on `Result` (`E0408`),
-//! paired with reason-bearing opt-out `#[allow_swallow = "<non-empty reason>"]` (`E0409` /
-//! `W0403`).
+//! `#[no_swallow]`: static rejection of silent error-discarding patterns on `Result`
+//! ([`E0408`](crate::domain::code::RsfxCode::E0408)), paired with reason-bearing opt-out
+//! `#[allow_swallow = "<non-empty reason>"]`
+//! ([`E0409`](crate::domain::code::RsfxCode::E0409) /
+//! [`W0403`](crate::domain::code::RsfxCode::W0403)).
 //!
 //! ## Scope and inheritance
 //!
@@ -13,17 +15,17 @@
 //!
 //! ## Diagnostics
 //!
-//! - `E0408`: a function or method in a `#[no_swallow]` scope silently discards a `Result` error
-//!   via `.ok()`, `.unwrap_or_else(...)`, `.unwrap_or(...)` / `.unwrap_or_default()`,
+//! - [`E0408`](crate::domain::code::RsfxCode::E0408): the forms are `.ok()`,
+//!   `.unwrap_or_else(...)`, `.unwrap_or(...)` / `.unwrap_or_default()`,
 //!   `let _ = <Result>` / `let _x = <Result>`, `match` with an unpropagated ignored `Err` arm,
-//!   or `if let Ok(..) = <Result>` without `else`.
+//!   and `if let Ok(..) = <Result>` without `else`.
 //!   Fix by propagating with `?`, handling the bound error in `Err(e) => ...`, or adding an
 //!   explicit `#[allow_swallow = "<non-empty reason>"]` when discarding is justified.
-//! - `E0409`: `#[allow_swallow]` has an empty/whitespace reason or malformed syntax.
-//!   Fix by writing `#[allow_swallow = "<non-empty reason>"]`.
-//! - `W0403`: `#[allow_swallow = "..."]` is unnecessary (outside any `#[no_swallow]` scope,
-//!   duplicated on the same function, or placed on a body with no error-swallowing pattern).
-//!   Fix by removing the redundant attribute.
+//! - [`E0409`](crate::domain::code::RsfxCode::E0409): an empty or whitespace reason, or malformed
+//!   syntax. Fix by writing `#[allow_swallow = "<non-empty reason>"]`.
+//! - [`W0403`](crate::domain::code::RsfxCode::W0403): the attribute is outside any
+//!   `#[no_swallow]` scope, duplicated on the same function, or on a body with no
+//!   error-swallowing pattern. Fix by removing the redundant attribute.
 
 use proc_macro2::Span as ProcSpan;
 use syn::spanned::Spanned;
@@ -31,6 +33,7 @@ use syn::visit::Visit;
 
 use crate::domain::ast::{Attr, Diagnostic, Program};
 use crate::domain::body::parse_body;
+use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::{ReasonAttr, parse_reason_attr};
 use crate::domain::leaving::{Leaves, leaves};
 use crate::domain::no_alloc::ProgramReturns;
@@ -42,8 +45,8 @@ use crate::domain::types::{self, Reading, Returns};
 /// `#[allow_swallow = "..."]`, the opt-out of `#[no_swallow]`.
 const ALLOW_SWALLOW: OptOutRule = OptOutRule {
     attr: "allow_swallow",
-    invalid_code: "E0409",
-    unneeded_code: "W0403",
+    invalid_code: RsfxCode::E0409,
+    unneeded_code: RsfxCode::W0403,
 };
 
 /// Category of silent `Result` error-swallowing pattern detected under `#[no_swallow]`.
@@ -90,7 +93,9 @@ pub fn parse_allow_swallow(attr: &Attr) -> Option<ReasonAttr> {
     parse_reason_attr(attr, ALLOW_SWALLOW.attr)
 }
 
-/// Enforce `#[no_swallow]` (`E0408`) and validate `#[allow_swallow]` (`E0409`, `W0403`) across
+/// Enforce `#[no_swallow]` ([`E0408`](crate::domain::code::RsfxCode::E0408)) and validate
+/// `#[allow_swallow]` ([`E0409`](crate::domain::code::RsfxCode::E0409),
+/// [`W0403`](crate::domain::code::RsfxCode::W0403)) across
 /// the program.
 pub fn check_no_swallow(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
     let scope = RuleScope::of(program, |module| module.no_swallow, Attr::is_no_swallow);
@@ -156,7 +161,7 @@ fn check_fn(
     for hit in hits.into_iter().flatten() {
         diagnostics.push(
             Diagnostic::new(
-                "E0408",
+                RsfxCode::E0408,
                 format!(
                     "function `{}` is in a `#[no_swallow]` scope and {}",
                     func.name,
@@ -742,7 +747,7 @@ mod strict {
 "#;
         let program = parse_program(src).unwrap();
         let diags = check_effects(&program);
-        let e0408: Vec<&Diagnostic> = diags.iter().filter(|d| d.code == "E0408").collect();
+        let e0408: Vec<&Diagnostic> = diags.iter().filter(|d| d.code == RsfxCode::E0408).collect();
         assert_eq!(e0408.len(), 12, "diagnostics: {diags:?}");
         for good in [
             "ok_option",
@@ -794,7 +799,7 @@ mod strict {
 "#;
         let program = parse_program(src).unwrap();
         let diags = check_effects(&program);
-        let e0408: Vec<&Diagnostic> = diags.iter().filter(|d| d.code == "E0408").collect();
+        let e0408: Vec<&Diagnostic> = diags.iter().filter(|d| d.code == RsfxCode::E0408).collect();
         assert_eq!(e0408.len(), 1, "diagnostics: {diags:?}");
         assert!(e0408[0].message.contains("bad_ensure"), "{e0408:?}");
     }
@@ -812,7 +817,7 @@ fn f() {
         let program = parse_program(src).unwrap();
         let diags = check_effects(&program);
         assert_eq!(diags.len(), 1, "{diags:?}");
-        assert_eq!(diags[0].code, "E0408");
+        assert_eq!(diags[0].code, RsfxCode::E0408);
         assert!(diags[0].message.contains(".ok()"), "{diags:?}");
     }
 }

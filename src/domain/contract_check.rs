@@ -3,7 +3,8 @@
 //!
 //! This module is the single decision owner for:
 //! - [`classify_contract`]: whether a `requires` / `ensures` / `covers` clause is substantive or
-//!   vacuous (used for `W0401`, `E0403`, and PBT `PASS` / `SMOKE` classification).
+//!   vacuous (used for [`W0401`](crate::domain::code::RsfxCode::W0401),
+//!   [`E0403`](crate::domain::code::RsfxCode::E0403), and PBT `PASS` / `SMOKE` classification).
 //! - [`verdict_of`]: whether what a `#[property]` gives says if it holds.
 //! - [`parse_reason_attr`] / [`parse_no_contract`]: parsing reason-bearing outer attributes
 //!   (`#[no_contract = "<non-empty reason>"]`, `#[allow_swallow = "<non-empty reason>"]`).
@@ -109,7 +110,8 @@ pub type NoContractAttr = ReasonAttr;
 
 /// Classify whether `contract` on `func` is substantive or vacuous.
 ///
-/// Unparseable expressions are treated as [`ContractSubstance::Substantive`] so that `E0001` /
+/// Unparseable expressions are treated as [`ContractSubstance::Substantive`] so that
+/// [`E0001`](crate::domain::code::RsfxCode::E0001) /
 /// `rustc` reports the syntax error without emitting a duplicate vacuous-contract warning.
 /// `ensures false` is likewise [`ContractSubstance::Substantive`] because it is an always-failing
 /// assertion rather than a no-op.

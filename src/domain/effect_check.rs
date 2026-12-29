@@ -8,6 +8,7 @@ use crate::domain::ast::{
     About, ContractKind, Diagnostic, Effect, EffectSet, EffectTraitDecl, Item, Mark, MockOf,
     Program, StateTransition, StructDecl, UnresolvedEffect,
 };
+use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::{ContractSubstance, VacuousReason, classify_contract};
 use crate::domain::flow::analyze;
 use crate::domain::ghost::check_ghosts;
@@ -26,7 +27,8 @@ use crate::domain::trait_impls::{StdTrait, TraitImpl, derived, impls_for_linear}
 /// the static contract attributes ([`no_alloc`](crate::domain::no_alloc),
 /// [`no_swallow`](crate::domain::no_swallow),
 /// [`no_wildcard_match`](crate::domain::no_wildcard_match)),
-/// and vacuous contract warnings (`W0401`: `requires`/`ensures`/`covers` that are always `true`,
+/// and vacuous contract warnings ([`W0401`](crate::domain::code::RsfxCode::W0401):
+/// `requires`/`ensures`/`covers` that are always `true`,
 /// `requires false` and `covers false`, those that reference no parameter, `self`, `const` generic,
 /// or `result`, and a `covers` that references only the verdict of a `#[property]`).
 ///
@@ -69,7 +71,7 @@ pub fn check_with(program: &Program, symbols: &Symbols) -> Vec<Diagnostic> {
                     "function `{}` names `{name}` in its `with`, {why}",
                     func.name
                 );
-                diagnostics.push(Diagnostic::new("E0103", message, func.span.line));
+                diagnostics.push(Diagnostic::new(RsfxCode::E0103, message, func.span.line));
             }
         }
 
@@ -86,7 +88,7 @@ pub fn check_with(program: &Program, symbols: &Symbols) -> Vec<Diagnostic> {
             for eff in func.effects.iter().filter(|eff| eff.is_external_io()) {
                 let eff = symbols.shown(eff, &open);
                 diagnostics.push(Diagnostic::new(
-                    "E0102",
+                    RsfxCode::E0102,
                     format!(
                         "function `{}` declares `{stm}` together with external IO effect `{eff}`",
                         func.name
@@ -102,7 +104,7 @@ pub fn check_with(program: &Program, symbols: &Symbols) -> Vec<Diagnostic> {
             let open = symbols.open_effects(func, &placed.module);
             let blocking = symbols.shown(blocking, &open);
             diagnostics.push(Diagnostic::new(
-                "E0204",
+                RsfxCode::E0204,
                 format!(
                     "async function `{}` declares `{blocking}`; offload blocking work via a dedicated handler",
                     func.name
@@ -115,20 +117,21 @@ pub fn check_with(program: &Program, symbols: &Symbols) -> Vec<Diagnostic> {
             Ok(analysis) => {
                 // What a `with` that is not known would give, or give as `mut`, is not known, too.
                 let known = func.unresolved.is_empty();
-                diagnostics.extend(
-                    analysis
-                        .diagnostics
-                        .into_iter()
-                        .filter(|said| known || !matches!(said.code.as_str(), "E0101" | "E0104")),
-                );
+                diagnostics.extend(analysis.diagnostics.into_iter().filter(|said| {
+                    known || (said.code != RsfxCode::E0101 && said.code != RsfxCode::E0104)
+                }));
             }
             Err(error) => {
-                diagnostics.push(Diagnostic::new("E0001", error.to_string(), func.span.line));
+                diagnostics.push(Diagnostic::new(
+                    RsfxCode::E0001,
+                    error.to_string(),
+                    func.span.line,
+                ));
             }
         }
         for said in &mut diagnostics[from..] {
             said.file = file.map(str::to_string);
-            if placed.is_contract && said.code == "E0101" {
+            if placed.is_contract && said.code == RsfxCode::E0101 {
                 said.message.push_str(
                     "; a contract speaks of the arguments and of `result`, and uses no effect",
                 );
@@ -139,7 +142,8 @@ pub fn check_with(program: &Program, symbols: &Symbols) -> Vec<Diagnostic> {
     diagnostics
 }
 
-/// Two `#[effect]` declarations that have one name and are not the same (`E0114`): each is said at
+/// Two `#[effect]` declarations that have one name and are not the same
+/// ([`E0114`](crate::domain::code::RsfxCode::E0114)): each is said at
 /// the later one, with the place of the first. `Fs` and `FS`, the names of one built-in effect,
 /// count as one name ([`Effect::parse`] reads them as that one): a `with` and a `using` take
 /// either of them for an effect that is declared by the other, so that with two such effects it is
@@ -183,7 +187,7 @@ pub fn effects_declared_twice(program: &Program) -> Vec<Diagnostic> {
         } else {
             continue;
         };
-        let said = Diagnostic::new("E0114", message, later.line);
+        let said = Diagnostic::new(RsfxCode::E0114, message, later.line);
         diagnostics.push(said.in_file(later.file));
     }
     diagnostics
@@ -401,7 +405,7 @@ fn check_handler(placed: &Placed<'_>, symbols: &Symbols, diagnostics: &mut Vec<D
             )
         }
     };
-    diagnostics.push(Diagnostic::new("E0109", message, func.span.line));
+    diagnostics.push(Diagnostic::new(RsfxCode::E0109, message, func.span.line));
 }
 
 fn say(effects: &EffectSet, symbols: &Symbols, open: &Open) -> String {
@@ -456,7 +460,7 @@ fn check_mocks(
             )],
         };
         let said = said.into_iter().map(|said| {
-            Diagnostic::new("E0103", said, mock.span.line)
+            Diagnostic::new(RsfxCode::E0103, said, mock.span.line)
                 .in_file(file)
                 .about(about)
         });
@@ -486,7 +490,7 @@ fn check_declared_names(
                                 "operation `{}::{}` names `{name}` in its `with`, {why}",
                                 decl.name, method.name
                             );
-                            let said = Diagnostic::new("E0103", message, method.span.line);
+                            let said = Diagnostic::new(RsfxCode::E0103, message, method.span.line);
                             diagnostics.push(said.in_file(file));
                         }
                     }
@@ -496,7 +500,7 @@ fn check_declared_names(
                 for UnresolvedEffect { name, why } in &decl.unresolved {
                     if let Some(why) = why.said(name) {
                         let message = format!("effect alias `{}` names `{name}`, {why}", decl.name);
-                        let said = Diagnostic::new("E0103", message, decl.span.line);
+                        let said = Diagnostic::new(RsfxCode::E0103, message, decl.span.line);
                         diagnostics.push(said.in_file(file));
                     }
                 }
@@ -526,7 +530,7 @@ fn check_port_structs(
                     "`#[effect] struct {}` holds no port: none of its fields names an `#[effect] trait`",
                     decl.name
                 );
-                let said = Diagnostic::new("E0112", message, decl.span.line);
+                let said = Diagnostic::new(RsfxCode::E0112, message, decl.span.line);
                 diagnostics.push(said.in_file(file));
             }
             Item::ModInline { program, .. } => {
@@ -552,7 +556,7 @@ fn check_linear_not_copied(
             one.name,
             one.of.name()
         );
-        let said = Diagnostic::new("E0202", message, one.line);
+        let said = Diagnostic::new(RsfxCode::E0202, message, one.line);
         diagnostics.push(said.in_file(one.file.as_deref()));
     }
 }
@@ -577,7 +581,7 @@ fn check_linear_not_derived(
                 });
                 if has_derive {
                     let said = Diagnostic::new(
-                        "E0202",
+                        RsfxCode::E0202,
                         format!(
                             "linear struct `{}` must not derive `Clone` or `Copy`",
                             decl.name
@@ -612,12 +616,16 @@ fn check_ensures(placed: &Placed<'_>, diagnostics: &mut Vec<Diagnostic>) {
             "`{}` lends something to be changed from an `impl Trait for ..`, where its `{clause}` cannot be held to; let a method of the type's own `impl` do it, with the `{clause}` there",
             func.name
         );
-        diagnostics.push(Diagnostic::new("E0113", message, contract.span.line));
+        diagnostics.push(Diagnostic::new(
+            RsfxCode::E0113,
+            message,
+            contract.span.line,
+        ));
     }
 }
 
-/// Warn (`W0401`) on vacuous `requires` / `ensures` / `covers` contracts across all functions and
-/// methods.
+/// Warn ([`W0401`](crate::domain::code::RsfxCode::W0401)) on vacuous `requires` / `ensures` /
+/// `covers` contracts across all functions and methods.
 fn check_vacuous_contracts(placed: &Placed<'_>, diagnostics: &mut Vec<Diagnostic>) {
     if placed.is_contract || placed.nameless {
         return;
@@ -646,8 +654,8 @@ fn check_vacuous_contracts(placed: &Placed<'_>, diagnostics: &mut Vec<Diagnostic
                 "it only references `result`, which says `true` in each case that passes"
             }
         };
-        diagnostics.push(Diagnostic::warning(
-            "W0401",
+        diagnostics.push(Diagnostic::new(
+            RsfxCode::W0401,
             format!(
                 "vacuous `{clause}` contract on function `{}`: {why}",
                 func.name
@@ -710,7 +718,7 @@ fn pure_fn() with {} {
         let program = parse_program(src).unwrap();
         let diags = check_effects(&program);
         assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].code, "E0101");
+        assert_eq!(diags[0].code, RsfxCode::E0101);
     }
 
     #[test]
@@ -723,7 +731,7 @@ fn bad_tx() with { STM, Console } {
         let program = parse_program(src).unwrap();
         let diags = check_effects(&program);
         assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].code, "E0102");
+        assert_eq!(diags[0].code, RsfxCode::E0102);
     }
 
     #[test]
@@ -767,7 +775,7 @@ fn pure_caller() -> u64 with {} {
         let program = parse_program(src).unwrap();
         let diags = check_effects(&program);
         assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].code, "E0101");
+        assert_eq!(diags[0].code, RsfxCode::E0101);
     }
 
     #[test]
@@ -791,7 +799,7 @@ fn leaky() with { Tx } {
         let program = parse_program(src).unwrap();
         let diags = check_effects(&program);
         assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].code, "E0201");
+        assert_eq!(diags[0].code, RsfxCode::E0201);
     }
 
     #[test]
@@ -814,7 +822,7 @@ fn bad_twice() with { Audit[1] } {
         let program = parse_program(src).unwrap();
         let diags = check_effects(&program);
         assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].code, "E0301");
+        assert_eq!(diags[0].code, RsfxCode::E0301);
     }
 
     #[test]
@@ -841,7 +849,7 @@ fn bad_order() with { Conn(Disconnected -> Authenticated) } {
         let program = parse_program(src).unwrap();
         let diags = check_effects(&program);
         assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].code, "E0302");
+        assert_eq!(diags[0].code, RsfxCode::E0302);
     }
 
     #[test]
@@ -886,7 +894,7 @@ fn bad_cross_context(tx: TxScope<OrderCtx>) -> u64 with OrderWrite {
         let program = parse_program(src).unwrap();
         let diags = check_effects(&program);
         assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].code, "E0101");
+        assert_eq!(diags[0].code, RsfxCode::E0101);
     }
 
     #[test]
@@ -897,7 +905,7 @@ fn orphan() with NoSuchPolicy {}
         let program = parse_program(src).unwrap();
         let diags = check_effects(&program);
         assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].code, "E0103");
+        assert_eq!(diags[0].code, RsfxCode::E0103);
     }
 
     #[test]
@@ -922,7 +930,7 @@ fn partial(flag: bool) with { Tx } {
         let program = parse_program(src).unwrap();
         let diags = check_effects(&program);
         assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].code, "E0201");
+        assert_eq!(diags[0].code, RsfxCode::E0201);
     }
 
     #[test]
@@ -973,7 +981,7 @@ fn flaky(flag: bool) with { Conn(Disconnected -> Authenticated) } {
         let program = parse_program(src).unwrap();
         let diags = check_effects(&program);
         assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].code, "E0302");
+        assert_eq!(diags[0].code, RsfxCode::E0302);
     }
 
     #[test]
@@ -991,7 +999,7 @@ fn read_only() with { Store } {
         let program = parse_program(src).unwrap();
         let diags = check_effects(&program);
         assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].code, "E0104");
+        assert_eq!(diags[0].code, RsfxCode::E0104);
     }
 
     #[test]
@@ -1016,7 +1024,7 @@ fn risky() -> Result<(), String> with { mut Store } {
         let program = parse_program(src).unwrap();
         let diags = check_effects(&program);
         assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].code, "E0201");
+        assert_eq!(diags[0].code, RsfxCode::E0201);
     }
 
     /// `f` with this body, where `Gate::pass` gives a linear `Pass` in a `Result`.
@@ -1044,7 +1052,10 @@ fn f(k: bool) -> Result<u64, String>
     fn rejects_linear_value_dropped_after_it_was_unwrapped_from_a_result() {
         let diags = check_gate_body("    let green = Gate::pass(1)?;\n    Ok(1)");
         assert_eq!(diags.len(), 1, "{diags:?}");
-        assert_eq!((diags[0].code.as_str(), diags[0].line), ("E0201", 12));
+        assert_eq!(
+            (diags[0].code.to_string().as_str(), diags[0].line),
+            ("E0201", 12)
+        );
     }
 
     #[test]
@@ -1080,7 +1091,7 @@ fn f(k: bool) -> Result<u64, String>
         let program = parse_program("#[linear]\n#[derive(Clone)]\nstruct Pass;\n").unwrap();
         let diags = check_effects(&program);
         assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].code, "E0202");
+        assert_eq!(diags[0].code, RsfxCode::E0202);
     }
 
     #[test]
@@ -1097,7 +1108,10 @@ impl Branch {
 "#;
         let diags = check_effects(&parse_program(src).unwrap());
         assert_eq!(diags.len(), 1, "{diags:?}");
-        assert_eq!((diags[0].code.as_str(), diags[0].line), ("E0101", 6));
+        assert_eq!(
+            (diags[0].code.to_string().as_str(), diags[0].line),
+            ("E0101", 6)
+        );
     }
 
     #[test]
@@ -1126,7 +1140,7 @@ async fn bad_worker() with { Async, Blocking } {
 "#;
         let diags = check_effects(&parse_program(src).unwrap());
         assert_eq!(diags.len(), 1, "{diags:?}");
-        assert_eq!(diags[0].code, "E0204");
+        assert_eq!(diags[0].code, RsfxCode::E0204);
     }
 
     #[test]
@@ -1147,7 +1161,7 @@ async fn bad_lock_across_await() with { Async } {
 "#;
         let diags = check_effects(&parse_program(src).unwrap());
         assert_eq!(diags.len(), 1, "{diags:?}");
-        assert_eq!(diags[0].code, "E0203");
+        assert_eq!(diags[0].code, RsfxCode::E0203);
         assert!(diags[0].message.contains("guard"));
     }
 
@@ -1189,6 +1203,6 @@ async fn leaky_spawn() with { Async } {
 "#;
         let diags = check_effects(&parse_program(src).unwrap());
         assert_eq!(diags.len(), 1, "{diags:?}");
-        assert_eq!(diags[0].code, "E0201");
+        assert_eq!(diags[0].code, RsfxCode::E0201);
     }
 }

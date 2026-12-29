@@ -4,6 +4,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::domain::code::{Code, RsfxCode};
+
 /// Source location (1-based line number) for diagnostics and span mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Span {
@@ -848,25 +850,30 @@ impl FnDecl {
 }
 
 /// Diagnostic severity level.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
-    #[default]
     Error,
     Warning,
 }
 
+impl Severity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warning => "warning",
+        }
+    }
+}
+
 /// Structured compiler diagnostic suitable for both humans and AI agents.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
-    #[serde(default)]
     pub severity: Severity,
-    pub code: String,
+    pub code: Code,
     pub message: String,
     /// The `.rsfx` file the line is in (`None`: the program was not read from one).
     pub file: Option<String>,
     pub line: usize,
-    #[serde(skip)]
     pub about: About,
 }
 
@@ -885,9 +892,10 @@ pub enum About {
 }
 
 impl Diagnostic {
-    pub fn new(code: impl Into<String>, message: impl Into<String>, line: usize) -> Self {
+    /// One of rsfx: its code says how grave it is.
+    pub fn new(code: RsfxCode, message: impl Into<String>, line: usize) -> Self {
         Self {
-            severity: Severity::Error,
+            severity: code.severity(),
             code: code.into(),
             message: message.into(),
             file: None,
@@ -896,10 +904,11 @@ impl Diagnostic {
         }
     }
 
-    pub fn warning(code: impl Into<String>, message: impl Into<String>, line: usize) -> Self {
+    /// An error with a code that is not one of rsfx (see [`Code::Other`]).
+    pub fn other(code: impl Into<String>, message: impl Into<String>, line: usize) -> Self {
         Self {
-            severity: Severity::Warning,
-            code: code.into(),
+            severity: Severity::Error,
+            code: Code::Other(code.into()),
             message: message.into(),
             file: None,
             line,
@@ -924,11 +933,7 @@ impl Diagnostic {
 
 impl fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let level = match self.severity {
-            Severity::Error => "error",
-            Severity::Warning => "warning",
-        };
-        write!(f, "{level}[{}] ", self.code)?;
+        write!(f, "{}[{}] ", self.severity.as_str(), self.code)?;
         match &self.file {
             Some(file) => write!(f, "{file}:{}", self.line)?,
             None => write!(f, "(line {})", self.line)?,

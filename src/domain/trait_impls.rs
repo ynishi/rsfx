@@ -1,7 +1,8 @@
 //! Each `impl` of `Drop`, `Clone` or `Copy` for a `#[linear]` struct, wherever it stands: in a
 //! module, inside of a function or a constant, or among the members of another `impl`. What it
 //! means is said by who asks: [`effect_check`](crate::domain::effect_check) of `Clone` and `Copy`
-//! (`E0202`), [`ghost`](crate::domain::ghost) of `Drop` (`E0205`).
+//! ([`E0202`](crate::domain::code::RsfxCode::E0202)), [`ghost`](crate::domain::ghost) of `Drop`
+//! ([`E0205`](crate::domain::code::RsfxCode::E0205)).
 //!
 //! ```text
 //! impl Trait for Type

@@ -1,4 +1,5 @@
 pub mod port;
+pub mod report_json;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,7 @@ use crate::domain::verus_lower::{LoweredVerus, Refused, Uncovered, lower_to_veru
 #[derive(Debug, Clone, Serialize)]
 pub struct CheckReport {
     pub ok: bool,
+    #[serde(serialize_with = "report_json::diagnostics")]
     pub diagnostics: Vec<Diagnostic>,
     pub rustc_stderr: String,
     pub looked: Looked,
@@ -361,7 +363,7 @@ fn parse_rustc_json_diagnostics(stderr: &str, lowered: &LoweredRust) -> Vec<Diag
             .and_then(|l| l.as_u64())
             .unwrap_or(1) as usize;
         let (file, line) = lowered.map_to_source(gen_line);
-        let said = Diagnostic::new(code, message, line).in_file(file);
+        let said = Diagnostic::other(code, message, line).in_file(file);
         // A head that is written twice is wrong once.
         if !out.contains(&said) {
             out.push(said);
@@ -469,6 +471,7 @@ pub struct VerifyReport {
     pub unseen: Vec<String>,
     /// The functions whose contracts Verus was not given.
     pub uncovered: Vec<Uncovered>,
+    #[serde(serialize_with = "report_json::diagnostics")]
     pub diagnostics: Vec<Diagnostic>,
     pub verus_stdout: String,
     pub verus_stderr: String,
@@ -819,7 +822,7 @@ impl VerusError {
 
     fn of_source(&self, lowered: &LoweredVerus) -> Diagnostic {
         let source = self.lines.iter().find_map(|line| lowered.source(*line));
-        let said = Diagnostic::new(
+        let said = Diagnostic::other(
             &self.code,
             &self.message,
             source.map_or(0, |source| source.line),
@@ -901,6 +904,7 @@ fn verus_rs_name(input: &Path) -> String {
 pub struct TestReport {
     pub ok: bool,
     pub properties: Vec<String>,
+    #[serde(serialize_with = "report_json::diagnostics")]
     pub diagnostics: Vec<Diagnostic>,
     pub stdout: String,
     pub stderr: String,
@@ -1056,7 +1060,7 @@ mod tests {
 
         let diags = parse_rustc_json_diagnostics(&fake_rustc_json, &lowered);
         assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].code, "E0308");
+        assert_eq!(diags[0].code.to_string(), "E0308");
         assert_eq!(diags[0].line, 4);
     }
 }

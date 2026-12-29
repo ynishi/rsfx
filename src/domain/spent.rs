@@ -13,9 +13,9 @@
 //!
 //! Its error:
 //!
-//! - `E0206`: a variable is used although a pattern took that part of it apart, also in the next
-//!   round of a loop. Take it apart where it is used for the last time, give the variable a new
-//!   value first, or, where the value is to be kept, only look at it (`token.id`).
+//! - [`E0206`](crate::domain::code::RsfxCode::E0206): said also of a use in the next round of a
+//!   loop. Take the value apart where it is used for the last time, give the variable a new value
+//!   first, or, where the value is to be kept, only look at it (`token.id`).
 
 use syn::punctuated::Punctuated;
 use syn::{Pat, Token};

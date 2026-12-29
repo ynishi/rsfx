@@ -4,6 +4,7 @@ use crate::domain::ast::{
     Diagnostic, Effect, EffectSet, FnDecl, Item, ModuleContract, Program, UnresolvedEffect,
 };
 use crate::domain::body::parse_body;
+use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::{ContractSubstance, NO_CONTRACT_ATTR, classify_contract};
 use crate::domain::opt_out::{self, OptOut, OptOutRule};
 use crate::domain::parser::is_ident_continue;
@@ -12,20 +13,22 @@ use crate::domain::symbols::{Placed, Symbols, is_within, submodule};
 /// `#[no_contract = "..."]`, the opt-out of `#[require_contracts]`.
 const NO_CONTRACT: OptOutRule = OptOutRule {
     attr: NO_CONTRACT_ATTR,
-    invalid_code: "E0407",
-    unneeded_code: "W0402",
+    invalid_code: RsfxCode::E0407,
+    unneeded_code: RsfxCode::W0402,
 };
 
 /// Enforce module-level architecture contracts:
-/// - `E0401`: function/method exceeds the module's `#[allow_effects(...)]` ceiling
-/// - `E0402`: module depends on a sibling module not listed in `#[deps(...)]`
-/// - `E0403`: public function/method in a `#[require_contracts]` module lacks a substantive
-///   `requires`/`ensures` contract and has no valid `#[no_contract = "..."]`
-/// - `E0405`: external module directly constructs an owned child type of another module
-/// - `E0406`: `#[owns(...)]` ownership graph has a cycle or ambiguous root (multiple / zero roots)
-/// - `E0407`: `#[no_contract]` is malformed or has an empty reason string
-/// - `W0402`: `#[no_contract = "..."]` is unnecessary (outside `#[require_contracts]`, private,
-///   redundant with a substantive contract) or duplicated
+/// - [`E0401`](crate::domain::code::RsfxCode::E0401): the signature of a function or method, and
+///   the ports it takes
+/// - [`E0402`](crate::domain::code::RsfxCode::E0402): the imports and the bodies of a module,
+///   against its sibling modules
+/// - [`E0403`](crate::domain::code::RsfxCode::E0403): a contract of substance is a `requires` or
+///   an `ensures`; `#[no_contract = "..."]` lets a function off
+/// - [`E0405`](crate::domain::code::RsfxCode::E0405): a child type that is made directly
+/// - [`E0406`](crate::domain::code::RsfxCode::E0406): a cycle, several roots, or none
+/// - [`E0407`](crate::domain::code::RsfxCode::E0407): malformed, or an empty reason string
+/// - [`W0402`](crate::domain::code::RsfxCode::W0402): outside `#[require_contracts]`, private,
+///   redundant with a substantive contract, or duplicated
 pub fn check_module_contracts(
     program: &Program,
     symbols: &Symbols,
@@ -89,7 +92,7 @@ fn check_ownership_graphs(
             if let Some(cycle) = find_ownership_cycle(owns, &edges) {
                 diagnostics.push(
                     Diagnostic::new(
-                        "E0406",
+                        RsfxCode::E0406,
                         format!(
                             "module `{mod_path}` has cyclic `#[owns(...)]` ownership: {}",
                             cycle.join(" -> ")
@@ -117,7 +120,7 @@ fn check_ownership_graphs(
                 if roots.len() != 1 {
                     diagnostics.push(
                         Diagnostic::new(
-                            "E0406",
+                            RsfxCode::E0406,
                             format!(
                                 "module `{mod_path}` must have exactly one aggregate root in `#[owns(...)]`, found {} ({})",
                                 roots.len(),
@@ -312,7 +315,7 @@ fn walk_module(
                         let message = format!(
                             "module `{name}` names `{said}` in `#[allow_effects(..)]`, {why}"
                         );
-                        let said = Diagnostic::new("E0103", message, span.line);
+                        let said = Diagnostic::new(RsfxCode::E0103, message, span.line);
                         diagnostics.push(said.in_file(file));
                     }
                 }
@@ -416,8 +419,9 @@ fn collect_ceilings(
     }
 }
 
-/// A function without a `with` has the effects of the ports it takes as arguments: the ceiling
-/// of its module holds for these too (`E0401`). A handler is where effects happen.
+/// A function without a `with` has the effects of the ports it takes as arguments: the ceiling of
+/// its module holds for these too ([`E0401`](crate::domain::code::RsfxCode::E0401)). A handler is
+/// where effects happen.
 pub fn check_handed_ports(
     placed: &Placed<'_>,
     symbols: &Symbols,
@@ -460,7 +464,7 @@ pub fn check_handed_ports(
         let port = if spec.is_mut { "mutable port" } else { "port" };
         let effect = symbols.shown(&spec.effect, &open);
         diagnostics.push(Diagnostic::new(
-            "E0401",
+            RsfxCode::E0401,
             format!(
                 "function `{}` in module `{}` takes a {port} of effect `{effect}`, which is forbidden by `#[allow_effects(...)]`",
                 func.name, placed.module
@@ -527,7 +531,7 @@ fn check_fn_against_module_contract(
                 None => {
                     diagnostics.push(
                         Diagnostic::new(
-                            "E0401",
+                            RsfxCode::E0401,
                             format!(
                                 "function `{}` in module `{mod_name}` declares effect `{effect}` which is forbidden by `#[allow_effects(...)]`",
                                 func.name
@@ -540,7 +544,7 @@ fn check_fn_against_module_contract(
                 Some(allowed_spec) if spec.is_mut && !allowed_spec.is_mut => {
                     diagnostics.push(
                         Diagnostic::new(
-                            "E0401",
+                            RsfxCode::E0401,
                             format!(
                                 "function `{}` in module `{mod_name}` declares mutable effect `mut {effect}`, but `#[allow_effects(...)]` only permits immutable `{effect}`",
                                 func.name
@@ -595,7 +599,7 @@ fn check_fn_against_module_contract(
                 func.name
             )
         };
-        diagnostics.push(Diagnostic::new("E0403", message, func.span.line).in_file(file));
+        diagnostics.push(Diagnostic::new(RsfxCode::E0403, message, func.span.line).in_file(file));
     }
     // 4. External construction of owned child entities (`#[owns(...)]` -> E0405)
     if !owned_children.is_empty() {
@@ -620,7 +624,7 @@ fn check_external_owned_construction(
             let line = func.body_span.line + rel_line.saturating_sub(1);
             diagnostics.push(
                 Diagnostic::new(
-                    "E0405",
+                    RsfxCode::E0405,
                     format!(
                         "function `{}` constructs owned type `{ty_name}` outside its owning module `{owner_mod}`",
                         func.name
@@ -757,7 +761,7 @@ fn check_use_dependencies(
         {
             diagnostics.push(
                 Diagnostic::new(
-                    "E0402",
+                    RsfxCode::E0402,
                     format!(
                         "module `{mod_name}` imports forbidden module `{dep}` (not listed in `#[deps(...)]`)"
                     ),
@@ -791,7 +795,7 @@ fn check_body_dependencies(
                 if !seg.is_empty() && is_forbidden_dep(seg, mod_name, allowed, known_modules) {
                     diagnostics.push(
                         Diagnostic::new(
-                            "E0402",
+                            RsfxCode::E0402,
                             format!(
                                 "module `{mod_name}` references forbidden module `{seg}` (not listed in `#[deps(...)]`)"
                             ),
@@ -840,6 +844,7 @@ fn is_forbidden_dep(
 
 #[cfg(test)]
 mod tests {
+    use crate::domain::code::RsfxCode;
     use crate::domain::effect_check::check_effects;
     use crate::domain::parser::parse_program;
 
@@ -868,7 +873,7 @@ mod query {
         let program = parse_program(src).unwrap();
         let diags = check_effects(&program);
         assert_eq!(diags.len(), 2, "unexpected diagnostics: {diags:?}");
-        assert!(diags.iter().all(|d| d.code == "E0401"));
+        assert!(diags.iter().all(|d| d.code == RsfxCode::E0401));
     }
 
     #[test]
@@ -886,7 +891,7 @@ mod low {
         let program = parse_program(src).unwrap();
         let diags = check_effects(&program);
         assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
-        assert_eq!(diags[0].code, "E0401");
+        assert_eq!(diags[0].code, RsfxCode::E0401);
         assert!(
             diags[0].message.contains("declares effect `std::Clock`"),
             "{diags:?}"
@@ -917,7 +922,7 @@ mod app {
         let program = parse_program(src).unwrap();
         let diags = check_effects(&program);
         assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
-        assert_eq!(diags[0].code, "E0402");
+        assert_eq!(diags[0].code, RsfxCode::E0402);
         assert!(diags[0].message.contains("adapter"));
     }
 
@@ -934,7 +939,7 @@ mod billing {
         let program = parse_program(src).unwrap();
         let diags = check_effects(&program);
         assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
-        assert_eq!(diags[0].code, "E0403");
+        assert_eq!(diags[0].code, RsfxCode::E0403);
         assert!(diags[0].message.contains("missing_contract"));
     }
 
@@ -988,7 +993,7 @@ mod outsider {
         let program = parse_program(src).unwrap();
         let diags = check_effects(&program);
         assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
-        assert_eq!(diags[0].code, "E0405");
+        assert_eq!(diags[0].code, RsfxCode::E0405);
         assert!(diags[0].message.contains("Record"));
     }
 
@@ -1003,7 +1008,7 @@ mod bad_cycle {
 "#;
         let diags = check_effects(&parse_program(cyclic).unwrap());
         assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
-        assert_eq!(diags[0].code, "E0406");
+        assert_eq!(diags[0].code, RsfxCode::E0406);
         assert!(diags[0].message.contains("cyclic"));
 
         let multi_root = r#"
@@ -1015,7 +1020,7 @@ mod bad_roots {
 "#;
         let diags = check_effects(&parse_program(multi_root).unwrap());
         assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
-        assert_eq!(diags[0].code, "E0406");
+        assert_eq!(diags[0].code, RsfxCode::E0406);
         assert!(diags[0].message.contains("exactly one aggregate root"));
     }
 }
