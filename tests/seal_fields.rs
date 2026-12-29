@@ -594,3 +594,42 @@ fn the_attribute_does_not_reach_the_rust() {
         assert!(ok && !said.contains("seal_fields"), "{emit}: {said}");
     }
 }
+
+/// What a `type` leads to may be seen in fewer places than the `type` that a glob brings.
+#[test]
+fn a_type_behind_a_glob_leads_to_what_the_glob_cannot_see() {
+    let src = "mod m {
+    #[seal_fields(T::id)]
+    mod i {
+        pub struct T { pub id: u64 }
+        pub(super) use self::T as U;
+    }
+    pub type D = i::U;
+}
+use m::*;
+fn read(t: &D) -> u64 { t.id } // SEALED
+fn main() {}
+";
+    check("type-behind-a-glob", src);
+}
+
+#[test]
+fn a_glob_in_a_function_takes_no_private_use_apart() {
+    let src = "#[seal_fields(T::id)]
+mod z {
+    pub struct T { pub id: u64 }
+}
+mod o {
+    pub struct T { pub id: u64 }
+}
+mod m { use crate::z::T; }
+fn read(x: o::T) -> u64 {
+    use m::*;
+    use o::*;
+    let T { id } = x;
+    id
+}
+fn main() {}
+";
+    check("glob-private-use", src);
+}

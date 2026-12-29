@@ -96,7 +96,7 @@ fn is_nothing(ty: &syn::Type, params: &[String], module: &str, symbols: &Symbols
             let names = names_of(&path.path);
             let is_param = matches!(names.as_slice(), [name] if params.contains(name));
             !is_param
-                && match symbols.type_at(&names, module) {
+                && match symbols.type_at(&names, module, None) {
                     TypeAt::Unit => true,
                     TypeAt::Linear(_, mark) => mark.ghost,
                     TypeAt::Std(path) => path == "marker::PhantomData",

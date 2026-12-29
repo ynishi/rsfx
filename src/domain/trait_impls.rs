@@ -13,9 +13,7 @@
 //!
 //! - an `impl` that a `macro_rules!` writes: to expand a macro is the work of rustc;
 //! - an `impl` for a `type` that stands for its own parameter, as `Id<Proof>` with
-//!   `type Id<T> = T;`;
-//! - that a `use` is private: a trait `Drop` of the program that `m` has by `use super::a::Drop;`
-//!   is taken for what `use m::*;` brings, and then an `impl Drop` for one of that trait.
+//!   `type Id<T> = T;`.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -187,8 +185,9 @@ enum Place<'a> {
     Alias(&'a syn::Type, usize),
     /// To what else a block declares.
     Block,
-    /// Out of the blocks: this path, asked from the module.
-    Module(Vec<String>),
+    /// Out of the blocks: this path, asked from the module; with the path of the `use ..::*` of
+    /// a block that brings it in, if one does.
+    Module(Option<&'a [String]>, Vec<String>),
 }
 
 /// Looks for the `impl`s in a piece of code.
@@ -247,34 +246,34 @@ impl Impls<'_> {
             if used.is_some() {
                 continue;
             }
-            let globs = scope.uses.globs.iter();
-            let through = globs
-                .map(|glob| [glob.as_slice(), names.as_slice()].concat())
-                .find(|through| self.is_there(through));
-            if let Some(through) = through {
-                return Place::Module(through);
+            let mut globs = scope.uses.globs.iter();
+            if let Some(glob) = globs.find(|glob| self.is_there(glob, &names)) {
+                return Place::Module(Some(glob), names);
             }
         }
-        Place::Module(names)
+        Place::Module(None, names)
     }
 
-    /// Whether a path put together from a `use ..::*` leads to something that is known.
-    fn is_there(&self, through: &[String]) -> bool {
-        self.symbols.is_own(through, &self.module, true) || {
-            let found = self.symbols.expand(through, &self.module);
+    /// Whether `use glob::*;` brings in the path as something that is known.
+    fn is_there(&self, glob: &[String], names: &[String]) -> bool {
+        self.symbols.is_own(names, &self.module, Some(glob)) || {
+            let found = self.symbols.expand_glob(glob, names, &self.module);
             found.iter().any(|found| of_std(&found.path).is_some())
         }
     }
 
     /// The trait an `impl` names. One of the program is not meant, by whatever name.
     fn trait_at(&self, path: &syn::Path) -> Option<StdTrait> {
-        let Place::Module(names) = self.place_of(path, self.scopes.len()) else {
+        let Place::Module(glob, names) = self.place_of(path, self.scopes.len()) else {
             return None;
         };
-        if self.symbols.is_own(&names, &self.module, false) {
+        if self.symbols.is_own(&names, &self.module, glob) {
             return None;
         }
-        let found = self.symbols.expand(&names, &self.module);
+        let found = match glob {
+            Some(glob) => self.symbols.expand_glob(glob, &names, &self.module),
+            None => self.symbols.expand(&names, &self.module),
+        };
         let by_path = found.iter().find_map(|found| of_std(&found.path));
         by_path.or_else(|| {
             found.iter().find_map(|found| match found.path.as_slice() {
@@ -297,14 +296,14 @@ impl Impls<'_> {
             syn::Type::Path(path) if path.qself.is_none() => &path.path,
             _ => return None,
         };
-        let names = match self.place_of(path, blocks) {
+        let (glob, names) = match self.place_of(path, blocks) {
             Place::Alias(target, blocks) => {
                 return self.linear_at(target, blocks, steps.checked_sub(1)?);
             }
             Place::Block => return None,
-            Place::Module(names) => names,
+            Place::Module(glob, names) => (glob, names),
         };
-        match self.symbols.type_at(&names, &self.module) {
+        match self.symbols.type_at(&names, &self.module, glob) {
             TypeAt::Linear(name, mark) => Some((name, mark)),
             TypeAt::Std(_) | TypeAt::Unit | TypeAt::Other => None,
         }
