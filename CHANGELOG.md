@@ -18,7 +18,8 @@ and this project adheres to
 - `#[no_wildcard_match]` on a module, function, or method: `rsfx check` rejects a catch-all `match` arm that hides variants of an enum of the program, and names them (`E0410`), with `#[allow_wildcard_match = "<reason>"]` as the opt-out of a function or method (`E0411`, `W0404`) (#34).
 - `#[seal_fields(Type::field, ...)]` on a module: `rsfx check` rejects a use of the field of a value, or a pattern that looks at it, outside of that module (`E0412`), and warns where it cannot tell whose field it is (`W0405`). `E0413` reports an attribute that names no field of a struct, or one that another module seals (#36).
 - `rsfx check` warns of code that is in no program (`W0406`), such as behind `#[cfg(all(unix, windows))]` (#54).
-- `rsfx check --json` and `rsfx verify --json` say in `looked` in how many ways the `#[cfg(..)]`s can go a program was looked at, of how many, and which were taken for no program (#54).
+- `rsfx check` refuses a program of which the `#[cfg(..)]`s leave nothing that can be compiled on any target (`E0115`) (#54).
+- `rsfx check --json` and `rsfx verify --json` say in `looked` in how many ways the `#[cfg(..)]`s can go a program was looked at, of how many at most, and which were taken for no program (#54).
 
 ### Changed
 

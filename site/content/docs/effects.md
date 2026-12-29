@@ -50,7 +50,7 @@ error[E0101] main.rsfx:6: function `stamp` calls function `read` requiring effec
 
 Predicates about the target (`unix`, `target_os = "linux"`, ...) hold together as they do on a target that `rustc` knows, and every other one (`test`, `feature = "a"`) holds or does not. With `--manifest-path`, a feature comes with those it switches on.
 
-**What cannot be compiled is left out.** That is where a `compile_error!` is left, and where one name is there twice. The second is said in a line of its own, as it may be a mistake:
+**What cannot be compiled is left out.** That is where a `compile_error!` is left, and where one name is there twice. The second is said in a line of its own, as it may be a mistake, unless a `compile_error!` rules the choice out:
 
 ```text
 where `feature = "a"` and `feature = "b"`: `Entry` is there twice (main.rsfx:9), so that this is taken for no program
@@ -65,8 +65,8 @@ compile_error!("this crate is for unix and windows");
 
 **The generated Rust is one text.** `rsfx` keeps the `#[cfg(...)]`s, and one text has to be right for all of them. Where a name needs a capability in one case and none in another, or stands for a `#[linear]` struct that is taken apart in one case alone, there is no such text. This is `E0105`: name the module (`unix_clock::read()`) under a `#[cfg(...)]` at the statement, or write the function once for each case.
 
-**Code that is in no program** is not looked at, and gives the warning `W0406`: `#[cfg(all(unix, windows))]` holds on no target. It is not said of `#[cfg(any())]`.
+**Code that is in no program** is not looked at, and gives the warning `W0406`: `#[cfg(all(unix, windows))]` holds on no target. It is not said of `#[cfg(any())]`. Where nothing is left that can be compiled, there is nothing to look at, and that is `E0115`.
 
-With many predicates that do not hang on each other there are too many choices to look at all. `rsfx check` then takes so many that every three predicates are seen together in each way they can go, and every piece of code at least once, and says how many it looked at.
+With many predicates that do not hang on each other there are too many choices to look at all. (Features of which a `compile_error!` allows one at a time are as many choices as there are features.) `rsfx check` then takes so many that every three predicates are seen together in each way they can go, and every piece of code at least once, and says how many it looked at.
 
 A `cfg_attr(...)` and a `cfg!(...)` are not followed: what they choose between is taken to be there. An `#[effect]` trait takes no `#[cfg(...)]` itself; put it on a module around the trait.
