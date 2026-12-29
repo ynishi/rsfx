@@ -1,6 +1,8 @@
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use quote::{ToTokens, quote};
+use quote::{ToTokens, format_ident, quote};
+use syn::visit_mut::VisitMut;
 
 use crate::domain::ast::{
     ContractKind, Diagnostic, Effect, EffectGrade, EffectSet, EffectTraitDecl, Item, Program,
@@ -15,7 +17,7 @@ use crate::domain::no_alloc::check_no_alloc;
 use crate::domain::no_swallow::check_no_swallow;
 use crate::domain::no_wildcard_match::check_no_wildcard_match;
 use crate::domain::seal_fields::check_seal_fields;
-use crate::domain::symbols::{Placed, Symbols, Ty, names_of, submodule};
+use crate::domain::symbols::{Home, Placed, Symbols, Ty, names_of, submodule};
 
 /// Verify effect containment, STM isolation, linear resource consumption (1-to-1), that a
 /// `#[linear(ghost)]` holds nothing at run time ([`ghost`](crate::domain::ghost)),
@@ -134,8 +136,11 @@ pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
 /// (`Fs` and `FS`), or say something else of the effect: its operations, but for their bodies, its
 /// supertraits, or the generics and fields of an `#[effect] struct`. Two that are the same in all
 /// of this, as where a `#[cfg(..)]` chooses one of them, are one. To mend it, give one effect a
-/// name of its own, or write both declarations the same.
+/// name of its own, keep one of the declarations, or write both the same where a `#[cfg(..)]`
+/// chooses one.
 pub fn effects_declared_twice(program: &Program) -> Vec<Diagnostic> {
+    // Only for the types of two operations of one name, which few programs have.
+    let symbols = LazyCell::new(|| Symbols::of(program));
     let mut all = Vec::new();
     declared_effects(program, "", None, &mut all);
     let mut firsts: BTreeMap<&Effect, &DeclaredEffect<'_>> = BTreeMap::new();
@@ -153,9 +158,13 @@ pub fn effects_declared_twice(program: &Program) -> Vec<Diagnostic> {
             format!(
                 "effect `{name}` is declared in {module}, too ({place}): rsfx knows an effect by its name alone, so give one of them another"
             )
-        } else if later.known != first.known {
+        } else if later.known != first.known
+            || !later
+                .known
+                .gives_types_of(&first.known, |ty| symbols.settle(ty.clone(), &first.module))
+        {
             format!(
-                "effect `{name}` is declared in {module} more than once, and not the same each time ({place}): write both the same"
+                "effect `{name}` is declared in {module} more than once, and not the same each time ({place}): keep one of them, or write both the same where a `#[cfg(..)]` chooses one"
             )
         } else {
             continue;
@@ -242,10 +251,28 @@ impl<'a> KnownEffect<'a> {
         }
     }
 
+    /// Whether the operations, which are equal, give types that the program declares at the same
+    /// places: two [`Ty`] of one name are equal wherever they are from. `settle` follows the names
+    /// in a type.
+    fn gives_types_of(&self, other: &Self, settle: impl Fn(&Ty) -> Ty) -> bool {
+        let (Self::Trait { ops, .. }, Self::Trait { ops: others, .. }) = (self, other) else {
+            return true;
+        };
+        ops.values()
+            .zip(others.values())
+            .all(|(op, other)| match (&op.returns, &other.returns) {
+                (Some(Ok(ty)), Some(Ok(other))) => {
+                    are_of_the_same_places(&settle(ty), &settle(other))
+                }
+                _ => true,
+            })
+    }
+
     fn of_struct(decl: &'a StructDecl) -> Self {
-        let Ok(read) = syn::parse_str::<syn::ItemStruct>(&decl.raw_struct) else {
+        let Ok(mut read) = syn::parse_str::<syn::ItemStruct>(&decl.raw_struct) else {
             return Self::Struct(Err(&decl.raw_struct));
         };
+        NumberLifetimes::default().visit_item_struct_mut(&mut read);
         let (generics, bounds) = (&read.generics, &read.generics.where_clause);
         let fields = read.fields.iter().map(|field| {
             let name = field.ident.as_ref().map(ToString::to_string);
@@ -255,6 +282,42 @@ impl<'a> KnownEffect<'a> {
             generics: quote!(#generics #bounds).to_string(),
             fields: fields.collect(),
         }))
+    }
+}
+
+/// Whether two settled types, and those in them, are declared at the same places of the program.
+/// One that is not declared in it (`io::Result`, `std::io::Result`) is known by its name alone.
+fn are_of_the_same_places(one: &Ty, other: &Ty) -> bool {
+    fn place(ty: &Ty) -> Option<&Home> {
+        Some(&ty.home).filter(|home| matches!(home, Home::Own { .. }))
+    }
+    place(one) == place(other)
+        && one.args.len() == other.args.len()
+        && one
+            .args
+            .iter()
+            .zip(&other.args)
+            .all(|(one, other)| are_of_the_same_places(one, other))
+}
+
+/// Names each lifetime of a struct by its number, in the order they are declared: `App<'a>` and
+/// `App<'b>` say the same.
+#[derive(Default)]
+struct NumberLifetimes(Vec<syn::Ident>);
+
+impl VisitMut for NumberLifetimes {
+    fn visit_lifetime_mut(&mut self, lifetime: &mut syn::Lifetime) {
+        let name = &lifetime.ident;
+        if name == "static" || name == "_" {
+            return;
+        }
+        // The generics are visited before the fields, so the first use is the declaration.
+        let known = self.0.iter().position(|one| one == name);
+        let number = known.unwrap_or(self.0.len());
+        if known.is_none() {
+            self.0.push(name.clone());
+        }
+        lifetime.ident = format_ident!("l{}", number);
     }
 }
 

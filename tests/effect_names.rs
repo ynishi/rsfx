@@ -214,20 +214,28 @@ fn a_built_in_effect_declared_with_both_its_names_is_an_error() {
     }
 }
 
+const PORTS: &str =
+    "#[effect]\npub trait Log { fn put(&self); }\n#[effect]\npub trait Tick { fn tick(&self); }\n";
+
+/// What is said of a program where a `#[cfg(..)]` chooses one of two `mod imp`, on the lines 2
+/// and 4.
+fn split(name: &str, unix: &str, other: &str, rest: &str) -> Vec<String> {
+    let main = format!(
+        "#[cfg(unix)]\nmod imp {{ {unix} }}\n#[cfg(not(unix))]\nmod imp {{ {other} }}\n{rest}fn main() {{}}\n"
+    );
+    checked(name, &[("main.rsfx", &main)])
+}
+
+/// What `E0114` says of the effect in the second `mod imp` of [`split`].
+fn differ(name: &str) -> String {
+    format!(
+        "error[E0114] main.rsfx:4: effect `{name}` is declared in `imp` more than once, and not the same each time (main.rsfx:2): keep one of them, or write both the same where a `#[cfg(..)]` chooses one"
+    )
+}
+
 #[test]
 fn an_effect_a_cfg_chooses_is_one_where_both_say_the_same() {
-    let ports = "#[effect]\npub trait Log { fn put(&self); }\n#[effect]\npub trait Tick { fn tick(&self); }\n";
-    let split = |name: &str, unix: &str, other: &str| {
-        let main = format!(
-            "#[cfg(unix)]\nmod imp {{ {unix} }}\n#[cfg(not(unix))]\nmod imp {{ {other} }}\n{ports}fn main() {{}}\n"
-        );
-        checked(name, &[("main.rsfx", &main)])
-    };
-    let differ = |name: &str| {
-        format!(
-            "error[E0114] main.rsfx:4: effect `{name}` is declared in `imp` more than once, and not the same each time (main.rsfx:2): write both the same"
-        )
-    };
+    let split = |name: &str, unix: &str, other: &str| split(name, unix, other, PORTS);
 
     let tx = |transition: &str, gives: u64| {
         format!("#[effect] pub trait Tx {{ {transition}fn go(&self) -> u64 {{ {gives} }} }}")
@@ -243,6 +251,84 @@ fn an_effect_a_cfg_chooses_is_one_where_both_say_the_same() {
     let more = "#[effect] pub struct App<'a> { pub log: &'a dyn crate::Log, pub tick: &'a dyn crate::Tick }";
     assert_eq!(split("cfg-struct", app, app), ["OK"]);
     assert_eq!(split("cfg-field", app, more), [differ("App")]);
+}
+
+/// Each pair differs in one thing alone.
+#[test]
+fn whatever_two_declarations_say_differently_of_an_effect_is_an_error() {
+    let tx = |supers: &str, op: &str| format!("#[effect] pub trait Tx{supers} {{ {op} }}");
+    let app = |bound: &str| format!("#[effect] pub struct App<T: {bound}> {{ pub port: T }}");
+    let go = "fn go(&self);";
+    for (what, effect, one, other) in [
+        ("mut", "Tx", tx("", go), tx("", "fn go(&mut self);")),
+        (
+            "returns",
+            "Tx",
+            tx("", "fn go(&self) -> u64;"),
+            tx("", "fn go(&self) -> u32;"),
+        ),
+        (
+            "given",
+            "Tx",
+            tx("", "fn go(&self) with { Log };"),
+            tx("", "fn go(&self) with { Tick };"),
+        ),
+        (
+            "unresolved",
+            "Tx",
+            tx("", go),
+            tx("", "fn go(&self) with { Clokc };"),
+        ),
+        ("supers", "Tx", tx("", go), tx(": crate::Log", go)),
+        ("generics", "App", app("crate::Log"), app("crate::Tick")),
+    ] {
+        assert_eq!(
+            split(&format!("differ-{what}"), &one, &other, PORTS),
+            [differ(effect)],
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn operations_that_give_types_of_one_name_from_two_modules_are_not_the_same() {
+    let types = "#[seal_fields(T::secret)]\nmod a { pub struct T { pub secret: u64 } }\nmod b { pub struct T { pub secret: u64 } }\nmod c {\n    use crate::imp::Src;\n    pub fn read() -> u64 with { Src } { Src::get().secret }\n}\n";
+    let src = |gives: &str| format!("#[effect] pub trait Src {{ fn get(&self) -> {gives}; }}");
+    for (name, one, other) in [
+        ("home-sealed-first", "crate::a::T", "crate::b::T"),
+        ("home-sealed-last", "crate::b::T", "crate::a::T"),
+        ("home-within", "Option<crate::a::T>", "Option<crate::b::T>"),
+    ] {
+        assert_eq!(
+            split(name, &src(one), &src(other), types),
+            [differ("Src")],
+            "{name}"
+        );
+    }
+    // Two ways to write one type.
+    let short = format!("use std::io; {}", src("io::Result<()>"));
+    assert_eq!(
+        split("home-std", &short, &src("std::io::Result<()>"), ""),
+        ["OK"]
+    );
+}
+
+#[test]
+fn the_names_of_the_lifetimes_of_an_effect_struct_make_no_difference() {
+    let app = |generics: &str, log: &str, tick: &str| {
+        format!(
+            "#[effect] pub struct App<{generics}> {{ pub log: &{log} dyn crate::Log, pub tick: &{tick} dyn crate::Tick }}"
+        )
+    };
+    let first = app("'a, 'b", "'a", "'b");
+    assert_eq!(
+        split("lifetime-names", &first, &app("'x, 'a", "'x", "'a"), PORTS),
+        ["OK"]
+    );
+    assert_eq!(
+        split("lifetime-order", &first, &app("'a, 'b", "'b", "'a"), PORTS),
+        [differ("App")]
+    );
 }
 
 #[test]
