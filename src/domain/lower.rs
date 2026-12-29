@@ -12,6 +12,7 @@ use crate::domain::flow::{Edits, analyze, capability_param};
 use crate::domain::no_swallow::parse_allow_swallow;
 use crate::domain::no_wildcard_match::parse_allow_wildcard_match;
 use crate::domain::symbols::{Open, Placed, Symbols, submodule};
+use crate::domain::types::{Copies, copies};
 use crate::domain::verus_lower::{names, where_at};
 
 /// Generated standard Rust source and its line mapping back to the `.rsfx` input.
@@ -224,16 +225,16 @@ fn lower_items(
                         } else {
                             ", "
                         };
-                        edits.insert((at, at), format!("{comma}{}", params.join(", ")));
+                        edits.insert((at, at, 0), format!("{comma}{}", params.join(", ")));
                     }
                     if method.declares
                         && let Some(body_range) = &method.body_range
                         && let Some(placed) = symbols.default_method_placed(decl, method, module)
                         && let Ok(analysis) = analyze(&placed, symbols)
                     {
-                        for ((start, end), replacement) in analysis.edits {
+                        for ((start, end, about), replacement) in analysis.edits {
                             edits.insert(
-                                (body_range.start + start, body_range.start + end),
+                                (body_range.start + start, body_range.start + end, about),
                                 replacement,
                             );
                         }
@@ -889,28 +890,7 @@ fn stays(ty: &syn::Type) -> bool {
         syn::Type::Reference(_) => true,
         syn::Type::Paren(inner) => stays(&inner.elem),
         syn::Type::Tuple(parts) => parts.elems.iter().all(stays),
-        syn::Type::Path(path) => path.path.get_ident().is_some_and(|name| {
-            matches!(
-                name.to_string().as_str(),
-                "bool"
-                    | "char"
-                    | "u8"
-                    | "u16"
-                    | "u32"
-                    | "u64"
-                    | "u128"
-                    | "usize"
-                    | "i8"
-                    | "i16"
-                    | "i32"
-                    | "i64"
-                    | "i128"
-                    | "isize"
-                    | "f32"
-                    | "f64"
-            )
-        }),
-        _ => false,
+        _ => copies(ty) == Copies::Yes,
     }
 }
 
@@ -978,7 +958,11 @@ fn moves_in(text: &str, line: usize, module: &str, symbols: &Symbols) -> Edits {
             continue;
         };
         let moves = analysis.moves.into_iter();
-        all.extend(moves.map(|((start, end), text)| ((base + start, base + end), text)));
+        all.extend(
+            moves.map(|((start, end, about), text)| {
+                ((base + start, base + end, base + about), text)
+            }),
+        );
     }
     all
 }
@@ -987,7 +971,7 @@ fn moves_in(text: &str, line: usize, module: &str, symbols: &Symbols) -> Edits {
 fn apply_edits(text: &str, edits: &Edits) -> String {
     let mut out = String::with_capacity(text.len() * 2);
     let mut done = 0;
-    for (&(start, end), new) in edits {
+    for (&(start, end, _), new) in edits {
         out.push_str(&text[done..start]);
         out.push_str(new);
         done = end;

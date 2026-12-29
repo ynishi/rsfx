@@ -10,15 +10,17 @@ use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
 use syn::parse::{ParseStream, Parser};
 use syn::spanned::Spanned;
+use syn::visit::Visit;
 
 use crate::domain::ast::{
     Contract, ContractKind, Diagnostic, Effect, EffectMethod, EffectSet, EffectTraitDecl, FnDecl,
     Given, ImplBlock, Item, LinearMark, Program, Span, StateTransition, UnresolvedEffect, Why,
 };
+use crate::domain::body::parse_body;
 use crate::domain::std_effects::{
     is_cell, outside_effect, static_effect, std_effect, std_method_effect,
 };
-use crate::domain::types::{COLLECTED, ITERATOR, Returns, is_container};
+use crate::domain::types::{COLLECTED, ITERATOR, Returns, is_container, is_primitive};
 
 /// Where a type was declared, as far as that is known. Two types may have one name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -427,9 +429,15 @@ pub struct Symbols {
     /// The type parameters of each type, with those it holds a value of.
     params: HashMap<String, Vec<String>>,
     holds_params: BTreeSet<(String, usize)>,
+    /// The types with a `const` parameter, which a [`Ty`] does not tell.
+    const_params: BTreeSet<String>,
     pub fields: HashMap<(String, String), Ty>,
     /// The same, read by `Ty::full`.
     full_fields: HashMap<(String, String), Ty>,
+    /// The type of each field as it is written.
+    field_decls: HashMap<(String, String), syn::Type>,
+    /// The types with an `impl Drop`, by name alone.
+    drops: BTreeSet<String>,
     pub types: BTreeSet<String>,
     /// The types and the traits by module and name, with the fields of those that are structs.
     declared: BTreeMap<(String, String), Option<Vec<String>>>,
@@ -670,6 +678,7 @@ impl Symbols {
     pub fn of(program: &Program) -> Self {
         let mut symbols = Self::default();
         symbols.collect_names(program, "", None);
+        symbols.collect_drops(program, "");
         symbols.settle_types();
         symbols.spread_linear();
         symbols.collect_supers(program, "");
@@ -813,6 +822,52 @@ impl Symbols {
         }
     }
 
+    /// Note the types that have an `impl Drop`, also one inside of a function or a constant.
+    fn collect_drops(&mut self, program: &Program, module: &str) {
+        for item in &program.items {
+            let mut all = Implemented::default();
+            match item {
+                Item::RawRust { text, .. } => all.in_text(text),
+                Item::Function(func) => all.in_body(&func.body),
+                Item::EffectTrait(decl) => all.in_text(&decl.raw_trait),
+                Item::ImplBlock(block) => {
+                    all.in_text(&format!("{} {{}}", block.header));
+                    for method in &block.methods {
+                        all.in_body(&method.body);
+                    }
+                    for member in &block.raw_items {
+                        all.in_text(&format!("impl T {{ {} }}", member.text));
+                    }
+                }
+                Item::ModInline { name, program, .. } => {
+                    self.collect_drops(program, &submodule(module, name));
+                }
+                _ => {}
+            }
+            for (of, name) in all.0 {
+                let found = self.expand(&of, module);
+                let is_drop = found
+                    .iter()
+                    .any(|found| found.path.last().is_some_and(|last| last == "Drop"));
+                if is_drop {
+                    self.drops.insert(name);
+                }
+            }
+        }
+    }
+
+    /// Whether a type of this name has an `impl Drop`: Rust moves nothing out of its value. Only
+    /// the name is compared, which may say so of one too many.
+    pub fn has_drop(&self, name: &str) -> bool {
+        self.drops.contains(name)
+    }
+
+    /// The type of a field of a struct or of a variant (`Enum::Variant`), as it is written.
+    pub fn field_decl(&self, owner: &str, field: &str) -> Option<&syn::Type> {
+        self.field_decls
+            .get(&(owner.to_string(), field.to_string()))
+    }
+
     fn collect_raw_names(&mut self, raw: &str, module: &str) {
         for item in read_items(raw).unwrap_or_default() {
             match item {
@@ -822,8 +877,7 @@ impl Symbols {
                         self.units.insert((module.to_string(), name.clone()));
                     }
                     self.collect_fields(name.clone(), &decl.fields, module);
-                    self.params
-                        .insert(name.clone(), type_params(&decl.generics));
+                    self.collect_params(&name, &decl.generics);
                     let fields = self.shapes.get(&name).cloned();
                     self.declare(name.clone(), module, &decl.vis, fields);
                     self.types.insert(name);
@@ -837,8 +891,7 @@ impl Symbols {
                         variants.push(of);
                     }
                     self.variants.insert(name.clone(), variants);
-                    self.params
-                        .insert(name.clone(), type_params(&decl.generics));
+                    self.collect_params(&name, &decl.generics);
                     self.declare(name.clone(), module, &decl.vis, None);
                     self.types.insert(name);
                 }
@@ -927,6 +980,13 @@ impl Symbols {
         self.declared.insert(key, fields);
     }
 
+    fn collect_params(&mut self, name: &str, generics: &syn::Generics) {
+        self.params.insert(name.to_string(), type_params(generics));
+        if generics.const_params().next().is_some() {
+            self.const_params.insert(name.to_string());
+        }
+    }
+
     fn collect_fields(&mut self, owner: String, fields: &syn::Fields, module: &str) {
         let mut names = Vec::new();
         for (idx, field) in fields.iter().enumerate() {
@@ -941,6 +1001,8 @@ impl Symbols {
             };
             self.written_fields
                 .insert((owner.clone(), name.clone()), written);
+            self.field_decls
+                .insert((owner.clone(), name.clone()), field.ty.clone());
             names.push(name);
         }
         self.shapes.insert(owner, names);
@@ -1050,6 +1112,80 @@ impl Symbols {
     /// is that of no enum of it).
     pub fn variants_of(&self, name: &str) -> Option<&[String]> {
         self.variants.get(name).map(Vec::as_slice)
+    }
+
+    /// Whether there is a value of `ty`, as rustc asks where it says that a pattern cannot fail
+    /// (`None`: rsfx does not know).
+    pub fn has_values(&self, ty: &Ty) -> Option<bool> {
+        self.has_values_within(ty, 0)
+    }
+
+    fn has_values_within(&self, ty: &Ty, depth: usize) -> Option<bool> {
+        // For rustc, there may be one behind a reference, whatever it is.
+        if ty.by_ref {
+            return Some(true);
+        }
+        if depth > MOST_STEPS || self.shared_names.contains(&ty.name) {
+            return None;
+        }
+        let of = |ty: &Ty| self.has_values_within(ty, depth + 1);
+        if let Some(variants) = self.variants.get(&ty.name) {
+            let ways = variants.iter();
+            return any_of(ways.map(|way| self.way_within(&ty.name, way, Some(ty), depth + 1)));
+        }
+        if self.is_struct(&ty.name) {
+            let fields = self.fields_of(&ty.name).iter();
+            let all = all_of(fields.map(|field| of(&self.full_field(&ty.name, field, Some(ty))?)));
+            // Where a field is private, rustc does not look at what is in it.
+            return all.filter(|has| *has);
+        }
+        match ty.name.as_str() {
+            "Infallible" => Some(false),
+            TUPLE => all_of(ty.args.iter().map(of)),
+            "Result" if ty.args.len() == 2 => any_of(ty.args.iter().map(of)),
+            // One without items has a value, whatever they are.
+            ARRAY => ty.args.first().and_then(of).filter(|has| *has),
+            "Option" | "String" | "Box" | "Rc" | "Arc" | "PhantomData" => Some(true),
+            name => (is_primitive(name) || is_container(name)).then_some(true),
+        }
+    }
+
+    /// Whether a value of `whole` may be this variant of the enum `of` (`None`: rsfx does not
+    /// know).
+    pub fn way_has_values(&self, of: &str, way: &str, whole: Option<&Ty>) -> Option<bool> {
+        self.way_within(of, way, whole, 0)
+    }
+
+    fn way_within(&self, of: &str, way: &str, whole: Option<&Ty>, depth: usize) -> Option<bool> {
+        if self.shared_names.contains(of) {
+            return None;
+        }
+        let owner = format!("{of}::{way}");
+        let fields = self.fields_of(&owner).iter();
+        all_of(fields.map(|field| {
+            self.has_values_within(&self.full_field(&owner, field, whole)?, depth + 1)
+        }))
+    }
+
+    /// Whether two types are known to be one. A [`Ty`] does not tell all: whether a reference is
+    /// `mut`, how long an array is, or what a `const` parameter is.
+    pub fn is_one_type(&self, one: &Ty, other: &Ty) -> bool {
+        let is_told = |ty: &Ty| {
+            let has_all = |params: &Vec<String>| params.len() == ty.args.len();
+            ty.is_known()
+                && !ty.by_ref
+                && !matches!(ty.name.as_str(), SLICE | ARRAY | COLLECTED | ITERATOR)
+                && !matches!(ty.home, Home::Bound(_))
+                && !self.const_params.contains(&ty.name)
+                && self.params.get(&ty.name).is_none_or(has_all)
+        };
+        let mut args = one.args.iter().zip(&other.args);
+        is_told(one)
+            && is_told(other)
+            && one.name == other.name
+            && one.home == other.home
+            && one.args.len() == other.args.len()
+            && args.all(|(one, other)| self.is_one_type(one, other))
     }
 
     /// Whether it is a struct of the program (and no enum or variant).
@@ -1330,6 +1466,17 @@ impl Symbols {
             _ => None,
         };
         found.iter().find_map(known).unwrap_or(false)
+    }
+
+    /// Whether a path leads to a `const` or a `static` of a module: in a pattern, its name binds
+    /// nothing.
+    pub fn is_constant(&self, found: &[Found]) -> bool {
+        found.iter().any(|found| match found.path.as_slice() {
+            [name] => self
+                .statics
+                .contains_key(&(found.module.clone(), name.clone())),
+            _ => false,
+        })
     }
 
     /// The type with every name followed through `use` and `type` to the one it was declared by.
@@ -2350,6 +2497,37 @@ fn choose(candidates: Vec<&FnSig>) -> Callee<'_> {
     }
 }
 
+/// The traits implemented in some code, each with the name of the type it is implemented for.
+#[derive(Default)]
+struct Implemented(Vec<(Vec<String>, String)>);
+
+impl Implemented {
+    // What cannot be read is said by the check of its code.
+    fn in_text(&mut self, text: &str) {
+        if let Ok(file) = syn::parse_str::<syn::File>(text) {
+            self.visit_file(&file);
+        }
+    }
+
+    fn in_body(&mut self, body: &str) {
+        if let Ok(body) = parse_body(body, 1) {
+            self.visit_block(&body.block);
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for Implemented {
+    fn visit_item_impl(&mut self, block: &'ast syn::ItemImpl) {
+        if let Some((_, of, _)) = &block.trait_
+            && let syn::Type::Path(ty) = &*block.self_ty
+            && let Some(name) = ty.path.segments.last()
+        {
+            self.0.push((names_of(of), name.ident.to_string()));
+        }
+        syn::visit::visit_item_impl(self, block);
+    }
+}
+
 /// The code of an item that rsfx passes on as it is.
 struct RawCode<'t> {
     text: &'t str,
@@ -2533,6 +2711,24 @@ pub fn thread_locals(mac: &syn::Macro) -> Vec<syn::ItemStatic> {
         Ok(items)
     };
     parser.parse2(tokens).unwrap_or_default()
+}
+
+/// Whether one of these holds (`None`: not known, unless another one says it).
+pub fn any_of(all: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
+    let mut any = Some(false);
+    for one in all {
+        match one {
+            Some(true) => return one,
+            Some(false) => {}
+            None => any = None,
+        }
+    }
+    any
+}
+
+/// Whether all of these hold (`None`: not known, unless one says that it does not).
+fn all_of(all: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
+    any_of(all.into_iter().map(|one| one.map(|holds| !holds))).map(|any| !any)
 }
 
 fn type_params(generics: &syn::Generics) -> Vec<String> {

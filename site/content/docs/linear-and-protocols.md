@@ -7,7 +7,21 @@ Rust's affine type system prevents double-use, while `#[linear]` in `rsfx` also 
 
 Taking a `#[linear]` struct apart (`let Token { id } = token;`) consumes it, too: `token` cannot be used after that, also where Rust alone would only copy what is bound. To read a field and keep the value, write `token.id`.
 
-One second use is not refused yet: of a value that a pattern may leave where it is, such as in a `match` with a `_` arm, or of one that is taken apart inside of a tuple or an `Option` (`Some(Token { id })`).
+This holds also where the pattern may fail or stands inside of another one, such as in a `match` with a `_` arm, a tuple or an `Option` (`Some(Token { id })`): the value is consumed on the way on which the pattern matched, and is still there on the others.
+
+A closure that takes a linear struct of its surroundings apart can be called once only (`FnOnce`).
+
+Such an inner pattern is left as it is where `rsfx` does not know that Rust would allow the move, and that nothing is dropped sooner. A second use is not refused yet:
+
+- behind an or-pattern whose cases take the struct apart differently, or take apart one struct with different type arguments (or with some that `rsfx` does not know);
+- behind a guard that uses a name of a type `rsfx` does not know, or a `ref`;
+- behind a pattern with a `ref mut`, or with a literal over more than one line;
+- behind a pattern with a name with a capital that `rsfx` does not know as a constant, a unit struct or a unit variant;
+- behind a pattern that binds a name inside of an enum `rsfx` does not know (`Bound::Included(n)`), of one where it does not know whether another variant can have a value, or of a slice;
+- of a place whose type `rsfx` does not know, or that goes through a type it does not know, since that may be a reference;
+- of an indexed place (`v[0]`), of a `static`, and of what is behind a pointer other than a `Box`, or in a type with an `impl Drop`;
+- in a loop, a closure or an `async` block around which the variable is declared, or of a name of an arm that has no block, if the struct has an `impl Drop` or a field that is not known to be `Copy`, or the pattern a `ref`;
+- in the condition of a `while` (also `while let`), in the guard of an arm, and in `matches!(..)`.
 
 ## 1-to-1 linear consumption, grades, and state transitions
 

@@ -8,6 +8,7 @@ use std::ops::Range;
 
 use anyhow::Result;
 use proc_macro2::{Span, TokenStream, TokenTree};
+use quote::ToTokens;
 use syn::parse::{ParseStream, Parser};
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
@@ -20,13 +21,18 @@ use crate::domain::body::{Body, parse_body};
 use crate::domain::pattern::{is_plain, takes_any};
 use crate::domain::std_effects::{io_function, outside, outside_effect, static_effect};
 use crate::domain::symbols::{
-    ARRAY, Callee, FnSig, Found, Hidden, Imports, Open, Placed, Receiver, Symbols, Ty,
+    ARRAY, Callee, FnSig, Found, Hidden, Imports, Open, Placed, Receiver, Symbols, Ty, any_of,
     is_console_macro, names_of, names_of_expr, params_of, static_type, thread_locals,
 };
-use crate::domain::types::{self, Reading, added, is_container, is_filling, is_iterator, round};
+use crate::domain::types::{
+    self, Copies, Reading, added, copies, is_container, is_filling, is_iterator, round,
+};
 
-/// A piece of the body's text and what it becomes in Rust.
-pub type Edits = BTreeMap<(usize, usize), String>;
+/// A piece of the body's text and what it becomes in Rust. The key is the range of the piece and
+/// the byte the edit is about (`0`: about none, as of a capability): the same edit, made again in
+/// the second walk of a loop, replaces itself, and different ones at one place stand in the order
+/// of the source.
+pub type Edits = BTreeMap<(usize, usize, usize), String>;
 
 pub struct Analysis {
     pub diagnostics: Vec<Diagnostic>,
@@ -38,6 +44,15 @@ pub struct Analysis {
     /// ```text
     /// let T { id } = t;       let __rsfx_taken = t; let T { id } = __rsfx_taken;
     /// go(match t { .. })      go(match { t } { .. })      no statement to stand before
+    /// ```
+    ///
+    /// Inside of another pattern, only the way on which that one matched may move anything, so
+    /// the pattern of the struct receives the value itself, and the body takes it apart. The
+    /// number is the byte where that pattern starts:
+    ///
+    /// ```text
+    /// let n = match t { Some(T { id }) => id, None => 0 };
+    /// let __rsfx_held24; let n = match t { Some(__rsfx_taken24 @ T { id: _ }) => { __rsfx_held24 = __rsfx_taken24; let T { id } = __rsfx_held24; id }, None => 0 };
     /// ```
     ///
     /// These hold for the Rust that is passed on, too.
@@ -83,6 +98,9 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
         statements_of: BTreeMap::new(),
         reading: read(placed, symbols),
         behind_ref: false,
+        frames: Vec::new(),
+        is_value: placed.nameless,
+        inner_fns: Vec::new(),
     };
     walk.function();
     let covers = |held: &Effect, effect: &Effect| held != effect && walk.covers(held, effect);
@@ -359,6 +377,135 @@ struct Walk<'a> {
     reading: Reading,
     /// In a pattern that starts with `&`: nothing is moved there.
     behind_ref: bool,
+    /// What is around the place the walk is at, the innermost last.
+    frames: Vec<Frame>,
+    /// The body is the value of a `const` or a `static`, and its braces are not in the text.
+    is_value: bool,
+    /// The functions in the body that are around, the innermost last.
+    inner_fns: Vec<InnerFn>,
+}
+
+/// A function in the body: the walk binds none of its parameters.
+struct InnerFn {
+    /// Its own variables are those from here on: it sees none of those around.
+    base: usize,
+    /// Where its frame is in [`Walk::frames`].
+    frame: usize,
+    /// Its parameters, with their types where these are known.
+    params: Vec<(String, Option<Ty>)>,
+}
+
+/// What the name of a place stands for.
+enum Root<'w> {
+    /// A variable of the walk.
+    Var(usize),
+    /// A parameter of a function in the body.
+    Param(&'w InnerFn, Option<&'w Ty>),
+}
+
+/// Whether Rust lets a value be moved out of a place. The least of its steps says it of the whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Moves {
+    Refused,
+    /// The type of a step on the way is not known: it may be a reference or another pointer.
+    Unknown,
+    Taken,
+}
+
+/// What is around a place, as far as it says where a value can be held.
+#[derive(Debug, Clone, Copy)]
+enum Frame {
+    /// The statements of a block: the variables it declares are those from `base` on, and
+    /// `statement` is where the statement that the walk is in starts.
+    Block { base: usize, statement: usize },
+    /// The names of an arm, a condition, a loop's head or a closure's parameters, from `base` on.
+    /// `in_body`: the walk is in the block they hold for, and no longer in front of it. Of an arm
+    /// or a closure whose body is no block, there is none.
+    Scope { base: usize, in_body: bool },
+    /// The body of a loop, a closure or an `async` block: it may run more often than what is
+    /// around.
+    Again,
+    /// No statement to stand in front of: a closure without a block, the value of a `const` or a
+    /// `static`.
+    Bare,
+    /// The condition of a `while`: what an inner pattern moved there would be dropped with the
+    /// round, and not at the end of the block, so none moves anything.
+    WhileHead,
+    /// The guard of an arm: Rust moves nothing there out of what the arm binds, and what it looks
+    /// at is still there where the guard does not hold.
+    Guard,
+}
+
+impl Frame {
+    fn base(self) -> Option<usize> {
+        match self {
+            Self::Block { base, .. } | Self::Scope { base, .. } => Some(base),
+            Self::Again | Self::Bare | Self::WhileHead | Self::Guard => None,
+        }
+    }
+}
+
+/// Where a value that an inner pattern moved is held.
+#[derive(Debug, Clone, Copy)]
+enum Home {
+    /// In a variable that is declared in front of the statement that starts here.
+    Before(usize),
+    /// In what received it, in the body or behind the condition.
+    InBody,
+    /// Nowhere as long as in the variable it was in, and that could be seen: it stays there.
+    Stays,
+}
+
+/// What runs where the condition of an `if` holds.
+#[derive(Clone, Copy)]
+struct Then<'e> {
+    body: &'e syn::Block,
+    /// Whether more conditions follow the one at hand.
+    more: bool,
+}
+
+/// The pattern of a linear struct in another pattern.
+struct Site<'p> {
+    pat: &'p Pat,
+    /// The path of the struct, as it is written.
+    path: String,
+    /// The struct it names.
+    of: String,
+    /// The type of the value it is held against.
+    ty: Ty,
+}
+
+/// A struct pattern that receives its value by a move: see [`Walk::parts_taken`].
+struct Part {
+    /// Where it starts: in one place, or in each case of an or-pattern.
+    at: Vec<usize>,
+    /// The byte its two names are numbered by.
+    number: usize,
+    /// What becomes `_` in it, or loses its `name @`.
+    blanks: Vec<(Range<usize>, String)>,
+    /// What binds its names again from what received the value, if it has any.
+    pattern: Option<String>,
+    /// Whether that one can fail, for Rust.
+    can_fail: bool,
+    home: Home,
+}
+
+/// What a name in a pattern does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Meaning {
+    Binds,
+    /// It is that of a unit struct, a unit variant or a constant.
+    Value,
+    /// It has a capital, as those have, and rsfx knows of none of its name.
+    Unknown,
+}
+
+/// A name that a pattern binds, or may bind.
+struct Binding<'p> {
+    name: &'p syn::PatIdent,
+    /// The field it is the shorthand of (`T { id }`).
+    field: Option<String>,
+    is_sure: bool,
 }
 
 impl Walk<'_> {
@@ -493,12 +640,12 @@ impl Walk<'_> {
     }
 
     fn edit(&mut self, range: Range<usize>, text: String) {
-        self.edits.insert((range.start, range.end), text);
+        self.edits.insert((range.start, range.end, 0), text);
     }
 
     /// The value of `expr` is taken apart by `pat`, which cannot fail: it is moved out, if it is
-    /// a linear struct that stands in a variable or a field.
-    fn move_out(&mut self, pats: &[&Pat], expr: &Expr, ty: Option<&Ty>) {
+    /// a linear struct that stands where Rust can move it from. Whether it was.
+    fn move_out(&mut self, pats: &[&Pat], expr: &Expr, ty: Option<&Ty>) -> bool {
         let read = self.reading.expr(expr.span());
         let read = read.filter(|_| ty.is_none_or(|ty| !ty.by_ref));
         let ty = self.or_linear(ty.cloned(), read);
@@ -509,21 +656,990 @@ impl Walk<'_> {
         let is_struct = ty.is_some_and(|ty| {
             self.symbols.is_linear(&ty) && !ty.by_ref && self.symbols.is_struct(&ty.name)
         });
-        if is_struct && is_place(expr) && pats.iter().any(|pat| self.takes_apart(pat)) {
-            let at = expr.span().byte_range();
-            let value = &self.func.body[at.clone()];
-            let (held, taken) = match self.statements_of.get(&at.start) {
-                Some(&start) => {
-                    let is_mut = pats.iter().any(|pat| lends_to_change(pat));
-                    let word = if is_mut { "mut " } else { "" };
-                    let held = format!("let {word}{TAKEN} = {value}; ");
-                    (Some((start, held)), TAKEN.to_string())
+        if !is_struct
+            || self.can_move_from(expr) == Moves::Refused
+            || !pats.iter().any(|pat| self.takes_apart(pat))
+        {
+            return false;
+        }
+        let at = expr.span().byte_range();
+        let value = &self.func.body[at.clone()];
+        let (held, taken) = match self.statements_of.get(&at.start) {
+            Some(&start) => {
+                let is_mut = pats.iter().any(|pat| lends_to_change(pat));
+                let word = if is_mut { "mut " } else { "" };
+                let held = format!("let {word}{TAKEN} = {value}; ");
+                (Some((start, held)), TAKEN.to_string())
+            }
+            None => (None, format!("{{ {value} }}")),
+        };
+        self.moves.insert((at.start, at.end, at.start), taken);
+        if let Some((start, held)) = held {
+            self.moves.insert((start, start, at.start), held);
+        }
+        true
+    }
+
+    // ---- what an inner pattern takes apart ----
+
+    /// The struct patterns in `pat` that have to receive their value by a move, so that the value
+    /// of `expr` is used up on the way on which `pat` matches, and on no other: the outermost
+    /// ones of a linear struct. None where Rust would refuse the move, or has made it already, none
+    /// where rsfx does not know that it would not, and none in the condition of a `while` or in the
+    /// guard of an arm.
+    fn parts_taken(
+        &self,
+        pat: &Pat,
+        expr: &Expr,
+        ty: Option<&Ty>,
+        guard: Option<&Expr>,
+    ) -> Vec<Part> {
+        let moves_nothing = |frame: &Frame| matches!(frame, Frame::WhileHead | Frame::Guard);
+        if self.frames.iter().any(moves_nothing) {
+            return Vec::new();
+        }
+        if self.can_move_from(expr) != Moves::Taken {
+            return Vec::new();
+        }
+        let told = self.type_in_place(expr);
+        let ty = told.as_ref().or(ty);
+        if ty.is_some_and(|ty| ty.by_ref) {
+            return Vec::new();
+        }
+        let used = guard.map(names_used).unwrap_or_default();
+        let all = self.outermost(pat, ty).into_iter();
+        all.filter_map(|sites| self.part(&sites, &used, expr))
+            .collect()
+    }
+
+    /// The outermost patterns of a linear struct in `pat`, which is held against a value of `ty`:
+    /// each with the places it stands in, one in each case of an or-pattern. None of a value whose
+    /// type is not known, which may be a reference.
+    fn outermost<'p>(&self, pat: &'p Pat, ty: Option<&Ty>) -> Vec<Vec<Site<'p>>> {
+        let ty = ty.filter(|ty| ty.is_known()).cloned();
+        let read = self.reading.pat(pat.span());
+        let read = read.filter(|_| ty.as_ref().is_none_or(|ty| !ty.by_ref));
+        let ty = self.or_linear(ty, read).or_else(|| read.cloned());
+        let ty = ty.as_ref();
+        // What is behind a reference stays there.
+        if ty.is_some_and(|ty| ty.by_ref) {
+            return Vec::new();
+        }
+        let of_each = |parts: &'p Punctuated<Pat, syn::Token![,]>,
+                       type_of: &dyn Fn(usize) -> Option<Ty>,
+                       fields: usize| {
+            let rest = parts.iter().position(|part| matches!(part, Pat::Rest(_)));
+            let count = parts.len();
+            let all = parts.iter().enumerate();
+            all.flat_map(|(idx, part)| {
+                let at = field_at(idx, rest, count, fields);
+                self.outermost(part, type_of(at).as_ref())
+            })
+            .collect::<Vec<_>>()
+        };
+        // The linear struct a path names, and the pattern of it.
+        let named = |path: &syn::Path| {
+            let of = self.struct_named(path, ty)?;
+            self.is_linear_struct(&of, ty).then_some(of)
+        };
+        let site = |path: &syn::Path, of: String| match ty.filter(|ty| ty.name == of) {
+            Some(ty) => vec![vec![Site {
+                pat,
+                path: path.to_token_stream().to_string(),
+                of,
+                ty: ty.clone(),
+            }]],
+            None => Vec::new(),
+        };
+        match pat {
+            Pat::Paren(inner) => self.outermost(&inner.pat, ty),
+            Pat::Type(inner) => {
+                let said = self.ty(&inner.ty);
+                let ty = if said.is_known() { Some(&said) } else { ty };
+                self.outermost(&inner.pat, ty)
+            }
+            Pat::Ident(name) if self.is_unit_struct(name) => {
+                let path = syn::Path::from(name.ident.clone());
+                named(&path).map_or_else(Vec::new, |of| site(&path, of))
+            }
+            Pat::Path(one) => named(&one.path).map_or_else(Vec::new, |of| site(&one.path, of)),
+            Pat::Struct(parts) => {
+                if let Some(of) = named(&parts.path) {
+                    return site(&parts.path, of);
                 }
-                None => (None, format!("{{ {value} }}")),
+                let owner = self.shape_named(&parts.path, ty);
+                if self.is_of_drop(&owner) {
+                    return Vec::new();
+                }
+                let fields = parts.fields.iter();
+                fields
+                    .flat_map(|part| {
+                        let member = member_name(&part.member);
+                        let of = self.symbols.full_field(&owner, &member, ty);
+                        self.outermost(&part.pat, of.as_ref())
+                    })
+                    .collect()
+            }
+            Pat::TupleStruct(parts) => {
+                if let Some(of) = named(&parts.path) {
+                    return site(&parts.path, of);
+                }
+                let owner = self.shape_named(&parts.path, ty);
+                if self.is_of_drop(&owner) {
+                    return Vec::new();
+                }
+                let (count, part) = self.parts_of(&owner, ty);
+                of_each(&parts.elems, &part, count)
+            }
+            Pat::Tuple(tuple) => {
+                let whole = ty.filter(|ty| ty.is_tuple());
+                let part = |at: usize| whole.and_then(|ty| ty.args.get(at).cloned());
+                of_each(&tuple.elems, &part, whole.map_or(0, |ty| ty.args.len()))
+            }
+            Pat::Slice(slice) => {
+                let item = ty.and_then(|ty| ty.args.first());
+                let parts = slice.elems.iter();
+                parts.flat_map(|part| self.outermost(part, item)).collect()
+            }
+            // Every case has to receive the same, to be taken apart in one body.
+            Pat::Or(cases) => {
+                let mut all = cases.cases.iter().map(|case| self.outermost(case, ty));
+                let Some(mut merged) = all.next() else {
+                    return Vec::new();
+                };
+                for other in all {
+                    let is_same = merged.len() == other.len()
+                        && merged
+                            .iter()
+                            .zip(&other)
+                            .all(|(one, two)| self.takes_the_same(&one[0], &two[0]));
+                    if !is_same {
+                        return Vec::new();
+                    }
+                    for (one, two) in merged.iter_mut().zip(other) {
+                        one.extend(two);
+                    }
+                }
+                merged
+            }
+            // A name (also with what is inside of `name @ ..`), and what is behind `&`.
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether what two cases of an or-pattern receive is of one type, and binds the same names from
+    /// it.
+    fn takes_the_same(&self, one: &Site<'_>, other: &Site<'_>) -> bool {
+        let again = |site: &Site<'_>| match self.bound_again(site.pat, Some(&site.ty)) {
+            Some((again, _)) => written(&again),
+            None => written(site.pat),
+        };
+        one.path == other.path
+            && self.symbols.is_one_type(&one.ty, &other.ty)
+            && again(one) == again(other)
+    }
+
+    /// How many parts a tuple struct or a variant has, and the type of each, in a value of `whole`.
+    fn parts_of<'t>(
+        &'t self,
+        owner: &'t str,
+        whole: Option<&'t Ty>,
+    ) -> (usize, impl Fn(usize) -> Option<Ty> + 't) {
+        let argument = match owner {
+            "Some" | "Ok" => Some(0),
+            "Err" => Some(1),
+            _ => None,
+        };
+        let count = argument.map_or_else(|| self.symbols.fields_of(owner).len(), |_| 1);
+        let part = move |at: usize| match argument {
+            Some(argument) => {
+                let whole = whole.filter(|ty| ty.is_wrapper())?;
+                let mut ty = whole.args.get(argument)?.clone();
+                ty.by_ref |= whole.by_ref;
+                Some(ty)
+            }
+            None => self.symbols.full_field(owner, &at.to_string(), whole),
+        };
+        (count, part)
+    }
+
+    /// The type of the field `member` of a value of `base`.
+    fn field_of(&self, base: &Ty, member: &str) -> Option<Ty> {
+        let mut ty = if base.is_tuple() {
+            base.args.get(member.parse::<usize>().ok()?)?.clone()
+        } else {
+            self.symbols.field(&base.name, member, Some(base))?
+        };
+        ty.by_ref |= base.by_ref;
+        Some(self.bounded(ty))
+    }
+
+    /// The struct a path of a pattern names, or what [`Self::owner_of`] says.
+    fn shape_named(&self, path: &syn::Path, whole: Option<&Ty>) -> String {
+        self.struct_named(path, whole)
+            .unwrap_or_else(|| self.owner_of(path, whole))
+    }
+
+    /// The struct a path of a pattern names (`None`: it names none, or a variant).
+    fn struct_named(&self, path: &syn::Path, whole: Option<&Ty>) -> Option<String> {
+        let owner = self.owner_of(path, whole);
+        if owner.contains("::") {
+            return None;
+        }
+        if self.symbols.is_struct(&owner) {
+            return Some(owner);
+        }
+        // By another name (`use m::Q as R`).
+        let named = self.type_named(&self.expand(&names_of(path)))?;
+        Some(named.name).filter(|name| self.symbols.is_struct(name))
+    }
+
+    /// Whether the struct `name` is linear, in a value of `ty`.
+    fn is_linear_struct(&self, name: &str, ty: Option<&Ty>) -> bool {
+        let named = Ty::named(name);
+        let whole = ty.filter(|ty| ty.name == name).unwrap_or(&named);
+        self.symbols.is_linear(whole)
+    }
+
+    /// Whether a struct, or the enum of a variant (`Enum::Variant`), has an `impl Drop`.
+    fn is_of_drop(&self, owner: &str) -> bool {
+        self.symbols
+            .has_drop(owner.split("::").next().unwrap_or(owner))
+    }
+
+    /// What is done with the struct pattern that stands at these places. `None`: it is left as it
+    /// is, as Rust would not take it with the guard, a `ref mut` needs the variable itself, a
+    /// literal in it has a line break (an edit adds no line), a name in it may bind something or
+    /// not, [`Self::bound_again`] gives none, or [`Self::home_of`] says so.
+    fn part(&self, sites: &[Site<'_>], used: &BTreeSet<String>, expr: &Expr) -> Option<Part> {
+        let first = sites.first()?;
+        let number = first.pat.span().byte_range().start;
+        let mut bound = Vec::new();
+        for site in sites {
+            self.bindings(site.pat, None, &mut bound);
+        }
+        let stays = |one: &Binding<'_>| {
+            !one.is_sure || (one.name.by_ref.is_some() && one.name.mutability.is_some())
+        };
+        if bound.iter().any(stays) || sites.iter().any(|site| written(site.pat).contains('\n')) {
+            return None;
+        }
+        let home = self.home_of(expr, sites);
+        if matches!(home, Home::Stays) {
+            return None;
+        }
+        let in_guard = bound
+            .iter()
+            .any(|one| used.contains(&one.name.ident.to_string()));
+        // The names have to be there before the body, beside the name of the whole value: Rust
+        // takes that only where none is a reference and all are copied.
+        if in_guard
+            && (bound.iter().any(|one| one.name.by_ref.is_some())
+                || !sites
+                    .iter()
+                    .all(|site| self.binds_only_copies(site.pat, None)))
+        {
+            return None;
+        }
+        let blanks = if in_guard {
+            Vec::new()
+        } else {
+            bound.iter().map(|one| self.blank(one)).collect()
+        };
+        let (pattern, can_fail) = if in_guard || bound.is_empty() {
+            (None, false)
+        } else {
+            let (pattern, can_fail) = self.bound_again(first.pat, Some(&first.ty))?;
+            (Some(written(&pattern)), can_fail)
+        };
+        Some(Part {
+            at: sites
+                .iter()
+                .map(|site| site.pat.span().byte_range().start)
+                .collect(),
+            number,
+            blanks,
+            pattern,
+            can_fail,
+            home,
+        })
+    }
+
+    /// `pat` as it binds its names from a value of `ty` that matched it already, where what binds
+    /// nothing is `_`, and whether Rust says that this can fail: it warns of an `else` that is
+    /// never taken, and refuses to go without one that may be. `None`: rsfx does not know.
+    fn bound_again(&self, pat: &Pat, ty: Option<&Ty>) -> Option<(Pat, bool)> {
+        let mut bound = Vec::new();
+        self.bindings(pat, None, &mut bound);
+        if bound.is_empty() {
+            let again = match pat {
+                Pat::Rest(_) => pat.clone(),
+                _ => Pat::Wild(syn::PatWild {
+                    attrs: Vec::new(),
+                    underscore_token: Default::default(),
+                }),
             };
-            self.moves.insert((at.start, at.end), taken);
-            if let Some((start, held)) = held {
-                self.moves.insert((start, start), held);
+            return Some((again, false));
+        }
+        let all = |parts: &mut Punctuated<Pat, syn::Token![,]>,
+                   type_of: &dyn Fn(usize) -> Option<Ty>,
+                   fields: usize| {
+            let rest = parts.iter().position(|part| matches!(part, Pat::Rest(_)));
+            let count = parts.len();
+            let mut can_fail = false;
+            for (idx, part) in parts.iter_mut().enumerate() {
+                let of = type_of(field_at(idx, rest, count, fields));
+                let (again, fails) = self.bound_again(part, of.as_ref())?;
+                *part = again;
+                can_fail |= fails;
+            }
+            Some(can_fail)
+        };
+        match pat {
+            Pat::Ident(name) => {
+                let Some((at, inner)) = &name.subpat else {
+                    return Some((pat.clone(), false));
+                };
+                let (inner, can_fail) = self.bound_again(inner, ty)?;
+                let mut again = name.clone();
+                again.subpat = None;
+                // Without the `@`, a name with a capital could be that of a constant.
+                if !matches!(inner, Pat::Wild(_)) || self.meaning(&again) != Meaning::Binds {
+                    again.subpat = Some((*at, Box::new(inner)));
+                }
+                Some((Pat::Ident(again), can_fail))
+            }
+            Pat::Struct(parts) => {
+                let mut can_fail = self.is_one_of_more(&parts.path, ty)?;
+                let owner = self.shape_named(&parts.path, ty);
+                let mut again = parts.clone();
+                for part in &mut again.fields {
+                    let member = member_name(&part.member);
+                    let of = self.symbols.full_field(&owner, &member, ty);
+                    let (pat, fails) = self.bound_again(&part.pat, of.as_ref())?;
+                    // `T { id }` is `T { id: _ }`.
+                    if matches!(pat, Pat::Wild(_)) {
+                        part.colon_token.get_or_insert_with(Default::default);
+                    }
+                    *part.pat = pat;
+                    can_fail |= fails;
+                }
+                Some((Pat::Struct(again), can_fail))
+            }
+            Pat::TupleStruct(parts) => {
+                let is_one_of_more = self.is_one_of_more(&parts.path, ty)?;
+                let owner = self.shape_named(&parts.path, ty);
+                let (count, part) = self.parts_of(&owner, ty);
+                let mut again = parts.clone();
+                let can_fail = all(&mut again.elems, &part, count)? || is_one_of_more;
+                Some((Pat::TupleStruct(again), can_fail))
+            }
+            Pat::Tuple(tuple) => {
+                let whole = ty.filter(|ty| ty.is_tuple());
+                let part = |at: usize| {
+                    let whole = whole?;
+                    let mut part = whole.args.get(at)?.clone();
+                    part.by_ref |= whole.by_ref;
+                    Some(part)
+                };
+                let count = whole.map_or(0, |ty| ty.args.len());
+                let mut again = tuple.clone();
+                let can_fail = all(&mut again.elems, &part, count)?;
+                Some((Pat::Tuple(again), can_fail))
+            }
+            // Of an array, the length is known: only what is in it can fail.
+            Pat::Slice(slice) => {
+                let whole = ty.filter(|ty| ty.name == ARRAY)?;
+                let item = |_: usize| {
+                    let mut item = whole.args.first()?.clone();
+                    item.by_ref |= whole.by_ref;
+                    Some(item)
+                };
+                let mut again = slice.clone();
+                let can_fail = all(&mut again.elems, &item, 0)?;
+                Some((Pat::Slice(again), can_fail))
+            }
+            Pat::Paren(inner) => {
+                let mut again = inner.clone();
+                let (pat, can_fail) = self.bound_again(&inner.pat, ty)?;
+                *again.pat = pat;
+                Some((Pat::Paren(again), can_fail))
+            }
+            Pat::Reference(inner) => {
+                // The type stays that of the reference: see `ways_beside`.
+                let mut again = inner.clone();
+                let (pat, can_fail) = self.bound_again(&inner.pat, ty)?;
+                *again.pat = pat;
+                Some((Pat::Reference(again), can_fail))
+            }
+            // What tells the cases apart stays: with a `_` in it, another one could match.
+            Pat::Or(cases) => Some((pat.clone(), self.cases_can_fail(cases, ty)?)),
+            _ => None,
+        }
+    }
+
+    /// Whether a value of `ty` may match none of the cases of an or-pattern (`None`: rsfx does not
+    /// know).
+    fn cases_can_fail(&self, cases: &syn::PatOr, ty: Option<&Ty>) -> Option<bool> {
+        let cases = &cases.cases;
+        if cases.iter().any(|case| self.cannot_fail(case)) {
+            return Some(false);
+        }
+        let mut named = Vec::new();
+        let mut ways = Vec::new();
+        for case in cases {
+            let path = match case {
+                Pat::Struct(parts) => &parts.path,
+                Pat::TupleStruct(parts) => &parts.path,
+                _ => return None,
+            };
+            ways = self.ways_beside(path, ty)?;
+            named.push(self.way_named(path, ty));
+        }
+        // Of a struct, there is no other way to tell of.
+        if ways.is_empty() {
+            return None;
+        }
+        if has_another(&ways, &named)? {
+            return Some(true);
+        }
+        let is_taken = |way: &String| cases.iter().any(|case| self.takes_way(case, way));
+        named.iter().all(is_taken).then_some(false)
+    }
+
+    /// Whether a value of `ty` may be of another variant than the one a path of a pattern names
+    /// (`None`: rsfx does not know). Of a struct, there is none.
+    fn is_one_of_more(&self, path: &syn::Path, ty: Option<&Ty>) -> Option<bool> {
+        has_another(&self.ways_beside(path, ty)?, &[self.way_named(path, ty)])
+    }
+
+    /// The variant a path of a pattern names, by its own name alone.
+    fn way_named(&self, path: &syn::Path, ty: Option<&Ty>) -> String {
+        let owner = self.owner_of(path, ty);
+        match owner.split_once("::") {
+            Some((_, way)) => way.to_string(),
+            None => owner,
+        }
+    }
+
+    /// The variants of the enum a path of a pattern names one of, each with whether a value of `ty`
+    /// can be it (`None`: rsfx does not know); none, if the path names a struct of the program.
+    /// `None`: rsfx does not know what it names.
+    fn ways_beside(
+        &self,
+        path: &syn::Path,
+        ty: Option<&Ty>,
+    ) -> Option<Vec<(String, Option<bool>)>> {
+        if self.struct_named(path, None).is_some() {
+            return Some(Vec::new());
+        }
+        let owner = self.owner_of(path, ty);
+        let whole = ty.cloned().map(Ty::owned);
+        let argument = |at: usize| {
+            let whole = whole.as_ref().filter(|ty| ty.is_wrapper())?;
+            self.symbols.has_values(whole.args.get(at)?)
+        };
+        let mut ways = match owner.split_once("::") {
+            Some((of, _)) => {
+                let whole = whole.as_ref().filter(|ty| ty.name == of);
+                let has_values = |way: &String| {
+                    let has = self.symbols.way_has_values(of, way, whole);
+                    (way.clone(), has)
+                };
+                let all = self.symbols.variants_of(of)?;
+                all.iter().map(has_values).collect::<Vec<_>>()
+            }
+            None => match owner.as_str() {
+                "Some" => vec![
+                    ("Some".to_string(), argument(0)),
+                    ("None".to_string(), Some(true)),
+                ],
+                "Ok" | "Err" => vec![
+                    ("Ok".to_string(), argument(0)),
+                    ("Err".to_string(), argument(1)),
+                ],
+                _ => return None,
+            },
+        };
+        // Behind a reference, rustc may ask for a variant that no value can be.
+        if ty.is_some_and(|ty| ty.by_ref) {
+            for (_, has) in &mut ways {
+                *has = has.filter(|has| *has);
+            }
+        }
+        Some(ways)
+    }
+
+    /// Whether a name in a pattern binds a value, or is that of one.
+    fn meaning(&self, name: &syn::PatIdent) -> Meaning {
+        if !is_plain(name) {
+            return Meaning::Binds;
+        }
+        let text = name.ident.to_string();
+        let found = self.expand(std::slice::from_ref(&text));
+        let is_value = text == "None"
+            || self.is_unit_struct(name)
+            || self.symbols.is_constant(&found)
+            || self.local_statics.iter().any(|all| all.contains_key(&text))
+            || self.variant_named(&found).is_some();
+        if is_value {
+            Meaning::Value
+        } else if text.starts_with(char::is_uppercase) {
+            Meaning::Unknown
+        } else {
+            Meaning::Binds
+        }
+    }
+
+    /// Whether a name in a pattern binds a value, as far as rsfx knows.
+    fn is_binding(&self, name: &syn::PatIdent) -> bool {
+        self.meaning(name) != Meaning::Value
+    }
+
+    /// The names `pat` binds; `field` is the one it is the shorthand of.
+    fn bindings<'p>(&self, pat: &'p Pat, field: Option<String>, out: &mut Vec<Binding<'p>>) {
+        match pat {
+            Pat::Ident(name) => {
+                let meaning = self.meaning(name);
+                if meaning != Meaning::Value {
+                    out.push(Binding {
+                        name,
+                        field,
+                        is_sure: meaning == Meaning::Binds,
+                    });
+                }
+                if let Some((_, inner)) = &name.subpat {
+                    self.bindings(inner, None, out);
+                }
+            }
+            Pat::Struct(parts) => {
+                for part in &parts.fields {
+                    let short = part.colon_token.is_none();
+                    let field = short.then(|| member_name(&part.member));
+                    self.bindings(&part.pat, field, out);
+                }
+            }
+            Pat::TupleStruct(parts) => {
+                for part in &parts.elems {
+                    self.bindings(part, None, out);
+                }
+            }
+            Pat::Tuple(tuple) => {
+                for part in &tuple.elems {
+                    self.bindings(part, None, out);
+                }
+            }
+            Pat::Slice(slice) => {
+                for part in &slice.elems {
+                    self.bindings(part, None, out);
+                }
+            }
+            Pat::Or(cases) => {
+                for case in &cases.cases {
+                    self.bindings(case, None, out);
+                }
+            }
+            Pat::Paren(inner) => self.bindings(&inner.pat, field, out),
+            Pat::Reference(inner) => self.bindings(&inner.pat, None, out),
+            Pat::Type(inner) => self.bindings(&inner.pat, None, out),
+            _ => {}
+        }
+    }
+
+    /// Whether every name `pat` binds is known to be copied, in a value of the type written as
+    /// `ty`.
+    fn binds_only_copies(&self, pat: &Pat, ty: Option<&syn::Type>) -> bool {
+        // A pattern that goes through a reference binds by reference.
+        if matches!(ty, Some(syn::Type::Reference(_)))
+            && !matches!(pat, Pat::Ident(_) | Pat::Reference(_))
+        {
+            let mut bound = Vec::new();
+            self.bindings(pat, None, &mut bound);
+            return bound.is_empty();
+        }
+        let all = |parts: &Punctuated<Pat, syn::Token![,]>,
+                   type_of: &dyn Fn(usize) -> Option<syn::Type>,
+                   fields: usize| {
+            let rest = parts.iter().position(|part| matches!(part, Pat::Rest(_)));
+            let count = parts.len();
+            parts.iter().enumerate().all(|(idx, part)| {
+                let at = field_at(idx, rest, count, fields);
+                self.binds_only_copies(part, type_of(at).as_ref())
+            })
+        };
+        match pat {
+            Pat::Ident(name) => {
+                (!self.is_binding(name) || ty.is_some_and(|ty| copies(ty) == Copies::Yes))
+                    && name
+                        .subpat
+                        .as_ref()
+                        .is_none_or(|(_, inner)| self.binds_only_copies(inner, ty))
+            }
+            Pat::Paren(inner) => self.binds_only_copies(&inner.pat, ty),
+            Pat::Type(inner) => self.binds_only_copies(&inner.pat, Some(&inner.ty)),
+            Pat::Reference(inner) => {
+                let of = match ty {
+                    Some(syn::Type::Reference(of)) => Some(&*of.elem),
+                    _ => None,
+                };
+                self.binds_only_copies(&inner.pat, of)
+            }
+            Pat::Or(cases) => cases
+                .cases
+                .iter()
+                .all(|case| self.binds_only_copies(case, ty)),
+            Pat::Struct(parts) => {
+                let owner = self
+                    .struct_named(&parts.path, None)
+                    .unwrap_or_else(|| self.owner_of(&parts.path, None));
+                parts.fields.iter().all(|part| {
+                    let member = member_name(&part.member);
+                    let of = self.symbols.field_decl(&owner, &member);
+                    self.binds_only_copies(&part.pat, of)
+                })
+            }
+            Pat::TupleStruct(parts) => {
+                let owner = self
+                    .struct_named(&parts.path, None)
+                    .unwrap_or_else(|| self.owner_of(&parts.path, None));
+                match owner.as_str() {
+                    "Some" | "Ok" => all(&parts.elems, &|_| type_argument(ty, 0), 1),
+                    "Err" => all(&parts.elems, &|_| type_argument(ty, 1), 1),
+                    _ => all(
+                        &parts.elems,
+                        &|at| self.symbols.field_decl(&owner, &at.to_string()).cloned(),
+                        self.symbols.fields_of(&owner).len(),
+                    ),
+                }
+            }
+            Pat::Tuple(tuple) => {
+                let whole = match ty {
+                    Some(syn::Type::Tuple(whole)) => Some(&whole.elems),
+                    _ => None,
+                };
+                let part = |at: usize| whole.and_then(|whole| whole.iter().nth(at).cloned());
+                all(&tuple.elems, &part, whole.map_or(0, Punctuated::len))
+            }
+            Pat::Slice(slice) => {
+                let item = match ty {
+                    Some(syn::Type::Array(of)) => Some(&*of.elem),
+                    Some(syn::Type::Slice(of)) => Some(&*of.elem),
+                    _ => None,
+                };
+                let mut parts = slice.elems.iter();
+                parts.all(|part| self.binds_only_copies(part, item))
+            }
+            Pat::Wild(_) | Pat::Rest(_) | Pat::Lit(_) | Pat::Range(_) | Pat::Path(_) => true,
+            _ => false,
+        }
+    }
+
+    /// What takes a name out of a pattern.
+    fn blank(&self, binding: &Binding<'_>) -> (Range<usize>, String) {
+        let name = binding.name.span().byte_range();
+        let (end, text) = match (&binding.name.subpat, &binding.field) {
+            // `name @ sub` is `sub`.
+            (Some((_, inner)), _) => (inner.span().byte_range().start, String::new()),
+            (None, Some(field)) => (name.end, format!("{field}: _")),
+            (None, None) => (name.end, "_".to_string()),
+        };
+        // An edit adds no line, and takes none away.
+        let lines = "\n".repeat(self.func.body[name.start..end].matches('\n').count());
+        (name.start..end, text + &lines)
+    }
+
+    /// Whether Rust lets a value be moved out of the place `expr` names: not out of a `static`,
+    /// from behind a pointer other than a `Box`, nor out of what has an `impl Drop`. (A `const` is
+    /// a new value each time.) That the value itself is a reference, its type says.
+    fn can_move_from(&self, expr: &Expr) -> Moves {
+        match expr {
+            Expr::Path(path) => {
+                let name = path.path.get_ident().map(ToString::to_string);
+                if name.and_then(|name| self.root(&name)).is_none() {
+                    return Moves::Refused;
+                }
+                match self.type_in_place(expr) {
+                    Some(ty) if self.is_what_it_says(&ty) => Moves::Taken,
+                    _ => Moves::Unknown,
+                }
+            }
+            Expr::Paren(inner) => self.can_move_from(&inner.expr),
+            Expr::Field(field) => {
+                let of = self.type_in_place(&field.base);
+                let member = member_name(&field.member);
+                let step = of.map_or(Moves::Unknown, |of| self.can_move_field(&of, &member));
+                step.min(self.can_move_from(&field.base))
+            }
+            Expr::Unary(inner) if matches!(inner.op, syn::UnOp::Deref(_)) => {
+                let step = match self.type_in_place(&inner.expr) {
+                    Some(ty) if ty.name == "Box" && !ty.by_ref => Moves::Taken,
+                    Some(ty) if self.is_what_it_says(&ty) || is_pointer(&ty.name) => Moves::Refused,
+                    _ => Moves::Unknown,
+                };
+                step.min(self.can_move_from(&inner.expr))
+            }
+            _ => Moves::Refused,
+        }
+    }
+
+    /// The same for the field `field` of a value of `of`.
+    fn can_move_field(&self, of: &Ty, field: &str) -> Moves {
+        if of.by_ref {
+            return Moves::Refused;
+        }
+        if of.is_tuple() {
+            return Moves::Taken;
+        }
+        match of.name.as_str() {
+            "Box" => match of.args.first() {
+                Some(inner) => self.can_move_field(inner, field),
+                None => Moves::Unknown,
+            },
+            name if self.symbols.is_struct(name) => {
+                // A struct without the field is a pointer to one that has it.
+                let has_field = self.symbols.fields_of(name).iter().any(|one| one == field);
+                if has_field && !self.symbols.has_drop(name) {
+                    Moves::Taken
+                } else {
+                    Moves::Refused
+                }
+            }
+            name if is_pointer(name) => Moves::Refused,
+            _ => Moves::Unknown,
+        }
+    }
+
+    /// Whether a type is surely the one its name says, and stands for no other, as a type
+    /// parameter, a trait or a type of another crate may.
+    fn is_what_it_says(&self, ty: &Ty) -> bool {
+        ty.by_ref
+            || ty.is_tuple()
+            || ty.is_wrapper()
+            || matches!(ty.name.as_str(), "Box" | ARRAY)
+            || self.symbols.types.contains(&ty.name)
+    }
+
+    /// What a name stands for where the walk is (`None`: for no variable).
+    fn root(&self, name: &str) -> Option<Root<'_>> {
+        let var = self.var(name);
+        let Some(inner) = self.inner_fns.last() else {
+            return var.map(Root::Var);
+        };
+        if let Some(var) = var.filter(|var| *var >= inner.base) {
+            return Some(Root::Var(var));
+        }
+        let (_, ty) = inner.params.iter().rev().find(|(one, _)| one == name)?;
+        Some(Root::Param(inner, ty.as_ref()))
+    }
+
+    /// The type of what stands at a place, without walking it again.
+    fn type_in_place(&self, expr: &Expr) -> Option<Ty> {
+        let told = match expr {
+            Expr::Paren(inner) => return self.type_in_place(&inner.expr),
+            Expr::Path(path) => {
+                path.path
+                    .get_ident()
+                    .and_then(|name| match self.root(&name.to_string())? {
+                        Root::Var(idx) => self.state.vars[idx].ty.clone(),
+                        Root::Param(_, ty) => ty.cloned(),
+                    })
+            }
+            Expr::Field(field) => self.type_in_place(&field.base).and_then(|mut base| {
+                while base.name == "Box"
+                    && let Some(inner) = base.args.first()
+                {
+                    let mut inner = inner.clone();
+                    inner.by_ref |= base.by_ref;
+                    base = inner;
+                }
+                self.field_of(&base, &member_name(&field.member))
+            }),
+            Expr::Unary(inner) if matches!(inner.op, syn::UnOp::Deref(_)) => self
+                .type_in_place(&inner.expr)
+                .filter(|ty| ty.name == "Box")
+                .and_then(|ty| ty.args.first().cloned()),
+            _ => None,
+        };
+        let told = told
+            .filter(Ty::is_known)
+            .or_else(|| self.reading.expr(expr.span()).cloned());
+        told.map(|ty| match self.owner {
+            Some(owner) => ty.replace_self(owner),
+            None => ty,
+        })
+    }
+
+    /// Where the values that `sites` take out of `expr` are held: in front of a statement of the
+    /// block that declares the variable they are in, so that they are dropped where they were
+    /// before. Where none can be held that long, they are moved only if nobody can tell.
+    fn home_of(&self, expr: &Expr, sites: &[Site<'_>]) -> Home {
+        // Where that variable lives. A parameter of the function has no scope but its body.
+        let scope = match root_name(expr).and_then(|name| self.root(&name)) {
+            Some(Root::Var(var)) => self
+                .frames
+                .iter()
+                .rposition(|frame| frame.base().is_some_and(|base| base <= var)),
+            Some(Root::Param(inner, _)) => Some(inner.frame),
+            None => return Home::Stays,
+        };
+        let barrier = self
+            .frames
+            .iter()
+            .rposition(|frame| matches!(frame, Frame::Again | Frame::Bare));
+        // Declared around what may run more than once: held for one run of that.
+        let beyond = barrier.filter(|barrier| scope.is_none_or(|at| at < *barrier));
+        let from = beyond.or(scope).unwrap_or(0);
+        let mut inside = self.frames.iter().skip(from);
+        // The names of a pattern are in no block: the one they hold for, behind them, does it.
+        let block = inside.find_map(|frame| match frame {
+            Frame::Block { statement, .. } => Some(*statement),
+            _ => None,
+        });
+        let around = self.frames.get(from);
+        let home = match block {
+            Some(statement) if !matches!(around, Some(Frame::Bare)) => Home::Before(statement),
+            _ => Home::InBody,
+        };
+        let is_as_long = beyond.is_none()
+            && matches!(home, Home::Before(_))
+            && !matches!(around, Some(Frame::Scope { in_body: false, .. }));
+        if is_as_long || sites.iter().all(|site| self.is_free_to_go(site)) {
+            home
+        } else {
+            Home::Stays
+        }
+    }
+
+    /// Whether nobody can tell when the value is let go that a pattern of a struct takes: no name
+    /// refers to it, and nothing in it is dropped.
+    fn is_free_to_go(&self, site: &Site<'_>) -> bool {
+        let mut bound = Vec::new();
+        self.bindings(site.pat, None, &mut bound);
+        let is_copied = |field: &String| {
+            let ty = self.symbols.field_decl(&site.of, field);
+            ty.is_some_and(|ty| copies(ty) == Copies::Yes)
+        };
+        bound.iter().all(|one| one.name.by_ref.is_none())
+            && !self.symbols.has_drop(&site.of)
+            && self.symbols.fields_of(&site.of).iter().all(is_copied)
+    }
+
+    /// Writes what receives each part by a move.
+    fn receive(&mut self, parts: &[Part]) {
+        for part in parts {
+            let number = part.number;
+            for &at in &part.at {
+                self.moves
+                    .insert((at, at, number), format!("{TAKEN}{number} @ "));
+            }
+            for (range, text) in &part.blanks {
+                self.moves
+                    .insert((range.start, range.end, number), text.clone());
+            }
+        }
+    }
+
+    /// Declares the variable that holds a part, in front of the statement that starts at `at`.
+    fn hold(&mut self, part: &Part, at: usize) {
+        let number = part.number;
+        self.moves
+            .insert((at, at, number), format!("let {HELD}{number}; "));
+    }
+
+    /// What takes a part apart again, as statements, behind what received it.
+    fn taken_apart(&mut self, part: &Part, home: Home) -> String {
+        let number = part.number;
+        match home {
+            Home::Before(statement) => {
+                self.hold(part, statement);
+                let bound = bound_from(part, &format!("{HELD}{number}"));
+                format!("{HELD}{number} = {TAKEN}{number}; {bound}")
+            }
+            Home::InBody | Home::Stays => bound_from(part, &format!("{TAKEN}{number}")),
+        }
+    }
+
+    /// The same for all parts, at the start of what runs where their pattern matched.
+    fn at_start(&mut self, parts: &[Part]) -> String {
+        let all = parts.iter().map(|part| self.taken_apart(part, part.home));
+        all.collect()
+    }
+
+    /// The parts of the pattern of an arm, whose body is `body`.
+    fn take_in_arm(&mut self, parts: &[Part], body: &Expr) {
+        let Some(number) = parts.first().map(|part| part.number) else {
+            return;
+        };
+        self.receive(parts);
+        let text = self.at_start(parts);
+        if text.is_empty() {
+            return;
+        }
+        match body {
+            Expr::Block(inner) => {
+                let at = start_of(&inner.block);
+                self.moves.insert((at, at, number), text);
+            }
+            _ => {
+                let at = body.span().byte_range();
+                self.moves
+                    .insert((at.start, at.start, number), format!("{{ {text}"));
+                self.moves
+                    .insert((at.end, at.end, number), " }".to_string());
+            }
+        }
+    }
+
+    /// The parts of the pattern of a condition (`let P = scrutinee`).
+    fn take_in_condition(&mut self, parts: &[Part], scrutinee: &Expr, then: Then<'_>) {
+        let Some(number) = parts.first().map(|part| part.number) else {
+            return;
+        };
+        self.receive(parts);
+        if !then.more {
+            let text = self.at_start(parts);
+            if !text.is_empty() {
+                let at = start_of(then.body);
+                self.moves.insert((at, at, number), text);
+            }
+            return;
+        }
+        // The conditions that follow may use the names: they are bound behind this one.
+        let mut behind = String::new();
+        for part in parts {
+            let number = part.number;
+            let from = match part.home {
+                Home::Before(statement) => {
+                    self.hold(part, statement);
+                    behind.push_str(&format!(" && {{ {HELD}{number} = {TAKEN}{number}; true }}"));
+                    format!("{HELD}{number}")
+                }
+                Home::InBody | Home::Stays => format!("{TAKEN}{number}"),
+            };
+            if let Some(pattern) = &part.pattern {
+                behind.push_str(&format!(" && let {pattern} = {from}"));
+            }
+        }
+        let at = scrutinee.span().byte_range().end;
+        self.moves.insert((at, at, number), behind);
+    }
+
+    /// The parts of the pattern of a `let`.
+    fn take_in_let(&mut self, parts: &[Part], local: &syn::Local) {
+        self.receive(parts);
+        let own = local.span().byte_range().start;
+        let at = local.semi_token.span().byte_range().end;
+        for part in parts {
+            let number = part.number;
+            let home = match part.home {
+                // What receives it is a variable of that block itself.
+                Home::Before(statement) if statement == own => Home::InBody,
+                home => home,
+            };
+            let text = self.taken_apart(part, home);
+            if !text.is_empty() {
+                self.moves
+                    .insert((at, at, number), format!(" {}", text.trim_end()));
             }
         }
     }
@@ -1329,12 +2445,27 @@ impl Walk<'_> {
         value
     }
 
+    /// What is walked next is the block that the names around it hold for.
+    fn enter_body(&mut self) {
+        if let Some(Frame::Scope { in_body, .. }) = self.frames.last_mut() {
+            *in_body = true;
+        }
+    }
+
     fn statements(&mut self, block: &syn::Block, tail: bool) -> Option<Ty> {
         let base = self.state.vars.len();
+        // The braces around the value of a `const` or a `static` are not in the text.
+        self.frames.push(match std::mem::take(&mut self.is_value) {
+            true => Frame::Bare,
+            false => Frame::Block { base, statement: 0 },
+        });
         self.local_statics.push(self.statics_of(block));
         let mut value = None;
         let mut gave = false;
         for (idx, stmt) in block.stmts.iter().enumerate() {
+            if let Some(Frame::Block { statement, .. }) = self.frames.last_mut() {
+                *statement = stmt.span().byte_range().start;
+            }
             if let Some(value) = taken_first(stmt) {
                 let place = |span: Span| span.byte_range().start;
                 self.statements_of
@@ -1359,6 +2490,7 @@ impl Walk<'_> {
             }
         }
         self.local_statics.pop();
+        self.frames.pop();
         if tail && !gave {
             self.exit(false);
         }
@@ -1373,7 +2505,7 @@ impl Walk<'_> {
         let mut values = Vec::new();
         let mut handler = false;
         match item {
-            syn::Item::Fn(item) => blocks.push(&*item.block),
+            syn::Item::Fn(item) => blocks.push((&item.sig, &*item.block, None)),
             syn::Item::Const(item) => values.push(&*item.expr),
             syn::Item::Static(item) => values.push(&*item.expr),
             syn::Item::Macro(item) => {
@@ -1389,9 +2521,10 @@ impl Walk<'_> {
                         name.is_some_and(|name| self.symbols.effects.contains_key(name))
                     })
                 });
+                let owner = Some(&*item.self_ty);
                 for item in &item.items {
                     match item {
-                        syn::ImplItem::Fn(item) => blocks.push(&item.block),
+                        syn::ImplItem::Fn(item) => blocks.push((&item.sig, &item.block, owner)),
                         syn::ImplItem::Const(item) => values.push(&item.expr),
                         _ => {}
                     }
@@ -1400,7 +2533,7 @@ impl Walk<'_> {
             syn::Item::Trait(item) => {
                 for item in &item.items {
                     if let syn::TraitItem::Fn(item) = item {
-                        blocks.extend(&item.default);
+                        blocks.extend(item.default.iter().map(|block| (&item.sig, block, None)));
                     }
                 }
             }
@@ -1411,15 +2544,59 @@ impl Walk<'_> {
         let was_lowered = self.lowered;
         self.lowered &= !handler;
         self.apart(|walk| {
-            for block in blocks {
+            for (sig, block, owner) in blocks {
+                let inner = InnerFn {
+                    base: walk.state.vars.len(),
+                    frame: walk.frames.len(),
+                    params: walk.params_in(sig, owner),
+                };
+                walk.inner_fns.push(inner);
+                walk.frames.push(Frame::Again);
                 walk.block(block, false);
+                walk.frames.pop();
+                walk.inner_fns.pop();
             }
             for value in values {
+                walk.frames.push(Frame::Bare);
                 walk.value(value, false);
+                walk.frames.pop();
             }
         });
         self.free = was_free;
         self.lowered = was_lowered;
+    }
+
+    /// The names the parameters of a function in the body bind, with their types where these are
+    /// known. `owner` is the type its `impl` is for.
+    fn params_in(
+        &self,
+        sig: &syn::Signature,
+        owner: Option<&syn::Type>,
+    ) -> Vec<(String, Option<Ty>)> {
+        let owner = owner.map(|ty| self.ty(ty).name);
+        let written = |ty: &syn::Type| {
+            let ty = match &owner {
+                Some(owner) => self.ty(ty).replace_self(owner),
+                None => self.ty(ty),
+            };
+            Some(ty).filter(Ty::is_known)
+        };
+        let mut all = Vec::new();
+        for input in &sig.inputs {
+            match input {
+                syn::FnArg::Receiver(this) => all.push(("self".to_string(), written(&this.ty))),
+                syn::FnArg::Typed(param) => match &*param.pat {
+                    Pat::Ident(name) => all.push((name.ident.to_string(), written(&param.ty))),
+                    pat => {
+                        let mut bound = Vec::new();
+                        self.bindings(pat, None, &mut bound);
+                        let names = bound.iter().map(|one| one.name.ident.to_string());
+                        all.extend(names.map(|name| (name, None)));
+                    }
+                },
+            }
+        }
+        all
     }
 
     fn local(&mut self, local: &syn::Local) {
@@ -1448,8 +2625,11 @@ impl Walk<'_> {
             self.value(otherwise, false);
             self.state = bound;
         }
-        if init.diverge.is_none() || self.cannot_fail(&local.pat) {
-            self.move_out(&[&local.pat], &init.expr, ty.as_ref());
+        let moved = (init.diverge.is_none() || self.cannot_fail(&local.pat))
+            && self.move_out(&[&local.pat], &init.expr, ty.as_ref());
+        if !moved {
+            let parts = self.parts_taken(&local.pat, &init.expr, ty.as_ref(), None);
+            self.take_in_let(&parts, local);
         }
         self.bind_pat_at(&local.pat, ty.as_ref(), place, line);
         if makes_empty(&init.expr) {
@@ -1657,7 +2837,7 @@ impl Walk<'_> {
     /// Whether every value of its type matches `pat`: also one that takes a struct apart, which
     /// [`takes_any`] does not know of.
     fn cannot_fail(&self, pat: &Pat) -> bool {
-        let is_struct = |path: &syn::Path| self.symbols.is_struct(&self.owner_of(path, None));
+        let is_struct = |path: &syn::Path| self.struct_named(path, None).is_some();
         match pat {
             Pat::Ident(name) if self.is_unit_struct(name) => true,
             Pat::Path(path) => is_struct(&path.path),
@@ -1730,17 +2910,18 @@ impl Walk<'_> {
 
     // ---- conditions ----
 
-    /// The states after a condition held, and after it did not.
-    fn condition(&mut self, expr: &Expr) -> (State, State) {
+    /// The states after a condition held, and after it did not. `then` is what runs where it
+    /// holds, of an `if`.
+    fn condition(&mut self, expr: &Expr, then: Option<Then<'_>>) -> (State, State) {
         let line = self.line(expr.span());
         match expr {
-            Expr::Paren(inner) => self.condition(&inner.expr),
+            Expr::Paren(inner) => self.condition(&inner.expr, then),
             Expr::Unary(syn::ExprUnary {
                 op: syn::UnOp::Not(_),
                 expr,
                 ..
             }) => {
-                let (held, not) = self.condition(expr);
+                let (held, not) = self.condition(expr, None);
                 (not, held)
             }
             Expr::Lit(syn::ExprLit {
@@ -1758,8 +2939,15 @@ impl Walk<'_> {
             Expr::Let(guard) => {
                 let (ty, place) = self.place(&guard.expr);
                 let before = self.state.clone();
-                if self.cannot_fail(&guard.pat) {
-                    self.move_out(&[&guard.pat], &guard.expr, ty.as_ref());
+                let moved = self.cannot_fail(&guard.pat)
+                    && self.move_out(&[&guard.pat], &guard.expr, ty.as_ref());
+                // An inner pattern in the guard of an arm or the condition of a `while` moves
+                // nothing.
+                if let Some(then) = then
+                    && !moved
+                {
+                    let parts = self.parts_taken(&guard.pat, &guard.expr, ty.as_ref(), None);
+                    self.take_in_condition(&parts, &guard.expr, then);
                 }
                 self.not_matched(&guard.pat, ty.as_ref(), place, line);
                 self.none_left(&guard.pat, &guard.expr);
@@ -1770,10 +2958,13 @@ impl Walk<'_> {
             Expr::Binary(both) if matches!(both.op, syn::BinOp::And(_) | syn::BinOp::Or(_)) => {
                 let is_and = matches!(both.op, syn::BinOp::And(_));
                 let base = self.state.vars.len();
-                let (held, not) = self.condition(&both.left);
+                // A `let` stands in no `||`.
+                let then = then.filter(|_| is_and);
+                let first = then.map(|then| Then { more: true, ..then });
+                let (held, not) = self.condition(&both.left, first);
                 let (goes_on, settled) = if is_and { (held, not) } else { (not, held) };
                 self.state = goes_on;
-                let (held, not) = self.condition(&both.right);
+                let (held, not) = self.condition(&both.right, then);
                 let (other, same) = if is_and { (held, not) } else { (not, held) };
                 self.state = same;
                 self.leave_scope(base);
@@ -1899,9 +3090,19 @@ impl Walk<'_> {
     fn branch(&mut self, branch: &syn::ExprIf, tail: bool) -> Option<Ty> {
         let base = self.state.vars.len();
         let line = self.line(branch.if_token.span);
-        let (held, not) = self.condition(&branch.cond);
+        self.frames.push(Frame::Scope {
+            base,
+            in_body: false,
+        });
+        let then = Then {
+            body: &branch.then_branch,
+            more: false,
+        };
+        let (held, not) = self.condition(&branch.cond, Some(then));
         self.state = held;
+        self.enter_body();
         let mut ty = self.block(&branch.then_branch, tail);
+        self.frames.pop();
         self.leave_scope(base);
         let after_then = std::mem::replace(&mut self.state, not);
         match &branch.else_branch {
@@ -1920,9 +3121,8 @@ impl Walk<'_> {
         // Where an arm takes nothing (`_`), the value is still there.
         let arms: Vec<&Pat> = choice.arms.iter().map(|arm| &arm.pat).collect();
         let takes = |pat: &&Pat| self.takes_apart(pat) || binds_by_value(pat);
-        if arms.iter().all(takes) {
-            self.move_out(&arms, &choice.expr, scrutinee.as_ref());
-        }
+        let moved =
+            arms.iter().all(takes) && self.move_out(&arms, &choice.expr, scrutinee.as_ref());
         let mut before = self.state.clone();
         let mut after = Vec::new();
         let mut ty = None;
@@ -1930,6 +3130,15 @@ impl Walk<'_> {
         for arm in &choice.arms {
             let line = self.line(arm.pat.span());
             self.state = before.clone();
+            if !moved {
+                let guard = arm.guard.as_ref().map(|(_, guard)| &**guard);
+                let parts = self.parts_taken(&arm.pat, &choice.expr, scrutinee.as_ref(), guard);
+                self.take_in_arm(&parts, &arm.body);
+            }
+            self.frames.push(Frame::Scope {
+                base,
+                in_body: false,
+            });
             // What the arms before took is not what comes here.
             if takes_any(&arm.pat) && self.rest_is_free(scrutinee.as_ref(), &taken) {
                 self.take(place);
@@ -1950,13 +3159,19 @@ impl Walk<'_> {
                 taken.push(&arm.pat);
             }
             if let Some((_, guard)) = &arm.guard {
-                let (held, mut not) = self.condition(guard);
+                self.frames.push(Frame::Guard);
+                let (held, mut not) = self.condition(guard, None);
+                self.frames.pop();
                 // What a pattern binds is moved only when its guard holds.
                 not.vars = before.vars.clone();
                 before = self.join(before, not, line);
                 self.state = held;
             }
+            if matches!(&*arm.body, Expr::Block(_)) {
+                self.enter_body();
+            }
             ty = self.value(&arm.body, tail).or(ty);
+            self.frames.pop();
             self.leave_scope(base);
             after.push(self.state.clone());
         }
@@ -2008,15 +3223,7 @@ impl Walk<'_> {
             Expr::Field(field) => {
                 let base = self.look(&field.base);
                 let member = member_name(&field.member);
-                let ty = base.and_then(|base| {
-                    let mut ty = if base.is_tuple() {
-                        base.args.get(member.parse::<usize>().ok()?)?.clone()
-                    } else {
-                        self.symbols.field(&base.name, &member, Some(&base))?
-                    };
-                    ty.by_ref |= base.by_ref;
-                    Some(self.bounded(ty))
-                });
+                let ty = base.and_then(|base| self.field_of(&base, &member));
                 return (ty, Place::Inside);
             }
             Expr::Index(index) => {
@@ -2127,7 +3334,7 @@ impl Walk<'_> {
             }
             Expr::Binary(both) => {
                 if matches!(both.op, syn::BinOp::And(_) | syn::BinOp::Or(_)) {
-                    let (held, not) = self.condition(expr);
+                    let (held, not) = self.condition(expr, None);
                     self.state = self.join(held, not, line);
                 } else {
                     self.look(&both.left);
@@ -2136,7 +3343,7 @@ impl Walk<'_> {
                 None
             }
             Expr::Let(_) => {
-                self.condition(expr);
+                self.condition(expr, None);
                 None
             }
             Expr::Struct(made) => {
@@ -2218,7 +3425,9 @@ impl Walk<'_> {
             Expr::Async(inner) => {
                 let was_async = std::mem::replace(&mut self.in_async, true);
                 self.apart(|walk| {
+                    walk.frames.push(Frame::Again);
                     walk.block(&inner.block, false);
+                    walk.frames.pop();
                 });
                 self.in_async = was_async;
                 None
@@ -2520,7 +3729,7 @@ impl Walk<'_> {
     /// Whether a capability was lent there.
     fn is_lent(&self, span: Span) -> bool {
         let at = span.byte_range();
-        self.edits.contains_key(&(at.start, at.end))
+        self.edits.contains_key(&(at.start, at.end, 0))
     }
 
     /// The type of what is put together here.
@@ -3078,6 +4287,16 @@ impl Walk<'_> {
         let index = self.state.index.clone();
         let was_async = self.in_async;
         self.in_async |= closure.asyncness.is_some();
+        let around_body = self.frames.len();
+        self.frames.push(match &*closure.body {
+            Expr::Block(_) => Frame::Again,
+            _ => Frame::Bare,
+        });
+        let base = self.state.vars.len();
+        self.frames.push(Frame::Scope {
+            base,
+            in_body: matches!(&*closure.body, Expr::Block(_)),
+        });
         let value = self.apart(|walk| {
             for (idx, param) in closure.inputs.iter().enumerate() {
                 let ty = hint.param.as_ref().filter(|_| idx == 0);
@@ -3085,6 +4304,7 @@ impl Walk<'_> {
             }
             walk.value(&closure.body, false)
         });
+        self.frames.truncate(around_body);
         self.in_async = was_async;
         (self.available, self.less) = around;
         self.same_index(&index, "a closure", line);
@@ -3225,11 +4445,19 @@ impl Walk<'_> {
     ) -> (State, Vec<State>, Loop) {
         let base = self.state.vars.len();
         self.enter_loop(label, false);
+        let around_round = self.frames.len();
+        self.frames.push(Frame::Again);
+        self.frames.push(Frame::Scope {
+            base,
+            in_body: false,
+        });
         let mut ended = self.state.clone();
         match head {
             Head::Forever => {}
             Head::While(condition) => {
-                let (held, not) = self.condition(condition);
+                self.frames.push(Frame::WhileHead);
+                let (held, not) = self.condition(condition, None);
+                self.frames.pop();
                 ended = not;
                 self.state = held;
             }
@@ -3244,7 +4472,9 @@ impl Walk<'_> {
                 self.bind_pat(pat, over.and_then(round).as_ref(), Place::Temp);
             }
         }
+        self.enter_body();
         let ty = self.block(body, false);
+        self.frames.truncate(around_round);
         self.discard(ty.as_ref(), self.line(body.span()));
         if self.loops.last().is_some_and(|frame| frame.rest.is_some()) {
             self.take(Place::Var(base));
@@ -3372,6 +4602,112 @@ fn is_error(expr: &Expr) -> bool {
 /// The variable that holds a value which is taken apart.
 const TAKEN: &str = "__rsfx_taken";
 
+/// The variable of a block that holds what an inner pattern moved into the one above.
+const HELD: &str = "__rsfx_held";
+
+/// `P` binds its names from `from`, which holds the value it took.
+fn bound_from(part: &Part, from: &str) -> String {
+    match &part.pattern {
+        None => String::new(),
+        // It matched this value before the names were taken out of it.
+        Some(pattern) if part.can_fail => {
+            format!("let {pattern} = {from} else {{ unreachable!() }}; ")
+        }
+        Some(pattern) => format!("let {pattern} = {from}; "),
+    }
+}
+
+/// A pattern as it is written from its tokens, on one line.
+fn written(pat: &Pat) -> String {
+    pat.to_token_stream().to_string()
+}
+
+/// Where a statement can be put at the start of a block.
+fn start_of(block: &syn::Block) -> usize {
+    match block.stmts.first() {
+        Some(first) => first.span().byte_range().start,
+        None => block.brace_token.span.close().byte_range().start,
+    }
+}
+
+/// The field a part of a tuple pattern stands for: what is behind `..` is counted from the end.
+fn field_at(idx: usize, rest: Option<usize>, parts: usize, fields: usize) -> usize {
+    match rest {
+        Some(rest) if idx > rest => (fields + idx).saturating_sub(parts),
+        _ => idx,
+    }
+}
+
+/// Whether a value may be one of these variants that is not among the `named` ones (`None`: not
+/// known).
+fn has_another(ways: &[(String, Option<bool>)], named: &[String]) -> Option<bool> {
+    let others = ways.iter().filter(|(way, _)| !named.contains(way));
+    any_of(others.map(|(_, has)| *has))
+}
+
+/// The type argument at `at` of a type as it is written (`Option<T>`).
+fn type_argument(ty: Option<&syn::Type>, at: usize) -> Option<syn::Type> {
+    let syn::Type::Path(path) = ty? else {
+        return None;
+    };
+    let syn::PathArguments::AngleBracketed(args) = &path.path.segments.last()?.arguments else {
+        return None;
+    };
+    let mut types = args.args.iter().filter_map(|arg| match arg {
+        syn::GenericArgument::Type(ty) => Some(ty),
+        _ => None,
+    });
+    types.nth(at).cloned()
+}
+
+/// A pointer or a guard of the standard library that no value can be moved out of.
+fn is_pointer(name: &str) -> bool {
+    matches!(
+        name,
+        "Rc" | "Arc"
+            | "Ref"
+            | "RefMut"
+            | "MutexGuard"
+            | "RwLockReadGuard"
+            | "RwLockWriteGuard"
+            | "Cow"
+            | "Pin"
+            | "ManuallyDrop"
+            | "LazyCell"
+            | "LazyLock"
+    )
+}
+
+/// The names an expression may use: a few too many do no harm.
+fn names_used(expr: &Expr) -> BTreeSet<String> {
+    fn of(tokens: TokenStream, out: &mut BTreeSet<String>) {
+        // A name behind a single `.` is a field or a method.
+        let mut dots = 0;
+        for token in tokens {
+            match token {
+                TokenTree::Punct(punct) if punct.as_char() == '.' => {
+                    dots += 1;
+                    continue;
+                }
+                TokenTree::Ident(name) if dots != 1 => {
+                    out.insert(name.to_string());
+                }
+                TokenTree::Group(group) => of(group.stream(), out),
+                TokenTree::Literal(text) => {
+                    if let Ok(text) = syn::parse_str::<syn::LitStr>(&text.to_string()) {
+                        out.extend(names_shown(&text.value()));
+                    }
+                }
+                _ => {}
+            }
+            dots = 0;
+        }
+    }
+    let mut all = BTreeSet::new();
+    of(expr.to_token_stream(), &mut all);
+    all
+}
+
 /// What a statement takes apart, if it does so before all else: it can be moved to a variable in
 /// front of the statement.
 fn taken_first(stmt: &Stmt) -> Option<&Expr> {
@@ -3405,18 +4741,6 @@ fn lends_to_change(pat: &Pat) -> bool {
         Pat::Tuple(tuple) => tuple.elems.iter().any(lends_to_change),
         Pat::TupleStruct(parts) => parts.elems.iter().any(lends_to_change),
         Pat::Struct(parts) => parts.fields.iter().any(|part| lends_to_change(&part.pat)),
-        _ => false,
-    }
-}
-
-/// Whether an expression is a value where it stands: a variable, a field of one, or what is in a
-/// `Box` (of a reference, the type says that it is one).
-fn is_place(expr: &Expr) -> bool {
-    match expr {
-        Expr::Path(_) => true,
-        Expr::Field(field) => is_place(&field.base),
-        Expr::Paren(inner) => is_place(&inner.expr),
-        Expr::Unary(inner) => matches!(inner.op, syn::UnOp::Deref(_)) && is_place(&inner.expr),
         _ => false,
     }
 }
