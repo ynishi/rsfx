@@ -198,11 +198,12 @@ fn p(n: u8) -> Result<bool, String> {
     if n == 2 {
         panic!("two");
     }
+    ensure!(n != 3, "three");
     Ok(true)
 }
 "#;
         let (_, sites) = marked(&parse_program(src).unwrap());
         let lines: Vec<usize> = sites.values().flatten().map(|site| site.line).collect();
-        assert_eq!(lines, [3, 4, 6, 7, 9, 12]);
+        assert_eq!(lines, [3, 4, 6, 7, 9, 12, 13]);
     }
 }

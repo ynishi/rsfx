@@ -5809,6 +5809,10 @@ struct Bag { all: Vec<Green> }
                 ("spend(p); panic!(\"no\");", &[]),
                 ("spend(p); Tick::t(); Tick::t(); bail!(\"no\");", &["E0301"]),
                 ("spend(p); Tick::t(); Tick::t(); panic!(\"no\");", &[]),
+                (
+                    "spend(p); Tick::t(); Tick::t(); ensure!(k, \"no\"); panic!(\"no\");",
+                    &["E0301"],
+                ),
             ],
         );
     }

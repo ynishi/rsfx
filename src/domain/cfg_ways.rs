@@ -1207,12 +1207,20 @@ mod tests {
     }
 
     #[test]
-    fn a_visibility_that_syn_cannot_read_is_seen_as_pub() {
-        let unreadable = Visibility::Limited("(a::b)".to_string());
-        assert_eq!(
-            seen_of(&unreadable, "m::n"),
-            seen_of(&Visibility::Public, "m::n")
-        );
+    fn a_visibility_says_which_module_sees_what_has_it() {
+        let limited = |limit: &str| Visibility::Limited(limit.to_string());
+        for (visibility, seen_in) in [
+            (Visibility::Private, "m::n"),
+            (Visibility::Public, ""),
+            (limited("(crate)"), ""),
+            (limited("(super)"), "m"),
+            (limited("(self)"), "m::n"),
+            (limited("(in crate::m)"), "m"),
+            // Refused by rustc, and no path to syn.
+            (limited("(a::b)"), ""),
+        ] {
+            assert_eq!(seen_of(&visibility, "m::n"), seen_in, "{visibility}");
+        }
     }
 
     #[test]
