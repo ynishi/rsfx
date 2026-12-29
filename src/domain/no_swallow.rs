@@ -32,6 +32,7 @@ use syn::visit::Visit;
 use crate::domain::ast::{Attr, Diagnostic, Program};
 use crate::domain::body::parse_body;
 use crate::domain::contract_check::{ReasonAttr, parse_reason_attr};
+use crate::domain::leaving::{Leaves, leaves};
 use crate::domain::no_alloc::ProgramReturns;
 use crate::domain::opt_out::{self, OptOut, OptOutRule};
 use crate::domain::rule_scope::{RuleScope, any_function};
@@ -444,15 +445,6 @@ fn pat_discards_err(pat: &syn::Pat, has_ok_arm: bool) -> bool {
     }
 }
 
-fn is_diverging_macro(mac: &syn::Macro) -> bool {
-    mac.path.segments.last().is_some_and(|seg| {
-        matches!(
-            seg.ident.to_string().as_str(),
-            "panic" | "unreachable" | "todo" | "unimplemented" | "bail"
-        )
-    })
-}
-
 fn is_diverging_call(call: &syn::ExprCall) -> bool {
     let syn::Expr::Path(ep) = unwrap_parens(&call.func) else {
         return false;
@@ -548,11 +540,12 @@ fn label_name(label: Option<&syn::Label>) -> Option<String> {
     label.map(|l| l.name.ident.to_string())
 }
 
+/// An arm that gives back an error has not dropped it, so a macro that does is as good here as one
+/// that panics.
 fn macro_flow(mac: &syn::Macro) -> ArmFlow {
-    if is_diverging_macro(mac) {
-        ArmFlow::diverges()
-    } else {
-        ArmFlow::next()
+    match leaves(mac) {
+        Leaves::Panics | Leaves::ReturnsError => ArmFlow::diverges(),
+        Leaves::MayReturnError | Leaves::GoesOn => ArmFlow::next(),
     }
 }
 
@@ -763,6 +756,47 @@ mod strict {
                 "unexpected E0408 for {good}: {e0408:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_err_arm_that_leaves_by_a_macro_has_not_dropped_the_error() {
+        let src = r#"
+fn may_fail() -> Result<i32, String> { Ok(1) }
+
+#[no_swallow]
+mod strict {
+    use super::may_fail;
+
+    pub fn ok_bail() -> Result<i32, String> {
+        match may_fail() {
+            Ok(v) => Ok(v),
+            Err(_) => bail!("failed"),
+        }
+    }
+
+    pub fn ok_panic() -> i32 {
+        match may_fail() {
+            Ok(v) => v,
+            Err(_) => panic!("failed"),
+        }
+    }
+
+    pub fn bad_ensure(k: bool) -> i32 {
+        match may_fail() {
+            Ok(v) => v,
+            Err(_) => {
+                ensure!(k, "failed");
+                0
+            }
+        }
+    }
+}
+"#;
+        let program = parse_program(src).unwrap();
+        let diags = check_effects(&program);
+        let e0408: Vec<&Diagnostic> = diags.iter().filter(|d| d.code == "E0408").collect();
+        assert_eq!(e0408.len(), 1, "diagnostics: {diags:?}");
+        assert!(e0408[0].message.contains("bad_ensure"), "{e0408:?}");
     }
 
     #[test]

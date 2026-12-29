@@ -8,6 +8,7 @@ use syn::visit::{self, Visit};
 
 use crate::domain::ast::{Attr, FnDecl, Item, Program};
 use crate::domain::body::parse_body;
+use crate::domain::leaving::{Leaves, leaves};
 
 /// A place in a property.
 #[derive(Debug, Clone)]
@@ -170,10 +171,38 @@ fn is_verdict(expr: &syn::Expr) -> bool {
     }
 }
 
+/// A macro that panics. `bail!` is a place, as `return Err(..)` is: where no input comes to it,
+/// that error was not tried.
 fn is_stop(call: &syn::Macro) -> bool {
-    let name = call.path.segments.last().map(|last| last.ident.to_string());
-    matches!(
-        name.as_deref(),
-        Some("panic" | "unreachable" | "todo" | "unimplemented")
-    )
+    match leaves(call) {
+        Leaves::Panics => true,
+        Leaves::ReturnsError | Leaves::MayReturnError | Leaves::GoesOn => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::parser::parse_program;
+
+    #[test]
+    fn an_error_that_is_given_back_is_a_place_and_a_panic_is_none() {
+        let src = r#"#[property]
+fn p(n: u8) -> Result<bool, String> {
+    if n == 0 {
+        bail!("zero");
+    }
+    if n == 1 {
+        return Err("one".into());
+    }
+    if n == 2 {
+        panic!("two");
+    }
+    Ok(true)
+}
+"#;
+        let (_, sites) = marked(&parse_program(src).unwrap());
+        let lines: Vec<usize> = sites.values().flatten().map(|site| site.line).collect();
+        assert_eq!(lines, [3, 4, 6, 7, 9, 12]);
+    }
 }

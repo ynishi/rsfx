@@ -19,6 +19,7 @@ use crate::domain::ast::{
 };
 use crate::domain::body::{Body, parse_body};
 use crate::domain::cfg;
+use crate::domain::leaving::{Leaves, leaves};
 use crate::domain::pattern::{field_at, is_plain, is_rest, takes_any};
 use crate::domain::spent::{Spent, Step, Use};
 use crate::domain::std_effects::{io_function, outside, outside_effect, static_effect};
@@ -4608,14 +4609,20 @@ impl Walk<'_> {
                 value = self.value(arg, false);
             }
         }
-        match name.as_str() {
-            "panic" | "unreachable" | "todo" | "unimplemented" => self.state.reachable = false,
-            "ensure" | "bail" => {
+        // A panic is no way out that anything is asked of; an error is one, so the linear values
+        // and the grades are looked at there.
+        match leaves(mac) {
+            Leaves::Panics => self.state.reachable = false,
+            Leaves::ReturnsError => {
                 self.leave_early(true);
                 self.exit(true);
-                self.state.reachable &= name == "ensure";
+                self.state.reachable = false;
             }
-            _ => {}
+            Leaves::MayReturnError => {
+                self.leave_early(true);
+                self.exit(true);
+            }
+            Leaves::GoesOn => {}
         }
         if matches!(name.as_str(), "assert" | "ensure")
             && let Some((idx, true)) = args.first().and_then(|arg| self.asks_if_empty(arg))
@@ -5771,6 +5778,33 @@ struct Bag { all: Vec<Green> }
                     "spend(p); let go = || Tick::t(); go(); go(); Ok(1)",
                     &["E0301"],
                 ),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_macro_that_gives_back_an_error_leaves_by_an_error() {
+        all(
+            "-> Result<u64, String> with { mut Gate }",
+            &[
+                ("bail!(\"no\");", &["E0201"]),
+                ("ensure!(k, \"no\"); Ok(spend(p))", &["E0201"]),
+                ("panic!(\"no\");", &[]),
+                // Nothing comes behind `bail!`; what stands behind `ensure!` does run.
+                ("spend(p); bail!(\"no\"); let q = Gate::raw(); Ok(1)", &[]),
+                (
+                    "spend(p); ensure!(k, \"no\"); let q = Gate::raw(); Ok(1)",
+                    &["E0201"],
+                ),
+            ],
+        );
+        all(
+            "-> Result<u64, String> with { mut Tick[1] }",
+            &[
+                ("spend(p); bail!(\"no\");", &[]),
+                ("spend(p); panic!(\"no\");", &[]),
+                ("spend(p); Tick::t(); Tick::t(); bail!(\"no\");", &["E0301"]),
+                ("spend(p); Tick::t(); Tick::t(); panic!(\"no\");", &[]),
             ],
         );
     }
