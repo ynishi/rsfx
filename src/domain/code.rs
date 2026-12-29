@@ -66,8 +66,8 @@ rsfx_codes! {
     E0111,
     /// An `#[effect]` struct cannot be a capability: it holds no port, or has type parameters.
     E0112,
-    /// An `ensures` or a `covers` cannot be held to: the method of a trait lends something to be
-    /// changed.
+    /// An `ensures` or a `covers` cannot be held to: something is lent to be changed by the method of
+    /// a trait, or by a function with an `old(..)` that takes an argument apart in its head.
     E0113,
     /// One name is declared as an effect in modules of two paths, or in those of one path and not
     /// the same each time.
@@ -117,6 +117,8 @@ rsfx_codes! {
     /// A `#[seal_fields(..)]` cannot be read, names no field or one that another module seals, or
     /// stands at no module.
     E0413,
+    /// An `old(..)` stands where there is no value from before the call.
+    E0414,
     /// A contract says nothing.
     W0401,
     /// A `#[no_contract]` is not needed.

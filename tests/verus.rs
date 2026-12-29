@@ -360,6 +360,41 @@ fn verus_proves_what_an_ensures_says_of_a_mut_argument() {
     );
 }
 
+#[test]
+#[ignore = "needs `verus` in PATH"]
+fn verus_proves_what_an_ensures_says_of_the_value_before_the_call() {
+    let holds = "fn bump(n: &mut u32) requires *n < 10 ensures *n == old(*n) + 1 { *n += 1; }\n\
+         fn add(v: &mut Vec<u64>)\n    ensures v.len() == old(v.len()) + 1\n{ v.push(1); }\n\
+         struct Two { a: u64, b: u64 }\n\
+         impl Two {\n    fn join(&mut self)\n        requires self.a < 100, self.b < 100\n        ensures self.a == old(self.a + self.b)\n    { self.a = self.a + self.b; }\n}\n\
+         fn swap(a: &mut u32, b: &mut u32) ensures *a == old(*b), *b == old(*a) { let was = *a; *a = *b; *b = was; }\n\
+         struct Findings { all: Vec<u64> }\n\
+         fn count(findings: Findings) -> usize ensures result == old(findings.all.len()) { findings.all.len() }\n\
+         fn main() {}\n";
+    let wrong = holds.replace("old(*n) + 1", "old(*n) + 2");
+    let lent = "fn is_there(o: Option<&mut u32>) -> bool ensures result == old(o.is_some()) { o.is_some() }\nfn main() {}\n";
+    let files = [
+        ("holds.rsfx", holds),
+        ("wrong.rsfx", &wrong),
+        ("lent.rsfx", lent),
+    ];
+    let dir = write("before", &files);
+    let (ok, said) = verify(&dir, None, "holds.rsfx");
+    assert!(
+        ok && said.ends_with("VERIFIED (5 function(s): bump, add, Two::join, swap, count)\n"),
+        "{said}"
+    );
+    let (ok, said) = verify(&dir, None, "wrong.rsfx");
+    assert!(
+        !ok && said.contains("error[VERUS] wrong.rsfx:1: postcondition not satisfied"),
+        "{said}"
+    );
+    let (ok, said) = verify(&dir, None, "lent.rsfx");
+    let why =
+        "NOT COVERED is_there lent.rsfx:1: its contract speaks of what `o` lends before the call\n";
+    assert!(!ok && said.contains(why), "{said}");
+}
+
 /// Verus asks its own machine about a `#[cfg(..)]`: what is proved there is no proof for another.
 #[cfg(unix)]
 #[test]

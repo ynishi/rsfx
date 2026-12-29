@@ -5387,7 +5387,7 @@ fn text_of(expr: &Expr) -> Option<String> {
 }
 
 /// The names a format takes from around it: `"{COUNT:?}"`.
-fn names_shown(text: &str) -> Vec<String> {
+pub fn names_shown(text: &str) -> Vec<String> {
     let text = text.replace("{{", "");
     let parts = text.split('{').skip(1);
     let names = parts.filter_map(|part| part.split(['}', ':']).next());

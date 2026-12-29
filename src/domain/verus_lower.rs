@@ -19,7 +19,9 @@ use serde::Serialize;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 
-use crate::domain::ast::{Contract, ContractKind, Diagnostic, FnDecl, ImplBlock, Item, Program};
+use crate::domain::ast::{
+    Contract, ContractKind, Diagnostic, FnDecl, ImplBlock, Item, Old, Olds, Program,
+};
 use crate::domain::body::parse_body;
 use crate::domain::flow::read;
 use crate::domain::macros::expanded;
@@ -408,7 +410,7 @@ impl Scope<'_> {
         };
         let mut needs = Needs::default();
         self.head(given, &mut needs)?;
-        let lent = lent_to_change(func);
+        let lent = Lent::by(func);
         for contract in func.promises() {
             // What a constant in it is made with is no call of the contract.
             let items = self.items.keys().cloned().collect();
@@ -416,7 +418,7 @@ impl Scope<'_> {
                 items,
                 ..Needs::default()
             };
-            let tokens = tokens_of(&contract.expr)?;
+            let tokens = tokens_of(&contract.read_through())?;
             self.scan(tokens.clone(), &around, None, &mut own_calls)?;
             self.scan(tokens, &around, None, &mut needs)?;
             if let Some(called) = own_calls.calls.iter().chain(&own_calls.unseen).next() {
@@ -664,7 +666,7 @@ impl Scope<'_> {
         let is_type = path[0].starts_with(|ch: char| ch.is_uppercase());
         self.through(&path, around.module, needs);
         // An alias is written itself, with what it stands for.
-        for Found { module, path } in self.symbols.expand_to_alias(&path, around.module) {
+        for Found { module, path, .. } in self.symbols.expand_to_alias(&path, around.module) {
             let key = (module, path[0].clone());
             if self.symbols.is_alias(&key)
                 && let Some(kind) = self.items.get(&key)
@@ -680,6 +682,7 @@ impl Scope<'_> {
         for Found {
             module,
             path: found,
+            ..
         } in &found
         {
             let key = (module.clone(), found[0].clone());
@@ -951,23 +954,49 @@ impl Output<'_> {
     }
 }
 
-/// The names of the arguments that stand for what is behind a `&mut`.
-fn lent_to_change(func: &FnDecl) -> BTreeSet<String> {
-    let params = params_of(func);
-    let mut lent = BTreeSet::new();
-    if params.changes_self {
-        lent.insert("self".to_string());
+/// The names of the arguments of a function through which it may change what is of who calls it.
+#[derive(Default)]
+struct Lent {
+    /// Those that stand for what is behind a `&mut`.
+    whole: BTreeSet<String>,
+    /// Those with a `&mut` somewhere in their type (`Option<&mut T>`).
+    within: BTreeSet<String>,
+}
+
+impl Lent {
+    fn by(func: &FnDecl) -> Self {
+        let params = params_of(func);
+        let mut lent = Self::default();
+        if params.changes_self {
+            lent.whole.insert("self".to_string());
+        }
+        for param in &params.typed {
+            let is_whole =
+                matches!(&*param.ty, syn::Type::Reference(ty) if ty.mutability.is_some());
+            match &*param.pat {
+                syn::Pat::Ident(pat) if is_whole && pat.subpat.is_none() => {
+                    lent.whole.insert(pat.ident.to_string());
+                }
+                pat if lends(&param.ty) => Bound(&mut lent.within).visit_pat(pat),
+                _ => {}
+            }
+        }
+        lent
     }
-    for param in &params.typed {
-        if let syn::Type::Reference(ty) = &*param.ty
-            && ty.mutability.is_some()
-            && let syn::Pat::Ident(pat) = &*param.pat
-            && pat.subpat.is_none()
-        {
-            lent.insert(pat.ident.to_string());
+}
+
+/// Whether a `&mut` is in a type.
+fn lends(ty: &syn::Type) -> bool {
+    struct Lends(bool);
+    impl<'ast> Visit<'ast> for Lends {
+        fn visit_type_reference(&mut self, ty: &'ast syn::TypeReference) {
+            self.0 |= ty.mutability.is_some();
+            syn::visit::visit_type_reference(self, ty);
         }
     }
-    lent
+    let mut lends = Lends(false);
+    lends.visit_type(ty);
+    lends.0
 }
 
 /// Where a contract names an argument.
@@ -1066,20 +1095,47 @@ impl<'ast> Visit<'ast> for Named<'_> {
 
 /// A contract as Verus is given it, or why it cannot be. In an `ensures`, an argument that is `lent`
 /// to be changed is what is behind the `&mut` when the body is done, as in the check at run time:
-/// Verus calls it `final(..)`. A `requires` speaks of it as it came in, as Verus does. There is no
-/// line more or less.
-fn for_verus(contract: &Contract, lent: &BTreeSet<String>) -> Result<String, String> {
+/// Verus calls it `final(..)`. In an `old(..)` it is what was there before, which Verus calls
+/// `old(..)` of the argument alone: `old(v.len())` is `(old(v).len())`. A `requires` speaks of it as
+/// it came in, as Verus does. There is no line more or less.
+fn for_verus(contract: &Contract, lent: &Lent) -> Result<String, String> {
     let mut text = contract.expr.clone();
     if contract.kind != ContractKind::Ensures {
         return Ok(text);
     }
-    for place in names_at(&contract.expr, lent)?.into_iter().rev() {
+    let olds = match &contract.olds {
+        Olds::Before(olds) => olds.as_slice(),
+        Olds::Misused(_) => return Err("its contract has an `old(..)` it cannot have".to_string()),
+    };
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    for old in olds {
+        // What it is before and after has other words in Verus for each type.
+        if let Some(place) = names_at(&contract.expr[old.inner.clone()], &lent.within)?.first() {
+            let name = &contract.expr[old.inner.clone()][place.at.clone()];
+            return Err(format!(
+                "its contract speaks of what `{name}` lends before the call"
+            ));
+        }
+        let word = old.whole.start..old.whole.start + Old::WORD.len();
+        edits.push((word, String::new()));
+        // Without the comma that may stand there.
+        let end = old.inner.end..old.whole.end;
+        let lines = contract.expr[end.clone()].matches('\n').count();
+        edits.push((end, format!("{})", "\n".repeat(lines))));
+    }
+    for place in names_at(&contract.read_through(), &lent.whole)? {
+        let is_before = olds.iter().any(|old| old.inner.contains(&place.at.start));
+        let when = if is_before { Old::WORD } else { "final" };
         let name = &contract.expr[place.at.clone()];
         let written = match place.shorthand {
-            true => format!("{name}: final({name})"),
-            false => format!("final({name})"),
+            true => format!("{name}: {when}({name})"),
+            false => format!("{when}({name})"),
         };
-        text.replace_range(place.at, &written);
+        edits.push((place.at, written));
+    }
+    edits.sort_by_key(|(at, _)| at.start);
+    for (at, written) in edits.into_iter().rev() {
+        text.replace_range(at, &written);
     }
     Ok(text)
 }
@@ -1135,7 +1191,7 @@ fn emit_fn(func: &FnDecl, file: Option<&str>, out: &mut Text) {
     if !bounds.is_empty() {
         out.from(&format!("{}\n", bounds.trim_end()), at(head, false));
     }
-    let lent = lent_to_change(func);
+    let lent = Lent::by(func);
     for (word, contracts) in [("requires", requires), ("ensures", ensures)] {
         if !contracts.is_empty() {
             out.push(&format!("    {word}\n"));

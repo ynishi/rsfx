@@ -33,7 +33,7 @@ Mark performance-critical modules or functions with `#[no_alloc]` to reject heap
 
 ## Deterministic property-based testing (`rsfx test`)
 
-Contracts (`requires` / `ensures`) are plain Rust. `rsfx test` runs `#[property]` functions with seeded deterministic generators, automatic shrinking, branch reachability reporting, `#[mock(Effect)]` test handlers, and automatic testing of `ensures` clauses:
+Contracts (`requires` / `ensures`) are plain Rust, with one word more: `old(...)`, which is [the value before the call](#the-value-before-the-call-old). `rsfx test` runs `#[property]` functions with seeded deterministic generators, automatic shrinking, branch reachability reporting, `#[mock(Effect)]` test handlers, and automatic testing of `ensures` clauses:
 
 {{< file-example "pbt_chemistry.rsfx" >}}
 
@@ -43,9 +43,34 @@ Run it with:
 rsfx test examples/pbt_chemistry.rsfx
 ```
 
-A test may pass though every input took the same way, such as a parser that refused them all. `covers <expr>`, written beside `requires` and `ensures`, names a condition that at least one passing case has to meet (`covers result.is_ok()`); when none does, `rsfx test` says `UNCOVERED` and fails. It is a plain Rust expression over the arguments and `result`. It is no promise to callers: it is left out of `emit-rust`, `build`, `run`, and Verus, and does not satisfy `#[require_contracts]`.
+A test may pass though every input took the same way, such as a parser that refused them all. `covers <expr>`, written beside `requires` and `ensures`, names a condition that at least one passing case has to meet (`covers result.is_ok()`); when none does, `rsfx test` says `UNCOVERED` and fails. It is a plain Rust expression over the arguments and `result`, in which `old(...)` may stand, too. It is no promise to callers: it is left out of `emit-rust`, `build`, `run`, and Verus, and does not satisfy `#[require_contracts]`.
 
 `rsfx test` runs on the machine it is called on: it tries what the `#[cfg(...)]`s leave there, with the features that `cargo` would switch on, and says `SKIPPED` of the rest.
+
+### The value before the call (`old`)
+
+Of a `&mut` argument, and of a field of `&mut self`, an `ensures` sees what the body left there. `old(<expr>)` is the value `<expr>` had when the function was entered:
+
+{{< file-example "old_values.rsfx" >}}
+
+`<expr>` is evaluated once, after the `requires` held and before the body runs, and only where the `ensures` is checked: in debug builds and in `rsfx test`. It may stand in a `covers` as well.
+
+Only the value of `<expr>` is kept, so an argument that `old(...)` alone speaks of needs no `Clone`. Write what can be kept:
+
+- `old(n)` of an `n: &mut T`, or `old(whole)` of a value without `Clone`, takes away what the body needs, and rustc refuses it (`E0382`). Write `old(*n)`, or `old(whole.len())`.
+- It is evaluated each time the function is entered, whatever stands beside it. `v.is_empty() || old(v[0]) == 1` panics when `v` is empty: write `old(v.first().copied())`.
+
+`E0414` reports an `old(...)` that stands for no such value:
+
+- in a `requires`, which is looked at before the call anyway;
+- around `result`, or around another `old(...)`;
+- around no expression, or more than one;
+- around a name that a pattern in the same contract binds (`Some(n) if n == old(n)`): give it another name there;
+- in a macro whose arguments `rsfx` cannot read.
+
+A function, a tuple struct, or an argument of the program that is named `old` keeps its meaning, as does what a `use` names so, and then there is no `old(...)` of `rsfx` in that place. `rsfx` does not see an `old` that only a `use krate::*;` brings from another crate, or that a macro makes which it cannot expand, such as one of another crate.
+
+Verus gets the same meaning: `old(v.len())` is handed to it as `(old(v).len())`, and a `&mut` argument outside of an `old(...)` as `final(v)`. An argument that holds a `&mut` inside of its type (`Option<&mut T>`) has no such form: a function with an `old(...)` of one is `NOT COVERED`.
 
 ## Selective Verus lowering
 
