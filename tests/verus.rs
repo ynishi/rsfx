@@ -590,3 +590,31 @@ fn what_verus_says_in_plain_text_is_shown_where_it_fails() {
         assert_eq!(verify(&dir, Some(&bin), file), (false, said), "{file}");
     }
 }
+
+/// The example of the guide, and what the guide says of it.
+#[test]
+#[ignore = "needs `verus` in PATH"]
+fn the_example_of_the_limits_is_proved_as_the_guide_says() {
+    let example = include_str!("../examples/verified_limits.rsfx");
+    let unbound = example.replace("    requires n < 1_000\n", "");
+    let unknown = example.replace("    cap(scaled(n))", "    scaled(n)");
+    let dir = write(
+        "limits",
+        &[
+            ("main.rsfx", example),
+            ("unbound.rsfx", &unbound),
+            ("unknown.rsfx", &unknown),
+        ],
+    );
+    let proved = "NOT COVERED show main.rsfx:32: it has the effect `Console`\n\
+         NOT LOOKED INTO, for want of a contract: scaled\n\
+         VERIFIED (3 function(s): half_up, cap, limited), 1 NOT COVERED\n";
+    assert_eq!(verify(&dir, None, "main.rsfx"), (true, proved.to_string()));
+    for (file, error) in [
+        ("unbound.rsfx", "possible arithmetic underflow/overflow"),
+        ("unknown.rsfx", "postcondition not satisfied"),
+    ] {
+        let (ok, said) = verify(&dir, None, file);
+        assert!(!ok && said.contains(error), "{file}: {said}");
+    }
+}

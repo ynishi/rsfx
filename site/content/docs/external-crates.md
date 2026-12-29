@@ -1,6 +1,6 @@
 ---
 title: External Crates
-weight: 5
+weight: 9
 ---
 
 When an `.rsfx` program depends on crates from `Cargo.toml`, pass `--manifest-path` to delegate compilation and test linking to `cargo`:

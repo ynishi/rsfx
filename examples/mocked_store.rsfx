@@ -1,0 +1,78 @@
+// A usecase that `rsfx test` tries on many states of its store.
+
+mod ports {
+    #[effect]
+    pub trait Accounts {
+        fn balance(&self, of: &str) -> Option<u64>;
+        fn put(&mut self, of: &str, amount: u64);
+    }
+}
+
+mod bank {
+    use crate::ports::Accounts;
+
+    /// Takes `amount` out of an account, and says what is left. The `covers` asks that at least
+    /// one case gets as far as that, and not each of them ends in an error.
+    pub fn withdraw(from: &str, amount: u64) -> Result<u64, String>
+        with { mut Accounts }
+        ensures result.as_ref().map_or(true, |left| left.checked_add(amount).is_some())
+        covers result.is_ok()
+    {
+        let has = Accounts::balance(from).ok_or("no such account")?;
+        let left = has.checked_sub(amount).ok_or("too little")?;
+        Accounts::put(from, left);
+        Ok(left)
+    }
+
+    /// What the store holds afterwards is no part of `result`, so a property asks for it.
+    #[property]
+    fn an_error_takes_nothing(from: &str, amount: u64) -> bool
+        with { mut Accounts }
+    {
+        let before = Accounts::balance(from);
+        match withdraw(from, amount) {
+            Ok(left) => Accounts::balance(from) == Some(left),
+            Err(_) => Accounts::balance(from) == before,
+        }
+    }
+}
+
+mod memory {
+    use crate::ports::Accounts;
+    use std::collections::BTreeMap;
+
+    /// Handles `Accounts` for `main`, and as a `#[mock]` for `rsfx test`, too, which makes its
+    /// states with `new` and `open`.
+    #[mock(Accounts)]
+    pub struct Memory {
+        all: BTreeMap<String, u64>,
+    }
+
+    impl Memory {
+        pub fn new() -> Self {
+            Self { all: BTreeMap::new() }
+        }
+
+        pub fn open(mut self, name: String, amount: u64) -> Self {
+            self.all.insert(name, amount);
+            self
+        }
+    }
+
+    impl Accounts for Memory {
+        fn balance(&self, of: &str) -> Option<u64> {
+            self.all.get(of).copied()
+        }
+
+        fn put(&mut self, of: &str, amount: u64) {
+            self.all.insert(of.to_string(), amount);
+        }
+    }
+}
+
+fn main() with { Console } {
+    let mut store = memory::Memory::new().open("ann".to_string(), 10);
+    using mut Accounts = store;
+    println!("{:?}", bank::withdraw("ann", 4));
+    println!("{:?}", bank::withdraw("ann", 40));
+}
