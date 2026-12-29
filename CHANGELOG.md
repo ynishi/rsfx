@@ -27,6 +27,7 @@ and this project adheres to
 - `E0103` is also said of an effect with a path (`with { ports::Store }`), which is written by its name alone, and of a type parameter of an `impl` or a trait; one of the function is still an effect (#42).
 - In `{ .. }`, an effect of the program, or one `rsfx` gives to the standard library, comes before an alias of its name in a module that is not around the place (#42).
 - A name that stands for two aliases of one path that are not written the same is `E0103`, where the later one won (#42).
+- A mark (`mut`, `[1]`, `(A -> B)`) beside the name of an effect alias in `with { .. }`, in an effect alias or in `#[allow_effects(..)]` is `E0103`, where it was dropped; write it at the effects in the alias. `with { mut Store }` next to `type Store = { mut Store };` was accepted, as the alias comes first and has the `mut` itself: write `with { Store }` (#47).
 - With `--manifest-path`, take the `Cargo.lock` that stands beside the manifest of the workspace, or of a package in no workspace, rather than the nearest one above, and report it when it cannot be copied.
 
 ### Fixed

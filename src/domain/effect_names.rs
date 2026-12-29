@@ -5,6 +5,7 @@
 //! ```text
 //! name --> what is it? --+-- an effect (built in, `#[effect]`, a type parameter of the function)
 //!                        +-- an alias --> the names in it, asked from where it is declared
+//!                        |                (`E0103`, too, where a mark is written beside it)
 //!                        +-- neither, or more than one --> `E0103`
 //! ```
 //!
@@ -26,9 +27,15 @@
 //! # `E0103`
 //!
 //! A name that stands for nothing, or for more than one thing, is left out of its
-//! [`EffectSet`] and kept with the [`Why`] of it, which says how to mend it. What a set would hold
-//! is not all known then, so that something is lacking in it is not said on top (`E0101`, `E0104`,
-//! `E0109`), and an `#[allow_effects(..)]` with such a name is no ceiling (`E0401`).
+//! [`EffectSet`] and kept with the [`Why`] of it, which says how to mend it.
+//!
+//! An alias takes no mark (`mut`, `[1]`, `(A -> B)`; `[*]` is none): the marks are written at the
+//! effects in it. One written with a mark is known and opened, so that the effects in it are in the
+//! set, and it is kept with its [`Why`] all the same.
+//!
+//! What a set with a name kept like this was meant to hold is not all known, so that something is
+//! lacking in it is not said on top (`E0101`, `E0104`, `E0109`), and an `#[allow_effects(..)]` with
+//! such a name is no ceiling (`E0401`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -94,7 +101,8 @@ enum Form {
     Bare,
 }
 
-/// The effects of some names, and the names that gave none.
+/// The effects of some names, and the names that are refused: those that gave none, and the aliases
+/// written with a mark, whose effects are in all the same.
 #[derive(Clone, Default)]
 struct Read {
     effects: EffectSet,
@@ -110,6 +118,14 @@ impl Read {
             self.unresolved.push(one);
         }
     }
+}
+
+/// What [`Names::take`] did with an alias.
+enum Taken {
+    /// Its effects are in, as far as they are known.
+    Opened,
+    /// Refused as [`Why::Circular`].
+    Circular,
 }
 
 #[derive(Default)]
@@ -239,7 +255,10 @@ impl Names {
         let mut read = self.in_braces(in_braces, scope, expanded);
         for name in bare.drain(..) {
             match self.named(&name, scope, Form::Bare) {
-                Named::Alias(alias) => self.take(alias, &name, scope.within, &mut read, expanded),
+                // Without braces there is no place for a mark.
+                Named::Alias(alias) => {
+                    self.take(alias, &name, scope.within, &mut read, expanded);
+                }
                 Named::Effect => read.refuse(&name, Why::NotAnAlias),
                 Named::Unresolved(why) => read.refuse(&name, why),
             }
@@ -256,7 +275,14 @@ impl Names {
             };
             match self.named(name, scope, Form::InBraces) {
                 Named::Effect => read.effects.insert_spec(spec.clone()),
-                Named::Alias(alias) => self.take(alias, name, scope.within, &mut read, expanded),
+                Named::Alias(alias) => {
+                    let taken = self.take(alias, name, scope.within, &mut read, expanded);
+                    // What is written beside an alias would not be held to. One that cannot be
+                    // opened says that alone.
+                    if let (Taken::Opened, Some(marks)) = (taken, spec.marks()) {
+                        read.refuse(name, Why::Marked(marks));
+                    }
+                }
                 Named::Unresolved(why) => read.refuse(name, why),
             }
         }
@@ -271,10 +297,10 @@ impl Names {
         within: Option<&Key>,
         read: &mut Read,
         expanded: &mut Expanded,
-    ) {
+    ) -> Taken {
         if within.is_some_and(|within| self.reaches(&alias.key, within)) {
             read.refuse(name, Why::Circular);
-            return;
+            return Taken::Circular;
         }
         // It does not lead back to where it is asked from, so this comes to an end.
         let of_it = match expanded.get(&alias.key) {
@@ -293,6 +319,7 @@ impl Names {
         if !of_it.unresolved.is_empty() {
             read.refuse(name, Why::SaidElsewhere);
         }
+        Taken::Opened
     }
 
     /// Whether the names of the alias `from` lead to the alias `to`, however many are between.
