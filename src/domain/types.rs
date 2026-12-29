@@ -5,7 +5,7 @@
 //! where a container begins, and asks this one where linear values may be. This one only answers
 //! what a type is, and `None` is an answer.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use proc_macro2::Span;
 use syn::spanned::Spanned;
@@ -14,9 +14,10 @@ use syn::{Expr, Pat, Stmt};
 use crate::domain::ast::FnDecl;
 use crate::domain::body::parse_body;
 use crate::domain::flow::macro_args;
+use crate::domain::no_alloc::uses_and_names;
 use crate::domain::pattern::is_plain;
 use crate::domain::symbols::{
-    ARRAY, Found, Imports, Receiver, SLICE, Symbols, Ty, names_of, names_of_expr, params_of,
+    ARRAY, Found, Imports, Placed, Receiver, SLICE, Symbols, Ty, names_of, names_of_expr, params_of,
 };
 
 /// What the functions of the program give back.
@@ -31,13 +32,13 @@ pub trait Returns {
 }
 
 /// Where a body stands.
-pub struct Place<'a> {
-    pub func: &'a FnDecl,
-    pub module: &'a str,
-    pub owner: Option<&'a str>,
-    pub uses: &'a Imports,
+struct Place<'a> {
+    func: &'a FnDecl,
+    module: &'a str,
+    owner: Option<&'a str>,
+    uses: &'a Imports,
     /// The trait each type parameter is bound by.
-    pub bounds: &'a HashMap<String, Ty>,
+    bounds: &'a HashMap<String, Ty>,
 }
 
 /// The types in a body, as far as they can be told.
@@ -65,7 +66,36 @@ fn at(span: Span) -> (usize, usize) {
     (range.start, range.end)
 }
 
-pub fn read(place: Place<'_>, symbols: &Symbols, returns: &dyn Returns) -> Reading {
+/// What the `use`s in a body bring in.
+pub fn uses_in(func: &FnDecl) -> Imports {
+    let mut uses = Imports::default();
+    // A body that cannot be read is said elsewhere.
+    if let Ok(tokens) = func.body.parse() {
+        uses_and_names(tokens, &mut uses, &mut BTreeSet::new());
+    }
+    uses
+}
+
+/// The types in a piece of code of the program, which has these `use`s of its own.
+pub fn read_placed(
+    placed: &Placed<'_>,
+    uses: &Imports,
+    symbols: &Symbols,
+    returns: &dyn Returns,
+) -> Reading {
+    let mut bounds = placed.bounds.clone();
+    bounds.extend(params_of(&placed.func).bounds);
+    let place = Place {
+        func: &placed.func,
+        module: &placed.module,
+        owner: placed.owner.as_deref(),
+        uses,
+        bounds: &bounds,
+    };
+    read(place, symbols, returns)
+}
+
+fn read(place: Place<'_>, symbols: &Symbols, returns: &dyn Returns) -> Reading {
     // A body that cannot be read is said elsewhere.
     let Ok(body) = parse_body(&place.func.body, place.func.body_span.line) else {
         return Reading::default();

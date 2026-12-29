@@ -17,7 +17,6 @@ use crate::domain::ast::{
     Diagnostic, Effect, EffectGrade, EffectSet, EffectSpec, FnDecl, StateTransition,
 };
 use crate::domain::body::{Body, parse_body};
-use crate::domain::no_alloc::uses_and_names;
 use crate::domain::pattern::{is_plain, takes_any};
 use crate::domain::std_effects::{io_function, outside, outside_effect, static_effect};
 use crate::domain::symbols::{
@@ -153,21 +152,7 @@ fn said_once(
 
 /// The types in the body, for what the walk does not know: it stops where a container begins.
 pub fn read(placed: &Placed<'_>, symbols: &Symbols) -> Reading {
-    let func = &*placed.func;
-    let mut uses = Imports::default();
-    if let Ok(tokens) = func.body.parse() {
-        uses_and_names(tokens, &mut uses, &mut BTreeSet::new());
-    }
-    let mut bounds = placed.bounds.clone();
-    bounds.extend(params_of(func).bounds);
-    let place = types::Place {
-        func,
-        module: &placed.module,
-        owner: placed.owner.as_deref(),
-        uses: &uses,
-        bounds: &bounds,
-    };
-    types::read(place, symbols, symbols)
+    types::read_placed(placed, &types::uses_in(&placed.func), symbols, symbols)
 }
 
 /// How often an effect was used: at least `min`, at most `max` times (`None`: no bound).

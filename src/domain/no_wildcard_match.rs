@@ -50,7 +50,7 @@
 
 use std::collections::BTreeSet;
 
-use proc_macro2::{Span as ProcSpan, TokenStream};
+use proc_macro2::Span as ProcSpan;
 use syn::Pat;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
@@ -58,14 +58,12 @@ use syn::visit::Visit;
 use crate::domain::ast::{Attr, Diagnostic, Program};
 use crate::domain::body::parse_body;
 use crate::domain::contract_check::{ReasonAttr, parse_reason_attr};
-use crate::domain::no_alloc::{ProgramReturns, uses_and_names};
+use crate::domain::no_alloc::ProgramReturns;
 use crate::domain::opt_out::{self, OptOut, OptOutRule};
 use crate::domain::pattern::takes_any;
 use crate::domain::rule_scope::{RuleScope, any_function};
-use crate::domain::symbols::{
-    Imports, Placed, Symbols, Variant, names_of, names_of_expr, params_of,
-};
-use crate::domain::types::{self, Place, Reading, Returns};
+use crate::domain::symbols::{Imports, Placed, Symbols, Variant, names_of, names_of_expr};
+use crate::domain::types::{self, Reading, Returns};
 
 /// `#[allow_wildcard_match = "..."]`, the opt-out of `#[no_wildcard_match]`.
 const ALLOW_WILDCARD_MATCH: OptOutRule = OptOutRule {
@@ -164,22 +162,8 @@ fn scan_matches(placed: &Placed<'_>, symbols: &Symbols, returns: &dyn Returns) -
     let Ok(body) = parse_body(&func.body, func.body_span.line) else {
         return Vec::new();
     };
-    let mut uses = Imports::default();
-    let mut names = BTreeSet::new();
-    if let Ok(tokens) = func.body.parse::<TokenStream>() {
-        uses_and_names(tokens, &mut uses, &mut names);
-    }
-    let params = params_of(func);
-    let mut bounds = placed.bounds.clone();
-    bounds.extend(params.bounds);
-    let place = Place {
-        func,
-        module: &placed.module,
-        owner: placed.owner.as_deref(),
-        uses: &uses,
-        bounds: &bounds,
-    };
-    let reading = types::read(place, symbols, returns);
+    let uses = types::uses_in(func);
+    let reading = types::read_placed(placed, &uses, symbols, returns);
     let mut scanner = MatchScanner {
         first_line: func.body_span.line,
         symbols,

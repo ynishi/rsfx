@@ -16,7 +16,7 @@ use crate::domain::rule_scope::RuleScope;
 use crate::domain::symbols::{
     ARRAY, Found, Imports, Placed, Receiver, SLICE, Symbols, Ty, params_of,
 };
-use crate::domain::types::{Place, Returns, read};
+use crate::domain::types::{Returns, read_placed};
 
 pub fn check_no_alloc(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
     let scope = RuleScope::of(program, |module| module.no_alloc, Attr::is_no_alloc);
@@ -305,14 +305,7 @@ impl Bodies<'_> {
         }
         let mut bounds = placed.bounds.clone();
         bounds.extend(params.bounds);
-        let place = Place {
-            func,
-            module: &placed.module,
-            owner: placed.owner.as_deref(),
-            uses: &uses,
-            bounds: &bounds,
-        };
-        let receivers = read(place, self.symbols, &self.returns).receivers;
+        let receivers = read_placed(placed, &uses, self.symbols, &self.returns).receivers;
         let mut scan = Scan {
             bodies: self,
             module: &placed.module,
