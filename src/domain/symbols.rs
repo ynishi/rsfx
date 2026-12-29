@@ -1356,6 +1356,11 @@ impl Symbols {
         !self.marked.is_empty()
     }
 
+    /// Whether the struct `name` is marked `#[linear]` itself, and does not only hold what is.
+    pub fn is_marked(&self, name: &str) -> bool {
+        self.marked.keys().any(|(_, marked)| marked == name)
+    }
+
     /// Whether a name leads to a `struct Name;` of the program: as a pattern it binds nothing, and
     /// is what that struct is taken apart with. (`struct Name {}` is no value, and the pattern
     /// `Name` a new variable.)
