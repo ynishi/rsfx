@@ -239,7 +239,8 @@ impl fmt::Display for Mark {
     }
 }
 
-/// The marks of one entry: at least one, in the order they are written in.
+/// The marks of one entry: at least one, `mut` first, then the grade, then the transition, in
+/// whatever order the last two are written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Marks {
     first: Mark,
@@ -329,7 +330,7 @@ impl EffectSet {
 pub struct EffectAliasDecl {
     pub name: String,
     pub effects: EffectSet,
-    /// The names in it that gave no effect.
+    /// The names in it that are refused, each with its [`Why`].
     pub unresolved: Vec<UnresolvedEffect>,
     pub span: Span,
 }
@@ -456,7 +457,7 @@ pub struct EffectMethod {
     pub effects: EffectSet,
     /// The names of its `with` clauses without braces, until they are settled.
     pub effect_aliases: Vec<String>,
-    /// The names of its `with` that gave no effect.
+    /// The names of its `with` that are refused, each with its [`Why`].
     pub unresolved: Vec<UnresolvedEffect>,
     /// Where in `raw_trait` the capabilities go: the `)` of its parameters.
     pub params_end: usize,
@@ -543,7 +544,7 @@ pub struct FnDecl {
     pub declares: bool,
     /// The names of its `with` clauses without braces, until they are settled.
     pub effect_aliases: Vec<String>,
-    /// The names of its `with` that gave no effect.
+    /// The names of its `with` that are refused, each with its [`Why`].
     pub unresolved: Vec<UnresolvedEffect>,
     pub contracts: Vec<Contract>,
     pub body: String,
@@ -590,7 +591,7 @@ pub struct SealedField {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModuleContract {
     pub allow_effects: Option<EffectSet>,
-    /// The names of `#[allow_effects(..)]` that gave no effect.
+    /// The names of `#[allow_effects(..)]` that are refused, each with its [`Why`].
     pub unresolved: Vec<UnresolvedEffect>,
     pub allowed_deps: Option<BTreeSet<String>>,
     pub owns: Option<BTreeSet<String>>,

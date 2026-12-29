@@ -202,6 +202,34 @@ fn what_follows_from_a_marked_alias_is_not_said_on_top() {
 }
 
 #[test]
+fn the_effects_in_a_marked_alias_are_held_to_the_ceiling() {
+    let main = "type Io = { Clock };\n#[allow_effects(Console)]\nmod m {\n    fn f() with { mut Io } {}\n}\nfn main() {}\n";
+    assert_eq!(
+        checked("marked-over-ceiling", &[("main.rsfx", main)]),
+        [
+            "error[E0401] main.rsfx:4: function `f` in module `m` declares effect `Clock` which is forbidden by `#[allow_effects(...)]`".to_string(),
+            format!(
+                "error[E0103] main.rsfx:4: function `f` names `Io` in its `with`, {}",
+                marked("`mut`")
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_handler_with_another_with_is_told_the_marks_as_they_are_written() {
+    let main = "#[effect] trait Tx { fn close(&mut self); }\n#[effect] trait Gate { fn pass(&self) with { mut Tx[1](Open -> Closed) }; }\nstruct Real;\nimpl Gate for Real { fn pass(&self) with { Tx } {} }\nfn main() {}\n";
+    let mut said = checked("handler-marks", &[("main.rsfx", main)]);
+    said.retain(|line| line.contains("[E0109]"));
+    assert_eq!(
+        said,
+        [
+            "error[E0109] main.rsfx:4: method `pass` has `with { Tx }`, but `Gate` declares it with `{ mut Tx[1](Open -> Closed) }`"
+        ]
+    );
+}
+
+#[test]
 fn a_ceiling_with_a_marked_alias_leaves_that_of_the_parent() {
     let main = "type Io = { Console };\n#[allow_effects()]\nmod outer {\n    #[allow_effects(Io[1])]\n    mod inner {\n        pub fn f() with { Console } { println!(\"x\"); }\n    }\n}\nfn main() {}\n";
     let said = checked("marked-ceiling", &[("main.rsfx", main)]);

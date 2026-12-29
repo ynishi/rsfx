@@ -42,7 +42,7 @@ pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
         let func = &*placed.func;
         let file = symbols.file_of(&placed.module);
         let from = diagnostics.len();
-        // A name of its `with` that stands for no effect (`with UnknownPolicy`).
+        // A name of its `with` that is refused (`with UnknownPolicy`, `with { Alias[1] }`).
         for UnresolvedEffect { name, why } in &func.unresolved {
             if let Some(why) = why.said(name) {
                 let message = format!(
