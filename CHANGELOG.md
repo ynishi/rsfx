@@ -40,6 +40,8 @@ and this project adheres to
 - Let lint attributes, `#[target_feature]` and `#[track_caller]` hold for the body of a function with `ensures`, too, which stands in a generated function (#22).
 - Show what Verus says in plain text, and its errors about no line, when `rsfx verify` fails (#23).
 - With `--manifest-path`, accept dependencies and an edition that a package inherits from its workspace, a crate listed in both `[dependencies]` and `[dev-dependencies]`, `[dependencies.<name>]` tables, and names that contain `path` (#25).
+- Report `E0202` for a `#[linear]` struct with an `impl Clone` or `impl Copy` of its own, and for a `derive` of either under another name that a `use` gives it (#51).
+- Report `E0205` for an `impl Drop` of a ghost that is there by `use ..::*`, by a `use .. as` or a `type` inside of a function, in a `const` of an `impl`, or for `(Ghost)`. Report it no longer for a `Drop` of the program that is there by `use ..::*` or declared in a function, for another struct of the same name declared there, or for a field of a ghost that is there by `use ..::*` (#51).
 
 ## [0.2.1] - 2026-12-27
 
