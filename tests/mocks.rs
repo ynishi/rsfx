@@ -185,6 +185,12 @@ fn what_a_mark_names_is_read_or_said_to_be_unreadable() {
         for said in said {
             let said = format!("error[E0103] main.rsfx:{line}: {said}");
             assert!(text.contains(&said), "{mark}: {text}");
+            // The reason is there, whatever its words, and the form to write behind it.
+            if let Some((_, reason)) = text.split_once(unreadable) {
+                assert!(!reason.starts_with(')'), "{mark}: {text}");
+                let form = "): write `#[mock(Effect)]`, or `#[mock(One, Two)]`\n";
+                assert!(reason.contains(form), "{mark}: {text}");
+            }
         }
         assert_eq!(text.matches("error[").count(), said.len(), "{mark}: {text}");
         let rust = emitted(&name);

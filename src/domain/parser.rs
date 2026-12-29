@@ -75,7 +75,7 @@ fn note_mocks(program: &mut Program) {
     program.mocks.extend(mocks);
 }
 
-/// What a `#[mock(..)]` says. The one place that makes a [`MockOf`].
+/// What a `#[mock(..)]` says.
 fn read_mock(mark: &syn::Attribute) -> MockOf {
     if let syn::Meta::Path(_) = mark.meta {
         return MockOf::Nothing;
