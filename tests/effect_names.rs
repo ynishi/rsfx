@@ -69,6 +69,165 @@ fn a_module_that_cannot_be_read_is_all_that_is_said() {
     assert!(said.len() == 1 && said[0].contains("E0583"), "{said:#?}");
 }
 
+/// What is written in front of a name and behind it, and how the marks are listed.
+const MARKS: [(&str, &str, &str); 4] = [
+    ("mut ", "", "`mut`"),
+    ("", "[1]", "`[1]`"),
+    ("", "(A -> B)", "`(A -> B)`"),
+    ("mut ", "[1]", "`mut`, `[1]`"),
+];
+
+/// Why an alias of the name `Io` that is written with the marks `listed` is refused.
+fn marked(listed: &str) -> String {
+    format!(
+        "which is an alias, and an alias takes no mark ({listed}): leave it out here, and write it at the effects in `type Io = {{ .. }};`"
+    )
+}
+
+#[test]
+fn an_alias_takes_no_mark_wherever_it_is_written() {
+    for (form, declared, name) in [
+        ("name", "type Io = { Console };", "Io"),
+        ("path", "mod a { pub type Io = { Console }; }", "a::Io"),
+    ] {
+        for (at, (front, behind, listed)) in MARKS.into_iter().enumerate() {
+            let written = format!("{front}{name}{behind}");
+            for (place, user, head) in [
+                (
+                    "function",
+                    format!("fn f() with {{ {written} }} {{ println!(\"x\"); }}"),
+                    format!("function `f` names `{name}` in its `with`"),
+                ),
+                (
+                    "operation",
+                    format!("#[effect] trait T {{ fn m(&self) with {{ {written} }}; }}"),
+                    format!("operation `T::m` names `{name}` in its `with`"),
+                ),
+                (
+                    "alias",
+                    format!("type Mine = {{ {written} }};"),
+                    format!("effect alias `Mine` names `{name}`"),
+                ),
+                (
+                    "module",
+                    format!("#[allow_effects({written})]\nmod c {{}}"),
+                    format!("module `c` names `{name}` in `#[allow_effects(..)]`"),
+                ),
+            ] {
+                let case = format!("marked-{form}-{place}-{at}");
+                let main = format!("{declared}\n{user}\nfn main() {{}}\n");
+                assert_eq!(
+                    checked(&case, &[("main.rsfx", &main)]),
+                    [format!(
+                        "error[E0103] main.rsfx:2: {head}, {}",
+                        marked(listed)
+                    )],
+                    "{main}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_alias_without_a_mark_and_the_marks_in_one_stay_as_they_are() {
+    let main = r#"#[effect]
+trait Door {
+    #[transition(Shut -> Open)]
+    fn open(&mut self);
+}
+type Way = { mut Door[1](Shut -> Open) };
+fn bare() with Way { Door::open(); }
+fn braced() with { Way } { Door::open(); }
+fn any() with { Way[*] } { Door::open(); }
+fn main() {}
+"#;
+    assert_eq!(checked("unmarked", &[("main.rsfx", main)]), ["OK"]);
+}
+
+#[test]
+fn a_mut_on_an_alias_is_not_said_again_as_a_change_without_it() {
+    let main = "#[effect]\ntrait St { fn put(&mut self); }\ntype Io = { St };\nfn f() with { mut Io } { St::put(); }\nfn main() {}\n";
+    assert_eq!(
+        checked("marked-mut-used", &[("main.rsfx", main)]),
+        [format!(
+            "error[E0103] main.rsfx:4: function `f` names `Io` in its `with`, {}",
+            marked("`mut`")
+        )]
+    );
+}
+
+#[test]
+fn an_alias_that_cannot_be_opened_says_that_alone() {
+    let two = "mod a { pub type Io = { Console }; }\nmod b { pub type Io = { Console }; }\nfn f() with { Io[1] } {}\nfn main() {}\n";
+    assert_eq!(
+        checked("marked-ambiguous", &[("main.rsfx", two)]),
+        [
+            "error[E0103] main.rsfx:3: function `f` names `Io` in its `with`, which is an alias of `a`, `b`: write its path, such as `a::Io`"
+        ]
+    );
+    let circle = "type A = { B[1] };\ntype B = { A };\nfn main() {}\n";
+    let back =
+        "which is an alias that leads back to the one it stands in: take it out of one of them";
+    assert_eq!(
+        checked("marked-circle", &[("main.rsfx", circle)]),
+        [
+            format!("error[E0103] main.rsfx:1: effect alias `A` names `B`, {back}"),
+            format!("error[E0103] main.rsfx:2: effect alias `B` names `A`, {back}"),
+        ]
+    );
+}
+
+#[test]
+fn what_follows_from_a_marked_alias_is_not_said_on_top() {
+    // Without the mark, the `println!` would want `Console`.
+    let lacking =
+        "type Io = { Clock };\nfn f() with { Io[1] } { println!(\"x\"); }\nfn main() {}\n";
+    assert_eq!(
+        checked("marked-lacking", &[("main.rsfx", lacking)]),
+        [format!(
+            "error[E0103] main.rsfx:2: function `f` names `Io` in its `with`, {}",
+            marked("`[1]`")
+        )]
+    );
+    // Without the mark, the handler would have another `with` than its operation.
+    let handler = "struct X;\ntype Io = { Console };\n#[effect] trait Log { fn put(&self) with { Io[1] }; }\nimpl Log for X { fn put(&self) with { Clock } {} }\nfn main() {}\n";
+    assert_eq!(
+        checked("marked-handler", &[("main.rsfx", handler)]),
+        [format!(
+            "error[E0103] main.rsfx:3: operation `Log::put` names `Io` in its `with`, {}",
+            marked("`[1]`")
+        )]
+    );
+}
+
+#[test]
+fn a_ceiling_with_a_marked_alias_leaves_that_of_the_parent() {
+    let main = "type Io = { Console };\n#[allow_effects()]\nmod outer {\n    #[allow_effects(Io[1])]\n    mod inner {\n        pub fn f() with { Console } { println!(\"x\"); }\n    }\n}\nfn main() {}\n";
+    let said = checked("marked-ceiling", &[("main.rsfx", main)]);
+    assert_eq!(said.len(), 2, "{said:#?}");
+    assert!(
+        said[0].starts_with("error[E0103] main.rsfx:4: module `inner` names `Io` "),
+        "{said:#?}"
+    );
+    assert!(
+        said[1].starts_with("error[E0401] main.rsfx:6: "),
+        "{said:#?}"
+    );
+}
+
+#[test]
+fn an_alias_with_a_marked_alias_in_it_is_said_once_at_the_alias() {
+    let main = "type Io = { Console };\ntype Mine = { Io[1] };\nfn bare() with Mine { println!(\"x\"); }\nfn braced() with { Mine } { println!(\"x\"); }\nfn main() {}\n";
+    assert_eq!(
+        checked("marked-inside", &[("main.rsfx", main)]),
+        [format!(
+            "error[E0103] main.rsfx:2: effect alias `Mine` names `Io`, {}",
+            marked("`[1]`")
+        )]
+    );
+}
+
 /// `rsfx test` leaves out test code that holds nothing to try, and what is wrong in it with it.
 #[test]
 fn a_name_that_only_left_out_test_code_has_is_said_by_rsfx_test() {

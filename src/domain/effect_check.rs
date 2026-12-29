@@ -1,5 +1,5 @@
 use crate::domain::ast::{
-    ContractKind, Diagnostic, Effect, EffectGrade, EffectSet, Item, Program, UnresolvedEffect,
+    ContractKind, Diagnostic, Effect, EffectSet, Item, Mark, Program, UnresolvedEffect,
 };
 use crate::domain::contract_check::{ContractSubstance, VacuousReason, classify_contract};
 use crate::domain::flow::analyze;
@@ -148,16 +148,17 @@ fn check_handler(placed: &Placed<'_>, symbols: &Symbols, diagnostics: &mut Vec<D
 
 fn say(effects: &EffectSet) -> String {
     let specs = effects.specs().map(|spec| {
-        let mutable = if spec.is_mut { "mut " } else { "" };
-        let grade = match spec.grade {
-            EffectGrade::Exact(n) => format!("[{n}]"),
-            EffectGrade::Any => String::new(),
-        };
-        let step = spec.transition.as_ref();
-        let step = step.map_or_else(String::new, |step| {
-            format!("({} -> {})", step.from, step.to)
-        });
-        format!("{mutable}{}{grade}{step}", spec.effect)
+        let mut front = String::new();
+        let mut behind = String::new();
+        if let Some(marks) = spec.marks() {
+            for mark in marks.iter() {
+                match mark {
+                    Mark::Mut => front = format!("{mark} "),
+                    Mark::Grade(_) | Mark::Step(_) => behind.push_str(&mark.to_string()),
+                }
+            }
+        }
+        format!("{front}{}{behind}", spec.effect)
     });
     specs.collect::<Vec<_>>().join(", ")
 }

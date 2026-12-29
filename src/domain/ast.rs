@@ -200,6 +200,59 @@ pub struct EffectSpec {
     pub transition: Option<StateTransition>,
 }
 
+impl EffectSpec {
+    /// What is written beside the name. `None`: a plain name. `[*]` is the same as no grade, and
+    /// is no mark.
+    pub fn marks(&self) -> Option<Marks> {
+        let grade = match self.grade {
+            EffectGrade::Exact(n) => Some(Mark::Grade(n)),
+            EffectGrade::Any => None,
+        };
+        let step = self.transition.clone().map(Mark::Step);
+        let mut written = [self.is_mut.then_some(Mark::Mut), grade, step]
+            .into_iter()
+            .flatten();
+        let first = written.next()?;
+        let more = written.collect();
+        Some(Marks { first, more })
+    }
+}
+
+/// What is written beside the name of an effect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mark {
+    /// `mut Name`.
+    Mut,
+    /// `Name[1]`.
+    Grade(usize),
+    /// `Name(A -> B)`.
+    Step(StateTransition),
+}
+
+impl fmt::Display for Mark {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Mut => f.write_str("mut"),
+            Self::Grade(n) => write!(f, "[{n}]"),
+            Self::Step(step) => write!(f, "({} -> {})", step.from, step.to),
+        }
+    }
+}
+
+/// The marks of one entry: at least one, in the order they are written in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Marks {
+    first: Mark,
+    more: Vec<Mark>,
+}
+
+impl Marks {
+    /// The marks, in that order.
+    pub fn iter(&self) -> impl Iterator<Item = &Mark> {
+        std::iter::once(&self.first).chain(&self.more)
+    }
+}
+
 /// Ordered set of effect specifications declared on a function or effect alias.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectSet {
@@ -282,14 +335,15 @@ pub struct EffectAliasDecl {
 }
 
 /// A name in a `with`, an `#[allow_effects(..)]` or an alias that stands for no effect and no one
-/// alias, as [`effect_names`](crate::domain::effect_names) settled it.
+/// alias, or is an alias written with a mark, as [`effect_names`](crate::domain::effect_names)
+/// settled it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnresolvedEffect {
     pub name: String,
     pub why: Why,
 }
 
-/// Why a name gave no effect.
+/// Why a name is refused: it gave no effect, or is an alias written with a mark.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Why {
     /// No effect and no alias has this name.
@@ -308,6 +362,8 @@ pub enum Why {
     ParamOfBlock,
     /// `with { Store<u64> }`.
     TypeArguments,
+    /// `with { Io[1] }`, where `Io` is an alias.
+    Marked(Marks),
     /// Said at another place: at the alias, or at a module that could not be read.
     SaidElsewhere,
 }
@@ -346,6 +402,13 @@ impl Why {
             }
             Self::TypeArguments => {
                 "which has type arguments: neither an effect nor an alias takes any".to_string()
+            }
+            Self::Marked(marks) => {
+                let listed: Vec<String> = marks.iter().map(|mark| format!("`{mark}`")).collect();
+                let listed = listed.join(", ");
+                format!(
+                    "which is an alias, and an alias takes no mark ({listed}): leave it out here, and write it at the effects in `type {short} = {{ .. }};`"
+                )
             }
             Self::SaidElsewhere => return None,
         })

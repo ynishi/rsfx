@@ -17,6 +17,8 @@ Effect sets can be named with `type Policy = { ... };` to define reusable domain
 
 {{< file-example "approval_workflow.rsfx" >}}
 
+The marks (`mut`, `[1]`, `(Open -> Committed)`) are written at the effects in the alias, and not where the alias is used: the name of an alias takes none, in a `with`, in another alias or in `#[allow_effects(..)]` (`E0103`).
+
 ## `impl` methods and higher-order closures
 
 Effect propagation works across inherent `impl` methods and closures marked with `with ||`:
