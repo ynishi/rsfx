@@ -7,9 +7,23 @@ Beyond single functions, `rsfx` checks architecture boundaries at the module lev
 
 ## Module architecture contracts
 
-Attach `#[allow_effects(...)]`, `#[deps(...)]`, `#[owns(...)]`, and `#[require_contracts]` to `mod` declarations to enforce layering and aggregate boundaries at compile time:
+Attach `#[allow_effects(...)]`, `#[deps(...)]`, `#[owns(...)]`, `#[seal_fields(...)]`, and `#[require_contracts]` to `mod` declarations to enforce layering and aggregate boundaries at compile time:
 
 {{< file-example "arch_contracts/main.rsfx" >}}
+
+### Fields left to one module (`#[seal_fields]`)
+
+Rust ties the visibility of a field to the module that declares its struct. `#[seal_fields(Type::field, ...)]` leaves a field to another module, such as the raw text of a header to the module that says what it means:
+
+{{< file-example "sealed_fields.rsfx" >}}
+
+Only that module, and the modules inside of it, may use the field of a value: `x.field` (to read, borrow, assign, or call a method on) and a pattern that binds or tests it. Anywhere else, the declaring module included, this is `E0412`. To make a value (`Header { name, raw }`) is free to all, as is a pattern that leaves the field out (`..`) or skips it (`raw: _`).
+
+The path is written as seen from inside of the module. A path that leads to no field of a struct of the program, or to a field that another module seals too, is `E0413`.
+
+Fields are told apart by the type of the value, not by their name: `note.raw` of another struct is not affected, even where both structs have the same name in different modules. `rsfx` reads types without the compiler, so there are places where it cannot tell, such as a value behind a `Deref` of your own, the type of a `const`, what a type of another crate gives, or the arguments of a macro it cannot read. A field of the same name as a sealed one gives the warning `W0405` there; write the type (`let x: Type = ...`) to settle it. The more common the name of the field (`body`, `name`), the more of these there are.
+
+Code that `#[derive(...)]` makes is not looked at. A `macro_rules!` counts as code of the module that defines it.
 
 ## Allocation-free hot paths (`#[no_alloc]`)
 

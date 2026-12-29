@@ -16,6 +16,7 @@ and this project adheres to
 - `covers <expr>` beside `requires` and `ensures`: `rsfx test` fails (`UNCOVERED`) unless at least one case that passes meets it, and says how many did. It is no promise, so generated Rust and Verus leave it out (#33).
 - `#[no_swallow]` on a module, function, or method: `rsfx check` rejects what silently discards the error of a `Result` (`E0408`), with `#[allow_swallow = "<reason>"]` as the opt-out of a function or method (`E0409`, `W0403`) (#32).
 - `#[no_wildcard_match]` on a module, function, or method: `rsfx check` rejects a catch-all `match` arm that hides variants of an enum of the program, and names them (`E0410`), with `#[allow_wildcard_match = "<reason>"]` as the opt-out of a function or method (`E0411`, `W0404`) (#34).
+- `#[seal_fields(Type::field, ...)]` on a module: `rsfx check` rejects a use of the field of a value, or a pattern that looks at it, outside of that module (`E0412`), and warns where it cannot tell whose field it is (`W0405`). `E0413` reports an attribute that names no field of a struct, or one that another module seals (#36).
 
 ### Changed
 

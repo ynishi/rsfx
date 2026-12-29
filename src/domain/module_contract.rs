@@ -7,7 +7,7 @@ use crate::domain::body::parse_body;
 use crate::domain::contract_check::{ContractSubstance, NO_CONTRACT_ATTR, classify_contract};
 use crate::domain::opt_out::{self, OptOut, OptOutRule};
 use crate::domain::parser::is_ident_continue;
-use crate::domain::symbols::{Placed, Symbols, submodule};
+use crate::domain::symbols::{Placed, Symbols, is_within, submodule};
 
 /// `#[no_contract = "..."]`, the opt-out of `#[require_contracts]`.
 const NO_CONTRACT: OptOutRule = OptOutRule {
@@ -612,9 +612,7 @@ fn check_external_owned_construction(
     let mut hits = Vec::new();
     scan_block_for_owned_construct(&parsed.block, owned_children, &mut hits);
     for (ty_name, owner_mod, rel_line) in hits {
-        let inside_owner = current_mod_path == owner_mod
-            || current_mod_path.starts_with(&format!("{owner_mod}::"));
-        if !inside_owner {
+        if !is_within(current_mod_path, &owner_mod) {
             let line = func.body_span.line + rel_line.saturating_sub(1);
             diagnostics.push(
                 Diagnostic::new(

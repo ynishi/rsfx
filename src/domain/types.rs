@@ -13,11 +13,12 @@ use syn::{Expr, Pat, Stmt};
 
 use crate::domain::ast::FnDecl;
 use crate::domain::body::parse_body;
-use crate::domain::flow::macro_args;
+use crate::domain::flow::{Matches, macro_args, matches_args};
 use crate::domain::no_alloc::uses_and_names;
 use crate::domain::pattern::is_plain;
 use crate::domain::symbols::{
-    ARRAY, Found, Imports, Placed, Receiver, SLICE, Symbols, Ty, names_of, names_of_expr, params_of,
+    ARRAY, Found, Home, Imports, Placed, Receiver, SLICE, Symbols, Ty, names_of, names_of_expr,
+    params_of,
 };
 
 /// What the functions of the program give back.
@@ -36,6 +37,7 @@ struct Place<'a> {
     func: &'a FnDecl,
     module: &'a str,
     owner: Option<&'a str>,
+    owner_home: &'a Home,
     uses: &'a Imports,
     /// The trait each type parameter is bound by.
     bounds: &'a HashMap<String, Ty>,
@@ -89,6 +91,7 @@ pub fn read_placed(
         func: &placed.func,
         module: &placed.module,
         owner: placed.owner.as_deref(),
+        owner_home: &placed.owner_home,
         uses,
         bounds: &bounds,
     };
@@ -109,7 +112,7 @@ fn read(place: Place<'_>, symbols: &Symbols, returns: &dyn Returns) -> Reading {
         reading: Reading::default(),
     };
     if let (Some(owner), true) = (reader.place.owner, params.receiver != Receiver::None) {
-        let ty = Ty::named(owner);
+        let ty = Ty::named(owner).at(reader.place.owner_home.clone());
         let ty = if params.receiver == Receiver::Ref {
             ty.referenced()
         } else {
@@ -128,7 +131,7 @@ fn read(place: Place<'_>, symbols: &Symbols, returns: &dyn Returns) -> Reading {
 /// An iterator over what stands in its one argument.
 pub const ITERATOR: &str = "{iterator}";
 /// `a..b`, which the program may have a type of the name of.
-const RANGE: &str = "{range}";
+pub const RANGE: &str = "{range}";
 /// What `collect` gives where nothing says what it is.
 pub const COLLECTED: &str = "{collected}";
 
@@ -267,6 +270,10 @@ fn filled(said: Ty, got: Option<Ty>) -> Ty {
     if said.name == got.name && said.args.is_empty() {
         return Ty {
             by_ref: said.by_ref,
+            home: match said.home {
+                Home::Unknown => got.home,
+                home => home,
+            },
             ..got
         };
     }
@@ -298,7 +305,8 @@ impl Reader<'_> {
 
     /// A type as it is written here.
     fn written(&self, ty: &syn::Type) -> Option<Ty> {
-        let ty = Ty::full(ty);
+        let mut ty = Ty::full(ty);
+        self.find_homes(&mut ty);
         let ty = match self.place.owner {
             Some(owner) => ty.replace_self(owner),
             None => ty,
@@ -307,11 +315,63 @@ impl Reader<'_> {
         Some(self.bounded(ty))
     }
 
+    /// The `use`s of the body, and `Self`, are known here alone.
+    fn find_homes(&self, ty: &mut Ty) {
+        let home = std::mem::take(&mut ty.home);
+        ty.home = match &home {
+            Home::Written(path) if path.as_slice() == ["Self"] => self.place.owner_home.clone(),
+            _ => self
+                .symbols
+                .followed(home, self.place.module, self.place.uses),
+        };
+        ty.args.iter_mut().for_each(|arg| self.find_homes(arg));
+    }
+
+    /// Where the struct, or the enum of the variant, was declared that `names` led to (`shape`).
+    fn home_of(&self, names: &[String], shape: &str, whole: Option<&Ty>) -> Home {
+        let Place { module, uses, .. } = self.place;
+        let own = |path: &[String], module: &str, uses: &Imports| {
+            if path == ["Self"] {
+                self.place.owner_home.clone()
+            } else {
+                self.symbols.home_of(path, module, uses)
+            }
+        };
+        let Some((name, _)) = shape.split_once("::") else {
+            return own(names, module, uses);
+        };
+        if let Some(whole) = whole.filter(|whole| whole.name == name) {
+            return whole.home.clone();
+        }
+        let found = self.expand(names);
+        let found = found.iter().find(|found| found.path.len() > 1);
+        found.map_or(Home::Unknown, |found| {
+            let of = &found.path[..found.path.len() - 1];
+            own(of, &found.module, &Imports::default())
+        })
+    }
+
+    /// A value of the struct, or of the enum of the variant, that a path names.
+    fn made(&self, names: &[String]) -> Option<Ty> {
+        let shape = self.shape(names, None)?;
+        let name = shape.split("::").next()?;
+        Some(Ty::named(name).at(self.home_of(names, &shape, None)))
+    }
+
+    /// What was looked up by the name of a type of this home.
+    fn by_name_of(&self, home: &Home, ty: Option<Ty>) -> Option<Ty> {
+        if self.symbols.is_only_one(home) {
+            ty
+        } else {
+            ty.map(Ty::of_any_home)
+        }
+    }
+
     /// Of a type parameter, what is known is its bound.
     fn bounded(&self, mut ty: Ty) -> Ty {
         if let Some(bound) = self.place.bounds.get(&ty.name) {
             let bound = self.symbols.settle(bound.clone(), self.place.module);
-            (ty.name, ty.also) = (bound.name, bound.also);
+            (ty.name, ty.also, ty.home) = (bound.name, bound.also, bound.home);
         }
         ty.args = ty.args.into_iter().map(|arg| self.bounded(arg)).collect();
         ty
@@ -415,16 +475,22 @@ impl Reader<'_> {
                 let shape = self.shape(&names, ty.as_ref()).unwrap_or_default();
                 let symbols = self.symbols;
                 let count = symbols.fields_of(&shape).len();
-                let of = |at: usize| symbols.full_field(&shape, &at.to_string(), ty.as_ref());
+                let is_sure = symbols.is_only_one(&self.home_of(&names, &shape, ty.as_ref()));
+                let of = |at: usize| {
+                    let part = symbols.full_field(&shape, &at.to_string(), ty.as_ref());
+                    part.map(|part| if is_sure { part } else { part.of_any_home() })
+                };
                 self.row(parts.elems.iter().collect(), count, of);
             }
             Pat::Struct(parts) => {
                 let shape = self
                     .shape(&names_of(&parts.path), ty.as_ref())
                     .unwrap_or_default();
+                let home = self.home_of(&names_of(&parts.path), &shape, ty.as_ref());
                 for part in &parts.fields {
                     let member = member(&part.member);
                     let field = self.symbols.full_field(&shape, &member, ty.as_ref());
+                    let field = self.by_name_of(&home, field);
                     self.bind(&part.pat, field);
                 }
             }
@@ -536,8 +602,7 @@ impl Reader<'_> {
                 {
                     return ty.clone();
                 }
-                let shape = self.shape(&names, None)?;
-                shape.split("::").next().map(Ty::named)
+                self.made(&names)
             }
             Expr::Lit(lit) => match &lit.lit {
                 syn::Lit::Str(_) => Some(Ty::named("str").referenced()),
@@ -549,6 +614,10 @@ impl Reader<'_> {
             Expr::Paren(inner) => self.expr(&inner.expr),
             Expr::Group(inner) => self.expr(&inner.expr),
             Expr::Reference(inner) => self.expr(&inner.expr).map(Ty::referenced),
+            Expr::RawAddr(inner) => {
+                self.expr(&inner.expr);
+                None
+            }
             Expr::Unary(unary) => {
                 let ty = self.expr(&unary.expr);
                 match unary.op {
@@ -565,6 +634,7 @@ impl Reader<'_> {
                     return Some(if base.by_ref { part.referenced() } else { part });
                 }
                 let ty = self.symbols.full_field(&base.name, &name, Some(base));
+                let ty = self.by_name_of(&base.home, ty);
                 let ty = ty.or_else(|| pipe_of(base, &name));
                 known(ty.map(|ty| self.bounded(ty)))
             }
@@ -715,8 +785,7 @@ impl Reader<'_> {
                     self.expr(&field.expr);
                 }
                 self.all(made.rest.as_deref());
-                let shape = self.shape(&names_of(&made.path), None)?;
-                shape.split("::").next().map(Ty::named)
+                self.made(&names_of(&made.path))
             }
             _ => None,
         }
@@ -769,7 +838,16 @@ impl Reader<'_> {
             .returns
             .of_path(&found, self.place.owner, self.place.bounds)
         {
-            return known(Some(ty));
+            // A function that stands in a module is found by its place, a method by a name.
+            if found.first().is_some_and(|found| found.path.len() == 1) {
+                return known(Some(ty));
+            }
+            let home = match names.split_last() {
+                Some((_, [this])) if this == "Self" => self.place.owner_home.clone(),
+                Some((_, of)) => self.symbols.home_of(of, self.place.module, self.place.uses),
+                None => Home::Unknown,
+            };
+            return known(self.by_name_of(&home, Some(ty)));
         }
         // `Effect::op(..)`
         let op = found.iter().find_map(|found| match found.path.as_slice() {
@@ -783,8 +861,8 @@ impl Reader<'_> {
         if op.is_some() {
             return op;
         }
-        if let Some(shape) = self.shape(names, None) {
-            return shape.split("::").next().map(Ty::named);
+        if let Some(made) = self.made(names) {
+            return Some(made);
         }
         let [.., ty, name] = names else { return None };
         let ty = self.symbols.settle(Ty::named(ty), self.place.module);
@@ -849,6 +927,15 @@ impl Reader<'_> {
 
     fn macro_call(&mut self, mac: &syn::Macro) -> Option<Ty> {
         let name = mac.path.segments.last()?.ident.to_string();
+        if name == "matches" {
+            let Matches { value, pat, guard } = matches_args(mac)?;
+            let on = self.expr(&value);
+            let base = self.vars.len();
+            self.bind(&pat, on);
+            self.all(&guard);
+            self.vars.truncate(base);
+            return None;
+        }
         let args = macro_args(&name, mac)?;
         let given = args.iter().map(|arg| match arg {
             // `name = value` names an argument of a format.
@@ -880,7 +967,7 @@ impl Reader<'_> {
         if self.symbols.types.contains(&on.name) || !is_std(&on.name) {
             let on = on.clone();
             self.all(&call.args);
-            let ty = self.returns.of_method(&on, &name);
+            let ty = self.by_name_of(&on.home, self.returns.of_method(&on, &name));
             return known(ty.map(|ty| self.bounded(ty))).or_else(|| self.by_name(&name, Some(&on)));
         }
         let mut on = on.clone();
@@ -972,7 +1059,10 @@ impl Reader<'_> {
                 let other = self.called(first, &[error]);
                 inside.or(other)
             }
-            "unwrap_err" | "expect_err" => error,
+            "unwrap_err" | "expect_err" => {
+                self.all(&call.args);
+                error
+            }
             "map" => {
                 let made = self.called(first, &[inside]);
                 whole(made)
@@ -1416,7 +1506,7 @@ pub fn is_std(name: &str) -> bool {
         || is_map(name)
 }
 
-fn member(member: &syn::Member) -> String {
+pub fn member(member: &syn::Member) -> String {
     match member {
         syn::Member::Named(name) => name.to_string(),
         syn::Member::Unnamed(at) => at.index.to_string(),

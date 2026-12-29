@@ -3430,21 +3430,33 @@ fn binds_by_value(pat: &Pat) -> bool {
     }
 }
 
+/// `matches!(value, pattern if guard)`
+pub struct Matches {
+    pub value: Expr,
+    pub pat: Pat,
+    pub guard: Option<Expr>,
+}
+
+pub fn matches_args(mac: &syn::Macro) -> Option<Matches> {
+    let parser = |input: ParseStream<'_>| {
+        let value = input.parse()?;
+        input.parse::<syn::Token![,]>()?;
+        let pat = Pat::parse_multi_with_leading_vert(input)?;
+        let guard = match input.parse::<Option<syn::Token![if]>>()? {
+            Some(_) => Some(input.parse()?),
+            None => None,
+        };
+        input.parse::<Option<syn::Token![,]>>()?;
+        Ok(Matches { value, pat, guard })
+    };
+    parser.parse2(mac.tokens.clone()).ok()
+}
+
 /// The expressions among a macro's arguments (`None`: they cannot be read as such).
 pub fn macro_args(name: &str, mac: &syn::Macro) -> Option<Vec<Expr>> {
     if name == "matches" {
-        // `matches!(value, pattern if guard)`
-        let parser = |input: ParseStream<'_>| {
-            let mut args = vec![input.parse::<Expr>()?];
-            input.parse::<syn::Token![,]>()?;
-            Pat::parse_multi_with_leading_vert(input)?;
-            if input.parse::<Option<syn::Token![if]>>()?.is_some() {
-                args.push(input.parse()?);
-            }
-            input.parse::<Option<syn::Token![,]>>()?;
-            Ok(args)
-        };
-        return parser.parse2(mac.tokens.clone()).ok();
+        let Matches { value, guard, .. } = matches_args(mac)?;
+        return Some(std::iter::once(value).chain(guard).collect());
     }
     if let Ok(args) = mac.parse_body_with(Punctuated::<Expr, syn::Token![,]>::parse_terminated) {
         return Some(args.into_iter().collect());
