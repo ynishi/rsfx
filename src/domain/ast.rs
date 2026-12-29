@@ -580,10 +580,31 @@ pub enum Item {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MockDecl {
     pub ty: String,
-    pub effects: Vec<String>,
+    pub of: MockOf,
     /// The `#[cfg(..)]` of the type.
     pub cfg: String,
     pub span: Span,
+}
+
+/// What a `#[mock(..)]` names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MockOf {
+    /// `#[mock]` or `#[mock()]`.
+    Nothing,
+    /// At least one: no name at all is `Nothing`.
+    Effects(Vec<String>),
+    /// It cannot be read: what is wrong with it.
+    Malformed(String),
+}
+
+impl MockOf {
+    /// The names of `Effects`, and nothing of the other two.
+    pub fn effects(&self) -> &[String] {
+        match self {
+            Self::Effects(names) => names,
+            Self::Nothing | Self::Malformed(_) => &[],
+        }
+    }
 }
 
 /// Parsed `.rsfx` compilation unit.

@@ -1,5 +1,6 @@
 use crate::domain::ast::{
-    ContractKind, Diagnostic, Effect, EffectGrade, EffectSet, Item, Program, UnresolvedEffect,
+    ContractKind, Diagnostic, Effect, EffectGrade, EffectSet, Item, MockOf, Program,
+    UnresolvedEffect,
 };
 use crate::domain::contract_check::{ContractSubstance, VacuousReason, classify_contract};
 use crate::domain::flow::analyze;
@@ -171,24 +172,26 @@ fn check_mocks(
 ) {
     let file = program.file.as_deref().or(within);
     for mock in &program.mocks {
-        let unknown = mock
-            .effects
-            .iter()
-            .filter(|name| !symbols.effects.contains_key(*name));
-        let mut said: Vec<String> = unknown
-            .map(|name| {
-                format!(
-                    "`{}` is marked as a mock of `{name}`, which is no `#[effect] trait`",
-                    mock.ty
-                )
-            })
-            .collect();
-        if mock.effects.is_empty() {
-            said.push(format!(
+        let said: Vec<String> = match &mock.of {
+            MockOf::Nothing => vec![format!(
                 "`{}` is marked as a mock of nothing: write `#[mock(Effect)]`",
                 mock.ty
-            ));
-        }
+            )],
+            MockOf::Effects(names) => names
+                .iter()
+                .filter(|name| !symbols.effects.contains_key(*name))
+                .map(|name| {
+                    format!(
+                        "`{}` is marked as a mock of `{name}`, which is no `#[effect] trait`",
+                        mock.ty
+                    )
+                })
+                .collect(),
+            MockOf::Malformed(why) => vec![format!(
+                "`#[mock(..)]` on `{}` cannot be read ({why}): write `#[mock(Effect)]`, or `#[mock(One, Two)]`",
+                mock.ty
+            )],
+        };
         let said = said
             .into_iter()
             .map(|said| Diagnostic::new("E0103", said, mock.span.line).in_file(file));
