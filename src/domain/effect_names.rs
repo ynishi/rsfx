@@ -13,16 +13,35 @@
 //!
 //! In a `{ .. }` (of a `with`, an alias or an `#[allow_effects(..)]`), the first of these:
 //!
-//! 1. A type parameter of the function; one of the `impl` or trait it is in is refused.
-//! 2. With a path: the alias at that path from the root, or else from this module and those
+//! 1. A type parameter of the function.
+//! 2. The name of a built-in effect: the `#[effect]` of the program that has it, wherever it is
+//!    declared, or else the built-in effect. `FS` and `Fs` are one such name.
+//! 3. A type parameter of the `impl` or trait it is in is refused.
+//! 4. With a path: the alias at that path from the root, or else from this module and those
 //!    around it (`self::` and `super::` start from this module). A path that leads to an effect is
-//!    refused, as an effect is written without one.
-//! 3. Without a path: an alias of this module or of one around it; then an effect of the program,
+//!    refused, as an effect is written without one. Where there is neither, `std::Name` is the
+//!    built-in effect of that name, or the one rsfx gives to the standard library.
+//! 5. Without a path: an alias of this module or of one around it; then an effect of the program,
 //!    or one rsfx gives to the standard library; then the alias of another module, where one alone
 //!    has the name.
 //!
 //! `with Name`, without braces, takes an alias alone. The body of an alias does not take the alias
 //! itself for a name in it: `type Store = { mut Store };` holds the effect `Store`.
+//!
+//! # Two effects of one name
+//!
+//! ```text
+//! #[effect] trait Clock --> the one of the program <-- `with { Clock }`, `using Clock = ..`
+//! the standard library  --> the one of rsfx        <-- `SystemTime::now()`
+//!                                                      `with { std::Clock }`
+//! ```
+//!
+//! The one does not stand for the other. Where nothing in the program has the name (an effect, a
+//! type parameter of the function, or an alias that comes first), `with { Clock }` and
+//! `with { std::Clock }` say the same. What is said writes an effect of rsfx whose name is taken as
+//! `std::Clock`. [`Program::taken`] keeps those whose name an `#[effect]` of the program has. A type
+//! parameter has a name in its function alone, so it is not in there:
+//! [`Symbols::taker`](crate::domain::symbols::Symbols::taker) looks at those of each function.
 //!
 //! # `E0103`
 //!
@@ -40,16 +59,29 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::domain::ast::{
-    Effect, EffectSet, FnDecl, Given, Item, Program, UnresolvedEffect, Why, param_names,
+    Effect, EffectSet, EffectSpec, FnDecl, Given, Item, Program, UnresolvedEffect, Why, param_names,
 };
 use crate::domain::symbols::{parent, submodule};
 
-/// Settles every name in a `with`, an `#[allow_effects(..)]` and an alias. Once, on the whole
+/// Settles every name in a `with`, an `#[allow_effects(..)]` and an alias, and notes in
+/// [`Program::taken`] which effects of rsfx the program has the names of. Once, on the whole
 /// program.
 pub fn resolve(program: &mut Program) {
     let mut names = Names::default();
     names.collect(program, "");
     names.apply(program, "", &mut Expanded::new());
+    program.taken = names.taken();
+}
+
+/// Which of the effects that are declared by these names a written name stands for: the one that
+/// is written so, or else one that has the name of the same built-in effect (`FS` for `Fs`).
+pub fn declared_as<'a>(
+    name: &str,
+    declared: impl Iterator<Item = &'a str> + Clone,
+) -> Option<&'a str> {
+    let read = Effect::parse(name);
+    let written_so = declared.clone().find(|one| *one == name);
+    written_so.or_else(|| declared.clone().find(|one| Effect::parse(one) == read))
 }
 
 /// An alias, by its module and its name.
@@ -67,7 +99,7 @@ struct Alias {
 
 /// What a name stands for.
 enum Named<'a> {
-    Effect,
+    Effect(Effect),
     Alias(&'a Alias),
     Unresolved(Why),
 }
@@ -167,6 +199,22 @@ impl Names {
         }
     }
 
+    /// The names of the effects the program declares.
+    fn declared(&self) -> impl Iterator<Item = &str> + Clone {
+        self.effects.iter().map(|(_, name)| name.as_str())
+    }
+
+    /// The effects of rsfx whose name one of these has, each with that name.
+    fn taken(&self) -> BTreeMap<Effect, String> {
+        let mut taken = BTreeMap::new();
+        for name in self.declared() {
+            if let Some(of_rsfx) = Effect::of_rsfx(name) {
+                taken.entry(of_rsfx).or_insert_with(|| name.to_string());
+            }
+        }
+        taken
+    }
+
     fn apply(&self, program: &mut Program, module: &str, expanded: &mut Expanded) {
         for item in &mut program.items {
             match item {
@@ -259,7 +307,9 @@ impl Names {
                 Named::Alias(alias) => {
                     self.take(alias, &name, scope.within, &mut read, expanded);
                 }
-                Named::Effect => read.refuse(&name, Why::NotAnAlias),
+                Named::Effect(effect) => {
+                    read.refuse(&name, Why::NotAnAlias(effect.to_string()));
+                }
                 Named::Unresolved(why) => read.refuse(&name, why),
             }
         }
@@ -269,12 +319,13 @@ impl Names {
     fn in_braces(&self, written: &EffectSet, scope: &Scope<'_>, expanded: &mut Expanded) -> Read {
         let mut read = Read::default();
         for spec in written.specs() {
-            let Effect::Custom(name) = &spec.effect else {
-                read.effects.insert_spec(spec.clone());
-                continue;
-            };
+            // The name of a built-in effect is asked about, too: the program may have it.
+            let name = spec.effect.name();
             match self.named(name, scope, Form::InBraces) {
-                Named::Effect => read.effects.insert_spec(spec.clone()),
+                Named::Effect(effect) => read.effects.insert_spec(EffectSpec {
+                    effect,
+                    ..spec.clone()
+                }),
                 Named::Alias(alias) => {
                     let taken = self.take(alias, name, scope.within, &mut read, expanded);
                     // What is written beside an alias would not be held to. One that cannot be
@@ -358,8 +409,15 @@ impl Names {
             return Named::Unresolved(Why::TypeArguments);
         }
         if let Form::InBraces = form {
-            if scope.of_fn.iter().any(|param| param == name) {
-                return Named::Effect;
+            let params = scope.of_fn.iter().map(String::as_str);
+            if let Some(param) = declared_as(name, params) {
+                return Named::Effect(Effect::Custom(param.to_string()));
+            }
+            let built_in = Effect::parse(name);
+            if !matches!(built_in, Effect::Custom(_)) {
+                let own = declared_as(name, self.declared());
+                let own = own.map(|own| Effect::Custom(own.to_string()));
+                return Named::Effect(own.unwrap_or(built_in));
             }
             if scope.of_block.iter().any(|param| param == name) {
                 return Named::Unresolved(Why::ParamOfBlock);
@@ -408,11 +466,17 @@ impl Names {
         let is_effect = modules
             .iter()
             .any(|module| self.effects.contains(&(module.clone(), short.to_string())));
-        is_effect.then(|| {
-            Named::Unresolved(match form {
+        if is_effect {
+            return Some(Named::Unresolved(match form {
                 Form::InBraces => Why::PathToEffect(short.to_string()),
-                Form::Bare => Why::NotAnAlias,
-            })
+                Form::Bare => Why::NotAnAlias(short.to_string()),
+            }));
+        }
+        // `std::Clock`: the one of rsfx, whatever the program declares.
+        let of_rsfx = Effect::of_rsfx(short).filter(|_| prefix == "std")?;
+        Some(match form {
+            Form::InBraces => Named::Effect(of_rsfx),
+            Form::Bare => Named::Unresolved(Why::NotAnAlias(format!("std::{short}"))),
         })
     }
 
@@ -422,12 +486,16 @@ impl Names {
         if let Some(alias) = around {
             return Some(said_by(alias));
         }
-        let is_effect = Given::from_name(name).is_some()
-            || self.effects.iter().any(|(_, effect)| effect == name);
-        if let Form::InBraces = form
-            && is_effect
-        {
-            return Some(Named::Effect);
+        let given = Given::from_name(name);
+        let is_declared = self.declared().any(|effect| effect == name);
+        let is_effect = is_declared || given.is_some();
+        if let Form::InBraces = form {
+            if is_declared {
+                return Some(Named::Effect(Effect::Custom(name.to_string())));
+            }
+            if let Some(given) = given {
+                return Some(Named::Effect(given.into()));
+            }
         }
         // By their keys, so by their modules.
         let others: Vec<&Alias> = self
@@ -448,7 +516,8 @@ impl Names {
         }
         let is_built_in = !matches!(Effect::parse(name), Effect::Custom(_));
         let is_param = scope.of_fn.iter().any(|param| param == name);
-        (is_effect || is_built_in || is_param).then_some(Named::Unresolved(Why::NotAnAlias))
+        (is_effect || is_built_in || is_param)
+            .then(|| Named::Unresolved(Why::NotAnAlias(name.to_string())))
     }
 
     fn alias_at(&self, module: &str, name: &str, within: Option<&Key>) -> Option<&Alias> {
@@ -841,5 +910,353 @@ mod tests {
         accepted(
             "mod gone;\n#[effect]\ntrait Store { fn put(&mut self); }\nfn f() with Store { Store::put(); }\n",
         );
+    }
+
+    /// A program with an `#[effect]` called `name`, and a function `f` under it that does `body`.
+    fn under(name: &str, body: &str) -> String {
+        format!(
+            "#[effect]\ntrait {name} {{ fn go(&self); }}\nfn f() with {{ {name} }} {{ {body} }}\n"
+        )
+    }
+
+    const CLOCK: &str = "#[effect]\ntrait Clock { fn now(&self) -> std::time::SystemTime; }\n";
+
+    #[test]
+    fn an_effect_of_the_program_does_not_stand_for_the_standard_library() {
+        let clock = |name: &str| {
+            format!(
+                "#[effect]\ntrait {name} {{ fn now(&self) -> u64; }}\nstruct Fixed;\nimpl {name} for Fixed {{ fn now(&self) -> u64 {{ 1 }} }}\nfn stamp() -> std::time::SystemTime with {{ {name} }} {{ std::time::SystemTime::now() }}\nfn main() {{ using {name} = Fixed; stamp(); }}\n"
+            )
+        };
+        let calls = "E0101 5: function `stamp` calls function `std::time::SystemTime::now` requiring effect";
+        assert_eq!(
+            said(&clock("Clock")),
+            [format!(
+                "{calls} `std::Clock`, which is not declared in `with {{ ... }}`; `Clock` is an `#[effect]` of the program, and does not stand for it"
+            )]
+        );
+        assert_eq!(
+            said(&clock("Timer")),
+            [format!(
+                "{calls} `Clock`, which is neither declared in `with {{ ... }}` nor provided by `using Clock = ...`"
+            )]
+        );
+
+        let atomic = "std::sync::atomic::AtomicU64";
+        let kept = format!("static N: {atomic} = {atomic}::new(0);\n");
+        for (name, body, built_in) in [
+            ("Fs", "let _ = std::fs::read(\"x\");", "FS"),
+            ("FS", "let _ = std::fs::read(\"x\");", "FS"),
+            (
+                "Net",
+                "let _ = std::net::TcpStream::connect(\"a:1\");",
+                "Net",
+            ),
+            (
+                "Blocking",
+                "std::thread::sleep(std::time::Duration::ZERO);",
+                "Blocking",
+            ),
+            ("Env", "let _ = std::env::var(\"x\");", "Env"),
+            ("Process", "std::process::exit(0);", "Process"),
+            ("Thread", "std::thread::yield_now();", "Thread"),
+            (
+                "Random",
+                "let _ = std::collections::hash_map::RandomState::new();",
+                "Random",
+            ),
+            (
+                "Static",
+                "N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);",
+                "Static",
+            ),
+        ] {
+            one(
+                &format!("{}{kept}", under(name, body)),
+                "E0101 3: function `f` ",
+                &format!(
+                    "requiring effect `std::{built_in}`, which is not declared in `with {{ ... }}`; `{name}` is an `#[effect]` of the program, and does not stand for it"
+                ),
+            );
+        }
+        one(
+            &under("Console", "println!(\"x\");"),
+            "E0101 3: function `f` calls macro `println` requiring effect `std::Console`",
+            "`Console` is an `#[effect]` of the program",
+        );
+        assert_eq!(
+            said(
+                "#[effect]\ntrait Store { fn put(&self); }\nfn stamp<Clock: Store>() -> std::time::SystemTime with { Clock } { std::time::SystemTime::now() }\n"
+            ),
+            [
+                "E0101 3: function `stamp` calls function `std::time::SystemTime::now` requiring effect `std::Clock`, which is not declared in `with { ... }`; `Clock` is a type parameter of the function, and does not stand for it"
+            ]
+        );
+        accepted(&format!(
+            "{CLOCK}fn f() -> std::time::SystemTime with {{ std::Clock }} {{ std::time::SystemTime::now() }}\n"
+        ));
+    }
+
+    #[test]
+    fn a_declared_name_stands_for_the_effect_of_the_program() {
+        use crate::domain::ast::{Effect, Item};
+        use crate::domain::std_effects::std_effect;
+
+        for name in [
+            "Console", "Fs", "FS", "Clock", "Net", "STM", "Stm", "Async", "Blocking", "Alloc",
+            "Env", "Process", "Thread", "Random", "Static", "Ffi",
+        ] {
+            let program = parse_program(&under(name, "")).unwrap();
+            let Some(Item::Function(f)) = program.items.last() else {
+                panic!("{name}: {:?}", program.items);
+            };
+            assert_eq!(
+                f.effects.iter().collect::<Vec<_>>(),
+                [&Effect::Custom(name.to_string())],
+                "{name}"
+            );
+            let taken = Effect::of_rsfx(name).and_then(|of_rsfx| program.taken.get(&of_rsfx));
+            assert_eq!(taken.map(String::as_str), Some(name), "{name}");
+        }
+        for path in [
+            "std::fs::read",
+            "std::net::TcpStream::connect",
+            "std::io::stdout",
+            "std::time::SystemTime::now",
+            "std::env::var",
+            "std::process::exit",
+            "std::thread::sleep",
+            "std::thread::spawn",
+            "std::collections::hash_map::RandomState::new",
+        ] {
+            let parts: Vec<String> = path.split("::").map(str::to_string).collect();
+            let effect = std_effect(&parts);
+            assert!(
+                matches!(&effect, Some(effect) if !matches!(effect, Effect::Custom(_))),
+                "{path}: {effect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_handler_and_what_says_std_reach_outside_beside_an_effect_of_the_same_name() {
+        let real = format!(
+            "{CLOCK}struct Real;\nfn read() -> std::time::SystemTime with {{ std::Clock }} {{ std::time::SystemTime::now() }}\nimpl Clock for Real {{ fn now(&self) -> std::time::SystemTime {{ let _ = std::time::SystemTime::now(); read() }} }}\nfn main() with {{ Console, std::Clock }} {{ using Clock = Real; println!(\"{{:?}}\", Clock::now()); }}\n"
+        );
+        accepted(&real);
+        for (user, part) in [
+            (
+                "fn bare() -> std::time::SystemTime with { Clock } { std::time::SystemTime::now() }",
+                "function `bare` calls function `std::time::SystemTime::now` requiring effect `std::Clock`",
+            ),
+            (
+                "fn through() -> std::time::SystemTime with { Clock } { read() }",
+                "requiring effect `std::Clock`",
+            ),
+        ] {
+            one(&format!("{real}{user}\n"), "E0101 ", part);
+        }
+    }
+
+    #[test]
+    fn both_effects_of_a_name_are_written_side_by_side() {
+        accepted(&format!(
+            "{CLOCK}fn both() -> std::time::SystemTime with {{ Clock, std::Clock }} {{ let _ = Clock::now(); std::time::SystemTime::now() }}\n"
+        ));
+        accepted(&format!(
+            "{CLOCK}type Real = {{ std::Clock }};\nfn a() with Real {{ let _ = std::time::SystemTime::now(); }}\nfn b() with {{ Real }} {{ a() }}\n"
+        ));
+        one(
+            &format!(
+                "{CLOCK}#[allow_effects(Clock)]\nmod low {{ pub fn read() with {{ std::Clock }} {{}} }}\n"
+            ),
+            "E0401 ",
+            "declares effect `std::Clock`",
+        );
+        one(
+            &format!(
+                "{CLOCK}#[allow_effects(std::Clock)]\nmod low {{ pub fn tick() with {{ Clock }} {{}} }}\n"
+            ),
+            "E0401 ",
+            "declares effect `Clock`",
+        );
+        accepted(&format!(
+            "{CLOCK}#[allow_effects(std::Clock)]\nmod low {{ pub fn read() with {{ std::Clock }} {{}} }}\n"
+        ));
+    }
+
+    #[test]
+    fn std_before_a_name_is_the_effect_that_the_name_alone_is_where_none_is_declared() {
+        accepted(
+            "fn a() with { Clock } { let _ = std::time::SystemTime::now(); }\nfn b() with { std::Clock } { let _ = std::time::SystemTime::now(); a(); }\nfn c() with { Clock } { b() }\n",
+        );
+        one("fn f() with { std::Nope } {}\n", "E0103 1: ", "std::Nope");
+        one(
+            "fn f() with std::Clock {}\n",
+            "E0103 1: ",
+            "write it as `with { std::Clock }`",
+        );
+        accepted(
+            "mod std { pub type Clock = { Console }; }\nfn f() with { std::Clock } { println!(\"x\"); }\n",
+        );
+    }
+
+    #[test]
+    fn what_a_macro_of_the_program_does_is_not_covered_by_an_effect_of_the_same_name() {
+        one(
+            "#[effect]\ntrait Console { fn go(&self); }\nmacro_rules! shout { () => { println!(\"x\") } }\nfn f() with { Console } { shout!(); }\n",
+            "E0101 4: ",
+            "calls macro `shout` requiring effect `std::Console`",
+        );
+    }
+
+    #[test]
+    fn what_is_forbidden_of_a_built_in_effect_is_forbidden_of_its_name() {
+        let effect = |name: &str| format!("#[effect]\ntrait {name} {{ fn go(&self); }}\n");
+        one(
+            &format!("{}fn f() with {{ Fs, STM }} {{}}\n", effect("Fs")),
+            "E0102 3: ",
+            "`STM`",
+        );
+        one(
+            &format!(
+                "{}async fn f() with {{ Blocking }} {{}}\n",
+                effect("Blocking")
+            ),
+            "E0204 3: ",
+            "`Blocking`",
+        );
+        one(
+            &format!(
+                "{}#[no_alloc]\nfn f() with {{ Alloc }} {{}}\n",
+                effect("Alloc")
+            ),
+            "E0404 ",
+            "declares `Alloc` effect",
+        );
+        one(
+            &format!("{}fn f() with {{ STM, Console }} {{}}\n", effect("STM")),
+            "E0102 3: ",
+            "declares `STM` together with external IO effect `Console`",
+        );
+        one(
+            &format!(
+                "{}fn f() with {{ Async, Blocking }} {{}}\n",
+                effect("Async")
+            ),
+            "E0204 3: ",
+            "declares `Blocking`",
+        );
+        // Of what is called, too.
+        one(
+            &format!(
+                "{}fn slow() with {{ Blocking }} {{}}\nfn f() with {{ Blocking }} {{ let _task = async {{ slow(); }}; }}\n",
+                effect("Blocking")
+            ),
+            "E0204 4: ",
+            "calls `slow`, which has the effect `Blocking`, in `async` code",
+        );
+        let mut of_callee = said(&format!(
+            "{}fn make() with {{ Alloc }} {{}}\n#[no_alloc]\nfn f() with {{}} {{ make(); }}\n",
+            effect("Alloc")
+        ));
+        of_callee.retain(|said| said.starts_with("E0404 "));
+        assert_eq!(
+            of_callee,
+            [
+                "E0404 5: function `f` is marked `#[no_alloc]` and cannot call `make`, which allocates: `make` -> declares `Alloc` (line 3)"
+            ]
+        );
+    }
+
+    #[test]
+    fn what_is_forbidden_names_the_effect_of_rsfx_as_std_where_its_name_is_taken() {
+        let effect = |name: &str| format!("#[effect]\ntrait {name} {{ fn go(&self); }}\n");
+        for (name, rest, start, part) in [
+            (
+                "Fs",
+                "fn f() with { std::Fs, STM } {}",
+                "E0102 3: ",
+                "declares `STM` together with external IO effect `std::FS`",
+            ),
+            (
+                "STM",
+                "fn f() with { std::STM, Console } {}",
+                "E0102 3: ",
+                "declares `std::STM` together with external IO effect `Console`",
+            ),
+            (
+                "Blocking",
+                "async fn f() with { std::Blocking } {}",
+                "E0204 3: ",
+                "declares `std::Blocking`; ",
+            ),
+            (
+                "Blocking",
+                "fn slow() with { std::Blocking } {}\nfn f() with { std::Blocking } { let _task = async { slow(); }; }",
+                "E0204 4: ",
+                "calls `slow`, which has the effect `std::Blocking`, in `async` code",
+            ),
+            (
+                "Alloc",
+                "#[no_alloc]\nfn f() with { std::Alloc } {}",
+                "E0404 ",
+                "declares `std::Alloc` effect",
+            ),
+        ] {
+            one(&format!("{}{rest}\n", effect(name)), start, part);
+        }
+        let mut of_callee = said(&format!(
+            "{}fn make() with {{ std::Alloc }} {{}}\n#[no_alloc]\nfn f() with {{}} {{ make(); }}\n",
+            effect("Alloc")
+        ));
+        of_callee.retain(|said| said.starts_with("E0404 "));
+        assert_eq!(
+            of_callee,
+            [
+                "E0404 5: function `f` is marked `#[no_alloc]` and cannot call `make`, which allocates: `make` -> declares `std::Alloc` (line 3)"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_handler_with_the_other_effect_of_the_name_is_told_which_is_which() {
+        for (operation, handler) in [("Clock", "std::Clock"), ("std::Clock", "Clock")] {
+            one(
+                &format!(
+                    "{CLOCK}#[effect]\ntrait Log {{ fn put(&self) with {{ {operation} }}; }}\nstruct X;\nimpl Log for X {{ fn put(&self) with {{ {handler} }} {{}} }}\n"
+                ),
+                "E0109 6: ",
+                &format!(
+                    "method `put` has `with {{ {handler} }}`, but `Log` declares it with `{{ {operation} }}`"
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn an_effect_struct_of_the_name_holds_its_ports_and_no_more() {
+        let net = "#[effect]\ntrait Wire { fn send(&self); }\n#[effect]\nstruct Net<'a> { pub wire: &'a dyn Wire }\nimpl<'a> Net<'a> { pub fn go(&self) { self.wire.send() } }\nfn run() with { Net } { Net::go() }\n";
+        accepted(net);
+        one(
+            &format!(
+                "{net}fn bad() with {{ Net }} {{ let _ = std::net::TcpStream::connect(\"a:1\"); }}\n"
+            ),
+            "E0101 ",
+            "requiring effect `std::Net`, which is not declared in `with { ... }`; `Net` is an `#[effect]` of the program",
+        );
+    }
+
+    #[test]
+    fn the_programs_made_from_a_program_keep_the_names_it_has_taken() {
+        use crate::domain::macros::expanded;
+        use crate::domain::symbols::Symbols;
+        use crate::domain::test_code::without_tests;
+
+        let program = parse_program(&under("Clock", "")).unwrap();
+        assert!(!program.taken.is_empty());
+        let symbols = Symbols::of(&program);
+        assert_eq!(expanded(&program, &symbols).taken, program.taken);
+        assert_eq!(without_tests(&program).taken, program.taken);
     }
 }

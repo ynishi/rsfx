@@ -56,6 +56,7 @@ pub fn expanded(program: &Program, symbols: &Symbols) -> Program {
         file: program.file.clone(),
         items,
         mocks: program.mocks.clone(),
+        taken: program.taken.clone(),
     }
 }
 

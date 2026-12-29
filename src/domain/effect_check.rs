@@ -17,7 +17,7 @@ use crate::domain::no_alloc::check_no_alloc;
 use crate::domain::no_swallow::check_no_swallow;
 use crate::domain::no_wildcard_match::check_no_wildcard_match;
 use crate::domain::seal_fields::check_seal_fields;
-use crate::domain::symbols::{Home, Placed, Symbols, Ty, names_of, submodule};
+use crate::domain::symbols::{Home, Open, Placed, Symbols, Ty, names_of, submodule};
 use crate::domain::trait_impls::{StdTrait, TraitImpl, derived, impls_for_linear};
 
 /// Verify effect containment, STM isolation, linear resource consumption (1-to-1), that a
@@ -79,12 +79,16 @@ pub fn check_with(program: &Program, symbols: &Symbols) -> Vec<Diagnostic> {
         check_handed_ports(&placed, symbols, &ceilings, &mut diagnostics);
 
         // STM isolation: STM cannot mix external IO effects.
-        if func.effects.contains(&Effect::Stm) {
+        let declared = |built_in: Effect| func.effects.iter().find(|e| e.has_name_of(&built_in));
+        if let Some(stm) = declared(Effect::Stm) {
+            let open = symbols.open_effects(func, &placed.module);
+            let stm = symbols.shown(stm, &open);
             for eff in func.effects.iter().filter(|eff| eff.is_external_io()) {
+                let eff = symbols.shown(eff, &open);
                 diagnostics.push(Diagnostic::new(
                     "E0102",
                     format!(
-                        "function `{}` declares `STM` together with external IO effect `{eff}`",
+                        "function `{}` declares `{stm}` together with external IO effect `{eff}`",
                         func.name
                     ),
                     func.span.line,
@@ -93,13 +97,15 @@ pub fn check_with(program: &Program, symbols: &Symbols) -> Vec<Diagnostic> {
         }
 
         // Async / Blocking exclusion: async functions cannot declare `Blocking` directly.
-        let is_async = func.effects.contains(&Effect::Async)
+        let is_async = declared(Effect::Async).is_some()
             || func.visibility.split_whitespace().any(|w| w == "async");
-        if is_async && func.effects.contains(&Effect::Blocking) {
+        if is_async && let Some(blocking) = declared(Effect::Blocking) {
+            let open = symbols.open_effects(func, &placed.module);
+            let blocking = symbols.shown(blocking, &open);
             diagnostics.push(Diagnostic::new(
                 "E0204",
                 format!(
-                    "async function `{}` declares `Blocking`; offload blocking work via a dedicated handler",
+                    "async function `{}` declares `{blocking}`; offload blocking work via a dedicated handler",
                     func.name
                 ),
                 func.span.line,
@@ -134,8 +140,11 @@ pub fn check_with(program: &Program, symbols: &Symbols) -> Vec<Diagnostic> {
     diagnostics
 }
 
-/// Two `#[effect]` declarations that stand for one [`Effect`] and are not the same (`E0114`): each
-/// is said at the later one, with the place of the first.
+/// Two `#[effect]` declarations that have one name and are not the same (`E0114`): each is said at
+/// the later one, with the place of the first. `Fs` and `FS`, the names of one built-in effect,
+/// count as one name ([`Effect::parse`] reads them as that one): a `with` and a `using` take
+/// either of them for an effect that is declared by the other, so that with two such effects it is
+/// not settled which is meant.
 ///
 /// An effect is known by its name alone, so what is known of one of the two would be said of the
 /// other. They are not the same where they are in modules of two paths, are written with two names
@@ -149,16 +158,16 @@ pub fn effects_declared_twice(program: &Program) -> Vec<Diagnostic> {
     let symbols = LazyCell::new(|| Symbols::of(program));
     let mut all = Vec::new();
     declared_effects(program, "", None, &mut all);
-    let mut firsts: BTreeMap<&Effect, &DeclaredEffect<'_>> = BTreeMap::new();
+    let mut firsts: BTreeMap<Effect, &DeclaredEffect<'_>> = BTreeMap::new();
     let mut diagnostics = Vec::new();
     for later in &all {
-        let first = *firsts.entry(&later.effect).or_insert(later);
+        let first = *firsts.entry(Effect::parse(later.name)).or_insert(later);
         let (name, first_name) = (later.name, first.name);
         let module = module_said(&first.module);
         let place = first.place();
         let message = if name != first_name {
             format!(
-                "effect `{name}` is the same built-in effect as `{first_name}`, which is declared in {module} ({place}): keep one of them"
+                "effect `{name}` has the name of the same built-in effect as `{first_name}`, which is declared in {module} ({place}): keep one of them"
             )
         } else if later.module != first.module {
             format!(
@@ -183,7 +192,6 @@ pub fn effects_declared_twice(program: &Program) -> Vec<Diagnostic> {
 
 /// One `#[effect]` declaration, and where it is.
 struct DeclaredEffect<'a> {
-    effect: Effect,
     name: &'a str,
     module: String,
     file: Option<&'a str>,
@@ -336,19 +344,9 @@ fn declared_effects<'a>(
 ) {
     let file = program.file.as_deref().or(within);
     for item in &program.items {
-        let (effect, name, span, known) = match item {
-            Item::EffectTrait(decl) => (
-                decl.effect.clone(),
-                &decl.name,
-                decl.span,
-                KnownEffect::of_trait(decl),
-            ),
-            Item::EffectStruct(decl) => (
-                Effect::parse(&decl.name),
-                &decl.name,
-                decl.span,
-                KnownEffect::of_struct(decl),
-            ),
+        let (name, span, known) = match item {
+            Item::EffectTrait(decl) => (&decl.name, decl.span, KnownEffect::of_trait(decl)),
+            Item::EffectStruct(decl) => (&decl.name, decl.span, KnownEffect::of_struct(decl)),
             Item::ModInline { name, program, .. } => {
                 declared_effects(program, &submodule(module, name), file, all);
                 continue;
@@ -356,7 +354,6 @@ fn declared_effects<'a>(
             _ => continue,
         };
         all.push(DeclaredEffect {
-            effect,
             name,
             module: module.to_string(),
             file,
@@ -396,18 +393,19 @@ fn check_handler(placed: &Placed<'_>, symbols: &Symbols, diagnostics: &mut Vec<D
             if !func.unresolved.is_empty() || !op.given_is_whole || op.given == func.effects {
                 return;
             }
+            let open = symbols.open_effects(func, &placed.module);
             format!(
                 "method `{}` has `with {{ {} }}`, but `{effect}` declares it with `{{ {} }}`",
                 func.name,
-                say(&func.effects),
-                say(&op.given)
+                say(&func.effects, symbols, &open),
+                say(&op.given, symbols, &Open::new())
             )
         }
     };
     diagnostics.push(Diagnostic::new("E0109", message, func.span.line));
 }
 
-fn say(effects: &EffectSet) -> String {
+fn say(effects: &EffectSet, symbols: &Symbols, open: &Open) -> String {
     let specs = effects.specs().map(|spec| {
         let mut front = String::new();
         let mut behind = String::new();
@@ -419,7 +417,7 @@ fn say(effects: &EffectSet) -> String {
                 }
             }
         }
-        format!("{front}{}{behind}", spec.effect)
+        format!("{front}{}{behind}", symbols.shown(&spec.effect, open))
     });
     specs.collect::<Vec<_>>().join(", ")
 }
@@ -520,7 +518,11 @@ fn check_port_structs(
     let file = program.file.as_deref().or(within);
     for item in &program.items {
         match item {
-            Item::EffectStruct(decl) if symbols.held_in(&Effect::parse(&decl.name)).is_empty() => {
+            Item::EffectStruct(decl)
+                if symbols
+                    .held_in(&Effect::Custom(decl.name.clone()))
+                    .is_empty() =>
+            {
                 let message = format!(
                     "`#[effect] struct {}` holds no port: none of its fields names an `#[effect] trait`",
                     decl.name

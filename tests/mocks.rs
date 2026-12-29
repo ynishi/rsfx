@@ -115,6 +115,16 @@ fn a_usecase_is_tried_on_many_states_of_its_store() {
 }
 
 #[test]
+fn the_mock_of_an_effect_of_the_program_is_none_for_the_one_of_rsfx_with_its_name() {
+    let program = "#[effect] trait Clock { fn now(&self) -> u64; }\nfn f(n: u64) -> u64 with { std::Clock } ensures result == n { let _ = std::time::SystemTime::now(); n }";
+    let (_, text) = rsfx("std-name", "test", program);
+    assert!(
+        text.contains("SKIPPED f: it has the effect `std::Clock`, for which there is no mock"),
+        "{text}"
+    );
+}
+
+#[test]
 fn a_mock_that_cannot_stand_for_its_effect_is_said() {
     let ports = "#[effect] trait A { fn a(&self) -> u64; }\n#[effect] trait B { fn b(&mut self) -> u64; }\n";
     let uses = "fn f() -> u64 with { A, mut B } ensures result < 9 { A::a() + B::b() }\n";
