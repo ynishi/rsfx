@@ -10,7 +10,9 @@ fn write_files(name: &str, files: &[(&str, &str)]) -> PathBuf {
         .join(name);
     std::fs::create_dir_all(&dir).unwrap();
     for (rel, text) in files {
-        std::fs::write(dir.join(rel), text).unwrap();
+        let path = dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
     }
     dir
 }
@@ -313,7 +315,7 @@ fn the_uses_of_the_modules_around_are_followed() {
             "module `app` references forbidden module `low`, where `f` leads (not listed in `#[deps(...)]`)",
             "module `app` references forbidden module `low`, where `LIMIT` leads (not listed in `#[deps(...)]`)",
             "module `app` references forbidden module `low` (not listed in `#[deps(...)]`)",
-            "module `brought` imports forbidden module `low`, where `crate::f` leads (not listed in `#[deps(...)]`)",
+            "module `brought` imports forbidden module `low`, where `crate::f` leads (not listed in `#[deps(...)]` of `app`)",
         ],
     );
 }
@@ -876,7 +878,7 @@ mod app {
 
     #[deps(mid)]
     pub mod own {
-        pub fn a() { crate::mid::f(); }
+        pub fn a() { crate::mid::f(); } // SAID
         pub fn b() { crate::low::f(); } // SAID
     }
 }
@@ -885,8 +887,268 @@ fn main() {}
 "#;
 
 #[test]
-fn a_module_inside_is_held_to_its_own_list() {
-    check("inside", INSIDE);
+fn a_module_inside_is_held_to_its_list_and_to_those_around_it() {
+    let said = check("inside", INSIDE);
+    assert_says(
+        &said,
+        &[
+            "module `own` references forbidden module `mid` (not listed in `#[deps(...)]` of `app`)",
+            "module `own` references forbidden module `low` (not listed in `#[deps(...)]`)",
+        ],
+    );
+}
+
+const WIDENED: &str = r#"
+mod low {
+    pub fn f() {}
+}
+
+#[deps()]
+mod app {
+    #[deps(low)]
+    pub mod inner {
+        pub use crate::low::f; // SAID
+    }
+
+    pub fn a() {
+        inner::f();
+    }
+}
+
+fn main() {
+    app::a();
+}
+"#;
+
+const NARROWED: &str = r#"
+mod low { pub fn f() {} }
+mod mid { pub fn f() {} }
+
+#[deps(low, mid)]
+mod app {
+    #[deps(low)]
+    pub mod inner {
+        pub fn a() { crate::low::f(); }
+        pub fn b() { crate::mid::f(); } // SAID
+    }
+}
+
+fn main() {}
+"#;
+
+#[test]
+fn a_list_inside_narrows_and_never_widens() {
+    let said = check("widened", WIDENED);
+    assert_says(
+        &said,
+        &["module `inner` imports forbidden module `low` (not listed in `#[deps(...)]` of `app`)"],
+    );
+    let said = check("narrowed", NARROWED);
+    assert_says(
+        &said,
+        &["module `inner` references forbidden module `mid` (not listed in `#[deps(...)]`)"],
+    );
+}
+
+#[test]
+fn each_list_that_refuses_a_path_says_it_the_nearest_first() {
+    let src = r#"
+mod low { pub fn f() {} }
+
+#[deps()]
+mod app {
+    #[deps()]
+    pub mod inner {
+        pub fn a() { crate::low::f(); }
+    }
+}
+
+fn main() {}
+"#;
+    let dir = write_files("both", &[("main.rsfx", src)]);
+    let (ok, said) = rsfx(&dir, &["check", "main.rsfx"]);
+    assert!(!ok, "{said}");
+    assert_eq!(lines_of(&said, "E0402"), [8, 8], "{said}");
+    let own = said
+        .find("module `inner` references forbidden module `low` (not listed in `#[deps(...)]`)");
+    let around = said.find(
+        "module `inner` references forbidden module `low` (not listed in `#[deps(...)]` of `app`)",
+    );
+    assert!(own.is_some() && around.is_some() && own < around, "{said}");
+
+    // Listed in both, it is free.
+    check(
+        "both-listed",
+        "mod low { pub fn f() {} }\n\n#[deps(low)]\nmod app {\n    #[deps(low)]\n    pub mod inner {\n        pub fn a() { crate::low::f(); }\n    }\n}\n\nfn main() {}\n",
+    );
+}
+
+const SIBLING: &str = r#"
+#[deps()]
+mod app {
+    pub mod db { pub fn f() {} }
+
+    #[deps(db)]
+    pub mod web {
+        pub fn a() { super::db::f(); }
+    }
+}
+
+fn main() {}
+"#;
+
+const SIBLING_NOT_LISTED: &str = r#"
+#[deps()]
+mod app {
+    pub mod db { pub fn f() {} }
+
+    #[deps()]
+    pub mod web {
+        pub fn a() { super::db::f(); } // SAID
+    }
+}
+
+fn main() {}
+"#;
+
+const SIBLING_OF_A_NAME: &str = r#"
+mod db { pub fn f() {} }
+
+#[deps()]
+mod app {
+    pub mod db { pub fn f() {} }
+
+    #[deps(db)]
+    pub mod web {
+        pub fn a() { crate::db::f(); } // SAID
+        pub fn b() { super::db::f(); }
+    }
+}
+
+fn main() {}
+"#;
+
+#[test]
+fn what_is_free_is_told_for_each_list_by_itself() {
+    check("sibling", SIBLING);
+    let said = check("sibling-not-listed", SIBLING_NOT_LISTED);
+    assert_says(
+        &said,
+        &[
+            "module `web` references forbidden module `app::db` (not listed in `#[deps(...)]`; list it as `db`)",
+        ],
+    );
+    let said = check("sibling-of-a-name", SIBLING_OF_A_NAME);
+    assert_says(
+        &said,
+        &["module `web` references forbidden module `db` (not listed in `#[deps(...)]` of `app`)"],
+    );
+}
+
+const DEEP: &str = r#"
+mod low { pub fn f() {} }
+
+mod out {
+    #[deps()]
+    pub mod app {
+        pub mod plain {
+            #[deps(low)]
+            pub mod deep {
+                pub fn a() { crate::low::f(); } // SAID
+            }
+        }
+    }
+}
+
+fn main() {}
+"#;
+
+#[test]
+fn the_list_of_a_module_further_out_is_held_and_named_from_the_root() {
+    let said = check("deep", DEEP);
+    assert_says(
+        &said,
+        &[
+            "module `deep` references forbidden module `low` (not listed in `#[deps(...)]` of `out::app`)",
+        ],
+    );
+}
+
+const USE_AROUND: &str = r#"
+mod low { pub fn f() {} }
+
+#[deps()]
+mod app {
+    use crate::low::f; // SAID
+
+    #[deps()]
+    pub mod inner {
+        pub fn a() { super::f(); } // SAID
+    }
+}
+
+fn main() {}
+"#;
+
+const USE_OF_TWO_LISTS: &str = r#"
+mod low {
+    pub fn f() {}
+    pub fn g() {}
+}
+
+#[deps()]
+mod app {
+    use crate::low::f; // SAID
+
+    #[deps(low)]
+    pub mod inner {
+        use crate::{app::f, low::g}; // SAID
+    }
+}
+
+fn main() {}
+"#;
+
+#[test]
+fn a_use_of_a_module_around_is_followed_for_each_list_by_itself() {
+    let said = check("use-around", USE_AROUND);
+    assert_says(
+        &said,
+        &[
+            "module `app` imports forbidden module `low` (not listed in `#[deps(...)]`)",
+            "module `inner` references forbidden module `low`, where `super::f` leads (not listed in `#[deps(...)]`)",
+        ],
+    );
+    let said = check("use-of-two-lists", USE_OF_TWO_LISTS);
+    assert_says(
+        &said,
+        &["module `inner` imports forbidden module `low` (not listed in `#[deps(...)]` of `app`)"],
+    );
+}
+
+#[test]
+fn a_module_in_a_file_inside_is_held_to_the_list_around_it() {
+    let inner = "pub fn a() { crate::low::f(); } // SAID\n";
+    let app = "#[deps(low)]\npub mod inner;\n";
+    let main = "mod low { pub fn f() {} }\n\n#[deps()]\nmod app;\n\nfn main() {}\n";
+    let dir = write_files(
+        "file-inside",
+        &[
+            ("main.rsfx", main),
+            ("app.rsfx", app),
+            ("app/inner.rsfx", inner),
+        ],
+    );
+    let (ok, said) = rsfx(&dir, &["check", "main.rsfx"]);
+    assert!(!ok, "{said}");
+    assert_eq!(lines_of(&said, "E0402"), marked(inner), "{said}");
+    assert_says(
+        &said,
+        &[
+            "inner.rsfx:1:",
+            "module `inner` references forbidden module `low` (not listed in `#[deps(...)]` of `app`)",
+        ],
+    );
 }
 
 #[test]
@@ -937,5 +1199,25 @@ fn a_head_that_cannot_be_read_is_said() {
             &said,
             &["rsfx cannot read this item, so it cannot check it"],
         );
+    }
+}
+
+#[test]
+fn a_head_that_cannot_be_read_is_said_once_under_two_lists() {
+    for (name, item) in [
+        ("struct-twice", "#[linear] struct S { x: }"),
+        ("impl-twice", "impl S T { fn f(&self) {} }"),
+    ] {
+        let src = format!(
+            "#[deps()]\nmod app {{\n    #[deps()]\n    pub mod inner {{\n        {item}\n    }}\n}}\n\nfn main() {{}}\n"
+        );
+        let dir = write_files(name, &[("main.rsfx", src.as_str())]);
+        let (ok, said) = rsfx(&dir, &["check", "main.rsfx"]);
+        assert!(!ok, "{said}");
+        assert!(lines_of(&said, "E0001").contains(&5), "{said}");
+        let times = said
+            .matches("rsfx cannot read this item, so it cannot check it")
+            .count();
+        assert_eq!(times, 1, "{said}");
     }
 }
