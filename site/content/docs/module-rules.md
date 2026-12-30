@@ -22,9 +22,23 @@ An attribute on a `mod` says what the code in it may do, or what is left to it a
 
 **`#[deps(...)]`** lists the modules of the program that this one may use; `#[deps()]` allows none. What counts is the first module a path leads into that is not free. Free are the module with the attribute, those inside of it and those around it, up to the root; crates and `std` need no entry either. To use another module that the list does not have is `E0402`: in a `use` of any form, in the head or the body of a function, in a type, a contract or the arguments of a macro, and in a `macro_rules!` of the module. The list names a module by its last name.
 
-A path is followed through the `use`s of the modules around: where the root has `use low::f;`, both `crate::f` and the `f` that `use super::*;` brings lead to `low`. What a listed module says again with `pub use` counts as its own. A `use` that leads outside is reported once, at the `use`.
+A path is followed through the `use`s of the modules around: where the root has `use low::f;`, both `crate::f` and the `f` that `use super::*;` brings lead to `low`. What a listed module says again with `pub use` counts as its own. A `use` that leads outside is reported once for each list, at the `use`.
 
-A module without the attribute may use all, and a module inside with a list of its own is held to that one. Not looked at are the names of effects (`with { Store }`), attributes, what `quote!` is given, paths that start with `::` or with the name of an `extern crate self as me;`, and what only a macro of another crate makes.
+A module with no `#[deps(...)]` on it or around it may use all. A module inside is held to its own list and to each list around it, so that its own list can narrow what is allowed, and not widen it. Where a list of a module around refuses, the message says which module that is:
+
+```rust
+#[deps()]
+mod app {
+    #[deps(low)]
+    pub mod inner {
+        pub use crate::low::f; // E0402: not listed in `#[deps(...)]` of `app`
+    }
+}
+```
+
+What is free is told for each list by itself: two modules inside of `app` need no entry in the list of `app`, but one that has a list of its own has to list the other to use it. What only one module of a layer is to use has to go to a module outside of the layer: a name in the outer list is there for each module inside that has no narrower list of its own.
+
+Not looked at are the names of effects (`with { Store }`), attributes, what `quote!` is given, paths that start with `::` or with the name of an `extern crate self as me;`, and what only a macro of another crate makes.
 
 **`#[allow_effects(...)]`** is the ceiling of the effects: a function that declares another one is `E0401`, also where it is private. `Store` alone allows no `mut Store`; write `mut Store`, or the name of an alias that has it. `#[allow_effects()]` keeps a module pure. As a function has to declare what it does (`E0101`), nothing goes past it unseen.
 

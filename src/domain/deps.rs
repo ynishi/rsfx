@@ -1,17 +1,21 @@
 //! `#[deps(a, b)]` on a `mod`: the other modules of the program that the module, and those inside
 //! of it, may use ([`E0402`](crate::domain::code::RsfxCode::E0402)). `#[deps()]` allows none. A
-//! module inside that has a `#[deps(..)]` of its own is held to that one.
+//! module inside is held to each `#[deps(..)]` around it, also where it has one of its own: its
+//! own list can narrow what is allowed, and never widen it.
 //!
-//! What counts is the first module a path leads into that is not free; free are the module of the
-//! attribute, those inside of it and those around it, up to the root. The list names a module by
-//! its last name. Where the path leads, through the `use`s on the way, is told by
+//! Each list is held by itself. What counts for it is the first module a path leads into that is
+//! not free; free are the module of the attribute, those inside of it and those around it, up to
+//! the root. So two modules inside of `app` need no entry in the list of `app` to use one another,
+//! but one that has a list of its own needs the other in that. The list names a module by its last
+//! name. Where the path leads, through the `use`s on the way, is told by
 //! [`Symbols::reach`](crate::domain::symbols::Symbols::reach):
 //!
 //! ```text
-//! a path in the module --> where does it lead? --+-- free, std, another crate --> free
-//!                                                +-- a name nothing has ------> not said
-//!                                                +-- module M ---+-- listed --> free
-//!                                                                +-- else ----> E0402
+//! a path in the module --> for each list around it, the nearest first:
+//!     where does it lead? --+-- free, std, another crate --> free
+//!                           +-- a name nothing has ------> not said
+//!                           +-- module M ---+-- listed --> free
+//!                                           +-- else ----> E0402
 //! ```
 //!
 //! ## What is looked at
@@ -21,8 +25,11 @@
 //! and `static`s; a `with`, and an alias, that names an alias by its path; the arguments of
 //! macros; and `macro_rules!`, which counts as code of the module it stands in.
 //!
-//! A `use` that leads outside is said once, at the `use`, and not where the name it brings is
-//! used. One that leads to a free module is followed: `s::low::f` behind `use super as s;` leads to
+//! A `use` that leads outside is said once for each list, at the `use`, and not where the name it
+//! brings is used inside of the module of that list. What a `use` outside of that module brings is
+//! said where it is used.
+//!
+//! A `use` that leads to a free module is followed: `s::low::f` behind `use super as s;` leads to
 //! `low`. So are the `use`s of the modules around: `crate::f`, where the root has `use low::f;`,
 //! leads to `low`, and so does what `use super::*;` brings from there. A listed module that says
 //! something again (`pub use`) has it as its own.
@@ -46,7 +53,8 @@
 //!
 //! ## Fix
 //!
-//! Go through a module that is listed, or list the module the message names.
+//! Go through a module that is listed, or list the module the message names. Where the list that
+//! refuses it is of a module around, the message names that module, and the entry belongs there.
 
 use std::collections::BTreeSet;
 
@@ -62,10 +70,10 @@ use crate::domain::symbols::{Imports, Last, Reach, Symbols, bare, submodule};
 
 /// Enforce `#[deps(..)]` across the program.
 pub fn check_deps(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
-    check_module(program, "", None, symbols, diagnostics);
+    check_module(program, "", &[], symbols, diagnostics);
 }
 
-/// The `#[deps(..)]` that holds for some code: the module it stands on, and what it lists.
+/// One of the `#[deps(..)]` that hold for some code: the module it stands on, and what it lists.
 #[derive(Clone, Copy)]
 struct Deps<'a> {
     home: &'a str,
@@ -75,11 +83,13 @@ struct Deps<'a> {
 fn check_module(
     program: &Program,
     module: &str,
-    deps: Option<Deps<'_>>,
+    // Those around the module and its own, the outermost first.
+    around: &[Deps<'_>],
     symbols: &Symbols,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    if let Some(deps) = deps {
+    let mut said = BTreeSet::new();
+    for &deps in around.iter().rev() {
         let mut walk = Walk {
             symbols,
             module,
@@ -91,7 +101,7 @@ fn check_module(
             values: Vec::new(),
             bound: Vec::new(),
             usings: BTreeSet::new(),
-            said: BTreeSet::new(),
+            said: &mut said,
             diagnostics: &mut *diagnostics,
         };
         program.items.iter().for_each(|item| walk.item(item));
@@ -105,11 +115,12 @@ fn check_module(
         } = item
         {
             let child = submodule(module, name);
-            let own = contract.allowed_deps.as_ref().map(|listed| Deps {
+            let mut held = around.to_vec();
+            held.extend(contract.allowed_deps.as_ref().map(|listed| Deps {
                 home: &child,
                 listed,
-            });
-            check_module(sub, &child, own.or(deps), symbols, diagnostics);
+            }));
+            check_module(sub, &child, &held, symbols, diagnostics);
         }
     }
 }
@@ -132,7 +143,7 @@ fn name_of(ident: &syn::Ident) -> String {
 /// A name of a path, with the line of the file it is on.
 type Name = (String, usize);
 
-/// Reads the code of one module.
+/// Reads the code of one module, for one of the lists that hold it.
 struct Walk<'a> {
     symbols: &'a Symbols,
     module: &'a str,
@@ -152,8 +163,8 @@ struct Walk<'a> {
     bound: Vec<String>,
     /// The place of each `let` of the body that is a `using`.
     usings: BTreeSet<usize>,
-    /// Once for each line: by line and message.
-    said: BTreeSet<(usize, String)>,
+    /// Once for each line: by line and message. The walks of one module share it.
+    said: &'a mut BTreeSet<(usize, String)>,
     diagnostics: &'a mut Vec<Diagnostic>,
 }
 
@@ -365,13 +376,19 @@ impl Walk<'_> {
         } else {
             String::new()
         };
+        let home = self.deps.home;
+        let of = if home == self.module {
+            String::new()
+        } else {
+            format!(" of `{home}`")
+        };
         let list = if short == module {
             String::new()
         } else {
             format!("; list it as `{short}`")
         };
         let message = format!(
-            "module `{here}` {verb} forbidden module `{module}`{leads} (not listed in `#[deps(...)]`{list})"
+            "module `{here}` {verb} forbidden module `{module}`{leads} (not listed in `#[deps(...)]`{of}{list})"
         );
         let named = names.iter().find(|(name, _)| name == bare(short));
         let line = named
