@@ -17,6 +17,7 @@ pub mod ghost;
 pub mod judged;
 pub mod leaving;
 pub mod lower;
+pub mod macro_code;
 pub mod macros;
 pub mod module_contract;
 pub mod no_alloc;
