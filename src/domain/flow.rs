@@ -11,7 +11,7 @@ use std::rc::Rc;
 use anyhow::Result;
 use proc_macro2::{Span, TokenStream, TokenTree};
 use quote::ToTokens;
-use syn::parse::{ParseStream, Parser};
+use syn::parse::Parser;
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{Expr, Pat, Stmt};
@@ -23,6 +23,7 @@ use crate::domain::body::{Body, parse_body, take_blocks};
 use crate::domain::cfg;
 use crate::domain::code::RsfxCode;
 use crate::domain::leaving::{MacroExit, macro_exit};
+use crate::domain::macro_args::{MacroArgs, macro_args, matches_args, std_macro};
 use crate::domain::macro_code::{
     CodeReader, Context, Environment, Lines, Members, NameVisitor, Site as NameSite,
 };
@@ -5324,14 +5325,15 @@ enum ReadOnly {
 /// (`None`: it is none of them, and moves what it is given).
 fn read_only_macro(name: &str) -> Option<ReadOnly> {
     match name {
-        "println" | "print" | "eprintln" | "eprint" | "format" | "format_args" | "panic"
-        | "unreachable" | "todo" | "unimplemented" | "bail" | "anyhow" => Some(ReadOnly::Format(0)),
-        "write" | "writeln" | "assert" | "debug_assert" | "ensure" => Some(ReadOnly::Format(1)),
-        "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => {
-            Some(ReadOnly::Format(2))
-        }
-        "matches" => Some(ReadOnly::Pattern),
-        _ => None,
+        "bail" | "anyhow" => return Some(ReadOnly::Format(0)),
+        "ensure" => return Some(ReadOnly::Format(1)),
+        _ => {}
+    }
+    let known = std_macro(name)?;
+    match known.args {
+        // Without a format string, the macro moves its arguments: `vec!`, `dbg!`.
+        MacroArgs::Values => known.format.map(ReadOnly::Format),
+        MacroArgs::Pattern => Some(ReadOnly::Pattern),
     }
 }
 
@@ -5481,46 +5483,6 @@ fn binds_by_value(pat: &Pat) -> bool {
     }
 }
 
-/// `matches!(value, pattern if guard)`
-pub struct Matches {
-    pub value: Expr,
-    pub pat: Pat,
-    pub guard: Option<Expr>,
-}
-
-pub fn matches_args(mac: &syn::Macro) -> Option<Matches> {
-    let parser = |input: ParseStream<'_>| {
-        let value = input.parse()?;
-        input.parse::<syn::Token![,]>()?;
-        let pat = Pat::parse_multi_with_leading_vert(input)?;
-        let guard = match input.parse::<Option<syn::Token![if]>>()? {
-            Some(_) => Some(input.parse()?),
-            None => None,
-        };
-        input.parse::<Option<syn::Token![,]>>()?;
-        Ok(Matches { value, pat, guard })
-    };
-    parser.parse2(mac.tokens.clone()).ok()
-}
-
-/// The expressions among a macro's arguments (`None`: they cannot be parsed as expressions).
-pub fn macro_args(name: &str, mac: &syn::Macro) -> Option<Vec<Expr>> {
-    if name == "matches" {
-        let Matches { value, guard, .. } = matches_args(mac)?;
-        return Some(std::iter::once(value).chain(guard).collect());
-    }
-    if let Ok(args) = mac.parse_body_with(Punctuated::<Expr, syn::Token![,]>::parse_terminated) {
-        return Some(args.into_iter().collect());
-    }
-    // `vec![value; count]`
-    let parser = |input: ParseStream<'_>| {
-        let value = input.parse::<Expr>()?;
-        input.parse::<syn::Token![;]>()?;
-        Ok(vec![value, input.parse()?])
-    };
-    parser.parse2(mac.tokens.clone()).ok()
-}
-
 fn text_of(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Lit(syn::ExprLit {
@@ -5554,9 +5516,56 @@ fn idents(tokens: TokenStream, out: &mut Vec<String>) {
 
 #[cfg(test)]
 mod tests {
+    use super::{ReadOnly, read_only_macro};
     use crate::domain::code::RsfxCode;
     use crate::domain::effect_check::check_effects;
+    use crate::domain::macro_args::STD_MACROS;
     use crate::domain::parser::parse_program;
+    use crate::domain::seal_fields::takes_values;
+
+    #[test]
+    fn the_known_macros_take_values_and_borrow_as_listed() {
+        let format = |at| Some(ReadOnly::Format(at));
+        let of_std = [
+            ("print", true, format(0)),
+            ("println", true, format(0)),
+            ("eprint", true, format(0)),
+            ("eprintln", true, format(0)),
+            ("format", true, format(0)),
+            ("format_args", true, format(0)),
+            ("panic", true, format(0)),
+            ("todo", true, format(0)),
+            ("unimplemented", true, format(0)),
+            ("unreachable", true, format(0)),
+            ("write", true, format(1)),
+            ("writeln", true, format(1)),
+            ("assert", true, format(1)),
+            ("debug_assert", true, format(1)),
+            ("assert_eq", true, format(2)),
+            ("assert_ne", true, format(2)),
+            ("debug_assert_eq", true, format(2)),
+            ("debug_assert_ne", true, format(2)),
+            ("dbg", true, None),
+            ("vec", true, None),
+            ("pin", true, None),
+            ("addr_of", true, None),
+            ("addr_of_mut", true, None),
+            ("ready", true, None),
+            ("matches", false, Some(ReadOnly::Pattern)),
+        ];
+        let others = [
+            ("bail", false, format(0)),
+            ("anyhow", false, format(0)),
+            ("ensure", false, format(1)),
+            ("stringify", false, None),
+        ];
+        let names: Vec<_> = STD_MACROS.iter().map(|known| known.name).collect();
+        assert_eq!(names, of_std.map(|(name, ..)| name));
+        for (name, values, read_only) in of_std.into_iter().chain(others) {
+            assert_eq!(takes_values(name), values, "{name}");
+            assert_eq!(read_only_macro(name), read_only, "{name}");
+        }
+    }
 
     /// The diagnostic codes reported for `fn f` with this header and body.
     fn codes(header: &str, body: &str) -> Vec<String> {

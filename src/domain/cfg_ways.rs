@@ -21,10 +21,14 @@
 //!
 //! The predicates, the `compile_error!`s and the definitions are those of the expanded program
 //! ([`Configured::expanded`]), so a `#[cfg(..)]` that a macro of the program generates counts like a
-//! written one. For a macro call in a function body or in a contract, only the predicates in its
-//! expansion are collected.
+//! written one. For a macro call in a function body or in a contract, the predicates in its expansion
+//! are collected, and for one in a body, those in its arguments, whatever the macro does with them.
+//! A `compile_error!` in arguments counts only if the macro is certain to compile it, one of the
+//! standard library: a configuration too many is only checked in vain, and one too few hides errors.
 
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::rc::Rc;
 
 use quote::{ToTokens, quote};
@@ -35,12 +39,13 @@ use syn::visit::{self, Visit};
 use crate::domain::ast::{FnDecl, ImplBlock, Item, Program, Visibility};
 use crate::domain::body::parse_body;
 use crate::domain::cfg::{Atom, CfgSet, Pred};
+use crate::domain::cfg_args;
 use crate::domain::cfg_solve::{Lit, SolveResult, Solver};
 use crate::domain::cfg_strip::{self, CfgRanges};
 use crate::domain::changes::in_impl;
-use crate::domain::macros::{Configured, Definition, Macros};
+use crate::domain::macros::{BodyCall, Configured, Definition, MacroKind, Macros, macro_names};
 use crate::domain::std_effects::std_effect;
-use crate::domain::symbols::{Imports, is_std, is_within, parent, seen_in, submodule};
+use crate::domain::symbols::{Imports, is_std, is_within, names_of, parent, seen_in, submodule};
 use crate::domain::targets::{TARGETS, Target};
 
 /// The information from the package manifest about a program in the package.
@@ -259,6 +264,8 @@ impl Collected {
 
 /// The `#[cfg(..)]`s in a piece of Rust source, with its location.
 struct SourceText<'a> {
+    /// The source, if the `#[cfg(..)]`s in the arguments of its macro calls are evaluated.
+    with_args: Option<&'a str>,
     cfg_ranges: CfgRanges,
     enclosing: &'a Pred,
     module: &'a str,
@@ -270,10 +277,16 @@ struct SourceText<'a> {
 impl SourceText<'_> {
     /// The predicate of a node, combined with the enclosing ones.
     fn pred(&self, node: &impl Spanned) -> Pred {
+        self.pred_with(node, &[])
+    }
+
+    /// The predicate of a node in the arguments of a macro call, where the ranges `in_args` are.
+    fn pred_with(&self, node: &impl Spanned, in_args: &[(Range<usize>, Pred)]) -> Pred {
         let at = node.span().byte_range();
         let within = self
             .cfg_ranges
             .iter()
+            .chain(in_args)
             .filter(|(range, _)| range.start <= at.start && at.end <= range.end);
         within.fold(self.enclosing.clone(), |all, (_, pred)| all.and(pred))
     }
@@ -303,8 +316,10 @@ fn collect_program(
     for item in &program.items {
         let own = &enclosing.and(&cfg_strip::of_item(item));
         collected.preds.insert(own.clone());
+        let is_struct = matches!(item, Item::LinearStruct(..) | Item::EffectStruct(_));
         let raw = |raw: &str, first: usize, enclosing: &Pred, collected: &mut Collected| {
             let text = SourceText {
+                with_args: (!is_struct).then_some(raw),
                 cfg_ranges: cfg_strip::in_items(raw),
                 enclosing,
                 module,
@@ -354,6 +369,7 @@ fn collect_fn(
     collected: &mut Collected,
 ) {
     let text = |cfg_ranges, first| SourceText {
+        with_args: None,
         cfg_ranges,
         enclosing,
         module,
@@ -371,7 +387,10 @@ fn collect_fn(
             ConflictVisitor::new(&text, macros, collected).visit_block(&body.block);
         }
     }
-    let text = text(cfg_strip::in_body(&func.body), func.body_span.line);
+    let text = SourceText {
+        with_args: Some(&func.body),
+        ..text(cfg_strip::in_body(&func.body), func.body_span.line)
+    };
     text.collect_cfgs(collected);
     // A macro call may expand to a `#[cfg(..)]`.
     if (func.body.contains("cfg") || func.body.contains('!'))
@@ -405,9 +424,47 @@ impl<'a> ConflictVisitor<'a> {
         self.collected
             .add_pairs(all, self.text.module, self.text.file);
     }
+
+    /// Records the predicates in the arguments of a call in the position of an expression, a
+    /// statement or a pattern, and the `compile_error!`s that are compiled with them.
+    fn args(&mut self, mac: &syn::Macro) {
+        let Some(source) = self.text.with_args else {
+            return;
+        };
+        let in_args = cfg_args::in_args(source, mac);
+        let enclosing = self.text.pred(mac);
+        let preds = cfg_strip::nested(&in_args).map(|(_, _, pred)| enclosing.and(&pred));
+        self.collected.preds.extend(preds);
+        let defined = LazyCell::new(|| macro_names(mac.tokens.clone()));
+        let is_standard = |inner: &syn::Macro| {
+            let call = BodyCall {
+                path: &names_of(&inner.path),
+                args: &inner.tokens,
+                module: self.text.module,
+                local: &self.local,
+            };
+            matches!(self.macros.kind_of(&call, &defined), MacroKind::Standard)
+        };
+        for error in cfg_args::compile_errors(mac, &is_standard) {
+            let pred = self.text.pred_with(&error, &in_args);
+            let file = self.text.file.map(str::to_string);
+            let line = self.text.line(&error);
+            self.collected.compile_errors.push((pred, file, line));
+        }
+    }
 }
 
 impl<'ast> Visit<'ast> for ConflictVisitor<'_> {
+    fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
+        self.args(&node.mac);
+        visit::visit_expr_macro(self, node);
+    }
+
+    fn visit_stmt_macro(&mut self, node: &'ast syn::StmtMacro) {
+        self.args(&node.mac);
+        visit::visit_stmt_macro(self, node);
+    }
+
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
         if mac.path.is_ident("compile_error") {
             let (pred, line) = (self.text.pred(mac), self.text.line(mac));
@@ -509,6 +566,7 @@ impl Declarations {
             let own = &enclosing.and(&cfg_strip::of_item(item));
             let mut raw = |raw: &str, first: usize| {
                 let text = SourceText {
+                    with_args: None,
                     cfg_ranges: cfg_strip::in_items(raw),
                     enclosing,
                     module,
@@ -833,6 +891,7 @@ fn expanded_methods(
     for member in members.filter(|member| member.expanded_from.is_some()) {
         let raw = in_impl(&member.text);
         let text = SourceText {
+            with_args: None,
             cfg_ranges: cfg_strip::in_items(&raw),
             enclosing,
             module,
@@ -1889,6 +1948,69 @@ mod tests {
             assert!(configs.all.is_empty() && configs.part.is_none(), "{text}");
         }
         assert!(found("fn f() {}\n", &Package::default(), MOST).is_none());
+    }
+
+    #[test]
+    fn a_cfg_in_the_arguments_of_a_macro_call_in_a_body_counts() {
+        const ARG: &str = "{ #[cfg(test)] { g(); } 1 }";
+        const ID: &str = "macro_rules! id { ($e:expr) => { $e }; }\n";
+        for text in [
+            // Whichever macro it is.
+            format!("fn f() {{ vec![{ARG}]; }}"),
+            format!("fn f() {{ dep::m!({ARG}); }}"),
+            format!("fn f() {{ stringify!({ARG}); }}"),
+            format!("{ID}fn f() {{ id!({ARG}); }}"),
+            format!("fn f() {{ vec![dep::m!({ARG})]; }}"),
+            // In every text that has bodies or values.
+            format!("trait T {{ fn f() {{ vec![{ARG}]; }} }}"),
+            format!("#[effect] trait T {{ fn f(&self) {{ vec![{ARG}]; }} }}"),
+            format!("static A: bool = matches!({ARG}, 1);"),
+            format!("struct S;\nimpl S {{ fn f() with {{}} {{ vec![{ARG}]; }} }}"),
+            format!(
+                "struct S;\nimpl S {{ fn f() with {{}} {{}} const A: bool = matches!({ARG}, 1); }}"
+            ),
+            format!("macro_rules! m {{ () => {{ fn f() {{ vec![{ARG}]; }} }}; }}\nm!();"),
+            format!("macro_rules! m {{ () => {{ vec![{ARG}] }}; }}\nfn f() {{ m!(); }}"),
+        ] {
+            assert_eq!(all(&text), ["", "test"], "{text}");
+        }
+        // Together with the enclosing predicate.
+        let nested = "fn f() { #[cfg(unix)] vec![{ #[cfg(not(unix))] { g(); } 1 }]; }";
+        let program = parse_program(nested).unwrap();
+        let collected = Collected::of(&Configured::of(&program, None));
+        let preds: Vec<String> = collected.preds.iter().map(ToString::to_string).collect();
+        let is_never = |pred: &String| pred.starts_with("all(unix, not(unix)");
+        assert!(preds.iter().any(is_never), "{preds:?}");
+        // The arguments in a contract are not evaluated.
+        let contract = format!("fn f(n: u64) requires matches!({ARG}, 1) {{}}");
+        assert!(found(&contract, &Package::default(), MOST).is_none());
+    }
+
+    #[test]
+    fn a_compile_error_in_arguments_counts_only_for_a_standard_macro() {
+        const ARG: &str = "{ #[cfg(not(unix))] compile_error!(\"no\"); 1 }";
+        const IGNORE: &str = "macro_rules! ignore { ($($t:tt)*) => { 1 }; }\n";
+        for text in [
+            format!("fn f() {{ vec![{ARG}]; }}"),
+            format!("fn f() {{ vec![vec![{ARG}]]; }}"),
+            "fn f() { #[cfg(not(unix))] vec![compile_error!(\"no\")]; }".to_string(),
+        ] {
+            assert_eq!(all(&text), ["unix"], "{text}");
+        }
+        for text in [
+            format!("{IGNORE}fn f() {{ ignore!({ARG}); }}"),
+            format!("{IGNORE}fn f() {{ vec![ignore!({ARG})]; }}"),
+            format!("fn f() {{ dep::m!({ARG}); }}"),
+            format!("fn f() {{ macro_rules! vec {{ ($($t:tt)*) => {{ 1 }}; }} vec![{ARG}]; }}"),
+            format!(
+                "fn f() {{ dbg!({{ macro_rules! vec {{ ($($t:tt)*) => {{ 1 }}; }} vec![{ARG}] }}); }}"
+            ),
+            // Nor does a duplicate definition, whatever the macro is.
+            "fn f() { vec![{ #[cfg(not(unix))] fn d() {} #[cfg(all(not(unix)))] fn d() {} 1 }]; }"
+                .to_string(),
+        ] {
+            assert_eq!(all(&text), ["", "unix"], "{text}");
+        }
     }
 
     #[test]

@@ -564,8 +564,9 @@ mod tests {
         let all_names = AllNames::of(&Configured::of(&program, None));
         let crates = BTreeSet::from(["known".to_string()]);
         let of = |on: CfgSet| {
-            let stripped = strip(&program, &on).0;
-            let configured = Configured::of(&stripped, Some(&KnownCfg::complete(on)));
+            let cfg = KnownCfg::complete(on);
+            let stripped = strip(&program, &cfg).0;
+            let configured = Configured::of(&stripped, Some(&cfg));
             unresolved_name(&configured, &all_names, Some(&crates))
         };
         let with_a: CfgSet = [Atom::new("a", None)].into_iter().collect();

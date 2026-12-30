@@ -107,7 +107,7 @@
 //!   another name.
 
 use std::borrow::Cow;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{LazyCell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::ops::Range;
@@ -117,16 +117,20 @@ use proc_macro2::{Delimiter, Group, Ident, Literal, Punct, Spacing, TokenStream,
 use quote::{ToTokens, quote};
 use syn::parse::{Parse, ParseStream, Parser};
 use syn::spanned::Spanned;
+use syn::visit::{self, Visit};
 
 use crate::domain::ast::{
     EffectTraitDecl, Item, MemberExpansion, ModuleContract, Program, RawMember, Span, Visibility,
 };
-use crate::domain::body::take_blocks;
+use crate::domain::body::{parse_body, take_blocks};
 use crate::domain::cfg::{KnownCfg, Pred, attrs_of, text_of};
+use crate::domain::cfg_args::strip_expanded;
 use crate::domain::cfg_strip::{
     in_part, nested, of_item, of_module, strip_statements, strip_tokens,
 };
-use crate::domain::symbols::{module_at, names_of, submodule};
+use crate::domain::changes::in_impl;
+use crate::domain::macro_args::{std_macro, takes_no_code};
+use crate::domain::symbols::{Imports, is_std, module_at, names_of, submodule};
 
 /// The maximum depth of nested macro expansion.
 const MAX_DEPTH: usize = 8;
@@ -148,10 +152,11 @@ const MAX_BODY_CALLS: usize = 1_000;
 
 /// Whether the macro quotes its input tokens: they are not code of this program.
 pub fn is_quote(name: &str) -> bool {
-    matches!(
-        name,
-        "quote" | "quote_spanned" | "parse_quote" | "parse_quote_spanned" | "stringify"
-    )
+    takes_no_code(name)
+        || matches!(
+            name,
+            "quote" | "quote_spanned" | "parse_quote" | "parse_quote_spanned"
+        )
 }
 
 /// A program in one configuration, as written and with its macro calls expanded.
@@ -245,11 +250,85 @@ pub struct Macros {
     at_end: HashMap<String, BTreeMap<String, MacroDef>>,
     /// Every definition of each name, in program order.
     all: BTreeMap<String, Vec<MacroDef>>,
+    /// For [`Self::kind_of`].
+    uses: ProgramUses,
     /// The configuration of the program, if one was given.
     cfg: Option<KnownCfg>,
     /// The expansions of the calls in bodies, by the module and the call, for the next check that
     /// reads the same body.
     expanded: RefCell<BTreeMap<(String, SameCalls), Expanded>>,
+}
+
+/// The `use`s of a program.
+#[derive(Default, Clone)]
+struct ProgramUses {
+    /// Those of each module itself.
+    of_modules: HashMap<String, Uses>,
+    /// Those in the bodies of each module, and in the arguments of its macro calls.
+    in_bodies: HashMap<String, Uses>,
+    /// Those in the rules of the macros of all modules.
+    in_rules: Uses,
+}
+
+#[derive(Default, Clone)]
+struct Uses {
+    /// The paths that are imported by each name.
+    names: BTreeMap<String, BTreeSet<Vec<String>>>,
+    /// Whether there is one that cannot be parsed: it may import any name.
+    has_unknown: bool,
+}
+
+impl Uses {
+    fn add(&mut self, item: &syn::ItemUse) {
+        let mut imports = Imports::default();
+        imports.add(&item.tree, &mut Vec::new());
+        for (name, path) in imports.names {
+            self.names.entry(name).or_default().insert(path);
+        }
+    }
+
+    /// Adds the `use` that consists of these tokens.
+    fn add_tokens(&mut self, tokens: &[TokenTree]) {
+        // `$crate` is not Rust syntax outside of the rules of a macro.
+        let is_crate =
+            |at: usize| matches!(tokens.get(at), Some(TokenTree::Ident(name)) if name == "crate");
+        let kept = tokens.iter().enumerate();
+        let kept = kept.filter(|(at, token)| !(is_punct(Some(token), '$') && is_crate(at + 1)));
+        match syn::parse2(kept.map(|(_, token)| token.clone()).collect()) {
+            Ok(item) => self.add(&item),
+            Err(_) => self.has_unknown = true,
+        }
+    }
+}
+
+/// What a macro call in a function body, or in the code of a macro, is a call of.
+pub enum MacroKind {
+    /// A macro of the standard library whose arguments are known ([`std_macro`]): they are in its
+    /// expansion as they are written.
+    Standard,
+    /// A `macro_rules!` of the body or of the program.
+    Own(Rc<Definition>),
+    /// A macro whose arguments are not code: `stringify!`.
+    NotCode,
+    /// Any other: what it does with its arguments is unknown.
+    Unknown,
+}
+
+impl MacroKind {
+    /// The first of the definitions that a [`Lookup`] lists.
+    fn own(found: &[&MacroDef]) -> Self {
+        let used = found.first();
+        used.map_or(Self::Unknown, |one| Self::Own(Rc::clone(&one.definition)))
+    }
+
+    /// Whether both are known to be the same macro, for calls of one name.
+    fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Standard, Self::Standard) | (Self::NotCode, Self::NotCode) => true,
+            (Self::Own(one), Self::Own(other)) => one.id == other.id,
+            _ => false,
+        }
+    }
 }
 
 /// A `macro_rules!`, from the source or from an expansion, with its module.
@@ -511,6 +590,7 @@ impl Macros {
     fn new(
         at_end: HashMap<String, BTreeMap<String, MacroDef>>,
         found: Vec<MacroDef>,
+        uses: ProgramUses,
         cfg: Option<&KnownCfg>,
     ) -> Self {
         let mut all: BTreeMap<String, Vec<MacroDef>> = BTreeMap::new();
@@ -520,6 +600,7 @@ impl Macros {
         Self {
             at_end,
             all,
+            uses,
             cfg: cfg.cloned(),
             expanded: RefCell::default(),
         }
@@ -540,10 +621,118 @@ impl Macros {
 
     /// Returns the macro that `path` resolves to in a module, as [`Self::rules`].
     fn definition(&self, path: &[String], module: &str) -> Option<&MacroDef> {
-        let at_end = |name: &str| self.at_end.get(module).and_then(|names| names.get(name));
-        match self.look_up(path, module, |name| at_end(name).into_iter().collect()) {
+        match self.look_up_in_body(path, module) {
             Lookup::Found(all) | Lookup::Guess(all) => all.into_iter().next(),
             Lookup::Missing => None,
+        }
+    }
+
+    /// Resolves the path of a call in a function body of `module`.
+    fn look_up_in_body(&self, path: &[String], module: &str) -> Lookup<'_> {
+        let at_end = |name: &str| self.at_end.get(module).and_then(|names| names.get(name));
+        self.look_up(path, module, |name| at_end(name).into_iter().collect())
+    }
+
+    /// What a call in a function body, or in the code of a macro that is called there, is a call
+    /// of. In this order:
+    ///
+    /// ```text
+    /// one of the names `hidden`, or one that also occurs as `r#name` --> Unknown
+    /// a macro of the body                                   --> Own
+    /// any name, if it is unknown what a `use` imports       --> Unknown
+    /// a name that a `use` imports --> from `std`, by its own name --> the last line
+    ///                             --> certainly a macro of the program, by its own name --> Own
+    ///                             --> anything else --> Unknown
+    /// a macro of the program, or one word that is the name of one --> Own
+    /// a path that only ends with the name of one            --> Unknown
+    /// a macro of the standard library                       --> Standard, NotCode
+    /// ```
+    ///
+    /// A `use` in a body of the module, or in the arguments of a macro call there, applies only to a
+    /// part of the module. One in the rules of a macro applies where that macro is called, which may
+    /// be in any module. A name that one of these imports is Unknown, unless it means the same
+    /// without that `use`. What a `use` imports is unknown if it cannot be parsed, as with
+    /// `use $p as $n;`.
+    ///
+    /// `hidden` are the macros defined in the code around the call whose scope the caller does not
+    /// determine: each may shadow another macro of its name.
+    ///
+    /// A glob `use` and a `#[macro_use] extern crate` are not taken into account: a macro that they
+    /// import by the name of one of the standard library counts as that one.
+    pub fn kind_of(&self, call: &BodyCall<'_>, hidden: &BTreeSet<String>) -> MacroKind {
+        let Some((name, modules)) = call.path.split_last() else {
+            return MacroKind::Unknown;
+        };
+        if !modules.is_empty() {
+            return self.kind_by_path(call);
+        }
+        if hidden.contains(name) || self.may_be_raw(name, call, hidden) {
+            return MacroKind::Unknown;
+        }
+        if let Some(local) = local_macro(call) {
+            return MacroKind::Own(local);
+        }
+        let uses = &self.uses;
+        let maybe = [uses.in_bodies.get(call.module), Some(&uses.in_rules)];
+        let maybe = maybe.into_iter().flatten();
+        if maybe.clone().any(|uses| uses.has_unknown) {
+            return MacroKind::Unknown;
+        }
+        let by_use = |uses: &Uses| {
+            let paths = uses.names.get(name)?;
+            Some(self.kind_by_use(name, paths, call.module))
+        };
+        let of_module = uses.of_modules.get(call.module).and_then(by_use);
+        let kind = of_module.unwrap_or_else(|| self.kind_by_path(call));
+        match maybe.filter_map(by_use).all(|other| kind.is_same(&other)) {
+            true => kind,
+            false => MacroKind::Unknown,
+        }
+    }
+
+    /// Whether a macro is defined or imported as `r#name`, which is the same name.
+    fn may_be_raw(&self, name: &str, call: &BodyCall<'_>, hidden: &BTreeSet<String>) -> bool {
+        let raw = format!("r#{name}");
+        let uses = &self.uses;
+        let in_module = [&uses.of_modules, &uses.in_bodies].map(|all| all.get(call.module));
+        let mut all = in_module.into_iter().flatten().chain([&uses.in_rules]);
+        hidden.contains(&raw)
+            || call.local.iter().any(|one| one.name == raw)
+            || self.all.contains_key(&raw)
+            || all.any(|uses| uses.names.contains_key(&raw))
+    }
+
+    /// The kind of a macro that `use`s of these paths import into `module` by this name.
+    fn kind_by_use(&self, name: &str, paths: &BTreeSet<Vec<String>>, module: &str) -> MacroKind {
+        let is_of_std = |path: &Vec<String>| matches!(path.as_slice(), [first, .., last] if is_std(first) && last == name);
+        if paths.iter().all(is_of_std) {
+            return standard_kind(name);
+        }
+        let mut paths = paths.iter();
+        match (paths.next(), paths.next()) {
+            (Some(path), None) if path.last().is_some_and(|last| last == name) => {
+                match self.look_up_in_body(path, module) {
+                    Lookup::Found(found) => MacroKind::own(&found),
+                    Lookup::Guess(_) | Lookup::Missing => MacroKind::Unknown,
+                }
+            }
+            _ => MacroKind::Unknown,
+        }
+    }
+
+    /// The kind of the macro of a call, without the `use`s and the macros of the body.
+    fn kind_by_path(&self, call: &BodyCall<'_>) -> MacroKind {
+        let Some((name, modules)) = call.path.split_last() else {
+            return MacroKind::Unknown;
+        };
+        match self.look_up_in_body(call.path, call.module) {
+            Lookup::Found(found) => MacroKind::own(&found),
+            Lookup::Guess(found) if modules.is_empty() => MacroKind::own(&found),
+            Lookup::Guess(_) => MacroKind::Unknown,
+            Lookup::Missing if modules.first().is_none_or(|first| is_std(first)) => {
+                standard_kind(name)
+            }
+            Lookup::Missing => MacroKind::Unknown,
         }
     }
 
@@ -592,12 +781,43 @@ impl Macros {
     /// (`None`: neither the body nor the program defines one of its name). A macro of the body
     /// shadows one of the program.
     pub fn definition_of(&self, call: &BodyCall<'_>) -> Option<Rc<Definition>> {
-        let mut local = call.local.iter().rev();
-        let local = local.find(|one| matches!(call.path, [only] if *only == one.name));
-        local.cloned().or_else(|| {
+        local_macro(call).or_else(|| {
             let of_program = self.definition(call.path, call.module)?;
             Some(Rc::clone(&of_program.definition))
         })
+    }
+
+    /// Whether two expansions of calls in a body of `module` have the same code, wherever it is in
+    /// them: the same tokens, each written in the same place. The arguments of a call in them count
+    /// only as far as they are code:
+    ///
+    /// ```text
+    /// Own, expanded     --> its expansion instead of its arguments
+    /// NotCode           --> nothing
+    /// Unknown, or a macro that cannot be expanded --> its arguments
+    /// ```
+    pub fn have_same_code(&self, one: &Expansion, other: &Expansion, module: &str) -> bool {
+        let mut compared = BTreeSet::new();
+        // A macro that calls itself leads back to a pair that was compared.
+        let mut left = vec![(0, 0)];
+        while let Some(pair) = left.pop() {
+            if !compared.insert(pair) {
+                continue;
+            }
+            let mut comparison = Comparison {
+                macros: self,
+                module,
+                pieces: [one.piece(pair.0), other.piece(pair.1)],
+                expansion: one,
+                called: Vec::new(),
+            };
+            let [first, second] = comparison.pieces.map(|piece| piece.code.clone());
+            if !comparison.are_same(first, second) {
+                return false;
+            }
+            left.append(&mut comparison.called);
+        }
+        true
     }
 
     /// Every macro that a call may refer to, whatever the scopes and the configuration: those of
@@ -705,6 +925,166 @@ impl Macros {
         }
         false
     }
+}
+
+/// The last macro in scope of the name of the call that is none of the program.
+fn local_macro(call: &BodyCall<'_>) -> Option<Rc<Definition>> {
+    let mut local = call.local.iter().rev();
+    let local = local.find(|one| matches!(call.path, [only] if *only == one.name));
+    local.cloned()
+}
+
+/// What a name is that only the standard library may define.
+fn standard_kind(name: &str) -> MacroKind {
+    if takes_no_code(name) {
+        MacroKind::NotCode
+    } else if std_macro(name).is_some() {
+        MacroKind::Standard
+    } else {
+        MacroKind::Unknown
+    }
+}
+
+/// The comparison of two pieces for [`Macros::have_same_code`].
+struct Comparison<'a> {
+    macros: &'a Macros,
+    module: &'a str,
+    pieces: [&'a Piece; 2],
+    /// The expansion with the first of them.
+    expansion: &'a Expansion,
+    /// The numbers of the pieces that the calls in them lead to, to be compared as well.
+    called: Vec<(usize, usize)>,
+}
+
+impl Comparison<'_> {
+    fn are_same(&mut self, one: TokenStream, other: TokenStream) -> bool {
+        let [one, other]: [Vec<TokenTree>; 2] = [one, other].map(|all| all.into_iter().collect());
+        if one.len() != other.len() {
+            return false;
+        }
+        let mut at = 0;
+        while at < one.len() {
+            if !self.is_same(&one[at], &other[at]) {
+                return false;
+            }
+            at += 1;
+            let is_bang = is_punct(one.get(at), '!');
+            let Some((path, args)) = call_before(&one, at).filter(|_| is_bang) else {
+                continue;
+            };
+            // The path is the same up to here.
+            if !self.is_same(&one[at], &other[at]) {
+                return false;
+            }
+            match self.are_args_code(&path, &args, [&one[at], &other[at]]) {
+                Some(true) => at += 1,
+                Some(false) => at += 2,
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// Whether two tokens are the same, with those in them.
+    fn is_same(&mut self, one: &TokenTree, other: &TokenTree) -> bool {
+        let tokens = self.pieces.map(|piece| &piece.tokens);
+        let written = |number: usize, token: &TokenTree| {
+            let at = token.span().byte_range().start;
+            tokens[number].get(&at).map(|token| &token.written)
+        };
+        if written(0, one) != written(1, other) {
+            return false;
+        }
+        match (one, other) {
+            (TokenTree::Group(one), TokenTree::Group(other)) => {
+                one.delimiter() == other.delimiter() && self.are_same(one.stream(), other.stream())
+            }
+            (TokenTree::Group(_), _) | (_, TokenTree::Group(_)) => false,
+            _ => one.to_string() == other.to_string(),
+        }
+    }
+
+    /// Whether the arguments of two calls of this path, with their `!`s, are to be compared
+    /// (`None`: they do not lead to the same macro).
+    fn are_args_code(
+        &mut self,
+        path: &[String],
+        args: &TokenStream,
+        bangs: [&TokenTree; 2],
+    ) -> Option<bool> {
+        let bangs = bangs.map(|bang| bang.span().byte_range().start);
+        let called = (
+            self.pieces[0].called(bangs[0]),
+            self.pieces[1].called(bangs[1]),
+        );
+        let kind = |local: LocalMacros<'_>| {
+            let call = BodyCall {
+                path,
+                args,
+                module: self.module,
+                local,
+            };
+            // A call of a macro that the code defines is in `called`.
+            self.macros.kind_of(&call, &BTreeSet::new())
+        };
+        match called {
+            (
+                Some(Called::Piece { number: one, .. }),
+                Some(Called::Piece { number: other, .. }),
+            ) => {
+                let definition = &self.expansion.piece(*one).definition;
+                let is_of_program = matches!(definition.id, MacroId::Program(_));
+                let local = std::slice::from_ref(definition);
+                let kind = kind(if is_of_program { &[] } else { local });
+                if matches!(kind, MacroKind::Own(own) if own.id == definition.id) {
+                    self.called.push((*one, *other));
+                    return Some(false);
+                }
+                // It was expanded by a macro that only has the same name.
+                Some(true)
+            }
+            // The path is the same, and so is the code before the calls that may define a macro. So
+            // both are calls of the same one.
+            (Some(Called::Rules { .. }), Some(Called::Rules { .. })) => Some(true),
+            (None, None) => Some(!matches!(kind(&[]), MacroKind::NotCode)),
+            _ => None,
+        }
+    }
+}
+
+/// The path and the arguments of the macro call whose `!` is at this index (`None`: it is none of a
+/// call).
+fn call_before(tokens: &[TokenTree], bang: usize) -> Option<(Vec<String>, TokenStream)> {
+    let args = args_at(tokens, bang)?;
+    let mut start = bang.checked_sub(1)?;
+    while let [
+        ..,
+        TokenTree::Ident(_),
+        TokenTree::Punct(one),
+        TokenTree::Punct(two),
+    ] = &tokens[..start]
+        && one.as_char() == ':'
+        && two.as_char() == ':'
+    {
+        start -= 3;
+    }
+    let (path, end) = path_at(tokens, start);
+    (!path.is_empty() && end == bang).then_some((path, args))
+}
+
+/// The names of the `macro_rules!`s among some tokens, at any depth.
+pub fn macro_names(tokens: TokenStream) -> BTreeSet<String> {
+    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut names = BTreeSet::new();
+    for (at, token) in tokens.iter().enumerate() {
+        if let Some((name, _)) = local_definition(&tokens[at..]) {
+            names.insert(name.to_string());
+        }
+        if let TokenTree::Group(group) = token {
+            names.append(&mut macro_names(group.stream()));
+        }
+    }
+    names
 }
 
 /// What [`Macros::cfgs_in_call`] finds.
@@ -988,7 +1368,7 @@ impl<'a> Expander<'a> {
             return Err(NotExpanded::Calls);
         }
         let expanded = expand(definition.rules.clone(), args.tokens.clone())?;
-        let code = self.configured(expanded)?;
+        let code = self.configured(expanded, visible)?;
         let code = TokenStream::from(TokenTree::Group(Group::new(Delimiter::Brace, code)));
         let (code, moved) = relabeled(code).ok_or(NotExpanded::Syntax)?;
         let number = self.pieces.len();
@@ -1008,10 +1388,29 @@ impl<'a> Expander<'a> {
         Ok(number)
     }
 
-    /// Returns the expansion of a call without the code that the configuration excludes.
-    fn configured(&mut self, tokens: TokenStream) -> Result<TokenStream, NotExpanded> {
+    /// Returns the expansion of a call without the code that the configuration excludes. `visible`
+    /// are the macros in scope at the call that are none of the program.
+    fn configured(
+        &mut self,
+        tokens: TokenStream,
+        visible: LocalMacros<'_>,
+    ) -> Result<TokenStream, NotExpanded> {
         let cfg = self.macros.cfg.as_ref();
-        let Ok(mut statements) = strip_statements(&tokens, cfg) else {
+        let defined = LazyCell::new(|| macro_names(tokens.clone()));
+        let is_standard = |mac: &syn::Macro| match self.purpose {
+            Purpose::Code => {
+                let call = BodyCall {
+                    path: &names_of(&mac.path),
+                    args: &mac.tokens,
+                    module: self.module,
+                    local: visible,
+                };
+                matches!(self.macros.kind_of(&call, &defined), MacroKind::Standard)
+            }
+            // A predicate too many only adds a configuration.
+            Purpose::Cfgs => true,
+        };
+        let Ok(mut statements) = strip_statements(&tokens, cfg, &is_standard) else {
             // Which of the code is excluded is unknown, so all of it is kept.
             return Ok(tokens);
         };
@@ -1382,6 +1781,124 @@ fn collect_source_macros(
     }
 }
 
+/// The `use`s of a program, for the program with the macro calls expanded. They matter only if there
+/// is a `cfg` in some code: for a program without one, the result is empty.
+fn uses_of(program: &Program) -> ProgramUses {
+    /// Calls `visit` with each text that may have a `use`, its module, and whether it is a function
+    /// body.
+    fn for_each_text(program: &Program, module: &str, visit: &mut dyn FnMut(&str, &str, bool)) {
+        for item in &program.items {
+            match item {
+                Item::ModInline { name, program, .. } => {
+                    for_each_text(program, &submodule(module, name), visit);
+                }
+                Item::Function(func) => visit(&func.body, module, true),
+                Item::RawRust { text, .. } => visit(text, module, false),
+                Item::EffectTrait(decl) => visit(&decl.raw_trait, module, false),
+                Item::ImplBlock(block) => {
+                    for method in &block.methods {
+                        visit(&method.body, module, true);
+                    }
+                    for member in &block.raw_items {
+                        visit(&in_impl(&member.text), module, false);
+                    }
+                }
+                Item::LinearStruct(..)
+                | Item::EffectStruct(_)
+                | Item::EffectAlias(_)
+                | Item::ModDecl { .. } => {}
+            }
+        }
+    }
+
+    struct UseVisitor<'a> {
+        of_module: &'a mut Uses,
+        in_bodies: &'a mut Uses,
+        in_rules: &'a mut Uses,
+        is_in_block: bool,
+    }
+
+    impl UseVisitor<'_> {
+        /// Adds the `use`s among the tokens of a macro call, at any depth.
+        fn tokens(&mut self, tokens: TokenStream, is_rules: bool) {
+            let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+            let mut at = 0;
+            while let Some(token) = tokens.get(at) {
+                if let Some((_, rules)) = local_definition(&tokens[at..]) {
+                    self.tokens(rules, true);
+                    at += DEFINITION_LEN;
+                    continue;
+                }
+                match token {
+                    TokenTree::Group(group) => self.tokens(group.stream(), is_rules),
+                    // Not the bound `use<..>`.
+                    TokenTree::Ident(word)
+                        if word == "use" && !is_punct(tokens.get(at + 1), '<') =>
+                    {
+                        let uses = match is_rules {
+                            true => &mut *self.in_rules,
+                            false => &mut *self.in_bodies,
+                        };
+                        let rest = &tokens[at..];
+                        let end = rest.iter().position(|token| is_punct(Some(token), ';'));
+                        uses.add_tokens(end.map_or(rest, |end| &rest[..=end]));
+                    }
+                    _ => {}
+                }
+                at += 1;
+            }
+        }
+    }
+
+    impl<'ast> Visit<'ast> for UseVisitor<'_> {
+        fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+            match self.is_in_block {
+                true => self.in_bodies.add(item),
+                false => self.of_module.add(item),
+            }
+        }
+
+        fn visit_block(&mut self, block: &'ast syn::Block) {
+            let outer = std::mem::replace(&mut self.is_in_block, true);
+            visit::visit_block(self, block);
+            self.is_in_block = outer;
+        }
+
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            self.tokens(mac.tokens.clone(), mac.path.is_ident("macro_rules"));
+        }
+    }
+
+    let mut has_cfg = false;
+    for_each_text(program, "", &mut |text, _, _| {
+        has_cfg = has_cfg || text.contains("cfg");
+    });
+    let mut all = ProgramUses::default();
+    if !has_cfg {
+        return all;
+    }
+    for_each_text(program, "", &mut |text, module, is_body| {
+        if !text.contains("use") {
+            return;
+        }
+        let mut uses = UseVisitor {
+            of_module: all.of_modules.entry(module.to_string()).or_default(),
+            in_bodies: all.in_bodies.entry(module.to_string()).or_default(),
+            in_rules: &mut all.in_rules,
+            is_in_block: false,
+        };
+        // Parse errors are reported elsewhere.
+        if is_body {
+            if let Ok(body) = parse_body(text, 1) {
+                uses.visit_block(&body.block);
+            }
+        } else if let Ok(file) = syn::parse_file(text) {
+            uses.visit_file(&file);
+        }
+    });
+    all
+}
+
 /// Returns the macro that an item defines, if it is a `macro_rules!`. `enclosing` is as for
 /// [`collect_source_macros`], and `number` is that of the macro in the program.
 fn macro_def(
@@ -1446,7 +1963,7 @@ impl<'a> Configured<'a> {
             return Self {
                 written: program,
                 expanded: Cow::Borrowed(program),
-                macros: Macros::new(HashMap::new(), known, cfg),
+                macros: Macros::new(HashMap::new(), known, uses_of(program), cfg),
                 unexpanded: Vec::new(),
                 gated: Vec::new(),
             };
@@ -1457,7 +1974,7 @@ impl<'a> Configured<'a> {
             let mut walk = Walk {
                 cfg,
                 names: Vec::new(),
-                known: Macros::new(HashMap::new(), known, cfg),
+                known: Macros::new(HashMap::new(), known, ProgramUses::default(), cfg),
                 found: Vec::new(),
                 ends: Vec::new(),
                 gate: always(),
@@ -1467,12 +1984,16 @@ impl<'a> Configured<'a> {
                 unresolved: Vec::new(),
                 gated: Vec::new(),
             };
-            let result = walk.program(program, "");
+            let mut result = walk.program(program, "");
             walk.leave(String::new(), 0, "");
             // If a macro defined another one, a call that precedes it was expanded without that one.
             let is_complete = walk.found.len() <= count;
             if is_complete || round == MAX_ROUNDS {
-                let macros = Macros::new(walk.ends.into_iter().collect(), walk.found, cfg);
+                let ends = walk.ends.into_iter().collect();
+                let macros = Macros::new(ends, walk.found, uses_of(&result), cfg);
+                if let Some(cfg) = cfg {
+                    strip_expanded(&mut result, &macros, cfg);
+                }
                 let mut unexpanded = walk.unexpanded;
                 let late = walk.unresolved.into_iter().filter(|_| !is_complete);
                 for call in late {
@@ -4928,6 +5449,331 @@ mod tests {
         assert!(!text.contains("off"), "{text}");
         let text: String = text.split_whitespace().collect();
         assert_eq!(text, "leta=1;b(a);f((*r).g(),);");
+    }
+
+    #[test]
+    fn the_kind_of_a_macro_call_is_known_only_if_its_name_determines_it() {
+        let text = "fn has_a_cfg() { #[cfg(a)] {} }\n\
+            macro_rules! own { () => {}; }\n\
+            mod m { macro_rules! inner { () => {}; } pub(crate) use inner; }\n\
+            mod uses {\n\
+                use crate::m::inner;\n\
+                use crate::m::inner as renamed;\n\
+                use crate::m::inner as dbg;\n\
+                use dep::assert;\n\
+                use std::vec;\n\
+                use std::format as print;\n\
+                use dep::own;\n\
+                fn f() { use dep::matches; }\n\
+            }\n\
+            mod twice { fn f() { use std::vec; } fn g() { use dep::vec; } }\n";
+        let program = parse_program(text).unwrap();
+        let macros = Configured::of(&program, Some(&known(&["a"], &["a"]))).macros;
+        let rules = TokenStream::new();
+        let local = Rc::new(Definition::in_body(
+            &Ident::new("vec", proc_macro2::Span::call_site()),
+            &rules,
+        ));
+        let kind = |path: &str, module: &str, local: LocalMacros<'_>| {
+            kind_in(&macros, path, module, local, &BTreeSet::new())
+        };
+        for (path, module, expected) in [
+            // A `use` decides, before the other macros of the name.
+            ("inner", "uses", "own inner"),
+            ("renamed", "uses", "unknown"),
+            ("dbg", "uses", "unknown"),
+            ("assert", "uses", "unknown"),
+            ("vec", "uses", "standard"),
+            ("print", "uses", "unknown"),
+            ("own", "uses", "unknown"),
+            ("matches", "uses", "unknown"),
+            ("vec", "twice", "unknown"),
+            // It is one of its module only.
+            ("assert", "", "standard"),
+            // A macro of the program.
+            ("own", "", "own own"),
+            ("inner", "", "own inner"),
+            ("crate::m::inner", "", "own inner"),
+            ("dep::own", "", "unknown"),
+            // One of the standard library.
+            ("println", "", "standard"),
+            ("pin", "", "standard"),
+            ("std::pin::pin", "", "standard"),
+            ("core::ptr::addr_of_mut", "", "standard"),
+            ("alloc::vec", "", "standard"),
+            ("stringify", "", "not code"),
+            ("std::stringify", "", "not code"),
+            ("dep::assert", "", "unknown"),
+            ("dep::stringify", "", "unknown"),
+            ("quote", "", "unknown"),
+            ("std::thread_local", "", "unknown"),
+        ] {
+            assert_eq!(kind(path, module, &[]), expected, "{path} in `{module}`");
+        }
+        // A macro of the body shadows all others, but not by a path.
+        let local = [local];
+        assert_eq!(kind("vec", "uses", &local), "own vec");
+        assert_eq!(kind("std::vec", "uses", &local), "standard");
+        // So may one of the hidden names.
+        let hidden = BTreeSet::from(["vec".to_string()]);
+        let kind = |path: &str| kind_in(&macros, path, "uses", &[], &hidden);
+        assert_eq!(kind("vec"), "unknown");
+        assert_eq!(kind("std::vec"), "standard");
+        let hidden = BTreeSet::from(["r#vec".to_string()]);
+        assert_eq!(kind_in(&macros, "vec", "uses", &[], &hidden), "unknown");
+        let raw = Rc::new(Definition::in_body(
+            &Ident::new_raw("vec", proc_macro2::Span::call_site()),
+            &rules,
+        ));
+        assert_eq!(
+            kind_in(&macros, "vec", "uses", &[raw], &BTreeSet::new()),
+            "unknown"
+        );
+    }
+
+    /// The kind of a call of this path in a body of `module`.
+    fn kind_in(
+        macros: &Macros,
+        path: &str,
+        module: &str,
+        local: LocalMacros<'_>,
+        hidden: &BTreeSet<String>,
+    ) -> String {
+        let path: Vec<String> = path.split("::").map(str::to_string).collect();
+        let call = BodyCall {
+            path: &path,
+            args: &TokenStream::new(),
+            module,
+            local,
+        };
+        match macros.kind_of(&call, hidden) {
+            MacroKind::Standard => "standard".to_string(),
+            MacroKind::Own(definition) => format!("own {}", definition.name),
+            MacroKind::NotCode => "not code".to_string(),
+            MacroKind::Unknown => "unknown".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_use_that_may_not_apply_to_a_call_makes_its_macro_unknown() {
+        const MODULE: &str = "fn has_a_cfg() { #[cfg(a)] {} }\n\
+            mod m { macro_rules! dbg { () => {}; } pub(crate) use dbg; }\n";
+        // Each program, a path called at the root, and its kind.
+        for (text, path, expected) in [
+            // In the arguments of a call, at any depth.
+            ("fn f() { x!({ [use dep::vec;] }); }", "vec", "unknown"),
+            ("fn f() { x!({ use dep::vec; }); }", "std::vec", "standard"),
+            ("fn f() { x!({ use dep::vec; }); }", "format", "standard"),
+            ("fn f() { x!({ use std::vec; }); }", "vec", "standard"),
+            ("mod n { fn f() { x!(use dep::vec;); } }", "vec", "standard"),
+            // In rules, of whichever module and wherever they are.
+            (
+                "mod n { macro_rules! i { () => { use dep::vec; }; } }",
+                "vec",
+                "unknown",
+            ),
+            (
+                "mod n { fn f() { macro_rules! i { () => { use dep::vec; }; } } }",
+                "vec",
+                "unknown",
+            ),
+            (
+                "mod n { fn f() { x!(macro_rules! i { () => { use dep::vec; }; }); } }",
+                "vec",
+                "unknown",
+            ),
+            (
+                "macro_rules! i { () => { use std::vec; }; }",
+                "vec",
+                "standard",
+            ),
+            // `$crate` can be read.
+            (
+                "macro_rules! i { () => { use $crate::m::dbg; }; }",
+                "dbg",
+                "own dbg",
+            ),
+            (
+                "macro_rules! i { () => { use $crate::m::dbg; }; }",
+                "vec",
+                "standard",
+            ),
+            // One that cannot be read may import any name, but does not change a path.
+            (
+                "macro_rules! i { ($p:path) => { use $p; }; }",
+                "vec",
+                "unknown",
+            ),
+            (
+                "macro_rules! i { ($p:path) => { use $p; }; }",
+                "stringify",
+                "unknown",
+            ),
+            (
+                "macro_rules! i { ($p:path) => { use $p; }; }",
+                "std::vec",
+                "standard",
+            ),
+            (
+                "macro_rules! i { ($p:path) => { use $p; }; }",
+                "dbg",
+                "unknown",
+            ),
+            // So may one of the program.
+            (
+                "use m::dbg as other;\nmacro_rules! i { ($p:path) => { use $p; }; }\nmacro_rules! id { () => {}; }",
+                "id",
+                "unknown",
+            ),
+            // A raw identifier is the same name.
+            ("use dep::a as r#vec;", "vec", "unknown"),
+            ("fn f() { use dep::a as r#vec; }", "vec", "unknown"),
+            ("macro_rules! r#vec { () => {}; }", "vec", "unknown"),
+            ("use dep::a as r#vec;", "format", "standard"),
+            ("fn f() { x!(use dep::vec); }", "vec", "unknown"),
+            ("mod n { fn f() { x!(use dep::vec); } }", "vec", "standard"),
+            // The bound of a type is none.
+            (
+                "macro_rules! i { () => { fn g<'a>() -> impl Sized + use<'a> {} }; }",
+                "vec",
+                "standard",
+            ),
+            // Another macro of the name may be the one that is called.
+            (
+                "macro_rules! dbg { (a) => {}; }\nfn f() { use crate::m::dbg; }",
+                "dbg",
+                "unknown",
+            ),
+            (
+                "macro_rules! dbg { (a) => {}; }\nfn f() { x!({ use crate::m::dbg; }); }",
+                "dbg",
+                "unknown",
+            ),
+            (
+                "macro_rules! dbg { (a) => {}; }\nmacro_rules! i { () => { use $crate::m::dbg; }; }",
+                "dbg",
+                "unknown",
+            ),
+            ("use m::*;\nfn f() { use std::dbg; }", "dbg", "unknown"),
+            (
+                "use m::*;\nmacro_rules! i { () => { use std::dbg; }; }",
+                "dbg",
+                "unknown",
+            ),
+            ("use std::dbg;\nfn f() { use std::dbg; }", "dbg", "standard"),
+        ] {
+            let program = parse_program(&format!("{MODULE}{text}\n")).unwrap();
+            let macros = Configured::of(&program, Some(&known(&["a"], &["a"]))).macros;
+            let kind = kind_in(&macros, path, "", &[], &BTreeSet::new());
+            assert_eq!(kind, expected, "`{path}` in {text}");
+        }
+    }
+
+    /// Whether a call of `m` in a body at the root has the same code with and without the token
+    /// `extra` in its arguments.
+    fn is_same_without_extra(rules: &str, args: &str) -> bool {
+        let program = parse_program(rules).unwrap();
+        let macros = Configured::of(&program, Some(&known(&[], &[]))).macros;
+        // Both are parsed from one text, so that the tokens have the same positions.
+        let args: TokenStream = args.parse().unwrap();
+        fn without(tokens: TokenStream) -> TokenStream {
+            let kept = tokens
+                .into_iter()
+                .filter(|token| token.to_string() != "extra");
+            let kept = kept.map(|token| match token {
+                TokenTree::Group(group) => {
+                    let mut own = Group::new(group.delimiter(), without(group.stream()));
+                    own.set_span(group.span());
+                    TokenTree::Group(own)
+                }
+                token => token,
+            });
+            kept.collect()
+        }
+        let expand = |args: &TokenStream| {
+            let path = ["m".to_string()];
+            let call = BodyCall {
+                path: &path,
+                args,
+                module: "",
+                local: &[],
+            };
+            let definition = macros.definition_of(&call).unwrap();
+            macros.code_of_call(&definition, &call).unwrap()
+        };
+        let (whole, rest) = (expand(&args), expand(&without(args)));
+        assert!(macros.have_same_code(&whole, &whole, ""));
+        macros.have_same_code(&whole, &rest, "")
+    }
+
+    #[test]
+    fn expansions_are_compared_by_the_code_in_them() {
+        for (rules, args, is_same) in [
+            // An argument that the expansion does not have, and one that it has.
+            ("macro_rules! m { ($($t:tt)*) => { 1 }; }", "extra", true),
+            (
+                "macro_rules! m { ($($t:tt)*) => { $($t)* }; }",
+                "a extra",
+                false,
+            ),
+            // The same text, written in two rules.
+            (
+                "macro_rules! m { () => { f() }; (extra) => { f() }; }",
+                "extra",
+                false,
+            ),
+            // The arguments of an expanded call do not count, but its expansion does.
+            (
+                "macro_rules! n { ($($t:tt)*) => { 1 }; }\nmacro_rules! m { ($($t:tt)*) => { n!($($t)*) }; }",
+                "a extra",
+                true,
+            ),
+            (
+                "macro_rules! n { ($($t:tt)*) => { $($t)* }; }\nmacro_rules! m { ($($t:tt)*) => { n!($($t)*) }; }",
+                "a extra",
+                false,
+            ),
+            // The expansion leads back to itself.
+            (
+                "macro_rules! m { ($($t:tt)*) => { m!($($t)*) }; }",
+                "a extra",
+                true,
+            ),
+            // The arguments of `stringify!` are not code.
+            (
+                "macro_rules! m { ($($t:tt)*) => { stringify!($($t)*) }; }",
+                "a extra",
+                true,
+            ),
+            (
+                "macro_rules! m { ($($t:tt)*) => { std::stringify!($($t)*) }; }",
+                "a extra",
+                true,
+            ),
+            // Those of an unknown macro, and of one that cannot be expanded, may be.
+            (
+                "macro_rules! m { ($($t:tt)*) => { dep::n!($($t)*) }; }",
+                "a extra",
+                false,
+            ),
+            (
+                "macro_rules! n { () => {}; }\nmacro_rules! m { ($($t:tt)*) => { dep::n!($($t)*) }; }",
+                "a extra",
+                false,
+            ),
+            (
+                "macro_rules! n { (b) => {}; }\nmacro_rules! m { ($($t:tt)*) => { n!($($t)*) }; }",
+                "a extra",
+                false,
+            ),
+            (
+                "macro_rules! m { ($($t:tt)*) => { vec!($($t)*) }; }",
+                "a extra",
+                false,
+            ),
+        ] {
+            assert_eq!(is_same_without_extra(rules, args), is_same, "{rules}");
+        }
     }
 
     #[test]

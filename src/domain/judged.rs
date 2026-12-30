@@ -161,11 +161,16 @@ impl<'a> UnresolvedNames<'a> {
         }
     }
 
+    /// The configuration `on` of the program.
+    pub fn known(&self, on: &CfgSet) -> KnownCfg {
+        KnownCfg::among(on.clone(), self.options.clone())
+    }
+
     /// The first unresolved name in `stripped`, which is the program in the configuration `on`.
     pub fn of(&self, stripped: &Program, on: &CfgSet) -> Option<SuspectedError> {
         let all_names = || AllNames::of(&Configured::of(self.program, None));
         let all_names = self.all_names.get_or_init(all_names);
-        let cfg = KnownCfg::among(on.clone(), self.options.clone());
+        let cfg = self.known(on);
         let configured = Configured::of(stripped, Some(&cfg));
         unresolved_name(&configured, all_names, self.package.crates.as_ref())
     }
@@ -197,8 +202,8 @@ pub fn in_turn(
 /// Every `#[cfg(..)]` has the same value in all of `on`. `options` is [`Configurations::options`].
 fn check_configuration(program: &Program, on: Vec<CfgSet>, options: &BTreeSet<Atom>) -> Checked {
     let first = on.first().cloned().unwrap_or_default();
-    let (stripped, removed) = strip(program, &first);
     let cfg = KnownCfg::among(first.clone(), options.clone());
+    let (stripped, removed) = strip(program, &cfg);
     let (diagnostics, edits) = {
         let configured = Configured::of(&stripped, Some(&cfg));
         let symbols = Symbols::of(&configured);

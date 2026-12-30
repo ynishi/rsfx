@@ -20,8 +20,25 @@ use domain::cfg_ways::Package;
 use domain::judged::{CheckResult, judge};
 use domain::{effect_names, old, parser};
 
-/// Checks a program in one file, one configuration after the other.
+/// Checks a program in a thread of its own. `proc_macro2` keeps the positions of every text that a
+/// thread has parsed, so in one thread, a benchmark would depend on those that ran before it. The
+/// command checks one program.
 fn check(source: &str) -> CheckResult {
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().stack_size(STACK);
+        let checked = thread.spawn_scoped(scope, || check_in_thread(source));
+        checked
+            .expect("a thread starts")
+            .join()
+            .expect("the check does not panic")
+    })
+}
+
+/// The size of the stack of the main thread on Linux.
+const STACK: usize = 8 << 20;
+
+/// Checks a program in one file, one configuration after the other.
+fn check_in_thread(source: &str) -> CheckResult {
     let mut program = parser::read_source(source).expect("the program of a benchmark parses");
     effect_names::resolve(&mut program);
     old::resolve(&mut program);
@@ -54,10 +71,15 @@ fn examples(c: &mut Criterion) {
 
 /// A function that calls macros of the program `calls` times. `rules` defines `m`.
 fn calling(rules: &str, calls: usize) -> String {
+    repeating(rules, calls, |at| format!("m!(n, {at})"))
+}
+
+/// A function that adds up `calls` calls. `call` returns the one of this number.
+fn repeating(rules: &str, calls: usize, call: impl Fn(usize) -> String) -> String {
     let mut source =
         format!("{rules}\n#[no_alloc]\nfn total(n: u64) -> u64 {{\n    let mut t = n;\n");
     for at in 0..calls {
-        writeln!(source, "    t += m!(n, {at});").expect("a String takes any text");
+        writeln!(source, "    t += {};", call(at)).expect("a String takes any text");
     }
     source.push_str("    t\n}\n\nfn main() {}\n");
     source
@@ -74,6 +96,24 @@ fn macro_calls(c: &mut Criterion) {
     for (name, rules) in [("flat", flat), ("nested", nested), ("with_cfg", with_cfg)] {
         for calls in [20, 200] {
             let source = calling(rules, calls);
+            let id = BenchmarkId::new(name, calls);
+            group.bench_with_input(id, &source, |b, source| b.iter(|| check(black_box(source))));
+        }
+    }
+    group.finish();
+}
+
+/// Many calls with a `#[cfg(..)]` in their arguments.
+fn macro_arguments(c: &mut Criterion) {
+    let mut group = c.benchmark_group("macro_arguments");
+    let rules = "macro_rules! m { ($a:expr) => { $a + 1 }; }";
+    let arg = "{ #[cfg(unix)] let x = n; #[cfg(not(unix))] let x = 2; x + ";
+    for (name, before, behind) in [
+        ("standard", "u64::from(matches!(", ", 1))"),
+        ("own", "m!(", ")"),
+    ] {
+        for calls in [20, 200] {
+            let source = repeating(rules, calls, |at| format!("{before}{arg}{at} }}{behind}"));
             let id = BenchmarkId::new(name, calls);
             group.bench_with_input(id, &source, |b, source| b.iter(|| check(black_box(source))));
         }
@@ -116,6 +156,7 @@ criterion_group!(
     benches,
     examples,
     macro_calls,
+    macro_arguments,
     recursive_macro,
     endless_macro
 );

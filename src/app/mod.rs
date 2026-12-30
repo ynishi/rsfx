@@ -551,7 +551,7 @@ impl<'a> VerusTexts<'a> {
         texts.coverage.part = chosen.part;
         let all = parallel_map(chosen.all, &|way: Configuration| {
             let cfg = KnownCfg::among(first_of(&way), options.clone());
-            text(configured_for_verus(program, &way), vec![way], Some(cfg))
+            text(configured_for_verus(program, &cfg), vec![way], Some(cfg))
         });
         for one in all {
             let is_same = |other: &&mut VerusText| {
@@ -589,8 +589,9 @@ impl<'a> VerusTexts<'a> {
         let mut configurations = texts.flat_map(|(_, text)| &text.configurations);
         let doubt = |way: &Configuration| {
             let missing = || {
-                let program = configured_for_verus(self.program, way);
-                self.lacks.of(&program, &first_of(way))
+                let on = first_of(way);
+                let program = configured_for_verus(self.program, &self.lacks.known(&on));
+                self.lacks.of(&program, &on)
             };
             way.doubt.clone().or_else(missing)
         };
@@ -607,8 +608,8 @@ impl<'a> VerusTexts<'a> {
 
 /// The program in one configuration, with every `#[cfg]` removed, so that nothing depends on where
 /// Verus runs.
-fn configured_for_verus(program: &Program, way: &Configuration) -> Program {
-    without_cfgs(strip(program, &first_of(way)).0)
+fn configured_for_verus(program: &Program, cfg: &KnownCfg) -> Program {
+    without_cfgs(strip(program, cfg).0, cfg)
 }
 
 /// One set of enabled options of a configuration: every `#[cfg(..)]` has the same value in all.
@@ -977,11 +978,11 @@ pub fn emit_test(
         false => None,
     };
     // The compiler lists every option that is set.
-    let cfg = on.clone().map(KnownCfg::complete);
+    let cfg = on.map(KnownCfg::complete);
     let checked = |program: Program| {
         let whole = resolve_names(program);
-        let configured = match &on {
-            Some(on) => strip(&whole, on).0,
+        let configured = match &cfg {
+            Some(cfg) => strip(&whole, cfg).0,
             None => whole.clone(),
         };
         // An effect must be defined once across all configurations.

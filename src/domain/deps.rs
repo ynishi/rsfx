@@ -61,7 +61,7 @@ use syn::visit::Visit;
 use crate::domain::ast::{AliasUse, Diagnostic, FnDecl, Item, Program};
 use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
-use crate::domain::flow::{Matches, macro_args, matches_args};
+use crate::domain::macro_args::{Matches, macro_args, matches_args};
 use crate::domain::macros::is_quote;
 use crate::domain::symbols::{Imports, Last, Reach, Symbols, bare, foreign_item, submodule};
 

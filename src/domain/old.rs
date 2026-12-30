@@ -42,7 +42,8 @@ use syn::spanned::Spanned;
 use syn::visit::Visit;
 
 use crate::domain::ast::{ContractKind, FnDecl, Item, Misused, Old, Olds, Program};
-use crate::domain::flow::{Matches, macro_args, matches_args, names_in_format};
+use crate::domain::flow::names_in_format;
+use crate::domain::macro_args::{Matches, macro_args, matches_args};
 use crate::domain::macros::Configured;
 use crate::domain::symbols::{Symbols, foreign_item, params_of, submodule};
 use crate::domain::verus_lower::names;

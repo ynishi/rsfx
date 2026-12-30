@@ -31,6 +31,7 @@ and this project adheres to
   - forms a path or a call from a name passed to it (`$a::bad()`),
   - calls a function at the end of a range (`0..bad()`), or
   - puts a `let` or a closure parameter of its arguments, and a later use of that name, into different blocks (#96, #97).
+- A `#[cfg(..)]` in the arguments of a macro call in a body now counts as elsewhere, if the macro is one of the standard library or a `macro_rules!` of the program that keeps the attribute. A program that was accepted may now be rejected if such an argument does something that a rule requires, such as consuming a `#[linear]` value (`E0201`), in only some of the configurations: do it in the others as well. If only macro arguments have a predicate, `rsfx` now also checks both of its values, so a message may name the configuration ("where ..") (#92).
 
 ### Fixed
 
@@ -44,6 +45,7 @@ and this project adheres to
 - A handler (`impl Clock for ..`) and a `use` of an effect are now recognized when a `macro_rules!` of the program generates them; they were rejected before (#80).
 - When two modules each define a `macro_rules!` with the same name, a call now resolves to the one in its own module, and `crate::a::say!()` to the one in `a`. Previously, the last definition in the program was used for both (#80).
 - Code that a macro generates under a `#[cfg(..)]` that does not hold is no longer checked as if it were compiled, and `#[owns(..)]` now finds an entity that a macro generates (it was `E0406`) (#85).
+- Code in the arguments of a macro call that a `#[cfg(..)]` excludes is no longer checked as if it were compiled: `println!("{}", { #[cfg(windows)] tick(); 1 })` needs the effect of `tick` on windows only. This applies in the body of a function, of a method and of a default method of a trait, and in the value of a `const` or a `static`. It does not apply to a macro of another crate, whose arguments are still checked in full: move the `#[cfg(..)]` out of the arguments (#92).
 
 ## [0.3.0] - 2026-12-29
 

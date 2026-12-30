@@ -17,7 +17,7 @@ use syn::{Expr, Pat, Stmt};
 
 use crate::domain::ast::FnDecl;
 use crate::domain::body::{parse_body, take_blocks};
-use crate::domain::flow::{Matches, macro_args, matches_args};
+use crate::domain::macro_args::{Matches, macro_args, matches_args};
 use crate::domain::macros::Origin;
 use crate::domain::no_alloc::uses_and_names;
 use crate::domain::pattern::is_plain;
