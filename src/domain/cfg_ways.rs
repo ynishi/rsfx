@@ -25,8 +25,8 @@
 //! expansion are collected.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
-use proc_macro2::TokenStream;
 use quote::{ToTokens, quote};
 use serde::Serialize;
 use syn::spanned::Spanned;
@@ -38,7 +38,7 @@ use crate::domain::cfg::{Atom, CfgSet, Pred};
 use crate::domain::cfg_solve::{Lit, SolveResult, Solver};
 use crate::domain::cfg_strip::{self, CfgRanges};
 use crate::domain::changes::in_impl;
-use crate::domain::macros::{Configured, Macros};
+use crate::domain::macros::{Configured, Definition, Macros};
 use crate::domain::std_effects::std_effect;
 use crate::domain::symbols::{Imports, is_std, is_within, parent, seen_in, submodule};
 use crate::domain::targets::{TARGETS, Target};
@@ -386,8 +386,8 @@ fn collect_fn(
 struct ConflictVisitor<'a> {
     text: &'a SourceText<'a>,
     macros: &'a Macros,
-    /// The name and the rules of each `macro_rules!` visited so far.
-    local: Vec<(String, TokenStream)>,
+    /// The `macro_rules!`s visited so far, and those that the calls visited so far generate.
+    local: Vec<Rc<Definition>>,
     collected: &'a mut Collected,
 }
 
@@ -415,19 +415,20 @@ impl<'ast> Visit<'ast> for ConflictVisitor<'_> {
             self.collected.compile_errors.push((pred, file, line));
             return;
         }
-        let expanded = self.macros.cfgs_in_call(mac, &self.local);
-        if !expanded.is_empty() {
+        let mut expanded = self.macros.cfgs_in_call(mac, &self.local);
+        if !expanded.preds.is_empty() {
             let enclosing = self.text.pred(mac);
-            let all = expanded.iter().map(|pred| enclosing.and(pred));
+            let all = expanded.preds.iter().map(|pred| enclosing.and(pred));
             self.collected.preds.extend(all);
         }
+        self.local.append(&mut expanded.defines);
     }
 
     fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
         match &item.ident {
             Some(name) => {
-                let rules = item.mac.tokens.clone();
-                self.local.push((name.to_string(), rules));
+                let definition = Definition::in_body(name, &item.mac.tokens);
+                self.local.push(Rc::new(definition));
             }
             None => visit::visit_item_macro(self, item),
         }

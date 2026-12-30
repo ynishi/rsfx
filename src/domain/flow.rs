@@ -6,6 +6,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
+use std::rc::Rc;
 
 use anyhow::Result;
 use proc_macro2::{Span, TokenStream, TokenTree};
@@ -18,17 +19,21 @@ use syn::{Expr, Pat, Stmt};
 use crate::domain::ast::{
     About, Diagnostic, Effect, EffectGrade, EffectSet, EffectSpec, FnDecl, StateTransition,
 };
-use crate::domain::body::{Body, parse_body};
+use crate::domain::body::{Body, parse_body, take_blocks};
 use crate::domain::cfg;
 use crate::domain::code::RsfxCode;
 use crate::domain::leaving::{MacroExit, macro_exit};
+use crate::domain::macro_code::{
+    CodeReader, Context, Environment, Lines, Members, NameVisitor, Site as NameSite,
+};
+use crate::domain::macros::Definition;
 use crate::domain::pattern::{field_at, is_irrefutable, is_plain, is_rest};
-use crate::domain::scopes::{LocalItem, Namespace, Scopes};
+use crate::domain::scopes::{LocalItem, Namespace, Resolved, Scopes};
 use crate::domain::spent::{Destructured, Step, Use};
 use crate::domain::std_effects::{io_function, outside, outside_effect, static_effect};
 use crate::domain::symbols::{
-    ARRAY, Callee, FnSig, Found, Hidden, Open, Placed, Receiver, Shadowing, Symbols, Ty, any_of,
-    is_console_macro, names_of, names_of_expr, params_of, thread_locals,
+    ARRAY, Callee, FnSig, Found, Hidden, Imports, Open, Placed, Receiver, Shadowing, Symbols, Ty,
+    any_of, is_console_macro, names_of, names_of_expr, params_of,
 };
 use crate::domain::types::{
     self, BodyTypes, Copies, copies, inserted_type_args, is_container, is_inserting, is_iterator,
@@ -69,6 +74,7 @@ pub struct Analysis {
 pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
     let func = &*placed.func;
     let body = parse_body(&func.body, func.body_span.line)?;
+    let uses = types::uses_in(func);
     let mut available = func.effects.clone();
     for using in body.usings.values() {
         available.insert_mut(symbols.used_as(&using.name), using.is_mut);
@@ -78,6 +84,7 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
         module: &placed.module,
         owner: placed.owner.as_deref(),
         symbols,
+        uses: &uses,
         body: &body,
         available,
         port_effects: symbols.parameter_effects(placed),
@@ -88,8 +95,9 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
         unrestricted: placed.handles.is_some(),
         in_async: false,
         lowered: placed.lowered,
+        unexpanded: placed.unexpanded,
         scopes: Scopes::new(symbols, &placed.module),
-        local_macros: BTreeMap::new(),
+        local_macros: Vec::new(),
         state: State::start(func),
         loops: Vec::new(),
         floor: None,
@@ -105,7 +113,7 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
         moves: Edits::new(),
         statements_of: BTreeMap::new(),
         cfgs: BTreeMap::new(),
-        reading: read(placed, symbols),
+        reading: Rc::new(reading_of(placed, symbols)),
         behind_ref: false,
         frames: Vec::new(),
         is_value: placed.nameless,
@@ -182,6 +190,17 @@ fn merge_missing_effects(
 /// containers.
 pub fn read(placed: &Placed<'_>, symbols: &Symbols) -> BodyTypes {
     types::infer_types(placed, &types::uses_in(&placed.func), symbols, symbols)
+}
+
+/// The same, where a contract knows the parameters of its function as variables.
+fn reading_of(placed: &Placed<'_>, symbols: &Symbols) -> BodyTypes {
+    let mut reading = read(placed, symbols);
+    if let Some(with_args) = &placed.with_args {
+        let with_args = read(with_args, symbols);
+        reading.names = with_args.names;
+        reading.given = with_args.given;
+    }
+    reading
 }
 
 /// How often an effect was used: at least `min`, at most `max` times (`None`: unbounded).
@@ -344,6 +363,8 @@ struct Walk<'a> {
     module: &'a str,
     owner: Option<&'a str>,
     symbols: &'a Symbols,
+    /// The `use`s of the body.
+    uses: &'a Imports,
     body: &'a Body,
     available: EffectSet,
     /// The effects of the ports the function receives as ordinary arguments (it has no `with`).
@@ -363,10 +384,12 @@ struct Walk<'a> {
     in_async: bool,
     /// Whether rsfx lowers the function: then each capability it uses must be a parameter.
     lowered: bool,
+    /// As in [`Placed::unexpanded`].
+    unexpanded: Option<usize>,
     /// The items and `use`s of the enclosing blocks and `mod`s of the body.
     scopes: Scopes<'a>,
-    /// The token streams of the body's `macro_rules!`, to find the effects they may use.
-    local_macros: BTreeMap<String, TokenStream>,
+    /// The macros in scope that the body defines, to find the effects they may use.
+    local_macros: Vec<Rc<Definition>>,
     state: State,
     loops: Vec<Loop>,
     /// Inside a closure: the index of its first variable. `return` and `?` exit only the closure.
@@ -393,7 +416,7 @@ struct Walk<'a> {
     /// The `#[cfg(..)]`s of each statement that has any, by its start. Code inserted before the
     /// statement gets the same `#[cfg(..)]`s.
     cfgs: BTreeMap<usize, String>,
-    reading: BodyTypes,
+    reading: Rc<BodyTypes>,
     /// In a pattern that starts with `&`: nothing is moved.
     behind_ref: bool,
     /// The constructs that enclose the current position, the innermost last.
@@ -402,6 +425,37 @@ struct Walk<'a> {
     is_value: bool,
     /// The enclosing functions defined in the body, the innermost last.
     inner_fns: Vec<InnerFn>,
+}
+
+/// Gathers the effects that the code or the arguments of a macro may have.
+struct HiddenEffects<'a> {
+    symbols: &'a Symbols,
+    hidden: Hidden,
+}
+
+impl NameVisitor for HiddenEffects<'_> {
+    fn path(
+        &mut self,
+        path: &[String],
+        resolved: Resolved,
+        _may_call: bool,
+        context: &Context<'_, '_>,
+        _site: NameSite,
+    ) {
+        let value = context.scopes.value_of(path, resolved);
+        self.symbols.hide_path(path, &value, &mut self.hidden);
+    }
+
+    fn method(&mut self, name: &str, ty: Option<Ty>, _members: &Members, _site: NameSite) {
+        self.symbols
+            .hide_method(name, ty.as_ref(), &mut self.hidden);
+    }
+
+    fn unknown_macro(&mut self, path: &[String], _site: NameSite) {
+        if path.last().is_some_and(|name| is_console_macro(name)) {
+            self.hidden.effects.insert(Effect::Console);
+        }
+    }
 }
 
 /// A function defined in the body: the walk binds none of its parameters.
@@ -2777,7 +2831,9 @@ impl Walk<'_> {
     /// `tail`: the block's value is the function's return value.
     fn block(&mut self, block: &syn::Block, tail: bool) -> Option<Ty> {
         self.scopes.enter_block(block, self.state.vars.len());
+        let macros = self.local_macros.len();
         let value = self.statements(block, tail);
+        self.local_macros.truncate(macros);
         self.scopes.leave();
         value
     }
@@ -2849,8 +2905,8 @@ impl Walk<'_> {
             syn::Item::Static(item) => values.push(&*item.expr),
             syn::Item::Macro(item) => {
                 if let Some(name) = &item.ident {
-                    self.local_macros
-                        .insert(name.to_string(), item.mac.tokens.clone());
+                    let definition = Definition::in_body(name, &item.mac.tokens);
+                    self.local_macros.push(Rc::new(definition));
                 }
             }
             syn::Item::Impl(item) => {
@@ -2880,13 +2936,13 @@ impl Walk<'_> {
             syn::Item::Mod(item) => {
                 if let Some((_, items)) = &item.content {
                     // A `macro_rules!` of a `mod` ends with it.
-                    let macros = self.local_macros.clone();
+                    let macros = self.local_macros.len();
                     self.scopes.enter_module(items, self.state.vars.len());
                     for item in items {
                         self.inner_item(item);
                     }
                     self.scopes.leave();
-                    self.local_macros = macros;
+                    self.local_macros.truncate(macros);
                 }
             }
             _ => {}
@@ -4601,15 +4657,9 @@ impl Walk<'_> {
         let path = names_of(&mac.path);
         let name = path.last().cloned().unwrap_or_default();
         let line = self.line(mac.path.span());
-        let local = self.local_macros.iter();
-        let local: Vec<(&str, &TokenStream)> =
-            local.map(|(name, rules)| (name.as_str(), rules)).collect();
-        let (args, scopes) = (&mac.tokens, &self.scopes);
-        let is_variable = |name: &str| self.root(name).is_some();
-        let own = self
-            .symbols
-            .hidden_in_macro(&path, args, &local, scopes, &is_variable);
-        if let Some(hidden) = own {
+        let types = Rc::clone(&self.reading);
+        let (is_own, hidden) = self.read_code(|reader| reader.call(mac, types, line));
+        if is_own {
             self.hidden(&name, hidden, line);
         } else if name == "include" {
             self.report(
@@ -4707,12 +4757,45 @@ impl Walk<'_> {
         value.filter(|_| name == "dbg")
     }
 
+    /// Reads code at this position as tokens. Returns also the effects that it may have.
+    fn read_code<T>(
+        &mut self,
+        read: impl FnOnce(&mut CodeReader<'_, HiddenEffects<'_>>) -> T,
+    ) -> (T, Hidden) {
+        let environment = Environment {
+            symbols: self.symbols,
+            module: self.module,
+            uses: self.uses,
+            returns: self.symbols,
+            unexpanded: self.unexpanded,
+        };
+        let effects = HiddenEffects {
+            symbols: self.symbols,
+            hidden: Hidden::default(),
+        };
+        let mut reader = CodeReader::new(
+            environment,
+            self.owner.map(Ty::named),
+            self.bounds.clone(),
+            self.scopes.clone(),
+            self.local_macros.clone(),
+            effects,
+        );
+        let result = read(&mut reader);
+        let (effects, local) = reader.finish();
+        self.local_macros = local;
+        (result, effects.hidden)
+    }
+
     /// A macro whose arguments are not Rust expressions: it must contain nothing that the checks
     /// track.
     fn opaque_macro(&mut self, name: &str, mac: &syn::Macro, line: usize) {
-        let is_variable = |name: &str| self.root(name).is_some();
         let tokens = mac.tokens.clone();
-        let mut hidden = self.symbols.hidden_in(tokens, &self.scopes, &is_variable);
+        let mut blocks = Vec::new();
+        take_blocks(tokens.clone(), &mut blocks);
+        let types = Rc::clone(&self.reading);
+        let ((), mut hidden) =
+            self.read_code(|reader| reader.read(tokens, &blocks, types, Lines::At(line)));
         let mut names = Vec::new();
         idents(mac.tokens.clone(), &mut names);
         let linear = names.into_iter().find(|name| {
@@ -4720,23 +4803,6 @@ impl Walk<'_> {
                 .is_some_and(|idx| self.state.vars[idx].holds != Holds::Nothing)
         });
         hidden.needs_capability = hidden.needs_capability.or(linear);
-        // The scan of paths skips some places, such as after `..`, where a mutable `static`
-        // declared in the body may be used. The names in a `thread_local!` are declarations.
-        let declared: Vec<String> = thread_locals(mac)
-            .iter()
-            .map(|item| item.ident.to_string())
-            .collect();
-        let mut names = Vec::new();
-        idents(mac.tokens.clone(), &mut names);
-        for name in names {
-            if declared.contains(&name) || is_variable(&name) {
-                continue;
-            }
-            let value = self.scopes.value(&[name]);
-            if value.local.is_some() && value.is_state() {
-                hidden.effects.insert(static_effect());
-            }
-        }
         self.hidden(name, hidden, line);
     }
 

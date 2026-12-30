@@ -22,7 +22,7 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use proc_macro2::{Group, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Group, TokenStream, TokenTree, token_stream};
 use quote::ToTokens;
 use syn::parse::Parser;
 use syn::spanned::Spanned;
@@ -161,42 +161,44 @@ fn excluded_ranges(cfg_ranges: &CfgRanges, cfg: &KnownCfg) -> Vec<Range<usize>> 
 /// The tokens without those in the ranges `excluded` of their text. `read` are the tokens of that
 /// text: the same ones, in which each has its position in the text. Those kept have the spans that
 /// they had, which tell where in the program they are from.
+///
+/// A group without delimiters is not in the text, but its tokens are: `read` has them in its place.
+/// It is removed if none of them is kept.
 fn without_tokens(
-    tokens: &TokenStream,
-    read: &TokenStream,
+    tokens: TokenStream,
+    read: &mut token_stream::IntoIter,
     excluded: &[Range<usize>],
 ) -> TokenStream {
-    let kept = tokens.clone().into_iter().zip(read.clone());
-    let kept = kept.filter_map(|(token, read)| {
+    let rebuilt = |group: &Group, inside: TokenStream| {
+        let mut own = Group::new(group.delimiter(), inside);
+        own.set_span(group.span());
+        TokenTree::Group(own)
+    };
+    let mut kept = TokenStream::new();
+    for token in tokens {
+        if let TokenTree::Group(group) = &token
+            && group.delimiter() == Delimiter::None
+        {
+            let inside = without_tokens(group.stream(), read, excluded);
+            if !inside.is_empty() || group.stream().is_empty() {
+                kept.extend([rebuilt(group, inside)]);
+            }
+            continue;
+        }
+        let Some(read) = read.next() else { break };
         let at = read.span().byte_range().start;
         if excluded.iter().any(|range| range.contains(&at)) {
-            return None;
+            continue;
         }
-        Some(match (token, read) {
+        kept.extend([match (token, read) {
             (TokenTree::Group(group), TokenTree::Group(read)) => {
-                let inside = without_tokens(&group.stream(), &read.stream(), excluded);
-                let mut own = Group::new(group.delimiter(), inside);
-                own.set_span(group.span());
-                TokenTree::Group(own)
+                let mut read = read.stream().into_iter();
+                rebuilt(&group, without_tokens(group.stream(), &mut read, excluded))
             }
             (token, _) => token,
-        })
-    });
-    kept.collect()
-}
-
-/// The text with blanks in place of the ranges that `cfg` excludes (`None`: it excludes none).
-fn without_excluded(text: &str, cfg_ranges: &CfgRanges, cfg: &KnownCfg) -> Option<String> {
-    let excluded = excluded_ranges(cfg_ranges, cfg);
-    if excluded.is_empty() {
-        return None;
+        }]);
     }
-    let mut out = text.as_bytes().to_vec();
-    for range in excluded {
-        out[range].fill(b' ');
-    }
-    // A range starts and ends on a character boundary.
-    Some(String::from_utf8_lossy(&out).into_owned())
+    kept
 }
 
 /// Removes from the expansion of a macro the code that `cfg` excludes. `before` and `behind`
@@ -212,10 +214,12 @@ pub fn strip_tokens(
         return Ok(tokens);
     }
     let cfg_ranges = read_part(before, &text, behind)?;
-    match without_excluded(&text, &cfg_ranges, cfg) {
-        Some(stripped) => Ok(stripped.parse::<TokenStream>()?),
-        None => Ok(tokens),
+    let excluded = excluded_ranges(&cfg_ranges, cfg);
+    if excluded.is_empty() {
+        return Ok(tokens);
     }
+    let mut read = text.parse::<TokenStream>()?.into_iter();
+    Ok(without_tokens(tokens, &mut read, &excluded))
 }
 
 /// The expansion of a macro call in a function body.
@@ -250,7 +254,7 @@ pub fn strip_statements(
         let Some(TokenTree::Group(read)) = read.into_iter().next() else {
             anyhow::bail!("the expansion has no tokens");
         };
-        without_tokens(tokens, &read.stream(), &excluded)
+        without_tokens(tokens.clone(), &mut read.stream().into_iter(), &excluded)
     };
     Ok(Statements { code, preds })
 }

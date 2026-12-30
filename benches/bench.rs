@@ -1,15 +1,122 @@
 //! Benchmarks, run by `just bench`. Criterion does the measuring and the
 //! statistics; a timing loop written by hand is not a benchmark here.
+//!
+//! They measure the checks of `rsfx check`, from the source text to the
+//! diagnostics, without `rustc`, which takes most of the time of a command.
+//! `cargo bench -- macro_calls` runs one group.
 
+use std::fmt::Write;
 use std::hint::black_box;
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 
-fn placeholder(c: &mut Criterion) {
-    c.bench_function("placeholder", |b| {
-        b.iter(|| black_box(1_u64) + black_box(1_u64));
-    });
+// `rsfx` is a binary without a library, so the checks are compiled into the benchmark. Cargo also
+// compiles their unit tests, without the test functions.
+#[allow(dead_code, unused_imports)]
+#[path = "../src/domain/mod.rs"]
+mod domain;
+
+use domain::cfg_ways::Package;
+use domain::judged::{CheckResult, judge};
+use domain::{effect_names, old, parser};
+
+/// Checks a program in one file, one configuration after the other.
+fn check(source: &str) -> CheckResult {
+    let mut program = parser::read_source(source).expect("the program of a benchmark parses");
+    effect_names::resolve(&mut program);
+    old::resolve(&mut program);
+    judge(&program, &Package::default(), &|all, check| {
+        all.into_iter().map(check).collect()
+    })
 }
 
-criterion_group!(benches, placeholder);
+/// Programs as they are written: what most users see.
+fn examples(c: &mut Criterion) {
+    let mut group = c.benchmark_group("examples");
+    for (name, source) in [
+        (
+            "order_domain",
+            include_str!("../examples/order_domain.rsfx"),
+        ),
+        (
+            "mocked_store",
+            include_str!("../examples/mocked_store.rsfx"),
+        ),
+        (
+            "strict_rules",
+            include_str!("../examples/strict_rules.rsfx"),
+        ),
+    ] {
+        group.bench_function(name, |b| b.iter(|| check(black_box(source))));
+    }
+    group.finish();
+}
+
+/// A function that calls macros of the program `calls` times. `rules` defines `m`.
+fn calling(rules: &str, calls: usize) -> String {
+    let mut source =
+        format!("{rules}\n#[no_alloc]\nfn total(n: u64) -> u64 {{\n    let mut t = n;\n");
+    for at in 0..calls {
+        writeln!(source, "    t += m!(n, {at});").expect("a String takes any text");
+    }
+    source.push_str("    t\n}\n\nfn main() {}\n");
+    source
+}
+
+/// Many calls in one body.
+fn macro_calls(c: &mut Criterion) {
+    let mut group = c.benchmark_group("macro_calls");
+    let flat = "macro_rules! m { ($a:expr, $b:expr) => {{ let x = $a; x + $b }}; }";
+    let nested = "macro_rules! low { ($a:expr) => {{ let y = $a; y * 2 }}; }\n\
+                  macro_rules! m { ($a:expr, $b:expr) => { low!($a) + low!($b) }; }";
+    let with_cfg = "macro_rules! m { ($a:expr, $b:expr) => {{ \
+                    #[cfg(unix)] let x = $a; #[cfg(not(unix))] let x = $b; x + $b }}; }";
+    for (name, rules) in [("flat", flat), ("nested", nested), ("with_cfg", with_cfg)] {
+        for calls in [20, 200] {
+            let source = calling(rules, calls);
+            let id = BenchmarkId::new(name, calls);
+            group.bench_with_input(id, &source, |b, source| b.iter(|| check(black_box(source))));
+        }
+    }
+    group.finish();
+}
+
+/// One call of a macro that calls itself for each of its arguments.
+fn recursive_macro(c: &mut Criterion) {
+    let mut group = c.benchmark_group("recursive_macro");
+    group.sample_size(20);
+    let plain = "$h + m!($($t)*)";
+    let blocks = "{ let n = $h; fn f() {} f(); n + m!($($t)*) }";
+    for (name, step) in [("plain", plain), ("blocks", blocks)] {
+        for depth in [10, 30, 100] {
+            let source = format!(
+                "macro_rules! m {{ () => {{ 0usize }}; ($h:tt $($t:tt)*) => {{ {step} }}; }}\n\
+                 #[no_alloc]\nfn total() -> usize {{ m!({}) }}\n\nfn main() {{}}\n",
+                "1 ".repeat(depth)
+            );
+            let id = BenchmarkId::new(name, depth);
+            group.bench_with_input(id, &source, |b, source| b.iter(|| check(black_box(source))));
+        }
+    }
+    group.finish();
+}
+
+/// A macro in a module that calls itself twice without end: `rustc` rejects it, and `rsfx` must
+/// come to an end.
+fn endless_macro(c: &mut Criterion) {
+    let mut group = c.benchmark_group("endless_macro");
+    group.sample_size(10);
+    let source = "macro_rules! m { ($($t:tt)*) => { m!($($t)* a); m!($($t)* b); }; }\n\
+                  m!();\n\nfn main() {}\n";
+    group.bench_function("module", |b| b.iter(|| check(black_box(source))));
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    examples,
+    macro_calls,
+    recursive_macro,
+    endless_macro
+);
 criterion_main!(benches);
