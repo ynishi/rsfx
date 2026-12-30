@@ -17,6 +17,10 @@
 //! pattern matches any value (`_`, `other`, `x @ _`, `&_`, `(_, _)`, `A | _`). A guarded arm is
 //! never reported: `rustc` does not count it towards exhaustiveness.
 //!
+//! An enum of the program is one that a module or a function body declares. A path is resolved to
+//! its declaration in the block that it is written in ([`scopes`](crate::domain::scopes)), so an
+//! enum of the same name in another module, body or crate is another one.
+//!
 //! A variant is searched for at the top of a pattern, through references, parentheses, or-patterns
 //! and `x @`, in tuples, in `Some` / `Ok` / `Err`, and in the fields of the structs and variants
 //! of the program.
@@ -44,13 +48,9 @@
 //! - attributes of a function inside a raw Rust item (those of a module still reach it);
 //! - a variant that appears only inside a slice pattern (`[Token::Ident, ..]`);
 //! - a `match` on a value of unknown type with no variant in its arms;
-//! - enums defined inside a function body;
 //! - the initializers of `const` and `static`, and the expressions of contracts.
-//!
-//! An enum is identified by its name alone: two enums of the same name in different modules, or one
-//! of the program and one from outside, are not distinguished.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use proc_macro2::Span as ProcSpan;
 use syn::Pat;
@@ -63,9 +63,12 @@ use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::{ReasonAttr, parse_reason_attr};
 use crate::domain::no_alloc::ProgramReturns;
 use crate::domain::opt_out::{self, OptOut, OptOutRule};
-use crate::domain::pattern::is_irrefutable;
+use crate::domain::pattern::{is_irrefutable, is_plain};
 use crate::domain::rule_scope::{RuleScope, any_function};
-use crate::domain::symbols::{Imports, Placed, Symbols, Variant, names_of, names_of_expr};
+use crate::domain::scopes::{Namespace, Scopes};
+use crate::domain::symbols::{
+    Declaration, Home, Placed, Shape, Symbols, Ty, names_of, names_of_expr,
+};
 use crate::domain::types::{self, BodyTypes, ReturnTypes};
 
 /// `#[allow_wildcard_match = "..."]`, the opt-out of `#[no_wildcard_match]`.
@@ -162,14 +165,12 @@ fn scan_matches(placed: &Placed<'_>, symbols: &Symbols, returns: &dyn ReturnType
     let Ok(body) = parse_body(&func.body, func.body_span.line) else {
         return Vec::new();
     };
-    let uses = types::uses_in(func);
     let reading = types::infer_types(placed, symbols, returns);
     let mut scanner = MatchScanner {
         first_line: func.body_span.line,
         symbols,
-        module: &placed.module,
-        owner: placed.owner.as_deref(),
-        uses: &uses,
+        owner: placed.owner_type(),
+        scopes: Scopes::new(symbols, &placed.module),
         reading,
         hits: Vec::new(),
     };
@@ -177,12 +178,19 @@ fn scan_matches(placed: &Placed<'_>, symbols: &Symbols, returns: &dyn ReturnType
     scanner.hits
 }
 
+/// A variant of an enum of the program.
+struct Variant {
+    of: Home,
+    name: String,
+}
+
 struct MatchScanner<'a> {
     first_line: usize,
     symbols: &'a Symbols,
-    module: &'a str,
-    owner: Option<&'a str>,
-    uses: &'a Imports,
+    /// The type that `Self` refers to.
+    owner: Option<Ty>,
+    /// The blocks and the `mod`s of the body around the current place.
+    scopes: Scopes<'a>,
     reading: BodyTypes,
     hits: Vec<Hit>,
 }
@@ -192,42 +200,85 @@ impl MatchScanner<'_> {
         self.first_line + span.start().line.saturating_sub(1)
     }
 
-    /// The enum of the program that the type of the scrutinee names, if it is known.
-    fn scrutinee_enum(&self, expr_match: &syn::ExprMatch) -> Option<&str> {
-        let name = &self.reading.expr(expr_match.expr.span())?.name;
-        self.symbols.variants_of(name).map(|_| name.as_str())
+    /// The variants of an enum of the program, in declaration order.
+    fn variants_of(&self, home: &Home) -> Option<Vec<&str>> {
+        match self.scopes.declaration(home)? {
+            Declaration::Enum(variants) => {
+                Some(variants.iter().map(|(name, _)| name.as_str()).collect())
+            }
+            Declaration::Struct(_) | Declaration::Other => None,
+        }
     }
 
-    /// The variant that `pat` names at its top level.
-    fn variant_of(&self, pat: &Pat, scrutinee: Option<&str>) -> Option<Variant> {
-        let names = match pat {
-            Pat::Path(path) => names_of_expr(path),
-            Pat::TupleStruct(parts) => names_of(&parts.path),
-            Pat::Struct(parts) => names_of(&parts.path),
-            Pat::Ident(ident)
-                if ident.subpat.is_none()
-                    && ident.by_ref.is_none()
-                    && ident.mutability.is_none() =>
-            {
-                let name = ident.ident.to_string();
-                // A bare name is a variant of the scrutinee's enum, or an imported variant.
-                if let Some(of) = scrutinee.filter(|of| self.symbols.has_variant(of, &name)) {
-                    return Some(Variant {
-                        of: of.to_string(),
-                        name,
-                    });
-                }
-                vec![name]
-            }
-            _ => return None,
+    /// The enum of the program that is the type of the scrutinee: none, or several if only the name
+    /// of the type is known, and several enums have it.
+    fn scrutinee_enums(&self, expr_match: &syn::ExprMatch) -> Vec<Home> {
+        let Some(ty) = self.reading.expr(expr_match.expr.span()) else {
+            return Vec::new();
         };
-        let found = self.symbols.expand_with(&names, self.module, self.uses);
-        self.symbols.variant_among(&found, self.owner)
+        match &ty.home {
+            home @ (Home::Own { .. } | Home::Body { .. }) => {
+                let is_enum = self.variants_of(home).is_some();
+                is_enum.then(|| home.clone()).into_iter().collect()
+            }
+            Home::Outside => Vec::new(),
+            Home::Unknown | Home::Written(_) | Home::Bound(_) => {
+                let named = self.symbols.enums_named(&ty.name);
+                if named.is_empty() {
+                    return named;
+                }
+                // The patterns that match the whole value show its type better than a name does.
+                let mut whole = Vec::new();
+                for arm in &expr_match.arms {
+                    alternatives(&arm.pat, &mut whole);
+                }
+                if let Some(variant) = whole.iter().find_map(|pat| self.variant_of(pat, &[])) {
+                    return vec![variant.of];
+                }
+                if whole.iter().any(|pat| self.is_of_another_crate(pat)) {
+                    return Vec::new();
+                }
+                named
+            }
+        }
+    }
+
+    /// Whether the path of `pat` leads into another crate.
+    fn is_of_another_crate(&self, pat: &Pat) -> bool {
+        let Some((names, _)) = path_of(pat) else {
+            return false;
+        };
+        let written = Ty::named("").at(Home::Written(names));
+        self.scopes.resolve_type(written, self.owner.as_ref()).home == Home::Outside
+    }
+
+    /// The variant that `pat` names at its top level. `scrutinee` are the enums that the type of the
+    /// value may be.
+    fn variant_of(&self, pat: &Pat, scrutinee: &[Home]) -> Option<Variant> {
+        let (names, namespace) = path_of(pat)?;
+        match self.scopes.shape(&names, namespace, self.owner.as_ref()) {
+            Shape::Variant { of, name } => Some(Variant { of, name }),
+            Shape::Struct(_) | Shape::Other => None,
+            // A bare name may be a variant that an unresolved `use` imports.
+            Shape::Unknown => {
+                let [name] = names.as_slice() else {
+                    return None;
+                };
+                let has_it = |of: &&Home| {
+                    let variants = self.variants_of(of).unwrap_or_default();
+                    variants.contains(&name.as_str())
+                };
+                scrutinee.iter().find(has_it).map(|of| Variant {
+                    of: of.clone(),
+                    name: name.clone(),
+                })
+            }
+        }
     }
 
     /// Whether the check descends into the fields of `path`: a variant or a struct of the program,
     /// or `Some` / `Ok` / `Err`.
-    fn descends_into(&self, path: &syn::Path) -> bool {
+    fn descends_into(&self, path: &syn::Path, namespace: Namespace) -> bool {
         let names = names_of(path);
         if matches!(
             names.last().map(String::as_str),
@@ -235,21 +286,13 @@ impl MatchScanner<'_> {
         ) {
             return true;
         }
-        let found = self.symbols.expand_with(&names, self.module, self.uses);
-        if self.symbols.variant_among(&found, self.owner).is_some() {
-            return true;
-        }
-        found.iter().any(|found| {
-            found.path.last().is_some_and(|last| {
-                let name = self.owner.filter(|_| last == "Self").unwrap_or(last);
-                self.symbols.types.contains(name) && self.symbols.variants_of(name).is_none()
-            })
-        })
+        let shape = self.scopes.shape(&names, namespace, self.owner.as_ref());
+        matches!(shape, Shape::Struct(_) | Shape::Variant { .. })
     }
 
     /// Collects the enums of the program whose variants `pat` names, wherever a variant is searched
     /// for.
-    fn enums_in(&self, pat: &Pat, scrutinee: Option<&str>, out: &mut BTreeSet<String>) {
+    fn enums_in(&self, pat: &Pat, scrutinee: &[Home], out: &mut HashSet<Home>) {
         if let Some(variant) = self.variant_of(pat, scrutinee) {
             out.insert(variant.of);
         }
@@ -259,10 +302,10 @@ impl MatchScanner<'_> {
             Pat::Paren(inner) => vec![&inner.pat],
             Pat::Or(cases) => cases.cases.iter().collect(),
             Pat::Tuple(tuple) => tuple.elems.iter().collect(),
-            Pat::TupleStruct(parts) if self.descends_into(&parts.path) => {
+            Pat::TupleStruct(parts) if self.descends_into(&parts.path, Namespace::Value) => {
                 parts.elems.iter().collect()
             }
-            Pat::Struct(parts) if self.descends_into(&parts.path) => {
+            Pat::Struct(parts) if self.descends_into(&parts.path, Namespace::Type) => {
                 parts.fields.iter().map(|field| &*field.pat).collect()
             }
             _ => Vec::new(),
@@ -273,9 +316,8 @@ impl MatchScanner<'_> {
     }
 
     /// The enums of the program that a `match` matches on (none: it is not checked).
-    fn matched_enums(&self, expr_match: &syn::ExprMatch) -> BTreeSet<String> {
-        let scrutinee = self.scrutinee_enum(expr_match);
-        let mut enums: BTreeSet<String> = scrutinee.map(str::to_string).into_iter().collect();
+    fn matched_enums(&self, expr_match: &syn::ExprMatch, scrutinee: &[Home]) -> HashSet<Home> {
+        let mut enums: HashSet<Home> = scrutinee.iter().cloned().collect();
         for arm in &expr_match.arms {
             self.enums_in(&arm.pat, scrutinee, &mut enums);
         }
@@ -285,8 +327,12 @@ impl MatchScanner<'_> {
     /// What the catch-all arm of `expr_match` hides, among the matched `enums`. The missing
     /// variants are listed when the top-level patterns match one enum; otherwise, as for a tuple of
     /// enums, only the enums are named.
-    fn hidden(&self, expr_match: &syn::ExprMatch, enums: &BTreeSet<String>) -> String {
-        let scrutinee = self.scrutinee_enum(expr_match);
+    fn hidden(
+        &self,
+        expr_match: &syn::ExprMatch,
+        scrutinee: &[Home],
+        enums: &HashSet<Home>,
+    ) -> String {
         let mut arm_alternatives = Vec::new();
         for arm in &expr_match.arms {
             let mut of_arm = Vec::new();
@@ -297,14 +343,20 @@ impl MatchScanner<'_> {
                     .map(|alternative| (arm.guard.is_none(), alternative)),
             );
         }
-        let matched = scrutinee.map(str::to_string).or_else(|| {
-            arm_alternatives
+        let matched = match scrutinee {
+            [] => arm_alternatives
                 .iter()
                 .find_map(|(_, alternative)| self.variant_of(alternative, scrutinee))
-                .map(|variant| variant.of)
-        });
+                .map(|variant| variant.of),
+            [of] => Some(of.clone()),
+            _ => None,
+        };
         let Some(of) = matched else {
-            let names: Vec<String> = enums.iter().map(|of| format!("`{of}`")).collect();
+            let names: BTreeSet<String> = enums
+                .iter()
+                .map(|of| format!("`{}`", name_of(of)))
+                .collect();
+            let names: Vec<String> = names.into_iter().collect();
             return format!("variants of {}", names.join(", "));
         };
         let covered: BTreeSet<String> = arm_alternatives
@@ -314,16 +366,16 @@ impl MatchScanner<'_> {
             .filter(|variant| variant.of == of)
             .map(|variant| variant.name)
             .collect();
+        let name = name_of(&of);
         let missing: Vec<String> = self
-            .symbols
             .variants_of(&of)
             .unwrap_or_default()
-            .iter()
-            .filter(|name| !covered.contains(*name))
-            .map(|name| format!("`{of}::{name}`"))
+            .into_iter()
+            .filter(|variant| !covered.contains(*variant))
+            .map(|variant| format!("`{name}::{variant}`"))
             .collect();
         if missing.is_empty() {
-            format!("any variant added to `{of}` later")
+            format!("any variant added to `{name}` later")
         } else {
             missing.join(", ")
         }
@@ -331,11 +383,11 @@ impl MatchScanner<'_> {
 
     /// Whether `pat` matches any value. Syntactically, a lowercase variant written without its enum
     /// looks like a binding that does.
-    fn is_catch_all(&self, pat: &Pat, scrutinee: Option<&str>) -> bool {
+    fn is_catch_all(&self, pat: &Pat, scrutinee: &[Home]) -> bool {
         let mut all = Vec::new();
         alternatives(pat, &mut all);
         all.into_iter().any(|alternative| {
-            let mut enums = BTreeSet::new();
+            let mut enums = HashSet::new();
             self.enums_in(alternative, scrutinee, &mut enums);
             is_irrefutable(alternative) && enums.is_empty()
         })
@@ -346,30 +398,82 @@ impl MatchScanner<'_> {
         if expr_match.arms.len() < 2 {
             return;
         }
-        let scrutinee = self.scrutinee_enum(expr_match);
+        let scrutinee = self.scrutinee_enums(expr_match);
         let Some(catch_all) = expr_match
             .arms
             .iter()
-            .find(|arm| arm.guard.is_none() && self.is_catch_all(&arm.pat, scrutinee))
+            .find(|arm| arm.guard.is_none() && self.is_catch_all(&arm.pat, &scrutinee))
         else {
             return;
         };
-        let enums = self.matched_enums(expr_match);
+        let enums = self.matched_enums(expr_match, &scrutinee);
         if enums.is_empty() {
             return;
         }
         let hit = Hit {
             line: self.line(catch_all.pat.span()),
-            hidden: self.hidden(expr_match, &enums),
+            hidden: self.hidden(expr_match, &scrutinee, &enums),
         };
         self.hits.push(hit);
     }
 }
 
+/// The name of an enum of the program, as the diagnostics show it.
+fn name_of(of: &Home) -> &str {
+    match of {
+        Home::Own { name, .. } | Home::Body { name, .. } => name,
+        Home::Unknown | Home::Written(_) | Home::Bound(_) | Home::Outside => "_",
+    }
+}
+
+/// The path of a pattern that may name a variant, and the namespace of its last segment.
+fn path_of(pat: &Pat) -> Option<(Vec<String>, Namespace)> {
+    match pat {
+        Pat::Path(path) => Some((names_of_expr(path), Namespace::Value)),
+        Pat::TupleStruct(parts) => Some((names_of(&parts.path), Namespace::Value)),
+        Pat::Struct(parts) => Some((names_of(&parts.path), Namespace::Type)),
+        Pat::Ident(ident) if is_plain(ident) => {
+            Some((vec![ident.ident.to_string()], Namespace::Value))
+        }
+        _ => None,
+    }
+}
+
 impl<'ast> Visit<'ast> for MatchScanner<'_> {
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        self.scopes.enter_block(block, 0);
+        syn::visit::visit_block(self, block);
+        self.scopes.leave();
+    }
+
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if let Some((_, items)) = &item.content {
+            self.scopes.enter_module(items, 0);
+            syn::visit::visit_item_mod(self, item);
+            self.scopes.leave();
+        }
+    }
+
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        let owner = self.scopes.owner_in_impl(item, self.owner.as_ref());
+        let outer = self.owner.replace(owner);
+        syn::visit::visit_item_impl(self, item);
+        self.owner = outer;
+    }
+
+    fn visit_item_trait(&mut self, item: &'ast syn::ItemTrait) {
+        let outer = self.owner.replace(self.scopes.owner_in_trait(item));
+        syn::visit::visit_item_trait(self, item);
+        self.owner = outer;
+    }
+
     fn visit_expr_match(&mut self, expr_match: &'ast syn::ExprMatch) {
+        // First, so that the blocks in it are entered: one may declare the type of its value.
+        self.visit_expr(&expr_match.expr);
         self.check_match(expr_match);
-        syn::visit::visit_expr_match(self, expr_match);
+        for arm in &expr_match.arms {
+            self.visit_arm(arm);
+        }
     }
 }
 

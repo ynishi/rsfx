@@ -1695,10 +1695,6 @@ impl Symbols {
     }
 
     /// The enums of the modules that have this name.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "for a check that knows an enum by its name alone")
-    )]
     pub fn enums_named(&self, name: &str) -> Vec<Home> {
         let all = self.declared.iter();
         let enums = all.filter(|((_, one), declaration)| {

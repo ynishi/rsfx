@@ -645,3 +645,263 @@ fn main() {}
 ";
     check("glob-private-use", src);
 }
+
+/// Two structs of one name, of which the field of `order::Order` is sealed.
+const TWO_ORDERS: &str = "
+#[seal_fields(Order::total)]
+mod order {
+    pub struct Order { pub total: u32 }
+    impl Order { pub fn new() -> Self { Order { total: 1 } } }
+}
+mod other {
+    pub struct Order { pub total: u32 }
+    impl Order { pub fn new() -> Self { Order { total: 1 } } }
+}
+";
+
+/// Checks each program, which has a name, as [`check`] does.
+fn check_all(cases: &[(&str, String)]) {
+    for (name, src) in cases {
+        check(name, &format!("{src}\nfn main() {{}}\n"));
+    }
+}
+
+#[test]
+fn a_use_applies_in_its_block_only() {
+    let with = |code: &str| format!("{TWO_ORDERS}{code}");
+    check_all(&[
+        (
+            "scope-inner-use",
+            with(
+                "use other::Order;
+fn total() -> u32 {
+    { use order::Order; let _ = Order::new(); }
+    let order = Order { total: 2 };
+    let Order { total } = Order::new();
+    let assigned;
+    Order { total: assigned } = Order::new();
+    let is_large = matches!(Order::new(), Order { total } if total > 0);
+    order.total + total + assigned + u32::from(is_large)
+}",
+            ),
+        ),
+        (
+            "scope-inner-use-of-another",
+            with(
+                "use order::Order;
+fn total() -> u32 {
+    { use other::Order; let _ = Order::new(); }
+    let order = Order { total: 2 };
+    let Order { total } = Order::new(); // SEALED
+    let assigned;
+    Order { total: assigned } = Order::new(); // SEALED
+    order.total // SEALED
+        + total + assigned
+}",
+            ),
+        ),
+        (
+            "scope-same-and-enclosing-block",
+            with(
+                "fn total() -> u32 {
+    use order::Order;
+    let Order { total } = Order::new(); // SEALED
+    { let Order { total: inner } = Order::new(); total + inner } // SEALED
+}",
+            ),
+        ),
+        (
+            "scope-mod",
+            with(
+                "use other::Order;
+fn total() -> u32 {
+    mod inner {
+        use crate::order::Order;
+        pub fn f() -> u32 {
+            let Order { total } = Order::new(); // SEALED
+            total
+        }
+    }
+    let Order { total } = Order::new();
+    inner::f() + total
+}",
+            ),
+        ),
+        (
+            "scope-alias",
+            with(
+                "fn total() -> u32 {
+    type O = order::Order;
+    let O { total } = O::new(); // SEALED
+    total
+}",
+            ),
+        ),
+        // The parameters are outside of the body.
+        (
+            "scope-parameter",
+            with(
+                "use order::Order;
+fn total(Order { total }: Order) -> u32 { // SEALED
+    use other::Order;
+    let Order { total: own } = Order::new();
+    total + own
+}",
+            ),
+        ),
+        (
+            "scope-tuple-struct",
+            "mod ast { pub struct Pair(pub u32, pub u32); }
+mod other { pub struct Pair(pub u32, pub u32); }
+#[seal_fields(crate::ast::Pair::0)]
+mod reader {}
+use other::Pair;
+fn f() -> u32 {
+    { use ast::Pair; let _ = Pair(1, 2); }
+    let Pair(a, _) = Pair(1, 2);
+    { use ast::Pair; let Pair(b, ..) = Pair(1, 2); a + b } // SEALED
+}"
+            .to_string(),
+        ),
+        // A position after the `..` depends on the number of fields.
+        (
+            "scope-tuple-struct-from-the-end",
+            "mod ast { pub struct Triple(pub u32, pub u32, pub u32); }
+#[seal_fields(crate::ast::Triple::0)]
+mod reader {}
+fn f() -> u32 {
+    use ast::Triple;
+    let Triple(.., a, _) = Triple(1, 2, 3);
+    let Triple(.., b, _, _) = Triple(1, 2, 3); // SEALED
+    a + b
+}"
+            .to_string(),
+        ),
+        // `rsfx` does not know which names the glob of another crate imports.
+        (
+            "scope-glob-of-another-crate",
+            "mod own { pub struct Wrapping(pub u8); }
+#[seal_fields(crate::own::Wrapping::0)]
+mod reader {}
+fn f(value: std::num::Wrapping<u8>) -> u8 {
+    use std::num::*;
+    let Wrapping(n) = value; // UNSURE
+    n
+}"
+            .to_string(),
+        ),
+    ]);
+}
+
+#[test]
+fn a_type_of_a_body_has_no_sealed_field() {
+    let with = |code: &str| format!("{TWO_ORDERS}{code}");
+    let seal = "mod ast { pub struct Attr { pub text: u32 } pub struct Pair(pub u32, pub u32); }
+#[seal_fields(crate::ast::Attr::text, crate::ast::Pair::0)]
+mod reader {}
+";
+    check_all(&[
+        (
+            "body-struct",
+            with(
+                "use order::Order;
+fn total() -> u32 {
+    let _ = Order::new();
+    struct Holds { order: Order }
+    {
+        struct Order { total: u32 }
+        fn get(o: &Order) -> u32 { o.total }
+        let o = Order { total: 2 };
+        let Order { total } = Order { total: 2 };
+        o.total + total + get(&o)
+    }
+}",
+            ),
+        ),
+        (
+            "body-struct-in-the-value",
+            with("fn total() -> u32 { { struct Order { total: u32 } Order { total: 2 } }.total }"),
+        ),
+        (
+            "body-tuple-struct",
+            format!(
+                "{seal}fn f() -> u32 {{ struct Pair(u32, u32); let p = Pair(1, 2); let Pair(a, _) = Pair(1, 2); a + p.0 + p.1 }}"
+            ),
+        ),
+        (
+            "body-variant",
+            format!(
+                "{seal}fn f() -> u32 {{
+    enum K {{ Attr {{ text: u32 }} }}
+    use K::Attr;
+    let Attr {{ text }} = K::Attr {{ text: 1 }};
+    text
+}}"
+            ),
+        ),
+        // The field is that of the target.
+        (
+            "body-struct-with-deref",
+            format!(
+                "{seal}fn f() -> u32 {{
+    struct Lent(ast::Attr);
+    impl std::ops::Deref for Lent {{ type Target = ast::Attr; fn deref(&self) -> &ast::Attr {{ &self.0 }} }}
+    let lent = Lent(ast::Attr {{ text: 1 }});
+    lent.text // UNSURE
+}}"
+            ),
+        ),
+    ]);
+}
+
+#[test]
+fn self_is_the_type_of_the_impl_in_a_body() {
+    let seal = "mod ast { pub struct Attr { pub text: u32 } }
+#[seal_fields(crate::ast::Attr::text)]
+mod classifier {}
+";
+    check_all(&[
+        (
+            "self-of-a-body-struct",
+            format!(
+                "{seal}impl ast::Attr {{
+    pub fn f(&self) -> u32 {{
+        struct L {{ text: u32 }}
+        impl L {{ fn g(&self) -> u32 {{ let Self {{ text }} = self; *text }} }}
+        let Self {{ text }} = self; // SEALED
+        L {{ text: *text }}.g()
+    }}
+}}"
+            ),
+        ),
+        (
+            "self-of-a-sealed-struct",
+            format!(
+                "{seal}fn f() -> u32 {{
+    trait G {{ fn g(&self) -> u32; }}
+    impl G for ast::Attr {{
+        fn g(&self) -> u32 {{
+            let Self {{ text }} = self; // SEALED
+            *text
+        }}
+    }}
+    ast::Attr {{ text: 1 }}.g()
+}}"
+            ),
+        ),
+    ]);
+    // `Self` in a trait is any type that implements it, and not `Attr`. `rustc` rejects the pattern.
+    let src = format!(
+        "{seal}impl ast::Attr {{
+    pub fn f(&self) {{
+        trait G: Sized {{ fn g(self) {{ let Self {{ text }} = self; }} }}
+    }}
+}}
+fn main() {{}}
+"
+    );
+    let dir = write_files("self-of-a-trait", &[("main.rsfx", &src)]);
+    let (_, output) = rsfx(&dir, &["check", "main.rsfx"]);
+    assert!(output.contains("error[E0071]"), "{output}");
+    assert!(!output.contains("E0412"), "{output}");
+}

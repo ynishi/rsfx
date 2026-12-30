@@ -94,7 +94,7 @@ On a `Result`, these are rejected: `.ok()`, `.unwrap_or(..)`, `.unwrap_or_defaul
 
 ### Catch-all arms (`#[no_wildcard_match]`)
 
-Rust requires a `match` to cover every variant of an enum, unless it has a `_ => ..` arm: a variant added later then silently falls into that arm. The error names the variants that the arm hides; list them explicitly. This applies to enums of the program, not to enums of other crates. An arm with a guard, a `_` in part of a pattern (`(Token::Ident, _)`), `if let`, and `matches!` are allowed.
+Rust requires a `match` to cover every variant of an enum, unless it has a `_ => ..` arm: a variant added later then silently falls into that arm. The error names the variants that the arm hides; list them explicitly. This applies to enums of the program, including one declared in a function body, not to enums of other crates. An arm with a guard, a `_` in part of a pattern (`(Token::Ident, _)`), `if let`, and `matches!` are allowed.
 
 ## Allocation-free hot paths (`#[no_alloc]`)
 

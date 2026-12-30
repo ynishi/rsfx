@@ -14,9 +14,11 @@
 //!
 //! ## Which struct a field belongs to
 //!
-//! A pattern names it by its path. For `x.text`, the type of `x` is inferred as far as possible
-//! without the compiler (`types`), and resolved to the module that declares it, so a field of the
-//! same name in another struct is distinguished, also when the two structs have the same name.
+//! A pattern names it by its path, which is resolved in the block that it is written in
+//! ([`scopes`](crate::domain::scopes)). For `x.text`, the type of `x` is inferred as far as possible
+//! without the compiler (`types`), and resolved to its declaration in a module or in the body, so a
+//! field of the same name in another struct is distinguished, also when the two structs have the
+//! same name.
 //! [`E0412`](crate::domain::code::RsfxCode::E0412) is reported where the struct is known to be the
 //! sealed one, and nothing where it is known to be another one. Where it is unknown,
 //! [`W0405`](crate::domain::code::RsfxCode::W0405) is reported.
@@ -33,8 +35,7 @@
 //! ## Limitations
 //!
 //! The expansions of `#[derive(..)]` are not checked: they copy, compare or format the field, and
-//! do not interpret it. A type declared inside a function is treated as the type of the same name
-//! outside of it.
+//! do not interpret it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -50,9 +51,11 @@ use crate::domain::macro_args::{MacroArgs, Matches, macro_args, matches_args, st
 use crate::domain::macros::is_quote;
 use crate::domain::no_alloc::ProgramReturns;
 use crate::domain::parser::{is_seal_fields, seal_fields};
+use crate::domain::pattern::field_at;
+use crate::domain::scopes::{Namespace, Scopes};
 use crate::domain::symbols::{
-    Home, Imports, Placed, Symbols, Ty, contracts_with_args, is_within, names_of, params_of,
-    submodule,
+    Declaration, Home, Imports, Placed, Shape, Symbols, Ty, contracts_with_args, is_within,
+    names_of, params_of, submodule,
 };
 use crate::domain::types::{self, BodyTypes, RANGE, member};
 
@@ -244,14 +247,13 @@ fn check_code(
     let Ok(body) = parse_body(&func.body, func.body_span.line) else {
         return;
     };
-    let uses = types::uses_in(func);
     let mut scan = Scan {
         seals,
         symbols,
         module: &placed.module,
-        owner_home: &placed.owner_home,
+        owner: placed.owner_type(),
+        scopes: Scopes::new(symbols, &placed.module),
         reading: types::infer_types(placed, symbols, returns),
-        uses,
         line_of: Lines::Of(func.span.line),
         subject: if placed.nameless {
             format!("the value of `{}`", func.name)
@@ -262,6 +264,7 @@ fn check_code(
     };
     if !placed.is_contract {
         // The signature is reassembled before it is parsed: its lines are not those of the file.
+        // What the body declares is not in scope in it.
         for param in &params_of(func).typed {
             scan.visit_pat(&param.pat);
         }
@@ -293,9 +296,9 @@ fn check_macros(
                         seals,
                         symbols,
                         module,
-                        owner_home: &Home::Unknown,
+                        owner: None,
+                        scopes: Scopes::new(symbols, module),
                         reading: BodyTypes::default(),
-                        uses: Imports::default(),
                         line_of: Lines::From(span.line),
                         subject: format!("macro `{name}`"),
                         reported: BTreeSet::new(),
@@ -348,8 +351,10 @@ struct Scan<'a> {
     seals: &'a Seals,
     symbols: &'a Symbols,
     module: &'a str,
-    owner_home: &'a Home,
-    uses: Imports,
+    /// The type that `Self` refers to.
+    owner: Option<Ty>,
+    /// The blocks and the `mod`s of the body around the current place.
+    scopes: Scopes<'a>,
     reading: BodyTypes,
     line_of: Lines,
     /// The name of the code, as the diagnostics show it.
@@ -445,16 +450,17 @@ impl<'a> Scan<'a> {
                 }) {
                     return Sealing::Sealed(key, owner);
                 }
-                match self.symbols.fields_at(module, name) {
-                    Some(fields) if fields.iter().any(|one| one == field) => Sealing::Other,
-                    // The field is reached through a `Deref`, to an unknown type.
-                    _ => Sealing::Unknown,
-                }
             }
-            Home::Outside => Sealing::Other,
-            Home::Unknown | Home::Written(_) | Home::Bound(_) | Home::Body { .. } => {
-                Sealing::Unknown
+            Home::Body { .. } => {}
+            Home::Outside => return Sealing::Other,
+            Home::Unknown | Home::Written(_) | Home::Bound(_) => return Sealing::Unknown,
+        }
+        match self.scopes.declaration(home) {
+            Some(Declaration::Struct(fields)) if fields.names.iter().any(|one| one == field) => {
+                Sealing::Other
             }
+            // The field is reached through a `Deref`, to an unknown type.
+            _ => Sealing::Unknown,
         }
     }
 
@@ -478,74 +484,70 @@ impl<'a> Scan<'a> {
             || ty.args.iter().any(|arg| self.holds_sealed(arg, field))
     }
 
-    /// Checks the fields that a pattern of `path` destructures.
-    fn check_destructured(&mut self, path: &syn::Path, fields: Vec<(String, ProcSpan)>) {
-        let names = names_of(path);
-        let home = match names.as_slice() {
-            [this] if this == "Self" => self.owner_home.clone(),
-            names => self.symbols.home_of(names, self.module, &self.uses),
-        };
+    /// The struct or the variant that a pattern of this path destructures.
+    fn shape(&self, path: &syn::Path, namespace: Namespace) -> Shape {
+        self.scopes
+            .shape(&names_of(path), namespace, self.owner.as_ref())
+    }
+
+    /// Checks the fields that a pattern of `path`, which names `shape`, destructures.
+    fn check_destructured(
+        &mut self,
+        path: &syn::Path,
+        shape: &Shape,
+        fields: Vec<(String, ProcSpan)>,
+    ) {
         for (field, span) in fields {
-            match self.sealing_in(&home, &field) {
-                Sealing::Sealed(key, owner) => self.report_sealed(key, owner, span),
-                Sealing::Unknown if home == Home::Unknown && self.may_be_sealed(&names, &field) => {
+            match shape {
+                Shape::Struct(home) => {
+                    if let Sealing::Sealed(key, owner) = self.sealing_in(home, &field) {
+                        self.report_sealed(key, owner, span);
+                    }
+                }
+                Shape::Unknown if self.may_be_sealed(path, &field) => {
                     self.unsure(&field, Unsure::Pattern, span);
                 }
-                Sealing::Unknown | Sealing::Other => {}
+                Shape::Variant { .. } | Shape::Other | Shape::Unknown => {}
             }
         }
     }
 
-    /// Whether an unresolved path has the name of the struct of a sealed field, and is not a
-    /// variant.
-    fn may_be_sealed(&self, names: &[String], field: &str) -> bool {
-        let found = self.symbols.expand_with(names, self.module, &self.uses);
-        self.symbols.variant_among(&found, None).is_none()
-            && self.inaccessible().any(|(key, _)| {
-                key.field == field
-                    && names
-                        .last()
-                        .is_some_and(|last| *last == key.type_name || last == "Self")
-            })
+    /// Whether an unresolved path has the name of the struct of a sealed field.
+    fn may_be_sealed(&self, path: &syn::Path, field: &str) -> bool {
+        let names = names_of(path);
+        let Some(last) = names.last() else {
+            return false;
+        };
+        let mut inaccessible = self.inaccessible();
+        inaccessible
+            .any(|(key, _)| key.field == field && (*last == key.type_name || last == "Self"))
     }
 
-    /// Returns the fields of a tuple struct that a pattern of it uses, by position; a position
-    /// after `..` is counted from the end.
-    fn positional_fields<'p, T: Spanned + 'p>(
-        &self,
+    /// Checks the fields that a pattern of a tuple struct uses, by position; a position after `..`
+    /// is counted from the end.
+    fn check_positional<'p, T: Spanned + 'p>(
+        &mut self,
         path: &syn::Path,
         parts: impl Iterator<Item = &'p T>,
         kind: impl Fn(&T) -> Part,
-    ) -> Vec<(String, ProcSpan)> {
-        let home = self
-            .symbols
-            .home_of(&names_of(path), self.module, &self.uses);
-        let home = if path.is_ident("Self") {
-            self.owner_home
-        } else {
-            &home
-        };
-        let count = match home {
-            Home::Own { module, name } => self.symbols.fields_at(module, name).map(<[_]>::len),
-            _ => None,
-        };
+    ) {
+        let shape = self.shape(path, Namespace::Value);
         let parts: Vec<_> = parts.map(|part| (kind(part), part.span())).collect();
         let rest = parts.iter().position(|(kind, _)| *kind == Part::Rest);
-        let explicit = parts.len() - usize::from(rest.is_some());
-        // If the field count differs, it is another type, declared inside the function.
-        if count.is_some_and(|count| explicit > count || (rest.is_none() && explicit < count)) {
-            return Vec::new();
-        }
-        let count = count.unwrap_or(explicit);
-        let position = |at: usize| match rest {
-            Some(rest) if at > rest => count - (parts.len() - at),
-            _ => at,
+        let declaration = match &shape {
+            Shape::Struct(home) => self.scopes.declaration(home),
+            Shape::Variant { .. } | Shape::Other | Shape::Unknown => None,
         };
-        let named = parts.iter().enumerate();
-        named
+        let count = match declaration {
+            Some(Declaration::Struct(fields)) => fields.names.len(),
+            _ => parts.len() - usize::from(rest.is_some()),
+        };
+        let used = parts.iter().enumerate();
+        let used = used
             .filter(|(_, (kind, _))| *kind == Part::Used)
-            .map(|(at, (_, span))| (position(at).to_string(), *span))
-            .collect()
+            .map(|(at, (_, span))| (field_at(at, rest, parts.len(), count).to_string(), *span))
+            .collect();
+        self.check_destructured(path, &shape, used);
     }
 
     /// Checks a destructuring assignee (the left side of `Attr { text, .. } = a`), or the same
@@ -558,7 +560,8 @@ impl<'a> Scan<'a> {
                     .iter()
                     .filter(|f| !matches!(f.expr, Expr::Infer(_)));
                 let used = used.map(|f| (member(&f.member), f.member.span()));
-                self.check_destructured(&literal.path, used.collect());
+                let shape = self.shape(&literal.path, Namespace::Type);
+                self.check_destructured(&literal.path, &shape, used.collect());
                 literal
                     .fields
                     .iter()
@@ -566,15 +569,13 @@ impl<'a> Scan<'a> {
             }
             Expr::Call(call) => {
                 if let Expr::Path(path) = &*call.func {
-                    let used =
-                        self.positional_fields(&path.path, call.args.iter(), |arg| match arg {
-                            Expr::Infer(_) => Part::Wild,
-                            Expr::Range(range) if range.start.is_none() && range.end.is_none() => {
-                                Part::Rest
-                            }
-                            _ => Part::Used,
-                        });
-                    self.check_destructured(&path.path, used);
+                    self.check_positional(&path.path, call.args.iter(), |arg| match arg {
+                        Expr::Infer(_) => Part::Wild,
+                        Expr::Range(range) if range.start.is_none() && range.end.is_none() => {
+                            Part::Rest
+                        }
+                        _ => Part::Used,
+                    });
                 }
                 call.args.iter().for_each(|arg| self.check_assignee(arg));
             }
@@ -656,7 +657,36 @@ pub(crate) fn takes_values(name: &str) -> bool {
 }
 
 impl<'ast> Visit<'ast> for Scan<'_> {
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        self.scopes.enter_block(block, 0);
+        syn::visit::visit_block(self, block);
+        self.scopes.leave();
+    }
+
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if let Some((_, items)) = &item.content {
+            self.scopes.enter_module(items, 0);
+            syn::visit::visit_item_mod(self, item);
+            self.scopes.leave();
+        }
+    }
+
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        let owner = self.scopes.owner_in_impl(item, self.owner.as_ref());
+        let outer = self.owner.replace(owner);
+        syn::visit::visit_item_impl(self, item);
+        self.owner = outer;
+    }
+
+    fn visit_item_trait(&mut self, item: &'ast syn::ItemTrait) {
+        let outer = self.owner.replace(self.scopes.owner_in_trait(item));
+        syn::visit::visit_item_trait(self, item);
+        self.owner = outer;
+    }
+
     fn visit_expr_field(&mut self, expr: &'ast syn::ExprField) {
+        // First, so that the blocks in it are entered: one may declare the type of its value.
+        syn::visit::visit_expr_field(self, expr);
         let field = member(&expr.member);
         let span = expr.member.span();
         match self.sealing_of(self.reading.expr(expr.base.span()), &field) {
@@ -664,24 +694,23 @@ impl<'ast> Visit<'ast> for Scan<'_> {
             Sealing::Unknown => self.unsure(&field, Unsure::Value, span),
             Sealing::Other => {}
         }
-        syn::visit::visit_expr_field(self, expr);
     }
 
     fn visit_pat_struct(&mut self, pat: &'ast syn::PatStruct) {
         let used = pat.fields.iter();
         let used = used.filter(|field| !matches!(*field.pat, Pat::Wild(_)));
         let used = used.map(|field| (member(&field.member), field.member.span()));
-        self.check_destructured(&pat.path, used.collect());
+        let shape = self.shape(&pat.path, Namespace::Type);
+        self.check_destructured(&pat.path, &shape, used.collect());
         syn::visit::visit_pat_struct(self, pat);
     }
 
     fn visit_pat_tuple_struct(&mut self, pat: &'ast syn::PatTupleStruct) {
-        let used = self.positional_fields(&pat.path, pat.elems.iter(), |part| match part {
+        self.check_positional(&pat.path, pat.elems.iter(), |part| match part {
             Pat::Wild(_) => Part::Wild,
             Pat::Rest(_) => Part::Rest,
             _ => Part::Used,
         });
-        self.check_destructured(&pat.path, used);
         syn::visit::visit_pat_tuple_struct(self, pat);
     }
 

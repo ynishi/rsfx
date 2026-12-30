@@ -821,9 +821,7 @@ impl Inferrer<'_> {
             syn::Item::Trait(item) => {
                 let bounds = self.bounds.clone();
                 self.add_bounds(&item.generics);
-                let name = item.ident.to_string();
-                let of = Ty::named(&name).at(Home::Written(vec![name]));
-                let of = self.scopes.resolve_type(of, None);
+                let of = self.scopes.owner_in_trait(item);
                 let outer = self.owner.replace(of);
                 for item in &item.items {
                     match item {

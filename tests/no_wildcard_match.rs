@@ -653,3 +653,294 @@ fn main() {}
     let (_, stdout, _) = rsfx(&dir, &["check", "main.rsfx"]);
     assert_hits(&stdout, "main.rsfx", src, &[("hides", "`Low::blue`")]);
 }
+
+/// Checks `src` and asserts its hits, as [`assert_hits`] does, and that it has no warning.
+fn check(name: &str, src: &str, hits: &[(&str, &str)]) {
+    let src = format!("{src}\nfn main() {{}}\n");
+    let dir = write(name, &src);
+    let (ok, stdout, _) = rsfx(&dir, &["check", "main.rsfx"]);
+    assert_hits(&stdout, "main.rsfx", &src, hits);
+    assert_eq!(ok, hits.is_empty(), "{stdout}");
+    assert!(!stdout.contains("warning["), "{stdout}");
+}
+
+#[test]
+fn an_enum_of_a_body_is_checked() {
+    let src = r#"
+pub enum E { A, B, C }
+
+#[no_wildcard_match]
+mod strict {
+    use super::E;
+
+    pub fn of_the_same_name(n: u32) -> u32 {
+        enum E { A, X }
+        let e = if n > 1 { E::A } else { E::X };
+        match e {
+            E::A => 1,
+            _ => 2, // HIT of_the_same_name
+        }
+    }
+
+    pub fn in_declaration_order(n: u32) -> u32 {
+        enum K { Zed, Mid, Low, Alpha }
+        let k = if n > 1 { K::Zed } else { K::Mid };
+        match k {
+            K::Mid => 1,
+            _ => 2, // HIT in_declaration_order
+        }
+    }
+
+    pub fn by_a_glob(n: u32) -> u32 {
+        enum K { A, X }
+        use K::*;
+        let k = if n > 1 { A } else { X };
+        match k {
+            A => 1,
+            _ => 2, // HIT by_a_glob
+        }
+    }
+
+    pub fn by_self(n: u32) -> u32 {
+        enum K { A, X }
+        impl K {
+            fn g(&self) -> u32 {
+                match self {
+                    Self::A => 1,
+                    _ => 2, // HIT by_self
+                }
+            }
+        }
+        (if n > 1 { K::A } else { K::X }).g()
+    }
+
+    pub fn by_the_type_alone(n: u32) -> u32 {
+        enum K { A, X }
+        fn g(k: K) -> u32 {
+            match k {
+                _ if false => 1,
+                _ => 2, // HIT by_the_type_alone
+            }
+        }
+        g(if n > 1 { K::A } else { K::X })
+    }
+
+    pub fn declared_in_the_scrutinee() -> u32 {
+        match { enum K { A, X } K::A } {
+            _ if false => 1,
+            _ => 2, // HIT declared_in_the_scrutinee
+        }
+    }
+
+    pub fn in_a_mod(n: u32) -> u32 {
+        mod inner {
+            pub enum E { A, Y }
+            pub fn g(e: E) -> u32 {
+                match e {
+                    E::A => 1,
+                    _ => 2, // HIT in_a_mod
+                }
+            }
+        }
+        inner::g(if n > 1 { inner::E::A } else { inner::E::Y })
+    }
+
+    pub fn of_two_blocks(n: u32) -> u32 {
+        { enum K { A, B } let _ = [K::A, K::B]; }
+        enum K { A, X }
+        let k = if n > 1 { K::A } else { K::X };
+        match k {
+            K::A => 1,
+            _ => 2, // HIT of_two_blocks
+        }
+    }
+
+    pub fn in_a_struct_of_the_body(e: E) -> u32 {
+        struct Holder { e: E }
+        match (Holder { e }) {
+            Holder { e: E::A } => 1,
+            _ => 2, // HIT in_a_struct_of_the_body
+        }
+    }
+
+    pub fn all_listed(n: u32) -> u32 {
+        enum E { A, X }
+        let e = if n > 1 { E::A } else { E::X };
+        match e { E::A => 1, E::X => 2 }
+    }
+
+    #[allow_wildcard_match = "a default"]
+    pub fn exempt(n: u32) -> u32 {
+        enum K { A, X }
+        let k = if n > 1 { K::A } else { K::X };
+        match k { K::A => 1, _ => 2 }
+    }
+}
+"#;
+    let hits = [
+        ("of_the_same_name", "`E::X`"),
+        ("in_declaration_order", "`K::Zed`, `K::Low`, `K::Alpha`"),
+        ("by_a_glob", "`K::X`"),
+        ("by_self", "`K::X`"),
+        ("by_the_type_alone", "`K::A`, `K::X`"),
+        ("declared_in_the_scrutinee", "`K::A`, `K::X`"),
+        ("in_a_mod", "`E::Y`"),
+        ("of_two_blocks", "`K::X`"),
+        ("in_a_struct_of_the_body", "variants of `E`"),
+    ];
+    check("of_a_body", src, &hits);
+}
+
+#[test]
+fn an_enum_is_told_by_its_declaration() {
+    let src = r#"
+mod own {
+    pub enum Ordering { Less, More }
+    pub enum E { P, Q }
+}
+mod a {
+    pub enum E { A, B }
+    pub struct Holder { pub e: E, pub o: std::cmp::Ordering }
+}
+mod b {
+    pub enum E { A, X }
+    pub struct Holder { pub e: E, pub o: std::cmp::Ordering }
+}
+type Alias = a::E;
+const FIRST: a::E = a::E::A;
+
+#[no_wildcard_match]
+mod strict {
+    use super::{Alias, FIRST, a, b, own};
+    use super::a::E;
+    use super::own::E::P;
+    use super::own::Ordering;
+
+    pub fn use_in_another_block(e: E) -> u32 {
+        { use super::b::E; let _ = [E::A, E::X]; }
+        match e {
+            E::A => 1,
+            _ => 2, // HIT use_in_another_block
+        }
+    }
+
+    pub fn of_another_module(e: own::E) -> u32 {
+        match e {
+            own::E::P => 1,
+            _ => 2, // HIT of_another_module
+        }
+    }
+
+    pub fn by_an_alias(e: Alias) -> u32 {
+        match e {
+            Alias::A => 1,
+            _ => 2, // HIT by_an_alias
+        }
+    }
+
+    pub fn by_an_alias_of_the_body(e: b::E) -> u32 {
+        type T = b::E;
+        match e {
+            T::A => 1,
+            _ => 2, // HIT by_an_alias_of_the_body
+        }
+    }
+
+    pub fn by_an_enclosing_use(e: b::E) -> u32 {
+        use super::b::E;
+        {
+            match e {
+                E::A => 1,
+                _ => 2, // HIT by_an_enclosing_use
+            }
+        }
+    }
+
+    pub fn of_another_crate(n: u32, own: Ordering) -> u32 {
+        use std::cmp::Ordering;
+        let _ = own;
+        match n.cmp(&1) { Ordering::Less => 1, _ => 2 }
+    }
+
+    pub fn of_another_crate_renamed(n: u32) -> u32 {
+        use std::cmp::Ordering as E;
+        match n.cmp(&1) { E::Less => 1, _ => 2 }
+    }
+
+    pub fn a_const_of_the_body(n: u32) -> u32 {
+        const P: u32 = 1;
+        match n { P => 1, _ => 2 }
+    }
+
+    // Nothing that `rsfx` reads imports `X`, as if a macro of another crate made the `use`.
+    pub fn by_a_name_of_the_type(e: b::E) -> u32 {
+        match e {
+            X => 1,
+            _ => 2, // HIT by_a_name_of_the_type
+        }
+    }
+
+    // Two structs are named `Holder`, so only the name of the type of a field is known.
+    pub fn of_a_name_shown_by_a_pattern(h: a::Holder) -> u32 {
+        match h.e {
+            a::E::A => 1,
+            _ => 2, // HIT of_a_name_shown_by_a_pattern
+        }
+    }
+
+    pub fn of_a_name_alone(h: a::Holder) -> u32 {
+        match h.e {
+            _ if false => 1,
+            _ => 2, // HIT of_a_name_alone
+        }
+    }
+
+    pub fn of_a_name_with_a_const(h: a::Holder) -> u32 {
+        match h.e {
+            FIRST => 1,
+            _ => 2, // HIT of_a_name_with_a_const
+        }
+    }
+
+    pub fn of_a_name_of_another_crate(h: a::Holder) -> u32 {
+        match h.o { std::cmp::Ordering::Less => 1, _ => 2 }
+    }
+}
+"#;
+    let hits = [
+        ("use_in_another_block", "`E::B`"),
+        ("of_another_module", "`E::Q`"),
+        ("by_an_alias", "`E::B`"),
+        ("by_an_alias_of_the_body", "`E::X`"),
+        ("by_an_enclosing_use", "`E::X`"),
+        ("by_a_name_of_the_type", "`E::A`"),
+        ("of_a_name_shown_by_a_pattern", "`E::B`"),
+        ("of_a_name_alone", "variants of `E`"),
+        ("of_a_name_with_a_const", "variants of `E`"),
+    ];
+    check("by_declaration", src, &hits);
+}
+
+/// `Self` in a trait of a body is any type that implements it, not the type of the `impl` around.
+/// `rustc` rejects such a pattern, with its own message.
+#[test]
+fn self_in_a_trait_of_a_body_is_not_the_outer_one() {
+    let src = r#"
+pub enum E { A, B }
+impl E {
+    #[no_wildcard_match]
+    pub fn f(&self) {
+        trait G {
+            const A: u32;
+            fn g(n: u32) -> u32 { match n { Self::A => 1, _ => 2 } }
+        }
+    }
+}
+
+fn main() {}
+"#;
+    let dir = write("self_of_a_trait", src);
+    let (_, stdout, _) = rsfx(&dir, &["check", "main.rsfx"]);
+    assert!(stdout.contains("error[E0158]"), "{stdout}");
+    assert_hits(&stdout, "main.rsfx", src, &[]);
+}

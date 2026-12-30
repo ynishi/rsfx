@@ -810,6 +810,20 @@ impl<'a> Scopes<'a> {
         self.type_within(&self.chain(), ty, owner)
     }
 
+    /// The type that `Self` refers to in an `impl` written here.
+    pub fn owner_in_impl(&self, item: &syn::ItemImpl, outer: Option<&Ty>) -> Ty {
+        let params = item.generics.type_params();
+        let params: Vec<String> = params.map(|param| param.ident.to_string()).collect();
+        self.resolve_type(without_params(Ty::full(&item.self_ty), &params), outer)
+    }
+
+    /// The type that `Self` refers to in a trait declared here.
+    pub fn owner_in_trait(&self, item: &syn::ItemTrait) -> Ty {
+        let name = item.ident.to_string();
+        let of = Ty::named(&name).at(Home::Written(vec![name]));
+        self.resolve_type(of, None)
+    }
+
     /// The declaration of a type of a module, or of a scope entered so far (`None`: it is not known
     /// which type it is, or it is of another crate).
     pub fn declaration(&self, home: &Home) -> Option<&Declaration> {
