@@ -26,21 +26,24 @@
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::rc::Rc;
 
 use proc_macro2::{TokenStream, TokenTree};
 
-use crate::domain::ast::{Attr, ContractKind, Diagnostic, Effect, Program};
+use crate::domain::ast::{Attr, ContractKind, Diagnostic, Effect, FnDecl, Program};
 use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
 use crate::domain::macro_code::{
-    CodeReader, Context, Declared, Members, NameVisitor, Place, Site, is_punct, written,
+    CodeReader, Context, Declared, Environment, Lines, Members, NameVisitor, Place, Site, is_punct,
+    written,
 };
 use crate::domain::rule_scope::RuleScope;
-use crate::domain::scopes::{LocalItem, Resolved};
+use crate::domain::scopes::{LocalItem, Resolved, Scopes};
 use crate::domain::symbols::{
-    ARRAY, Found, Home, Imports, Placed, Receiver, SLICE, Symbols, Ty, params_of,
+    ARRAY, Found, Home, Imports, Placed, Receiver, SLICE, Symbols, Ty, contracts_with_args,
+    params_of,
 };
-use crate::domain::types::{ReturnTypes, infer_types, uses_in};
+use crate::domain::types::{BodyTypes, ReturnTypes, infer_types, uses_in};
 
 /// Checks an expanded program.
 pub fn check_no_alloc(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
@@ -367,32 +370,38 @@ impl Bodies<'_> {
         };
         let mut bounds = placed.bounds.clone();
         bounds.extend(params_of(func).bounds);
-        let mut types = infer_types(placed, &uses_in(func), self.symbols, &self.returns);
-        let params = std::mem::take(&mut types.params);
         let allocations = Allocations {
             bodies: self,
             recorded: BTreeSet::new(),
             facts: Facts::default(),
         };
-        let owner = placed.owner.as_deref().map(Ty::named);
-        let mut reader = CodeReader::new(self.symbols, &placed.module, owner, bounds, allocations);
-        // A body that cannot be parsed is reported elsewhere.
-        let blocks = match parse_body(&func.body, func.body_span.line) {
-            Ok(body) => vec![body.block],
-            Err(_) => Vec::new(),
+        let uses = uses_in(func);
+        let environment = Environment {
+            symbols: self.symbols,
+            module: &placed.module,
+            uses: &uses,
+            returns: &self.returns,
         };
-        reader.body(tokens, &blocks, types, func.body_span.line);
+        let owner = placed.owner.as_deref().map(Ty::named);
+        let scopes = Scopes::new(self.symbols, &placed.module);
+        let mut reader =
+            CodeReader::new(environment, owner, bounds, scopes, Vec::new(), allocations);
+        let lines = Lines::From(func.body_span.line);
+        reader.read(tokens, &blocks_of(func), self.types(placed), lines);
         // The `requires` are checked on each call, so they count too.
-        for contract in func
-            .contracts
-            .iter()
-            .filter(|c| c.kind == ContractKind::Requires)
-        {
-            if let Ok(tokens) = contract.expr.parse() {
-                reader.contract(tokens, params.clone(), contract.span.line);
+        let contracts = func.contracts.iter().zip(contracts_with_args(placed));
+        for (contract, code) in contracts.filter(|(one, _)| one.kind == ContractKind::Requires) {
+            if let Ok(tokens) = code.func.body.parse() {
+                let lines = Lines::At(contract.span.line);
+                reader.read(tokens, &blocks_of(&code.func), self.types(&code), lines);
             }
         }
-        reader.into_visitor().facts
+        reader.finish().0.facts
+    }
+
+    fn types(&self, placed: &Placed<'_>) -> Rc<BodyTypes> {
+        let uses = uses_in(&placed.func);
+        Rc::new(infer_types(placed, &uses, self.symbols, &self.returns))
     }
 
     /// Calls [`ProgramReturns::functions`].
@@ -458,6 +467,13 @@ impl Bodies<'_> {
         }
         None
     }
+}
+
+/// The body of a function as a syntax tree: nothing if it cannot be parsed, which is reported
+/// elsewhere.
+fn blocks_of(func: &FnDecl) -> Vec<syn::Block> {
+    let body = parse_body(&func.body, func.body_span.line);
+    body.into_iter().map(|body| body.block).collect()
 }
 
 /// Whether it is a function of this type, or of an `impl` of this trait. The handlers of an effect
@@ -534,8 +550,8 @@ impl Members {
 /// Gathers the allocations and the calls of a body from the names in it.
 struct Allocations<'a> {
     bodies: &'a Bodies<'a>,
-    /// The facts so far, each by its place and the functions that it calls: the rules of a macro may
-    /// be analyzed more than once.
+    /// The facts so far, each by its place and the functions that it calls: the code of a macro may
+    /// be read more than once.
     recorded: BTreeSet<(Place, Vec<usize>)>,
     facts: Facts,
 }
@@ -545,11 +561,13 @@ impl NameVisitor for Allocations<'_> {
         &mut self,
         path: &[String],
         resolved: Resolved,
-        _is_called: bool,
+        may_call: bool,
         context: &Context<'_, '_>,
         site: Site,
     ) {
-        let Some(last) = path.last() else { return };
+        let Some(last) = path.last().filter(|_| may_call) else {
+            return;
+        };
         let shown = path.join("::");
         let line = site.line;
         let (found, local) = resolved.parts();
@@ -654,11 +672,6 @@ impl NameVisitor for Allocations<'_> {
         if let Some(name @ ("vec" | "format")) = path.last().map(String::as_str) {
             self.record_allocation(format!("{name}!"), site);
         }
-    }
-
-    /// It may allocate.
-    fn unreadable_macro(&mut self, path: &[String], site: Site) {
-        self.record_allocation(format!("{}!", path.join("::")), site);
     }
 }
 

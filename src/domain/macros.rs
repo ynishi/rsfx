@@ -16,10 +16,10 @@
 //! A call is expanded in item position in a module, and in member position in an `impl`, a `trait`
 //! or an `extern` block.
 //!
-//! A call in a function body or in a contract is only read for effects and allocations. The rules
-//! of its macro are read, all of them, unless a `cfg` is in the call or in a macro that the call may
-//! lead to. Then the code that the call generates is read ([`Macros::code_of_call`]), and
-//! [`Macros::cfgs_in_call`] finds its predicates in the same way.
+//! A call in a function body or in a contract is only read for effects and allocations
+//! ([`macro_code`](crate::domain::macro_code)). What is read is the code that it generates
+//! ([`Macros::code_of_call`]), and all the rules of its macro only if it cannot be expanded.
+//! [`Macros::cfgs_in_call`] finds the predicates in that code.
 //!
 //! ## `#[cfg(..)]`
 //!
@@ -95,11 +95,15 @@
 //! * A macro that a `use` renames (`use a::say as shout;`) is not found by the new name.
 //! * If a module redefines a macro after a function, a call in the body of that function resolves
 //!   to the later definition.
-//! * Macro hygiene is not implemented: a local of the rule and an identifier passed in by the call
-//!   are the same name here if they are spelled alike (`h!(t)` for a rule that has a `let t`). A
-//!   correct program may be rejected for it. Rename the local in the rule.
+//! * In the expansion of a call in a module, macro hygiene is not implemented: a local of the rule
+//!   and an identifier passed in by the call are the same name here if they are spelled alike
+//!   (`h!(t)` for a rule that has a `let t`). A correct program may be rejected for it. Rename the
+//!   local in the rule. In the expansion of a call in a body, the two are told apart by their
+//!   [`Origin`].
+//! * The items that a call in a body generates are in scope only in its expansion.
 
 use std::borrow::Cow;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::ops::Range;
@@ -113,6 +117,7 @@ use syn::spanned::Spanned;
 use crate::domain::ast::{
     EffectTraitDecl, Item, MemberExpansion, ModuleContract, Program, RawMember, Span, Visibility,
 };
+use crate::domain::body::take_blocks;
 use crate::domain::cfg::{KnownCfg, Pred, attrs_of, text_of};
 use crate::domain::cfg_strip::{
     in_part, nested, of_item, of_module, strip_statements, strip_tokens,
@@ -177,10 +182,12 @@ pub struct Unexpanded {
 /// Why a macro call is not expanded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotExpanded {
-    /// It is nested deeper than `MAX_DEPTH`.
+    /// It is nested deeper than `MAX_DEPTH`, or than `MAX_BODY_DEPTH` in a function body.
     Depth,
-    /// It leads to more than `MAX_CALLS` calls.
+    /// It leads to more than `MAX_CALLS` calls, or than `MAX_BODY_CALLS` in a function body.
     Calls,
+    /// In a function body: a `#[cfg(..)]` is in the expansion, and no configuration was given.
+    Configuration,
     /// None of the rules of the macro matches it.
     NoRule,
     /// Which of the rules of the macro matches it, or how, is not certain.
@@ -196,6 +203,9 @@ impl fmt::Display for NotExpanded {
         match self {
             Self::Depth => write!(f, "macro calls are nested more than {MAX_DEPTH} deep"),
             Self::Calls => write!(f, "it leads to more than {MAX_CALLS} macro calls"),
+            Self::Configuration => {
+                f.write_str("the code that it generates depends on the configuration")
+            }
             Self::NoRule => f.write_str("no rule of the macro matches it"),
             Self::Uncertain => {
                 f.write_str("rsfx cannot determine which rule of the macro matches it")
@@ -222,6 +232,8 @@ pub struct GatedCode {
     pub line: usize,
 }
 
+type Expanded = Result<Rc<Expansion>, NotExpanded>;
+
 /// The `macro_rules!` of a program, and the one each name resolves to in each module.
 #[derive(Default, Clone)]
 pub struct Macros {
@@ -231,6 +243,9 @@ pub struct Macros {
     all: BTreeMap<String, Vec<MacroDef>>,
     /// The configuration of the program, if one was given.
     cfg: Option<KnownCfg>,
+    /// The expansions of the calls at which no macro of the body is in scope, for the next check
+    /// that reads the same body.
+    expanded: RefCell<BTreeMap<(String, SameCalls), Expanded>>,
 }
 
 /// A `macro_rules!`, from the source or from an expansion, with its module.
@@ -238,11 +253,187 @@ pub struct Macros {
 struct MacroDef {
     module: String,
     name: String,
-    rules: TokenStream,
-    /// The rules without the units of [`opaque`]: those of an expansion may have some.
-    plain_rules: TokenStream,
+    definition: Rc<Definition>,
     /// Its `#[cfg(..)]`s, with the enclosing ones. Trivially true if a configuration was given.
     cfg: Pred,
+}
+
+/// Identifies a `macro_rules!`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MacroId {
+    /// One of a module: by its number in the program.
+    Program(usize),
+    /// One of a function body: by the position of its name there.
+    Body(usize),
+    /// One that a macro called in a body generates: by its name and its rules, and by where each
+    /// of their tokens is written.
+    Generated(Rc<(String, String, Vec<Written>)>),
+}
+
+/// Where a token in the code of a macro is written: in the function body (or the contract) with the
+/// call, or in the rules of a macro. As in the hygiene of rustc, a name refers to a variable only
+/// if a token of the same origin binds it. Two expansions of one macro are not told apart.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Origin(Option<Rc<(MacroId, Origin)>>);
+
+impl Origin {
+    /// That of a token in the rules of a macro. `outer` is its origin where the macro is defined:
+    /// the rules of a macro that another one generates may have tokens of several origins.
+    fn rules_of(id: &MacroId, outer: &Self) -> Self {
+        Self(Some(Rc::new((id.clone(), outer.clone()))))
+    }
+
+    /// Whether it is the code with the call, and not the rules of a macro.
+    pub fn is_call_site(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// Whether the token is in the text of the body with the call, also in the rules of a macro
+    /// that is defined there.
+    pub fn is_in_body(&self) -> bool {
+        self.0
+            .as_deref()
+            .is_none_or(|(id, outer)| !matches!(id, MacroId::Program(_)) && outer.is_in_body())
+    }
+}
+
+/// Where a token is written.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Written {
+    pub origin: Origin,
+    /// Its position in the text of the body, or in the rules of a macro of the program.
+    pub at: usize,
+}
+
+impl Written {
+    /// At this position of the body with the call.
+    pub fn at_call_site(at: usize) -> Self {
+        Self {
+            origin: Origin::default(),
+            at,
+        }
+    }
+}
+
+/// The rules of a `macro_rules!`, as a text of their own.
+pub struct Definition {
+    id: MacroId,
+    name: String,
+    /// With the units of [`opaque`]: the rules of a macro in an expansion may have some.
+    rules: TokenStream,
+    /// The same tokens without the units.
+    pub plain: TokenStream,
+    /// The position of its name where it is defined (`None`: in a module).
+    pub name_at: Option<usize>,
+    /// The tokens of the rules, by their position. Those that an expansion adds are not in it.
+    tokens: BTreeMap<usize, RuleToken>,
+}
+
+struct RuleToken {
+    /// The position in the text in which the macro is defined.
+    defined_at: usize,
+    /// Where the token is written, as seen in that text.
+    written: Written,
+}
+
+impl Definition {
+    /// `written` returns where the token at a position of the defining text is written.
+    fn new(
+        id: MacroId,
+        name: String,
+        rules: &TokenStream,
+        name_at: Option<usize>,
+        written: impl Fn(usize) -> Option<Written>,
+    ) -> Self {
+        let (rules, moved) =
+            relabeled(rules.clone()).unwrap_or_else(|| (rules.clone(), Vec::new()));
+        let tokens = moved.into_iter().filter_map(|(at, before)| {
+            let defined_at = before.byte_range().start;
+            let written = written(defined_at)?;
+            let token = RuleToken {
+                defined_at,
+                written,
+            };
+            Some((at, token))
+        });
+        Self {
+            id,
+            name,
+            tokens: tokens.collect(),
+            plain: plain(rules.clone()),
+            rules,
+            name_at,
+        }
+    }
+
+    /// A macro of a module, the one of this number in the program.
+    fn of_program(number: usize, name: String, rules: &TokenStream) -> Self {
+        // The rules are the text in which their tokens are written.
+        let mut one = Self::new(MacroId::Program(number), name, rules, None, |at| {
+            Some(Written::at_call_site(at))
+        });
+        for (at, token) in &mut one.tokens {
+            token.written.at = *at;
+        }
+        one
+    }
+
+    /// A macro that is written in a function body.
+    pub fn in_body(name: &Ident, rules: &TokenStream) -> Self {
+        let at = name.span().byte_range().start;
+        let written = |at| Some(Written::at_call_site(at));
+        Self::new(
+            MacroId::Body(at),
+            name.to_string(),
+            rules,
+            Some(at),
+            written,
+        )
+    }
+
+    /// A macro that the expansion of a call defines. `tokens` are those of the expansion.
+    fn generated(name: &Ident, rules: &TokenStream, tokens: &BTreeMap<usize, Token>) -> Self {
+        let written = |at: usize| Some(tokens.get(&at)?.written.clone());
+        let mut spans = Vec::new();
+        token_spans(rules, &mut spans);
+        let all = spans
+            .iter()
+            .filter_map(|span| written(span.byte_range().start));
+        let text = with_kinds(rules.clone()).to_string();
+        let id = MacroId::Generated(Rc::new((name.to_string(), text, all.collect())));
+        let at = name.span().byte_range().start;
+        Self::new(id, name.to_string(), rules, Some(at), written)
+    }
+
+    /// A macro without rules that shadows the others of its name.
+    pub fn without_rules(name: String) -> Self {
+        let id = MacroId::Generated(Rc::new((name.clone(), String::new(), Vec::new())));
+        Self::new(id, name, &TokenStream::new(), None, |_| None)
+    }
+
+    pub fn id(&self) -> &MacroId {
+        &self.id
+    }
+
+    /// Where the token at this position of the rules is written, as seen in an expansion.
+    pub fn written(&self, at: usize) -> Option<Written> {
+        let RuleToken { written, .. } = self.tokens.get(&at)?;
+        Some(Written {
+            origin: Origin::rules_of(&self.id, &written.origin),
+            at: written.at,
+        })
+    }
+
+    /// The position of this token of the rules in the text in which the macro is defined.
+    pub fn defined_at(&self, at: usize) -> Option<usize> {
+        self.tokens.get(&at).map(|token| token.defined_at)
+    }
+
+    /// The positions of the tokens of the rules, each with that in the defining text.
+    pub fn positions(&self) -> impl Iterator<Item = (usize, usize)> {
+        let tokens = self.tokens.iter();
+        tokens.map(|(at, token)| (*at, token.defined_at))
+    }
 }
 
 /// What the path of a macro call resolves to. The definitions are listed from the last to the
@@ -269,16 +460,18 @@ impl Macros {
             at_end,
             all,
             cfg: cfg.cloned(),
+            expanded: RefCell::default(),
         }
     }
 
     /// Returns the rules of the macro that `path` resolves to in a function body of `module`
     /// (`None`: the program defines no macro of its last name). `$crate` is written as `crate`.
     pub fn rules(&self, path: &[String], module: &str) -> Option<&TokenStream> {
-        self.definition(path, module).map(|one| &one.plain_rules)
+        self.definition(path, module)
+            .map(|one| &one.definition.plain)
     }
 
-    /// Returns the macro that `path` resolves to, as [`Self::rules`].
+    /// Returns the macro that `path` resolves to in a module, as [`Self::rules`].
     fn definition(&self, path: &[String], module: &str) -> Option<&MacroDef> {
         let at_end = |name: &str| self.at_end.get(module).and_then(|names| names.get(name));
         match self.look_up(path, module, |name| at_end(name).into_iter().collect()) {
@@ -328,29 +521,64 @@ impl Macros {
         all.filter(|one| accepts(&one.module)).collect()
     }
 
-    /// Returns the rules of the macro of a call in a function body (`None`: neither the body nor the
-    /// program defines one of its name).
-    pub fn rules_of_call<'a>(&'a self, call: &BodyCall<'a>) -> Option<&'a TokenStream> {
-        let local = local_rules(call.local, call.path).next();
-        local.or_else(|| self.rules(call.path, call.module))
+    /// Returns the macro of a call in a function body, or in the code of a macro that is called there
+    /// (`None`: neither the body nor the program defines one of its name). A macro of the body
+    /// shadows one of the program.
+    pub fn definition_of(&self, call: &BodyCall<'_>) -> Option<Rc<Definition>> {
+        let mut local = call.local.iter().rev();
+        let local = local.find(|one| matches!(call.path, [only] if *only == one.name));
+        local.cloned().or_else(|| {
+            let of_program = self.definition(call.path, call.module)?;
+            Some(Rc::clone(&of_program.definition))
+        })
     }
 
-    /// The code that a call in a function body generates, without what its `#[cfg(..)]`s remove.
-    /// `None`: all the rules of its macro are to be read instead, because
+    /// The code that a call of this macro in a function body generates, without what its
+    /// `#[cfg(..)]`s remove. If it cannot be expanded, all the rules of the macro are to be read
+    /// instead. That is so if no rule matches, or if which one does is not certain, and if
     ///
-    /// - the call leads to no `cfg`,
-    /// - no configuration was given, and the code depends on it,
-    /// - no rule of the macro matches the call, or
+    /// - no configuration was given, and the code depends on it, or
     /// - the call leads to more than `MAX_BODY_CALLS` calls, or deeper than `MAX_BODY_DEPTH`.
-    pub fn code_of_call(&self, call: &BodyCall<'_>) -> Option<Vec<Generated>> {
-        let mut walk = BodyWalk::new(self, call.module, call.local, false);
-        if walk.definitions(call.path).is_empty() || !walk.may_reach_cfg(call.path, call.args) {
-            return None;
+    pub fn code_of_call(
+        &self,
+        definition: &Rc<Definition>,
+        call: &BodyCall<'_>,
+    ) -> Result<Rc<Expansion>, NotExpanded> {
+        let args = Args::of(call.args, |at| Some(Written::at_call_site(at)));
+        if !call.local.is_empty() {
+            // The same position may be that of another macro in another body.
+            return self.expansion(definition, &args, call).map(Rc::new);
         }
-        walk.expand(call.path, call.args, 0);
-        walk.expand_nested();
-        let is_every_configuration = self.cfg.is_none() && !walk.preds.iter().all(Pred::is_none);
-        (walk.is_complete && !is_every_configuration).then_some(walk.generated)
+        let key = (
+            call.module.to_string(),
+            same_calls(definition, &args, call.local),
+        );
+        if let Some(known) = self.expanded.borrow().get(&key) {
+            return known.clone();
+        }
+        let code = self.expansion(definition, &args, call).map(Rc::new);
+        self.expanded.borrow_mut().insert(key, code.clone());
+        code
+    }
+
+    fn expansion(
+        &self,
+        definition: &Rc<Definition>,
+        args: &Args,
+        call: &BodyCall<'_>,
+    ) -> Result<Expansion, NotExpanded> {
+        let mut expander = Expander {
+            macros: self,
+            module: call.module,
+            pieces: Vec::new(),
+            seen: BTreeMap::new(),
+        };
+        let mut visible = call.local.to_vec();
+        expander.expand(definition, args, &mut visible, 0)?;
+        Ok(Expansion {
+            args: args.positions(),
+            pieces: expander.pieces,
+        })
     }
 
     /// The predicates that [`Self::code_of_call`] may evaluate for a call in a function body and
@@ -361,30 +589,27 @@ impl Macros {
             return Vec::new();
         }
         let path = names_of(&call.path);
-        let local = local.iter().map(|(name, rules)| (name.as_str(), rules));
-        let local: Vec<(&str, &TokenStream)> = local.collect();
-        let mut walk = BodyWalk::new(self, "", &local, true);
+        let mut walk = CfgWalk {
+            macros: self,
+            local,
+            seen: BTreeSet::new(),
+            left: VecDeque::new(),
+            preds: Vec::new(),
+        };
         if walk.may_reach_cfg(&path, &call.tokens) {
             walk.expand(&path, &call.tokens, 0);
-            walk.without_calls(call.tokens.clone(), 0);
-            walk.expand_nested();
+            walk.expand_calls(call.tokens.clone(), 0);
+            while let Some((code, depth)) = walk.left.pop_front() {
+                walk.expand_calls(code, depth);
+            }
         }
         walk.preds
     }
 }
 
-/// The macros that a function body defines, in order: the name and the rules of each.
-pub type LocalMacros<'a> = &'a [(&'a str, &'a TokenStream)];
-
-/// The rules of the macros of a body that `path` may name, those of the last one first.
-fn local_rules<'a>(
-    local: LocalMacros<'a>,
-    path: &[String],
-) -> impl Iterator<Item = &'a TokenStream> {
-    let local = local.iter().rev();
-    let local = local.filter(move |(name, _)| matches!(path, [only] if only == name));
-    local.map(|(_, rules)| *rules)
-}
+/// The macros in scope at a call in a function body that the body defines, or that a call in it
+/// generates, in order: the last one of a name shadows the others.
+pub type LocalMacros<'a> = &'a [Rc<Definition>];
 
 /// A macro call in a function body, or in a contract.
 #[derive(Clone, Copy)]
@@ -395,67 +620,451 @@ pub struct BodyCall<'a> {
     pub local: LocalMacros<'a>,
 }
 
-/// A piece of the code that a call in a function body generates.
-pub struct Generated {
-    /// The arguments of the call that expands to this piece: the call itself, or one that it leads
-    /// to.
-    pub args: TokenStream,
-    /// The code, in which `{}` replaces each call that has a piece of its own.
+/// The code that a call in a function body generates: a [`Piece`] for the call, and one for each
+/// different call that it leads to.
+///
+/// ```text
+/// top!(x) --> Piece { a + low!(x) }
+///                         | Called::Piece, by the position of the `!`
+///                         +--> Piece { x * 2 }
+/// ```
+///
+/// Calls of one macro with the same arguments, written in the same place, share a piece. A macro
+/// that calls itself without end leads back to a piece that encloses it.
+pub struct Expansion {
+    /// The first one is that of the call itself.
+    pieces: Vec<Piece>,
+    /// The positions of the tokens in the arguments of the call.
+    args: Vec<usize>,
+}
+
+impl Expansion {
+    pub fn piece(&self, number: usize) -> &Piece {
+        &self.pieces[number]
+    }
+
+    /// The call itself, as [`Piece::called`] has the calls in the expansion.
+    pub fn outermost(&self) -> (usize, &[usize]) {
+        (0, &self.args)
+    }
+
+    /// The macros that are in scope after the call because of it.
+    pub fn defines(&self) -> &[Rc<Definition>] {
+        &self.pieces[0].defines
+    }
+}
+
+/// The expansion of one call, as a text of its own in which each token has another position.
+pub struct Piece {
+    /// The macro of the call.
+    pub definition: Rc<Definition>,
+    /// The code in a `{ .. }`. The calls in it are as written.
     pub code: TokenStream,
+    /// The tokens of the code, by their position. Those that are neither in the rules nor in the
+    /// arguments are not in it.
+    pub tokens: BTreeMap<usize, Token>,
+    /// The calls of macros of the body or of the program, by the position of their `!`.
+    calls: BTreeMap<usize, Called>,
+    /// The macros that the code defines, by the position of their name.
+    definitions: BTreeMap<usize, Rc<Definition>>,
+    /// Those of them, and of the calls in the code, that are in scope after the call.
+    defines: Vec<Rc<Definition>>,
+    blocks: OnceCell<Vec<syn::Block>>,
 }
 
-/// Expands a call in a function body, and the calls in its expansion.
-struct BodyWalk<'a> {
-    macros: &'a Macros,
-    module: &'a str,
-    local: LocalMacros<'a>,
-    /// Whether a call is expanded by every macro of its name, and not only by the one that it
-    /// resolves to.
-    by_every_definition: bool,
-    /// The calls expanded so far: the path and the arguments of each.
-    seen: BTreeSet<(Vec<String>, String)>,
-    /// The expansions whose own calls are not expanded yet, with the depth of their call.
-    left: VecDeque<(Generated, usize)>,
-    generated: Vec<Generated>,
-    /// The predicates in the expansions.
-    preds: Vec<Pred>,
-    /// Whether `generated` has all the code.
-    is_complete: bool,
+impl Piece {
+    /// The code as one block, or the blocks in it if it cannot be parsed.
+    pub fn blocks(&self) -> &[syn::Block] {
+        self.blocks.get_or_init(|| {
+            let mut blocks = Vec::new();
+            take_blocks(self.code.clone(), &mut blocks);
+            blocks
+        })
+    }
+
+    /// What the call whose `!` is at this position leads to (`None`: neither the body nor the
+    /// program defines its macro).
+    pub fn called(&self, bang: usize) -> Option<&Called> {
+        self.calls.get(&bang)
+    }
+
+    /// The macro that is defined with its name at this position.
+    pub fn defined(&self, name: usize) -> Option<&Rc<Definition>> {
+        self.definitions.get(&name)
+    }
 }
 
-impl<'a> BodyWalk<'a> {
-    fn new(
-        macros: &'a Macros,
-        module: &'a str,
-        local: LocalMacros<'a>,
-        by_every_definition: bool,
-    ) -> Self {
+/// A token of a [`Piece`].
+pub struct Token {
+    pub written: Written,
+    pub from: TokenFrom,
+}
+
+/// Where the expansion of a call has a token from.
+#[derive(Debug, Clone, Copy)]
+pub enum TokenFrom {
+    /// From the arguments: the number of the token among them.
+    Args(usize),
+    /// From the rules of the macro: the position in them.
+    Rules(usize),
+}
+
+/// What a call in the code of a macro leads to.
+pub enum Called {
+    /// The piece of this number, and the positions of the tokens in the arguments of the call.
+    Piece { number: usize, args: Vec<usize> },
+    /// It cannot be expanded: all the rules of its macro are to be read, and its arguments.
+    /// `local` are the macros in scope at the call.
+    Rules {
+        definition: Rc<Definition>,
+        local: Vec<Rc<Definition>>,
+    },
+}
+
+/// The arguments of a call, with where each token is written.
+struct Args {
+    tokens: TokenStream,
+    /// Of each token, in the text with the call.
+    spans: Vec<proc_macro2::Span>,
+    written: Vec<Option<Written>>,
+}
+
+impl Args {
+    fn of(tokens: &TokenStream, written: impl Fn(usize) -> Option<Written>) -> Self {
+        let mut spans = Vec::new();
+        token_spans(tokens, &mut spans);
+        let written = spans.iter().map(|span| written(span.byte_range().start));
         Self {
-            macros,
-            module,
-            local,
-            by_every_definition,
-            seen: BTreeSet::new(),
-            left: VecDeque::new(),
-            generated: Vec::new(),
-            preds: Vec::new(),
-            is_complete: true,
+            tokens: tokens.clone(),
+            written: written.collect(),
+            spans,
         }
     }
 
-    /// The rules of the macros that expand a call. A macro of the body shadows one of the program.
-    fn definitions(&self, path: &[String]) -> Vec<&'a TokenStream> {
-        let macros = self.macros;
-        let local = local_rules(self.local, path);
-        if self.by_every_definition {
-            let program = path.last().and_then(|name| macros.all.get(name));
-            let program = program.into_iter().flatten().map(|one| &one.rules);
-            local.chain(program).collect()
-        } else {
-            let program = macros.definition(path, self.module);
-            let mut all = local.chain(program.map(|one| &one.rules));
-            all.next().into_iter().collect()
+    fn positions(&self) -> Vec<usize> {
+        let spans = self.spans.iter();
+        spans.map(|span| span.byte_range().start).collect()
+    }
+}
+
+/// Calls that have the same expansion: the macro, the arguments, where their tokens are written, and
+/// the macro that each name refers to at the call.
+type SameCalls = (
+    MacroId,
+    String,
+    Vec<Option<Written>>,
+    BTreeMap<String, MacroId>,
+);
+
+/// `visible` are the macros in scope at the call that are none of the program.
+fn same_calls(definition: &Definition, args: &Args, visible: &[Rc<Definition>]) -> SameCalls {
+    let in_scope = visible.iter().map(|one| (one.name.clone(), one.id.clone()));
+    (
+        definition.id.clone(),
+        with_kinds(args.tokens.clone()).to_string(),
+        args.written.clone(),
+        in_scope.collect(),
+    )
+}
+
+/// Expands a call in a function body, and the calls in its expansion.
+struct Expander<'a> {
+    macros: &'a Macros,
+    module: &'a str,
+    pieces: Vec<Piece>,
+    /// The number of the piece of each call expanded so far.
+    seen: BTreeMap<SameCalls, usize>,
+}
+
+impl Expander<'_> {
+    /// Expands one call, unless an equal one was expanded before, and returns the number of its
+    /// piece. Adds the macros that are in scope after the call to `visible`, those before it.
+    fn expand(
+        &mut self,
+        definition: &Rc<Definition>,
+        args: &Args,
+        visible: &mut Vec<Rc<Definition>>,
+        depth: usize,
+    ) -> Result<usize, NotExpanded> {
+        let call = same_calls(definition, args, visible);
+        if let Some(&number) = self.seen.get(&call) {
+            visible.extend(self.pieces[number].defines.iter().cloned());
+            return Ok(number);
         }
+        if depth > MAX_BODY_DEPTH {
+            return Err(NotExpanded::Depth);
+        }
+        if self.pieces.len() >= MAX_BODY_CALLS {
+            return Err(NotExpanded::Calls);
+        }
+        let expanded = expand(definition.rules.clone(), args.tokens.clone())?;
+        let code = self.configured(expanded)?;
+        let code = TokenStream::from(TokenTree::Group(Group::new(Delimiter::Brace, code)));
+        let (code, moved) = relabeled(code).ok_or(NotExpanded::Syntax)?;
+        let number = self.pieces.len();
+        self.pieces.push(Piece {
+            definition: Rc::clone(definition),
+            code: plain(code.clone()),
+            tokens: tokens_from(moved, definition, args),
+            calls: BTreeMap::new(),
+            definitions: BTreeMap::new(),
+            defines: Vec::new(),
+            blocks: OnceCell::new(),
+        });
+        self.seen.insert(call, number);
+        let before = visible.len();
+        for token in code {
+            // The braces around the code are not in the expansion.
+            if let TokenTree::Group(code) = token {
+                self.expand_calls(code.stream(), number, visible, depth)?;
+            }
+        }
+        self.pieces[number].defines = visible[before..].to_vec();
+        Ok(number)
+    }
+
+    /// Returns the expansion of a call without the code that the configuration excludes.
+    fn configured(&self, tokens: TokenStream) -> Result<TokenStream, NotExpanded> {
+        let cfg = self.macros.cfg.as_ref();
+        match strip_statements(&tokens, cfg) {
+            Ok(code) if cfg.is_none() && !code.preds.iter().all(Pred::is_none) => {
+                Err(NotExpanded::Configuration)
+            }
+            Ok(code) => Ok(code.code),
+            // Which of the code is excluded is unknown, so all of it is kept.
+            Err(_) => Ok(tokens),
+        }
+    }
+
+    /// Expands the calls among some tokens of a piece, whose call has this depth. `visible` are the
+    /// macros in scope that are none of the program.
+    fn expand_calls(
+        &mut self,
+        tokens: TokenStream,
+        number: usize,
+        visible: &mut Vec<Rc<Definition>>,
+        depth: usize,
+    ) -> Result<(), NotExpanded> {
+        let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+        let mut at = 0;
+        while let Some(token) = tokens.get(at) {
+            if let Some((name, rules)) = local_definition(&tokens[at..]) {
+                let piece = &mut self.pieces[number];
+                let one = Rc::new(Definition::generated(name, &rules, &piece.tokens));
+                let name = name.span().byte_range().start;
+                piece.definitions.insert(name, Rc::clone(&one));
+                visible.push(one);
+                at += DEFINITION_LEN;
+                continue;
+            }
+            let (path, end) = match token {
+                // `$m!(..)`, where `$m` is a path.
+                TokenTree::Group(group) => match passed_path(group) {
+                    Some(path) => (path, at + 1),
+                    None => {
+                        let before = visible.len();
+                        self.expand_calls(group.stream(), number, visible, depth)?;
+                        // A `macro_rules!` ends with the `{ .. }` around it. The braces of a macro
+                        // call are none around the code that it generates.
+                        let is_call =
+                            is_punct(at.checked_sub(1).and_then(|at| tokens.get(at)), '!');
+                        if group.delimiter() == Delimiter::Brace && !is_call {
+                            visible.truncate(before);
+                        }
+                        at += 1;
+                        continue;
+                    }
+                },
+                TokenTree::Ident(_) => path_at(&tokens, at),
+                _ => {
+                    at += 1;
+                    continue;
+                }
+            };
+            at = match (tokens.get(end), args_at(&tokens, end)) {
+                (Some(bang), Some(args)) => {
+                    let bang = bang.span().byte_range().start;
+                    match self.expand_call(&path, &args, number, visible, depth)? {
+                        Some(called) => {
+                            let is_expanded = matches!(called, Called::Piece { .. });
+                            self.pieces[number].calls.insert(bang, called);
+                            // The arguments are in the expansion, as far as the macro uses them.
+                            end + if is_expanded { 2 } else { 1 }
+                        }
+                        None => end + 1,
+                    }
+                }
+                _ => end,
+            };
+        }
+        Ok(())
+    }
+
+    /// Expands a call in a piece (`None`: neither the body nor the program defines its macro). An
+    /// error is one that concerns the whole expansion.
+    fn expand_call(
+        &mut self,
+        path: &[String],
+        args: &TokenStream,
+        number: usize,
+        visible: &mut Vec<Rc<Definition>>,
+        depth: usize,
+    ) -> Result<Option<Called>, NotExpanded> {
+        let definition = self.macros.definition_of(&BodyCall {
+            path,
+            args,
+            module: self.module,
+            local: visible,
+        });
+        let Some(definition) = definition else {
+            return Ok(None);
+        };
+        let tokens = &self.pieces[number].tokens;
+        let args = Args::of(args, |at| Some(tokens.get(&at)?.written.clone()));
+        let local = visible.len();
+        match self.expand(&definition, &args, visible, depth + 1) {
+            Ok(number) => Ok(Some(Called::Piece {
+                number,
+                args: args.positions(),
+            })),
+            Err(why @ (NotExpanded::Depth | NotExpanded::Calls | NotExpanded::Configuration)) => {
+                Err(why)
+            }
+            Err(_) => Ok(Some(Called::Rules {
+                definition,
+                local: visible[..local].to_vec(),
+            })),
+        }
+    }
+}
+
+/// The tokens of an expansion, by their new position. `moved` has each with its span before.
+fn tokens_from(
+    moved: Vec<(usize, proc_macro2::Span)>,
+    definition: &Definition,
+    args: &Args,
+) -> BTreeMap<usize, Token> {
+    let numbers = args.spans.iter().enumerate();
+    let numbers: HashMap<usize, usize> = numbers
+        .map(|(number, span)| (span.byte_range().start, number))
+        .collect();
+    let of_rules = definition.rules.clone().into_iter().next();
+    let of_rules = of_rules.map(|token| token.span());
+    // The rules and the text with the call are different texts, whose spans cannot be joined.
+    let is_in = |first: Option<proc_macro2::Span>, span: proc_macro2::Span| {
+        first.is_some_and(|first| first.join(span).is_some())
+    };
+    let of = |(at, before): (usize, proc_macro2::Span)| {
+        let start = before.byte_range().start;
+        let token = if is_in(args.spans.first().copied(), before) {
+            let number = *numbers.get(&start)?;
+            Token {
+                written: args.written.get(number)?.clone()?,
+                from: TokenFrom::Args(number),
+            }
+        } else if is_in(of_rules, before) {
+            Token {
+                written: definition.written(start)?,
+                from: TokenFrom::Rules(start),
+            }
+        } else {
+            return None;
+        };
+        Some((at, token))
+    };
+    moved.into_iter().filter_map(of).collect()
+}
+
+/// Collects the span of each token, that of a group before those in it. A unit of [`opaque`] counts
+/// as the tokens in it.
+fn token_spans(tokens: &TokenStream, spans: &mut Vec<proc_macro2::Span>) {
+    for token in tokens.clone() {
+        let group = match &token {
+            TokenTree::Group(group) => Some(group),
+            _ => None,
+        };
+        if group.is_none_or(|group| group.delimiter() != Delimiter::None) {
+            spans.push(token.span());
+        }
+        if let Some(group) = group {
+            token_spans(&group.stream(), spans);
+        }
+    }
+}
+
+/// The tokens as a text of its own, with the units of [`opaque`]. Tokens of the rules or of the
+/// arguments may be in an expansion more than once: here, each has a position of its own. Returned
+/// with each position is the span that the token had before.
+///
+/// `None`, if the text cannot be read, is not expected. Written as text, tokens that were read from
+/// a text are separated as they were there. Only the expansion of a macro puts others next to one
+/// another, and [`separated`] keeps them apart.
+fn relabeled(tokens: TokenStream) -> Option<(TokenStream, Vec<(usize, proc_macro2::Span)>)> {
+    fn relabel(
+        tokens: TokenStream,
+        read: &mut proc_macro2::token_stream::IntoIter,
+        moved: &mut Vec<(usize, proc_macro2::Span)>,
+    ) -> Option<TokenStream> {
+        let mut all = TokenStream::new();
+        for mut token in tokens {
+            if let TokenTree::Group(unit) = &token
+                && unit.delimiter() == Delimiter::None
+            {
+                let mut own = Group::new(Delimiter::None, relabel(unit.stream(), read, moved)?);
+                own.set_span(unit.span());
+                all.extend([TokenTree::Group(own)]);
+                continue;
+            }
+            let new = read.next()?;
+            moved.push((new.span().byte_range().start, token.span()));
+            token = match (token, &new) {
+                (TokenTree::Group(group), TokenTree::Group(new)) => {
+                    let mut inside = new.stream().into_iter();
+                    let own = relabel(group.stream(), &mut inside, moved)?;
+                    if inside.next().is_some() {
+                        return None;
+                    }
+                    TokenTree::Group(Group::new(group.delimiter(), own))
+                }
+                (TokenTree::Group(_), _) | (_, TokenTree::Group(_)) => return None,
+                (token, _) => token,
+            };
+            token.set_span(new.span());
+            all.extend([token]);
+        }
+        Some(all)
+    }
+    let text = plain(tokens.clone()).to_string();
+    let mut read = text.parse::<TokenStream>().ok()?.into_iter();
+    let mut moved = Vec::new();
+    let all = relabel(tokens, &mut read, &mut moved)?;
+    read.next().is_none().then_some((all, moved))
+}
+
+/// Finds the `#[cfg(..)]`s in the expansion of a call in a function body, and in those of the calls
+/// that it leads to. A call is expanded by every macro of its name.
+struct CfgWalk<'a> {
+    macros: &'a Macros,
+    /// The macros of the body: the name and the rules of each.
+    local: &'a [(String, TokenStream)],
+    /// The calls expanded so far: the path and the arguments of each.
+    seen: BTreeSet<(Vec<String>, String)>,
+    /// The expansions whose own calls are not expanded yet, with the depth of their call.
+    left: VecDeque<(TokenStream, usize)>,
+    /// The predicates in the expansions.
+    preds: Vec<Pred>,
+}
+
+impl<'a> CfgWalk<'a> {
+    /// The rules of the macros that expand a call.
+    fn definitions(&self, path: &[String]) -> Vec<&'a TokenStream> {
+        let local = self.local.iter().rev();
+        let local = local.filter(|(name, _)| matches!(path, [only] if only == name));
+        let macros = self.macros;
+        let program = path.last().and_then(|name| macros.all.get(name));
+        let program = program.into_iter().flatten();
+        let program = program.map(|one| &one.definition.rules);
+        local.map(|(_, rules)| rules).chain(program).collect()
     }
 
     /// Whether a `cfg` is in a call, or in the rules of a macro that it may lead to.
@@ -496,35 +1105,26 @@ impl<'a> BodyWalk<'a> {
             return true;
         }
         if depth > MAX_BODY_DEPTH || self.seen.len() >= MAX_BODY_CALLS {
-            self.is_complete = false;
             return true;
         }
         self.seen.insert(call);
         for rules in definitions {
             match expand(rules.clone(), args.clone()) {
                 Ok(tokens) => {
-                    let code = self.configured(tokens);
-                    let args = args.clone();
-                    self.left.push_back((Generated { args, code }, depth));
+                    let code = self.recorded(tokens);
+                    self.left.push_back((code, depth));
                 }
-                Err(_) if depth == 0 => self.is_complete = false,
-                // What it generates is unknown: all of its rules and its arguments are read.
-                Err(_) => {
-                    self.generated.push(Generated {
-                        args: TokenStream::new(),
-                        code: plain(rules.clone()),
-                    });
-                    let (args, code) = (args.clone(), args.clone());
-                    self.left.push_back((Generated { args, code }, depth));
-                }
+                // The calls in the arguments of the call in the body are expanded anyway.
+                Err(_) if depth == 0 => {}
+                Err(_) => self.left.push_back((args.clone(), depth)),
             }
         }
         true
     }
 
-    /// Returns the expansion of a call without the code that the configuration excludes, and
-    /// records its predicates.
-    fn configured(&mut self, tokens: TokenStream) -> TokenStream {
+    /// Records the predicates in the expansion of a call, and returns it without the code that the
+    /// configuration excludes.
+    fn recorded(&mut self, tokens: TokenStream) -> TokenStream {
         match strip_statements(&tokens, self.macros.cfg.as_ref()) {
             Ok(mut statements) => {
                 self.preds.append(&mut statements.preds);
@@ -535,62 +1135,36 @@ impl<'a> BodyWalk<'a> {
         }
     }
 
-    /// Expands the calls in the expansions, and those in their expansions in turn.
-    fn expand_nested(&mut self) {
-        while let Some((one, depth)) = self.left.pop_front() {
-            let code = plain(self.without_calls(one.code, depth));
-            let args = one.args;
-            self.generated.push(Generated { args, code });
-        }
-    }
-
-    /// Expands the calls in the expansion of a call of this depth, and returns the expansion
-    /// without them.
-    fn without_calls(&mut self, tokens: TokenStream, depth: usize) -> TokenStream {
+    /// Expands the calls in the expansion of a call of this depth.
+    fn expand_calls(&mut self, tokens: TokenStream, depth: usize) {
         let tokens: Vec<TokenTree> = tokens.into_iter().collect();
-        let mut out = TokenStream::new();
         let mut at = 0;
-        let replaced = || TokenTree::Group(Group::new(Delimiter::Brace, TokenStream::new()));
         while let Some(token) = tokens.get(at) {
-            let end = match token {
-                TokenTree::Group(group) => {
+            let (path, end) = match token {
+                TokenTree::Group(group) => match passed_path(group) {
                     // `$m!(..)`, where `$m` is a path.
-                    if let Some(path) = passed_path(group)
-                        && let Some(args) = args_at(&tokens, at + 1)
-                        && self.expand(&path, &args, depth + 1)
-                    {
-                        out.extend([replaced()]);
-                        at += 3;
+                    Some(path) => (path, at + 1),
+                    None => {
+                        self.expand_calls(group.stream(), depth);
+                        at += 1;
                         continue;
                     }
-                    let inside = self.without_calls(group.stream(), depth);
-                    let mut own = Group::new(group.delimiter(), inside);
-                    own.set_span(group.span());
-                    out.extend([TokenTree::Group(own)]);
+                },
+                // The calls in the rules of a macro are not calls of this code.
+                TokenTree::Ident(_) if local_definition(&tokens[at..]).is_some() => {
+                    at += DEFINITION_LEN;
+                    continue;
+                }
+                TokenTree::Ident(_) => path_at(&tokens, at),
+                _ => {
                     at += 1;
                     continue;
                 }
-                // The calls in the rules of a macro are not calls of this code.
-                TokenTree::Ident(_) if local_definition(&tokens[at..]).is_some() => {
-                    at + DEFINITION_LEN
-                }
-                TokenTree::Ident(_) => {
-                    let (path, end) = path_at(&tokens, at);
-                    if let Some(args) = args_at(&tokens, end)
-                        && self.expand(&path, &args, depth + 1)
-                    {
-                        out.extend([replaced()]);
-                        at = end + 2;
-                        continue;
-                    }
-                    end
-                }
-                _ => at + 1,
             };
-            out.extend(tokens[at..end].iter().cloned());
-            at = end;
+            let args = args_at(&tokens, end);
+            let is_expanded = args.is_some_and(|args| self.expand(&path, &args, depth + 1));
+            at = if is_expanded { end + 2 } else { end };
         }
-        out
     }
 }
 
@@ -677,7 +1251,7 @@ fn args_at(tokens: &[TokenTree], end: usize) -> Option<TokenStream> {
 pub const DEFINITION_LEN: usize = 4;
 
 /// The name and the rules of the `macro_rules!` that these tokens start with.
-pub fn local_definition(tokens: &[TokenTree]) -> Option<(String, TokenStream)> {
+pub fn local_definition(tokens: &[TokenTree]) -> Option<(&Ident, TokenStream)> {
     match tokens {
         [
             TokenTree::Ident(word),
@@ -685,9 +1259,7 @@ pub fn local_definition(tokens: &[TokenTree]) -> Option<(String, TokenStream)> {
             TokenTree::Ident(name),
             TokenTree::Group(rules),
             ..,
-        ] if word == "macro_rules" && mark.as_char() == '!' => {
-            Some((name.to_string(), rules.stream()))
-        }
+        ] if word == "macro_rules" && mark.as_char() == '!' => Some((name, rules.stream())),
         _ => None,
     }
 }
@@ -717,9 +1289,9 @@ fn collect_source_macros(
                 collect_source_macros(program, &submodule(module, name), own.as_ref(), found);
             }
             Item::RawRust { text, .. } => {
-                let items = items_in(text);
-                let defs = items.iter();
-                found.extend(defs.filter_map(|item| macro_def(item, module, enclosing.as_ref())));
+                for item in &items_in(text) {
+                    found.extend(macro_def(item, module, enclosing.as_ref(), found.len()));
+                }
             }
             _ => {}
         }
@@ -727,16 +1299,22 @@ fn collect_source_macros(
 }
 
 /// Returns the macro that an item defines, if it is a `macro_rules!`. `enclosing` is as for
-/// [`collect_source_macros`].
-fn macro_def(item: &syn::Item, module: &str, enclosing: Option<&Pred>) -> Option<MacroDef> {
+/// [`collect_source_macros`], and `number` is that of the macro in the program.
+fn macro_def(
+    item: &syn::Item,
+    module: &str,
+    enclosing: Option<&Pred>,
+    number: usize,
+) -> Option<MacroDef> {
     let syn::Item::Macro(item) = item else {
         return None;
     };
+    let name = item.ident.as_ref()?.to_string();
+    let definition = Definition::of_program(number, name.clone(), &item.mac.tokens);
     Some(MacroDef {
         module: module.to_string(),
-        name: item.ident.as_ref()?.to_string(),
-        rules: item.mac.tokens.clone(),
-        plain_rules: plain(item.mac.tokens.clone()),
+        name,
+        definition: Rc::new(definition),
         cfg: enclosing.map_or_else(always, |outer| outer.and(&Pred::of(&item.attrs))),
     })
 }
@@ -753,7 +1331,7 @@ fn alternatives(definitions: &[&MacroDef], gate: &Pred) -> Vec<(Pred, TokenStrea
     let mut all = Vec::new();
     for one in definitions {
         let own = one.cfg.beyond(gate);
-        all.push((no_later.and(&own), one.rules.clone()));
+        all.push((no_later.and(&own), one.definition.rules.clone()));
         if own.is_none() {
             break;
         }
@@ -1081,7 +1659,7 @@ impl Walk<'_> {
     /// Adds the macro that an item defines, if it is a `macro_rules!`.
     fn define(&mut self, item: &syn::Item, module: &str) {
         let enclosing = self.cfg.is_none().then_some(&self.gate);
-        if let Some(one) = macro_def(item, module, enclosing) {
+        if let Some(one) = macro_def(item, module, enclosing, self.found.len()) {
             self.names.push(one.clone());
             self.found.push(one);
         }
@@ -3085,7 +3663,7 @@ mod tests {
     }
 
     #[test]
-    fn a_call_in_a_body_is_stripped_only_if_its_expansion_has_a_cfg() {
+    fn a_call_in_a_body_is_expanded_without_what_its_cfgs_remove() {
         let program = parse_program(
             "macro_rules! m { ($a:meta) => { #[$a] { off(); } on(); }; }\n\
              macro_rules! plain { () => { on() }; }\n",
@@ -3097,7 +3675,8 @@ mod tests {
         assert!(text.contains("on") && !text.contains("off"), "{text}");
         let text = generated(&macros, "m", "cfg(not(a))").unwrap();
         assert!(text.contains("on") && text.contains("off"), "{text}");
-        assert!(generated(&macros, "plain", "").is_none());
+        let text = generated(&macros, "plain", "").unwrap();
+        assert!(text.contains("on"), "{text}");
         // Every configuration at once.
         let macros = Configured::of(&program, None).macros;
         assert!(generated(&macros, "m", "cfg(a)").is_none());
@@ -3107,17 +3686,83 @@ mod tests {
         );
     }
 
-    /// The code that a call in a body at the root generates, as text ([`Macros::code_of_call`]).
-    fn generated(macros: &Macros, name: &str, args: &str) -> Option<String> {
+    #[test]
+    fn a_call_in_a_body_whose_code_depends_on_an_unknown_configuration_is_not_expanded() {
+        let program =
+            parse_program("macro_rules! m { ($a:meta) => { #[$a] { off(); } on(); }; }\n").unwrap();
+        let why = |cfg: Option<&KnownCfg>| {
+            let macros = Configured::of(&program, cfg).macros;
+            why_not_generated(&macros, "m", "cfg(a)")
+        };
+        assert_eq!(why(None), Some(NotExpanded::Configuration));
+        assert_eq!(why(Some(&known(&[], &["a"]))), None);
+    }
+
+    /// Why a call in a body at the root is not expanded.
+    fn why_not_generated(macros: &Macros, name: &str, args: &str) -> Option<NotExpanded> {
         let (path, args) = ([name.to_string()], args.parse().unwrap());
-        let code = macros.code_of_call(&BodyCall {
+        let call = BodyCall {
             path: &path,
             args: &args,
             module: "",
             local: &[],
-        })?;
-        let code = code.iter().map(|one| one.code.to_string());
-        Some(code.collect::<Vec<_>>().join(" "))
+        };
+        let definition = macros.definition_of(&call)?;
+        macros.code_of_call(&definition, &call).err()
+    }
+
+    /// The code that a call in a body at the root generates, as text ([`Macros::code_of_call`]).
+    fn generated(macros: &Macros, name: &str, args: &str) -> Option<String> {
+        let (path, args) = ([name.to_string()], args.parse().unwrap());
+        let call = BodyCall {
+            path: &path,
+            args: &args,
+            module: "",
+            local: &[],
+        };
+        let definition = macros.definition_of(&call)?;
+        let code = macros.code_of_call(&definition, &call).ok()?;
+        let mut texts = Vec::new();
+        for piece in &code.pieces {
+            for token in piece.code.clone() {
+                let TokenTree::Group(code) = token else {
+                    panic!("{token}");
+                };
+                texts.push(without_calls(code.stream(), piece).to_string());
+            }
+            for called in piece.calls.values() {
+                if let Called::Rules { definition, .. } = called {
+                    texts.push(definition.plain.to_string());
+                }
+            }
+        }
+        Some(texts.join(" "))
+    }
+
+    /// The code of a piece, in which `{}` replaces each call that has a piece of its own.
+    fn without_calls(tokens: TokenStream, piece: &Piece) -> TokenStream {
+        let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+        let mut out = TokenStream::new();
+        let mut at = 0;
+        while let Some(token) = tokens.get(at) {
+            let (_, end) = path_at(&tokens, at);
+            let bang = tokens.get(end).filter(|_| end > at);
+            let called = bang.and_then(|bang| piece.called(bang.span().byte_range().start));
+            if let Some(Called::Piece { .. }) = called {
+                out.extend(quote!({}));
+                at = end + 2;
+                continue;
+            }
+            out.extend([match token {
+                TokenTree::Group(group) => {
+                    let inside = without_calls(group.stream(), piece);
+                    TokenTree::Group(Group::new(group.delimiter(), inside))
+                }
+                token => token.clone(),
+            }]);
+            at += 1;
+        }
+        out
     }
 
     /// The options that [`Macros::cfgs_in_call`] finds.

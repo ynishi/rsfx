@@ -461,6 +461,7 @@ fn put(table: &mut HashMap<String, Declared>, name: String, declared: Declared) 
     }
 }
 
+#[derive(Clone)]
 struct Frame {
     scope: Rc<BlockScope>,
     /// The number of variables bound around it.
@@ -539,6 +540,7 @@ impl BlockItems {
 
 /// The scopes that enclose the current place in the body of a function of `module`, the innermost
 /// last.
+#[derive(Clone)]
 pub struct Scopes<'a> {
     symbols: &'a Symbols,
     module: &'a str,
@@ -552,10 +554,6 @@ impl<'a> Scopes<'a> {
             module,
             frames: Vec::new(),
         }
-    }
-
-    pub fn module(&self) -> &'a str {
-        self.module
     }
 
     /// Enters a block, around which `bound` variables are bound.
@@ -581,14 +579,28 @@ impl<'a> Scopes<'a> {
     /// What resolves the names here: the scopes that declare or import anything, by their address,
     /// each once, where it is the innermost. Equal lists resolve every path alike.
     pub fn marks(&self) -> Vec<usize> {
+        self.marks_among(|_| true)
+    }
+
+    /// The same, as if there were only the scopes that `counts` accepts. It is given the number of
+    /// scopes around each.
+    pub fn marks_among(&self, counts: impl Fn(usize) -> bool) -> Vec<usize> {
         let mut marks = Vec::new();
-        for frame in self.frames.iter().rev() {
+        for (at, frame) in self.frames.iter().enumerate().rev() {
             let mark = Rc::as_ptr(&frame.scope).addr();
-            if !frame.scope.is_empty() && !marks.contains(&mark) {
+            if counts(at) && !frame.scope.is_empty() && !marks.contains(&mark) {
                 marks.push(mark);
             }
         }
         marks
+    }
+
+    /// The scopes around the current place, the innermost last.
+    pub fn items(&self) -> Vec<BlockItems> {
+        let frames = self.frames.iter();
+        frames
+            .map(|frame| BlockItems(Rc::clone(&frame.scope)))
+            .collect()
     }
 
     /// Leaves the innermost scope.
@@ -626,9 +638,49 @@ impl<'a> Scopes<'a> {
         }
     }
 
-    /// The same for a path in value position, with what a use of it requires.
+    /// Whether a path resolves to the same here as if there were only the scopes that `counts`
+    /// accepts, as for [`Self::marks_among`].
+    pub fn resolves_alike(
+        &self,
+        path: &[String],
+        namespace: Namespace,
+        counts: impl Fn(usize) -> bool,
+    ) -> bool {
+        let all = self.chain();
+        let some = all.iter().enumerate().filter(|(at, _)| counts(*at));
+        let some: Chain = some.map(|(_, scope)| Rc::clone(scope)).collect();
+        if some.len() == all.len() {
+            return true;
+        }
+        let end_in = |chain: &Chain| {
+            self.walk(chain, path, namespace, &mut Lookup::default())
+                .end
+        };
+        let is_same_scope = |one: &Chain, other: &Chain| match (one.last(), other.last()) {
+            (Some(one), Some(other)) => Rc::ptr_eq(one, other),
+            _ => false,
+        };
+        match (end_in(&all), end_in(&some)) {
+            (End::Local(_, one), End::Local(_, other)) => is_same_scope(&one, &other),
+            (End::Local(..), _) | (_, End::Local(..)) => false,
+            (one, other) => {
+                let places = |end: &End| -> Vec<(String, Vec<String>)> {
+                    let found = self.expand(end).into_iter();
+                    found.map(|one| (one.module, one.path)).collect()
+                };
+                places(&one) == places(&other)
+            }
+        }
+    }
+
+    /// The same as [`Self::resolve`] for a path in value position, with what a use of it requires.
     pub fn value(&self, path: &[String]) -> Value<'a> {
-        let (found, local) = self.resolve(path, Namespace::Value).parts();
+        self.value_of(path, self.resolve(path, Namespace::Value))
+    }
+
+    /// What a path in value position is that was resolved here.
+    pub fn value_of(&self, path: &[String], resolved: Resolved) -> Value<'a> {
+        let (found, local) = resolved.parts();
         let foreign = matches!(local, Some(LocalItem::Foreign))
             .then(|| Symbols::foreign_sig(self.module, &path.join("::")));
         Value {
