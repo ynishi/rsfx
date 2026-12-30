@@ -1,0 +1,7 @@
+// refused: E0101
+mod m { pub fn c() -> i32 { 1 } }
+fn f(n: i32) -> i32 with {} {
+    mod c { unsafe extern "C" { pub safe fn abs(n: i32) -> i32; } }
+    { use m::*; c::abs(n) + c() }
+}
+fn main() {}

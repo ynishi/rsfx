@@ -1,0 +1,10 @@
+// accepted
+use std::process::Command;
+fn k(_c: Command) {}
+fn f() -> u32 with {} {
+    struct Command;
+    impl Command { fn status(&mut self) -> u32 { 1 } }
+    fn g(c: &mut Command) -> u32 { c.status() }
+    g(&mut Command)
+}
+fn main() {}

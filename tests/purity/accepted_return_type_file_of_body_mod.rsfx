@@ -1,0 +1,12 @@
+// accepted
+use std::fs::File;
+fn k(_c: File) {}
+fn f() -> u32 with {} {
+    mod c {
+        pub struct File;
+        impl File { pub fn sync_all(&self) -> u32 { 1 } }
+        pub fn open() -> File { File }
+    }
+    c::open().sync_all()
+}
+fn main() {}

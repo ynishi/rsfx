@@ -1332,17 +1332,17 @@ impl Walk<'_> {
             return Meaning::Binds;
         }
         let text = name.ident.to_string();
-        let (found, local) = self.value_named(std::slice::from_ref(&text));
-        // Of the items of a body, a function is the one a pattern may bind the name of anew.
+        let value = self.scopes.value(std::slice::from_ref(&text));
+        // Of the items declared in a body, a pattern can shadow only a function.
         let is_local_value = matches!(
-            local,
+            value.local,
             Some(LocalItem::Const | LocalItem::Static { .. } | LocalItem::Type)
         );
         let is_value = text == "None"
             || is_local_value
             || self.is_unit_struct(name)
-            || self.symbols.is_constant(&found)
-            || self.variant_named(&found).is_some();
+            || self.symbols.is_constant(&value.found)
+            || self.variant_named(&value.found).is_some();
         if is_value {
             Meaning::Value
         } else if text.starts_with(char::is_uppercase) {
@@ -1587,7 +1587,7 @@ impl Walk<'_> {
 
     /// What a name refers to at the current position (`None`: no variable or parameter).
     fn root(&self, name: &str) -> Option<Root<'_>> {
-        // An item of a block entered since the variable was bound hides it.
+        // An item of a block entered since the variable was bound shadows it.
         let var = self.var(name);
         let var = var.filter(|var| !self.scopes.hides_variable(name, *var));
         let Some(inner) = self.inner_fns.last() else {
@@ -1996,25 +1996,14 @@ impl Walk<'_> {
 
     // ---- names ----
 
-    /// The items of the modules, or of another crate, that a path may resolve to: none if an item
-    /// of the body has the name.
+    /// The items of the modules, or of another crate, that a path may resolve to: none if it
+    /// resolves to an item declared in the body.
     fn expand(&self, names: &[String], namespace: Namespace) -> Vec<Found> {
         self.scopes.resolve(names, namespace).parts().0
     }
 
-    /// What a path names as a value: the candidates outside of the body, or the item of the body.
-    fn value_named(&self, names: &[String]) -> (Vec<Found>, Option<LocalItem>) {
-        self.scopes.resolve(names, Namespace::Value).parts()
-    }
-
-    /// Whether what [`Self::value_named`] gave is a mutable-state `static`.
-    fn names_state(&self, found: &[Found], local: Option<&LocalItem>) -> bool {
-        matches!(local, Some(LocalItem::Static { is_state: true }))
-            || self.symbols.names_state(found)
-    }
-
     fn ty(&self, ty: &syn::Type) -> Ty {
-        let resolved = |ty: Ty| self.bounded(self.symbols.resolve_type(ty, self.module));
+        let resolved = |ty: Ty| self.bounded(self.scopes.resolve_type(ty, None));
         let full = resolved(Ty::full(ty));
         if self.symbols.is_linear(&full) {
             full
@@ -2477,7 +2466,7 @@ impl Walk<'_> {
     fn capability_named(&self, path: &syn::ExprPath) -> Option<(String, Effect)> {
         let names = names_of_expr(path);
         if names.len() == 1
-            && (self.root(&names[0]).is_some() || self.value_named(&names).1.is_some())
+            && (self.root(&names[0]).is_some() || self.scopes.value(&names).local.is_some())
         {
             return None;
         }
@@ -3905,21 +3894,15 @@ impl Walk<'_> {
         {
             return (self.state.vars[idx].ty.clone(), Place::Var(idx));
         }
-        let (found, local) = self.value_named(&names);
+        let value = self.scopes.value(&names);
         let line = self.line(path.span());
         let callee = names.join("::");
-        if self.names_state(&found, local.as_ref()) {
+        if value.is_state() {
             self.use_static(&callee, line);
             return (None, Place::Temp);
         }
         // A function passed as a value is called by the receiver: this function needs its effects.
-        let symbols = self.symbols;
-        let foreign = matches!(local, Some(LocalItem::Foreign))
-            .then(|| Symbols::foreign_sig(self.module, &callee));
-        let target = foreign
-            .as_ref()
-            .map_or_else(|| symbols.function(&found, self.owner), Callee::Known);
-        match target {
+        match value.callee(self.owner) {
             Callee::Known(sig) => {
                 for spec in sig.effects.specs() {
                     self.require(&spec.effect, spec.is_mut, "function", &callee, line);
@@ -3933,7 +3916,7 @@ impl Walk<'_> {
             Callee::Ambiguous => self.ambiguous(&callee, line),
             Callee::Unknown => {
                 // A variant with fields is a function in value position.
-                if let Some(variant) = self.variant_named(&found)
+                if let Some(variant) = self.variant_named(&value.found)
                     && self.symbols.fields_of(&variant).is_empty()
                 {
                     return (
@@ -3942,7 +3925,7 @@ impl Walk<'_> {
                     );
                 }
                 if names.len() == 1 {
-                    return (self.type_named(&found), Place::Temp);
+                    return (self.type_named(&value.found), Place::Temp);
                 }
             }
         }
@@ -4123,7 +4106,8 @@ impl Walk<'_> {
 
         // `Effect::op(..)`: a call on the capability.
         let symbols = self.symbols;
-        let (found, local) = self.value_named(&names);
+        let value = self.scopes.value(&names);
+        let found = &value.found;
         let effect = found
             .iter()
             .filter(|_| names.len() >= 2)
@@ -4185,12 +4169,7 @@ impl Walk<'_> {
             return Some(Ty::with(wrapper, vec![inner]));
         }
 
-        let foreign = matches!(local, Some(LocalItem::Foreign))
-            .then(|| Symbols::foreign_sig(self.module, &callee));
-        let target = foreign
-            .as_ref()
-            .map_or_else(|| symbols.function(&found, self.owner), Callee::Known);
-        match target {
+        match value.callee(self.owner) {
             Callee::Std(effect) => {
                 self.args(&call.args, None);
                 self.call_std(&effect, &callee, line);
@@ -4243,8 +4222,8 @@ impl Walk<'_> {
                         self.discard(ty.as_ref(), line);
                     }
                 }
-                let variant = self.variant_named(&found);
-                let tuple_ty = self.type_named(&found);
+                let variant = self.variant_named(found);
+                let tuple_ty = self.type_named(found);
                 if !is_io_fn
                     && !is_mem_op
                     && !is_io_wrapper_ctor
@@ -4625,7 +4604,7 @@ impl Walk<'_> {
         // A longer path names a macro in a module, not a macro of the body.
         let local = self.local_macros.get(&name).filter(|_| path.len() == 1);
         let own = match local {
-            Some(tokens) => Some(self.symbols.hidden_in(tokens.clone(), &self.scopes)),
+            Some(rules) => Some(self.symbols.hidden_in_rules(rules.clone(), &self.scopes)),
             None => self.symbols.hidden_in_macro(&path, &self.scopes),
         };
         if let Some(hidden) = own {
@@ -4663,8 +4642,7 @@ impl Walk<'_> {
                     if self.root(&names[0]).is_some() {
                         continue;
                     }
-                    let (found, local) = self.value_named(&names);
-                    if self.names_state(&found, local.as_ref()) {
+                    if self.scopes.value(&names).is_state() {
                         self.use_static(&names[0], line);
                     }
                 }
@@ -4730,7 +4708,9 @@ impl Walk<'_> {
     /// A macro whose arguments are not Rust expressions: it must contain nothing that the checks
     /// track.
     fn opaque_macro(&mut self, name: &str, mac: &syn::Macro, line: usize) {
-        let mut hidden = self.symbols.hidden_in(mac.tokens.clone(), &self.scopes);
+        let is_variable = |name: &str| self.root(name).is_some();
+        let tokens = mac.tokens.clone();
+        let mut hidden = self.symbols.hidden_in(tokens, &self.scopes, &is_variable);
         let mut names = Vec::new();
         idents(mac.tokens.clone(), &mut names);
         let linear = names.into_iter().find(|name| {
@@ -4738,8 +4718,8 @@ impl Walk<'_> {
                 .is_some_and(|idx| self.state.vars[idx].holds != Holds::Nothing)
         });
         hidden.needs_capability = hidden.needs_capability.or(linear);
-        // A mutable `static` of the body may stand where the scan of paths does not look, such as
-        // after `..`. The names of a `thread_local!` here are declarations, not uses.
+        // The scan of paths skips some places, such as after `..`, where a mutable `static`
+        // declared in the body may be used. The names in a `thread_local!` are declarations.
         let declared: Vec<String> = thread_locals(mac)
             .iter()
             .map(|item| item.ident.to_string())
@@ -4747,11 +4727,11 @@ impl Walk<'_> {
         let mut names = Vec::new();
         idents(mac.tokens.clone(), &mut names);
         for name in names {
-            if declared.contains(&name) {
+            if declared.contains(&name) || is_variable(&name) {
                 continue;
             }
-            let (_, local) = self.value_named(&[name]);
-            if matches!(local, Some(LocalItem::Static { is_state: true })) {
+            let value = self.scopes.value(&[name]);
+            if value.local.is_some() && value.is_state() {
                 hidden.effects.insert(static_effect());
             }
         }

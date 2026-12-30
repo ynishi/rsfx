@@ -1,0 +1,5 @@
+// accepted
+macro_rules! pick { ($a:expr => $b:expr) => { $b }; }
+unsafe extern "C" { safe fn abs(n: i32) -> i32; }
+fn f(n: i32) -> i32 with {} { let abs = n; pick!(1 => abs) }
+fn main() {}

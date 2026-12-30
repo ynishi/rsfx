@@ -1,0 +1,7 @@
+// refused: E0101
+use std::process::Command;
+fn f() -> bool with {} {
+    fn open() -> Command { Command::new("ls") }
+    { #[allow(dead_code)] struct Command; open().status().is_ok() }
+}
+fn main() {}

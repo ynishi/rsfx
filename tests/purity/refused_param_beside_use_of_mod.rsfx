@@ -1,0 +1,4 @@
+// refused: E0101
+mod m { pub mod cmd { pub fn g() -> u32 { 1 } } }
+fn f(mut cmd: std::process::Command) -> u32 with {} { use m::cmd; let _ = cmd.status(); cmd::g() }
+fn main() {}

@@ -2,6 +2,7 @@
 //! program, and with which effect. An item that is not listed here is assumed to be pure.
 
 use crate::domain::ast::{Effect, ImplicitEffect};
+use crate::domain::scopes::Namespace;
 use crate::domain::symbols::{Ty, is_std};
 
 /// The effect of a path to a function (or an associated function) of the standard library, with
@@ -38,6 +39,202 @@ pub fn std_effect(path: &[String]) -> Option<Effect> {
         ["thread", "sleep"] => Some(Effect::Blocking),
         ["thread", _, ..] => Some(ImplicitEffect::Thread.into()),
         _ => None,
+    }
+}
+
+/// The namespace of an item of the standard library, for its modules and for the functions and types
+/// that [`std_effect`] covers (`None`: not listed here). [`std_effect`] does not tell whether such
+/// an item exists: for it, `std::fs::anything` has an effect.
+pub fn std_namespace(path: &[String]) -> Option<Namespace> {
+    let path: Vec<&str> = path.iter().map(String::as_str).collect();
+    let (root, path) = path.split_first()?;
+    if !is_std(root) {
+        return None;
+    }
+    let is_function = match path {
+        ["fs", name] => matches!(
+            *name,
+            "canonicalize"
+                | "copy"
+                | "create_dir"
+                | "create_dir_all"
+                | "exists"
+                | "hard_link"
+                | "metadata"
+                | "read"
+                | "read_dir"
+                | "read_link"
+                | "read_to_string"
+                | "remove_dir"
+                | "remove_dir_all"
+                | "remove_file"
+                | "rename"
+                | "set_permissions"
+                | "soft_link"
+                | "symlink_metadata"
+                | "write"
+        ),
+        ["env", name] => matches!(
+            *name,
+            "args"
+                | "args_os"
+                | "current_dir"
+                | "current_exe"
+                | "home_dir"
+                | "join_paths"
+                | "remove_var"
+                | "set_current_dir"
+                | "set_var"
+                | "split_paths"
+                | "temp_dir"
+                | "var"
+                | "var_os"
+                | "vars"
+                | "vars_os"
+        ),
+        ["thread", name] => matches!(
+            *name,
+            "available_parallelism"
+                | "current"
+                | "panicking"
+                | "park"
+                | "park_timeout"
+                | "scope"
+                | "sleep"
+                | "spawn"
+                | "yield_now"
+        ),
+        ["process", name] => matches!(*name, "abort" | "exit" | "id"),
+        ["io", name] => matches!(*name, "stdin" | "stdout" | "stderr"),
+        ["panic", name] => matches!(*name, "set_hook" | "take_hook" | "update_hook"),
+        ["path", name] => *name == "absolute",
+        ["os", "unix", "fs", name] => matches!(
+            *name,
+            "chown" | "chroot" | "fchown" | "lchown" | "mkfifo" | "symlink"
+        ),
+        ["os", "windows", "fs", name] => matches!(*name, "symlink_dir" | "symlink_file"),
+        _ => false,
+    };
+    if is_function {
+        return Some(Namespace::Value);
+    }
+    let is_type = matches!(
+        path,
+        [
+            "fs",
+            "DirBuilder"
+                | "DirEntry"
+                | "File"
+                | "FileTimes"
+                | "FileType"
+                | "Metadata"
+                | "OpenOptions"
+                | "Permissions"
+                | "ReadDir"
+        ] | [
+            "process",
+            "Child"
+                | "ChildStderr"
+                | "ChildStdin"
+                | "ChildStdout"
+                | "Command"
+                | "ExitStatus"
+                | "Output"
+                | "Stdio"
+        ] | ["time", "Instant" | "SystemTime"]
+            | [
+                "net",
+                "TcpListener" | "TcpStream" | "ToSocketAddrs" | "UdpSocket"
+            ]
+            | ["path", "Path" | "PathBuf"]
+            | ["thread", "Builder" | "JoinHandle" | "Thread"]
+            | ["backtrace", "Backtrace"]
+            | ["hash", "RandomState"]
+            | ["collections", "hash_map", "RandomState"]
+            | [
+                "os",
+                "unix",
+                "net",
+                "UnixDatagram" | "UnixListener" | "UnixStream"
+            ]
+    );
+    (is_type || is_std_module(path)).then_some(Namespace::Type)
+}
+
+/// Whether a path in the standard library, without its root, names a module.
+fn is_std_module(path: &[&str]) -> bool {
+    match path {
+        [name] => matches!(
+            *name,
+            "alloc"
+                | "any"
+                | "arch"
+                | "array"
+                | "ascii"
+                | "backtrace"
+                | "borrow"
+                | "boxed"
+                | "cell"
+                | "char"
+                | "clone"
+                | "cmp"
+                | "collections"
+                | "convert"
+                | "default"
+                | "env"
+                | "error"
+                | "f32"
+                | "f64"
+                | "ffi"
+                | "fmt"
+                | "fs"
+                | "future"
+                | "hash"
+                | "hint"
+                | "io"
+                | "iter"
+                | "marker"
+                | "mem"
+                | "net"
+                | "num"
+                | "ops"
+                | "option"
+                | "os"
+                | "panic"
+                | "path"
+                | "pin"
+                | "prelude"
+                | "primitive"
+                | "process"
+                | "ptr"
+                | "rc"
+                | "result"
+                | "slice"
+                | "str"
+                | "string"
+                | "sync"
+                | "task"
+                | "thread"
+                | "time"
+                | "vec"
+        ),
+        ["sync", name] => matches!(*name, "atomic" | "mpsc" | "poison"),
+        ["collections", name] => matches!(
+            *name,
+            "binary_heap"
+                | "btree_map"
+                | "btree_set"
+                | "hash_map"
+                | "hash_set"
+                | "linked_list"
+                | "vec_deque"
+        ),
+        ["env" | "f32" | "f64", "consts"] | ["io", "prelude"] | ["os", _] => true,
+        ["os", _, name] => matches!(
+            *name,
+            "ffi" | "fs" | "io" | "net" | "prelude" | "process" | "raw" | "thread"
+        ),
+        _ => false,
     }
 }
 

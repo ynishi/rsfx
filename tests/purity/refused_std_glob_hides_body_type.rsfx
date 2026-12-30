@@ -1,0 +1,6 @@
+// refused: E0101
+fn f() -> u32 with {} {
+    #[allow(dead_code)] struct Instant;
+    { use std::time::*; let _ = Instant::now(); 1 }
+}
+fn main() {}

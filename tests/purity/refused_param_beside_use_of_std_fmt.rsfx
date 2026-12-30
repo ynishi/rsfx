@@ -1,0 +1,7 @@
+// refused: E0101
+fn f(mut fmt: std::process::Command) -> bool with {} {
+    use std::fmt;
+    let _: Option<fmt::Error> = None;
+    fmt.status().is_ok()
+}
+fn main() {}

@@ -1,0 +1,7 @@
+// refused: E0101
+fn f() -> bool with {} {
+    fn read_to_string(_: &str) -> Result<String, ()> { Err(()) }
+    let _ = read_to_string("a");
+    { use std::fs::*; read_to_string("a").is_ok() }
+}
+fn main() {}

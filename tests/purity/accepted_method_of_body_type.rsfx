@@ -1,0 +1,8 @@
+// accepted
+fn f() -> bool with {} {
+    struct Entry;
+    impl Entry { fn exists(&self) -> bool { true } }
+    let entry: Entry = Entry;
+    entry.exists()
+}
+fn main() {}

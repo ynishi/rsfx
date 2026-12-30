@@ -1,0 +1,4 @@
+// accepted
+#[allow(non_snake_case)] fn Now(n: u32) -> u32 with { Clock } { let _ = std::time::Instant::now(); n }
+fn f() -> bool with {} { enum E { Now(u32) } use E::Now; let e = Now(1); matches!(e, E::Now(_)) }
+fn main() {}

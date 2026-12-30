@@ -351,14 +351,14 @@ fn join(one: Option<Ty>, other: Option<Ty>) -> Option<Ty> {
 impl Inferrer<'_> {
     // ---- names ----
 
-    /// The items of the modules, or of another crate, that a path may resolve to: none if an item
-    /// of the body has the name.
+    /// The items of the modules, or of another crate, that a path may resolve to: none if it
+    /// resolves to an item declared in the body.
     fn expand(&self, names: &[String], namespace: Namespace) -> Vec<Found> {
         self.scopes.resolve(names, namespace).parts().0
     }
 
-    /// The variable a name refers to: the innermost of that name, unless an item of the body hides
-    /// it.
+    /// The variable a name refers to: the innermost of that name, unless a scope of the body
+    /// shadows it.
     fn var_named(&self, name: &str) -> Option<usize> {
         let at = self.vars.iter().rposition(|(var, _)| var == name)?;
         (!self.scopes.hides_variable(name, at)).then_some(at)
@@ -366,30 +366,8 @@ impl Inferrer<'_> {
 
     /// Resolves a type annotation written in this body.
     fn annotated(&self, ty: &syn::Type) -> Option<Ty> {
-        Some(self.written(Ty::full(ty)))
-    }
-
-    /// Resolves a type as it is written in this body.
-    fn written(&self, mut ty: Ty) -> Ty {
-        self.find_homes(&mut ty);
-        let ty = match self.context.owner {
-            Some(owner) => ty.replace_self(owner),
-            None => ty,
-        };
-        let ty = self.symbols.resolve_type(ty, self.context.module);
-        self.bounded(ty)
-    }
-
-    /// Resolves the homes that need the `use`s of the body or `Self`.
-    fn find_homes(&self, ty: &mut Ty) {
-        let home = std::mem::take(&mut ty.home);
-        ty.home = match &home {
-            Home::Written(path) if path.as_slice() == ["Self"] => self.context.owner_home.clone(),
-            _ => self
-                .symbols
-                .resolve_home(home, self.context.module, self.context.uses),
-        };
-        ty.args.iter_mut().for_each(|arg| self.find_homes(arg));
+        let ty = self.scopes.resolve_type(Ty::full(ty), self.context.owner);
+        Some(self.bounded(ty))
     }
 
     /// The module of the struct, or of the enum of the variant (`shape`), that `names` refers to.
@@ -641,8 +619,8 @@ impl Inferrer<'_> {
         last
     }
 
-    /// Reads the functions that an item of a body declares: they have none of the variables around
-    /// it.
+    /// Reads the functions of an item declared in a body: none of the variables around it is in
+    /// scope in them.
     fn item(&mut self, item: &syn::Item) {
         match item {
             syn::Item::Fn(item) => {
@@ -697,7 +675,7 @@ impl Inferrer<'_> {
                     return self.vars[at].1.clone();
                 }
                 match self.scopes.resolve(&names, Namespace::Value) {
-                    // An item of the body is no struct or variant of the program.
+                    // An item declared in the body is no struct or variant of a module.
                     Resolved::Local(_) => None,
                     Resolved::Outside(_) => self.constructed(&names),
                 }
@@ -938,10 +916,7 @@ impl Inferrer<'_> {
     /// The return type of a call of this path, inferred from the path alone.
     fn path_return(&self, names: &[String]) -> Option<Ty> {
         let found = match self.scopes.resolve(names, Namespace::Value) {
-            // A function of the body returns what it is written to return.
-            Resolved::Local(LocalItem::Function(ret)) => {
-                return known(ret.map(|ty| self.written(ty)));
-            }
+            Resolved::Local(LocalItem::Function(ret)) => return known(ret),
             Resolved::Local(_) => return None,
             Resolved::Outside(found) => found,
         };
