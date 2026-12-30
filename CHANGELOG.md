@@ -10,14 +10,15 @@ and this project adheres to
 
 ### Changed
 
-- `#[deps(..)]` holds every path of a module, so a program that was accepted may be refused now (`E0402`): in the head of a function, a type, an `impl`, a contract, a `const`, the arguments of a macro and a `macro_rules!`, in a `use` of any form, and in a `with` that names an alias by its path. A path is followed through the `use`s of the modules around it, and through one that gives such a module another name (`use super as s;`): where the root has `use low::f;`, `crate::f` leads to `low`. List the module that the message names, or go through one that is listed: what that one says again with `pub use` is its own. A `use` that leads outside is reported once for each list, at the `use` (#74).
-- A module inside of one with `#[deps(..)]` is held to that list also where it has one of its own, which could allow more until now. A program that was accepted may be refused (`E0402`), and the message names the module that has the list: "not listed in `#[deps(...)]` of `app`". Add the entry there, or put the module outside of that one. Modules inside of one module still need no entry in its list to use one another (#76).
-- A `safe fn` of an `extern` block asks for `Ffi` where it is called, and a `safe static` or an `unsafe static` for `Static` where it is used, as those without the word do. A program that was accepted may be refused (`E0101`): declare `with { Ffi }` or `with { Static }`. In a contract, in the value of a `const` or a `static`, and in the `drop` of an `impl Drop` there is no `with` that allows it, so take the call out of there. `#[deps(..)]` sees the types in the head of such an item, too (`E0402`) (#70).
-- Under `#[deps(..)]`, a struct with a mark of `rsfx` or the head of an `impl` that `rsfx` cannot read is `E0001` (#74).
+- Messages, the guide, and `--help` use established technical terms. Scripts that match message texts need an update; codes and `--json` fields are unchanged (#81).
+- `#[deps(..)]` now checks every path of a module, so a program that was accepted may now be rejected (`E0402`). This covers the signature of a function, a type, an `impl`, a contract, a `const`, macro arguments, a `macro_rules!`, every form of `use`, and a `with` that names an alias by its path. `rsfx` resolves a path through the `use` declarations of the enclosing modules, including one that renames such a module (`use super as s;`): when the root has `use low::f;`, `crate::f` resolves to `low`. List the module that the message names, or go through a listed module: an item that it re-exports with `pub use` counts as part of it. A `use` that resolves to an unlisted module is reported once for each list, at the `use` (#74).
+- A module nested in one with `#[deps(..)]` must now satisfy that list even when it has its own list, which could previously allow more. A program that was accepted may now be rejected (`E0402`), and the message names the module that has the list: "not listed in `#[deps(...)]` of `app`". Add the entry there, or move the module out of that one. Modules nested in the same module still need no entry in its list to use one another (#76).
+- Calling a `safe fn` of an `extern` block now requires `Ffi`, and using a `safe static` or an `unsafe static` requires `Static`, as for items without `safe` or `unsafe`. A program that was accepted may now be rejected (`E0101`): declare `with { Ffi }` or `with { Static }`. A contract, the value of a `const` or a `static`, and the `drop` of an `impl Drop` have no `with` clause that could allow it, so remove the call there. `#[deps(..)]` now also checks the types in the signature of such an item (`E0402`) (#70).
+- Under `#[deps(..)]`, a struct with an `rsfx` attribute or an `impl` header that `rsfx` cannot parse is `E0001` (#74).
 
 ### Fixed
 
-- `#[deps(..)]` no longer takes the text of a path in a string for a use of the module (#74).
+- `#[deps(..)]` no longer treats a path inside a string literal as a use of the module (#74).
 
 ## [0.3.0] - 2026-12-29
 
