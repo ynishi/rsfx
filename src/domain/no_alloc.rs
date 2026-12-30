@@ -5,20 +5,37 @@
 //! A body is analyzed as tokens, so that no form of expression and no argument of a macro is
 //! missed. Not followed: the handler of an effect, a closure that is passed in, an operator, and
 //! code outside the program other than the names in `allocates` and `method_allocates`.
+//!
+//! What a name refers to is decided elsewhere, and looked up by the position of the token:
+//!
+//! ```text
+//! body --parse--> syntax tree --> infer_types --> BodyTypes: which names are variables, and the
+//!                      |                          types of the receivers
+//!                      +--------> Braces:         which `{` starts a block, a `mod` or an `impl`
+//! body --> tokens --> Scan: at a `{`, enters its scope; at a name
+//!                       1. a variable                 --> nothing
+//!                       2. Scopes::resolve: Local     --> nothing: the code of an item in the body
+//!                                                         is analyzed where it is written
+//!                                           Outside   --> a function of the program, or one of
+//!                                                         the standard library that allocates
+//! ```
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
-use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
+use syn::visit::{self, Visit};
 
 use crate::domain::ast::{Attr, ContractKind, Diagnostic, Effect, Program};
+use crate::domain::body::{parse_body, take_blocks};
 use crate::domain::code::RsfxCode;
 use crate::domain::macros::{BodyCall, DEFINITION_LEN, local_definition};
 use crate::domain::rule_scope::RuleScope;
+use crate::domain::scopes::{BlockItems, LocalItem, Namespace, Scopes};
 use crate::domain::symbols::{
-    ARRAY, Found, Imports, Placed, Receiver, SLICE, Symbols, Ty, names_passed, params_of,
+    ARRAY, Found, Home, Imports, Placed, Receiver, SLICE, Symbols, Ty, names_passed, params_of,
 };
-use crate::domain::types::{ReturnTypes, infer_types};
+use crate::domain::types::{BodyTypes, Certainty, ReturnTypes, Variables, infer_types, uses_in};
 
 /// Checks an expanded program.
 pub fn check_no_alloc(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
@@ -133,6 +150,14 @@ impl<'a> ProgramReturns<'a> {
     pub(crate) fn own_methods(&self, name: &str, owner: &str) -> Vec<usize> {
         self.named(name, |entry| {
             entry.is_method && entry.placed.owner.as_deref() == Some(owner)
+        })
+    }
+
+    /// The functions of this name that a type declared in a body may have from the modules
+    /// ([`Placed::is_provided`]).
+    fn provided(&self, name: &str) -> Vec<usize> {
+        self.named(name, |entry| {
+            entry.placed.is_provided && entry.placed.handles.is_none()
         })
     }
 
@@ -310,37 +335,44 @@ impl Bodies<'_> {
         let Ok(tokens) = func.body.parse::<TokenStream>() else {
             return Facts::default();
         };
-        let mut uses = Imports::default();
-        let mut names = BTreeSet::new();
-        uses_and_names(tokens.clone(), &mut uses, &mut names);
-        let params = params_of(func);
-        for param in &params.typed {
-            pattern_names(quote::ToTokens::to_token_stream(&param.pat), &mut names);
-        }
         let mut bounds = placed.bounds.clone();
-        bounds.extend(params.bounds);
-        let receivers = infer_types(placed, &uses, self.symbols, &self.returns).receivers;
+        bounds.extend(params_of(func).bounds);
+        let mut types = infer_types(placed, &uses_in(func), self.symbols, &self.returns);
+        let params = std::mem::take(&mut types.params);
+        let mut braces = Braces::default();
+        // A body that cannot be parsed is reported elsewhere.
+        if let Ok(body) = parse_body(&func.body, func.body_span.line) {
+            braces.visit_block(&body.block);
+        }
         let mut scan = Scan {
             bodies: self,
             module: &placed.module,
-            owner: placed.owner.as_deref(),
-            uses,
-            names,
+            owner: placed.owner.as_deref().map(Ty::named),
+            scopes: Scopes::new(self.symbols, &placed.module),
             bounds,
-            receivers,
+            members: std::mem::take(&mut braces.members),
+            text: Text {
+                types,
+                braces: braces.starts,
+                variables: Variables::new(),
+            },
             local: Vec::new(),
             in_macro: false,
             macros: BTreeSet::new(),
             facts: Facts::default(),
         };
         scan.tokens(tokens, Lines::From(func.body_span.line));
+        // A contract is a text of its own, in which only the parameters are in scope.
+        scan.text = Text {
+            variables: params,
+            ..Text::default()
+        };
         // The `requires` are checked on each call, so they count too.
         for contract in func
             .contracts
             .iter()
             .filter(|c| c.kind == ContractKind::Requires)
         {
-            scan.receivers.clear();
             if let Ok(tokens) = contract.expr.parse() {
                 scan.tokens(tokens, Lines::At(contract.span.line));
             }
@@ -438,20 +470,116 @@ impl Lines {
     }
 }
 
+/// What starts at a `{` of a body.
+enum Brace {
+    /// A block, or a `mod` in the body, with its items.
+    Scope(BlockItems),
+    /// The members of an `impl` for this type, as written.
+    Impl(Ty),
+    Trait,
+}
+
+/// The `{`s of a text that have a meaning for names, in its macro calls as well.
+#[derive(Default)]
+struct Braces {
+    /// Keyed by the position of the `{`.
+    starts: HashMap<usize, Brace>,
+    /// The names of the functions of every `impl`.
+    members: BTreeSet<String>,
+}
+
+impl Braces {
+    fn add(&mut self, at: syn::token::Brace, brace: Brace) {
+        let at = at.span.open().byte_range().start;
+        self.starts.insert(at, brace);
+    }
+
+    /// Adds those among the tokens of a macro.
+    fn add_tokens(&mut self, tokens: TokenStream) {
+        let mut blocks = Vec::new();
+        take_blocks(tokens, &mut blocks);
+        for block in &blocks {
+            self.visit_block(block);
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for Braces {
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        let items = BlockItems::of_block(block);
+        self.add(block.brace_token, Brace::Scope(items));
+        visit::visit_block(self, block);
+    }
+
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if let Some((brace, items)) = &item.content {
+            self.add(*brace, Brace::Scope(BlockItems::of_module(items)));
+        }
+        visit::visit_item_mod(self, item);
+    }
+
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        self.add(item.brace_token, Brace::Impl(Ty::full(&item.self_ty)));
+        let functions = item.items.iter().filter_map(|item| match item {
+            syn::ImplItem::Fn(item) => Some(item.sig.ident.to_string()),
+            _ => None,
+        });
+        self.members.extend(functions);
+        visit::visit_item_impl(self, item);
+    }
+
+    fn visit_item_trait(&mut self, item: &'ast syn::ItemTrait) {
+        self.add(item.brace_token, Brace::Trait);
+        visit::visit_item_trait(self, item);
+    }
+
+    fn visit_macro(&mut self, call: &'ast syn::Macro) {
+        self.add_tokens(call.tokens.clone());
+    }
+}
+
+/// What is known of the text whose tokens are analyzed. The positions are those of this text.
+#[derive(Default)]
+struct Text {
+    types: BodyTypes,
+    braces: HashMap<usize, Brace>,
+    /// The variables in scope in all of the text.
+    variables: Variables,
+}
+
+impl Text {
+    /// Whether a name of one segment refers to a variable, or is no reference to an item.
+    fn is_variable(&self, name: &str, at: usize, is_called: bool) -> bool {
+        self.types.names.contains_key(&at)
+            || self
+                .variables
+                .get(name)
+                .is_some_and(|certainty| !is_called || *certainty == Certainty::Certain)
+    }
+}
+
+/// A `macro_rules!` of a body.
+struct LocalMacro {
+    name: String,
+    rules: TokenStream,
+    /// Whether it may lead to a `cfg`: it is then analyzed where it is called. The rules of any
+    /// other one are analyzed where it is defined, like the code around it.
+    is_expanded: bool,
+}
+
 struct Scan<'a> {
     bodies: &'a Bodies<'a>,
     module: &'a str,
-    owner: Option<&'a str>,
-    /// The `use`s in the body.
-    uses: Imports,
-    /// The names that the body and its parameters bind.
-    names: BTreeSet<String>,
+    /// The type that `Self` refers to.
+    owner: Option<Ty>,
+    /// The scopes of the body around the current token.
+    scopes: Scopes<'a>,
     bounds: HashMap<String, Ty>,
-    /// The types of the method receivers, keyed by the position of the method name.
-    receivers: BTreeMap<usize, Ty>,
-    /// The macros of the body that may lead to a `cfg`: each is analyzed where it is called. The
-    /// rules of any other one are analyzed where it is defined, like the code around it.
-    local: Vec<(String, TokenStream)>,
+    /// The names of the functions of every `impl` in the body.
+    members: BTreeSet<String>,
+    text: Text,
+    /// The macros of the body in scope. The last one of a name shadows the others.
+    local: Vec<LocalMacro>,
     /// Whether the tokens are the code of a macro: a call there is not expanded, and all the rules
     /// of its macro are analyzed.
     in_macro: bool,
@@ -474,7 +602,14 @@ impl Scan<'_> {
             }
             let (path, end) = match &tokens[at] {
                 TokenTree::Group(group) => {
-                    self.tokens(group.stream(), lines);
+                    let macros = self.local.len();
+                    self.group(group, lines);
+                    // A `macro_rules!` ends with the `{ .. }` around it. The braces of a macro call
+                    // are none around the code that it generates.
+                    let is_call = is_punct(at.checked_sub(1).map(|before| &tokens[before]), '!');
+                    if group.delimiter() == Delimiter::Brace && !is_call {
+                        self.local.truncate(macros);
+                    }
                     at += 1;
                     continue;
                 }
@@ -499,29 +634,61 @@ impl Scan<'_> {
         }
     }
 
+    /// Analyzes the tokens of a group, in the scope that starts at its `{`.
+    fn group(&mut self, group: &Group, lines: Lines) {
+        let at = group.span_open().byte_range().start;
+        let brace = self.text.braces.get(&at);
+        match brace.filter(|_| group.delimiter() == Delimiter::Brace) {
+            None => self.tokens(group.stream(), lines),
+            Some(Brace::Scope(items)) => {
+                self.scopes.enter(items, 0);
+                self.tokens(group.stream(), lines);
+                self.scopes.leave();
+            }
+            Some(Brace::Impl(of)) => {
+                let of = self.scopes.resolve_type(of.clone(), self.owner_name());
+                self.members_of(of, group, lines);
+            }
+            Some(Brace::Trait) => self.members_of(Ty::local(), group, lines),
+        }
+    }
+
+    /// Analyzes the members of an `impl` or a trait in a body.
+    fn members_of(&mut self, owner: Ty, group: &Group, lines: Lines) {
+        let outer = self.owner.replace(owner);
+        self.tokens(group.stream(), lines);
+        self.owner = outer;
+    }
+
+    fn owner_name(&self) -> Option<&str> {
+        self.owner.as_ref().map(|owner| owner.name.as_str())
+    }
+
     fn path(&mut self, tokens: &[TokenTree], at: usize, path: &[String], end: usize, lines: Lines) {
         let Some(last) = path.last() else { return };
+        let place = tokens[at].span().byte_range().start;
         let line = lines.of(&tokens[end - 1]);
         let is_called = matches!(tokens.get(end), Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Parenthesis);
         let before = at.checked_sub(1).map(|before| &tokens[before]);
         if is_punct(before, '.') && !is_punct(at.checked_sub(2).map(|before| &tokens[before]), '.')
         {
             if is_called {
-                let place = tokens[at].span().byte_range().start;
-                let ty = match lines {
-                    Lines::From(_) => self.receivers.get(&place).cloned(),
-                    Lines::At(_) => None,
-                };
+                let ty = self.text.types.receivers.get(&place).cloned();
                 self.method(ty, last, line);
             }
             return;
         }
-        if is_punct(tokens.get(end), '!') && !is_punct(tokens.get(end + 1), '=') {
+        if let Some(bang) = tokens.get(end)
+            && is_punct(Some(bang), '!')
+            && !is_punct(tokens.get(end + 1), '=')
+        {
             let args = match tokens.get(end + 1) {
                 Some(TokenTree::Group(args)) => args.stream(),
                 _ => TokenStream::new(),
             };
-            self.macro_call(path, last, &args, line);
+            let given = self.text.types.given.get(&bang.span().byte_range().start);
+            let given = given.unwrap_or(&self.text.variables).clone();
+            self.macro_call(path, last, &args, &given, line);
             return;
         }
         // `fn name(..)` in a body is not a call.
@@ -534,17 +701,32 @@ impl Scan<'_> {
             Some(TokenTree::Punct(p)) => matches!(p.as_char(), ',' | '=' | ';'),
             Some(_) => false,
         };
-        let is_reference = path.len() > 1
-            || is_called
-            || (is_value(before) && is_value(tokens.get(end)) && !self.names.contains(last));
-        if !is_reference {
+        let is_reference =
+            path.len() > 1 || is_called || (is_value(before) && is_value(tokens.get(end)));
+        if !is_reference || path.len() == 1 && self.text.is_variable(last, place, is_called) {
             return;
         }
-        let found = self.expand(path);
-        let candidates = self.bodies.functions(&found, self.owner, &self.bounds);
         let shown = path.join("::");
+        let (found, local) = self.scopes.resolve(path, Namespace::Value).parts();
+        let is_of_self = matches!(path, [first, _, ..] if first == "Self");
+        let is_local_self = is_of_self && self.owner.as_ref().is_some_and(Ty::is_local);
+        if local.is_some() || is_local_self {
+            // The code of a function in the body is analyzed where it is written.
+            let is_of_type = is_local_self || matches!(local, Some(LocalItem::Type));
+            if is_of_type
+                && path.len() > 1
+                && !self.member_of_local(last, &shown, line)
+                && method_allocates(last)
+            {
+                self.facts.allocates.push((shown, line));
+            }
+            return;
+        }
+        let candidates = self
+            .bodies
+            .functions(&found, self.owner_name(), &self.bounds);
         let of_type = match path {
-            [.., ty, name] if name == "clone" => Some((ty, name)),
+            [of @ .., name] if name == "clone" => of.last().map(|ty| (ty, of)),
             _ => None,
         };
         if !candidates.is_empty() {
@@ -554,16 +736,33 @@ impl Scan<'_> {
                 candidates,
                 is_receiver_known: true,
             });
-        } else if let Some((ty, _)) = of_type {
-            let ty = match (ty.as_str(), self.owner) {
-                ("Self", Some(owner)) => owner,
-                (ty, _) => ty,
-            };
-            let ty = self.bodies.symbols.resolve_type(Ty::named(ty), self.module);
+        } else if let Some((ty, of)) = of_type {
+            let ty = Ty::named(ty).at(Home::Written(of.to_vec()));
+            let ty = self.scopes.resolve_type(ty, self.owner_name());
             self.clone_of(&ty, shown, line);
         } else if found.iter().any(|found| self.allocates(found)) {
             self.facts.allocates.push((shown, line));
         }
+    }
+
+    /// Records a call of a function of a type that the body declares. Returns whether the function
+    /// is known: one of an `impl` in the body, whose code is analyzed where it is written, or one
+    /// that the modules provide.
+    fn member_of_local(&mut self, name: &str, shown: &str, line: usize) -> bool {
+        if self.members.contains(name) {
+            return true;
+        }
+        let candidates = self.bodies.returns.provided(name);
+        if candidates.is_empty() {
+            return false;
+        }
+        self.facts.calls.push(Call {
+            shown: shown.to_string(),
+            line,
+            candidates,
+            is_receiver_known: true,
+        });
+        true
     }
 
     fn method(&mut self, ty: Option<Ty>, name: &str, line: usize) {
@@ -573,6 +772,9 @@ impl Scan<'_> {
             let inside = ty.payload().filter(|_| name == "cloned");
             if name == "clone" || inside.is_some() {
                 self.clone_of(inside.as_ref().unwrap_or(ty), format!(".{name}()"), line);
+                return;
+            }
+            if ty.pointee().is_local() && self.member_of_local(name, &format!(".{name}()"), line) {
                 return;
             }
         }
@@ -624,28 +826,38 @@ impl Scan<'_> {
 
     /// Adds a macro of the body. Returns whether it is analyzed where it is called.
     fn define(&mut self, name: String, rules: TokenStream) -> bool {
-        // It shadows an earlier one of its name.
-        self.local.retain(|(other, _)| *other != name);
-        let local = local_macros(&self.local);
-        let may_reach_cfg = self.bodies.symbols.may_reach_cfg(&BodyCall {
+        let is_expanded = self.bodies.symbols.may_reach_cfg(&BodyCall {
             path: &[],
             args: &rules,
             module: self.module,
-            local: &local,
+            local: &local_macros(&self.local),
         });
-        if may_reach_cfg {
-            self.local.push((name, rules));
-        }
-        may_reach_cfg
+        self.local.push(LocalMacro {
+            name,
+            rules,
+            is_expanded,
+        });
+        is_expanded
     }
 
-    /// Analyzes what a macro call does. Its arguments are analyzed with the rest of the tokens.
-    fn macro_call(&mut self, path: &[String], name: &str, args: &TokenStream, line: usize) {
+    /// Analyzes what a macro call does, of whose arguments `given` are variables. The arguments are
+    /// analyzed with the rest of the tokens.
+    fn macro_call(
+        &mut self,
+        path: &[String],
+        name: &str,
+        args: &TokenStream,
+        given: &Variables,
+        line: usize,
+    ) {
         let symbols = self.bodies.symbols;
-        let mut local = self.local.iter();
-        let own = local.find(|(name, _)| matches!(path, [only] if only == name));
-        let own = own.map(|(_, rules)| rules);
-        let Some(rules) = own.or_else(|| symbols.macro_rules(path, self.module)) else {
+        let mut local = self.local.iter().rev();
+        let rules = match local.find(|one| matches!(path, [only] if *only == one.name)) {
+            Some(own) if !own.is_expanded => return,
+            Some(own) => Some(&own.rules),
+            None => symbols.macro_rules(path, self.module),
+        };
+        let Some(rules) = rules else {
             if matches!(name, "vec" | "format") {
                 self.facts.allocates.push((format!("{name}!"), line));
             }
@@ -665,44 +877,49 @@ impl Scan<'_> {
         if let Some(code) = code {
             for one in code {
                 // The names of this body are in scope only in the arguments.
-                let mut names = names_passed(args, &one);
-                names.retain(|name| self.names.contains(name));
-                self.code_of_macro(one.code, names, line);
+                let passed = names_passed(args, &one);
+                let mut variables = given.clone();
+                variables.retain(|name, _| passed.contains(name));
+                self.code_of_macro(one.code, variables, line);
             }
         } else if self.macros.insert(path.to_vec()) {
-            self.code_of_macro(rules, BTreeSet::new(), line);
+            self.code_of_macro(rules, Variables::new(), line);
             // Removed so that each call is analyzed; a recursive call inside it is skipped.
             self.macros.remove(path);
         }
     }
 
-    /// Analyzes the code of a macro that is called on this line. Of the names of this body, only
-    /// `names` are in scope there.
-    fn code_of_macro(&mut self, code: TokenStream, names: BTreeSet<String>, line: usize) {
-        let mut inside = Scan {
-            bodies: self.bodies,
-            // Names in the code are resolved where the macro is called.
-            module: self.module,
-            owner: None,
-            uses: Imports::default(),
-            names,
-            bounds: HashMap::new(),
-            receivers: BTreeMap::new(),
-            local: Vec::new(),
-            in_macro: true,
-            macros: self.macros.clone(),
-            facts: Facts::default(),
+    /// Analyzes the code of a macro that is called on this line. Its names are resolved in the
+    /// scopes around the call. Of the variables there, only `variables` are in scope in the code.
+    fn code_of_macro(&mut self, code: TokenStream, variables: Variables, line: usize) {
+        // Tokens of the rules or of the arguments may be in the code more than once. In a text of
+        // its own, each has a position of its own.
+        let (code, braces) = match code.to_string().parse::<TokenStream>() {
+            Ok(code) => {
+                let mut braces = Braces::default();
+                braces.add_tokens(code.clone());
+                (code, braces)
+            }
+            // Without the braces, its names are resolved in the scopes around the call alone.
+            Err(_) => (code, Braces::default()),
         };
-        inside.tokens(code, Lines::At(line));
-        let facts = inside.facts;
-        self.facts.allocates.extend(facts.allocates);
-        self.facts.calls.extend(facts.calls);
-    }
-
-    fn expand(&self, path: &[String]) -> Vec<Found> {
-        self.bodies
-            .symbols
-            .expand_with(path, self.module, &self.uses)
+        self.members.extend(braces.members);
+        let text = Text {
+            types: BodyTypes::default(),
+            braces: braces.starts,
+            variables,
+        };
+        let text = std::mem::replace(&mut self.text, text);
+        let owner = self.owner.take();
+        let bounds = std::mem::take(&mut self.bounds);
+        let local = std::mem::take(&mut self.local);
+        let in_macro = std::mem::replace(&mut self.in_macro, true);
+        self.tokens(code, Lines::At(line));
+        self.text = text;
+        self.owner = owner;
+        self.bounds = bounds;
+        self.local = local;
+        self.in_macro = in_macro;
     }
 
     fn allocates(&self, found: &Found) -> bool {
@@ -730,9 +947,9 @@ impl Scan<'_> {
 }
 
 /// The macros of a body, as [`BodyCall`] takes them.
-fn local_macros(all: &[(String, TokenStream)]) -> Vec<(&str, &TokenStream)> {
+fn local_macros(all: &[LocalMacro]) -> Vec<(&str, &TokenStream)> {
     let all = all.iter();
-    all.map(|(name, rules)| (name.as_str(), rules)).collect()
+    all.map(|one| (one.name.as_str(), &one.rules)).collect()
 }
 
 /// The types of the standard library whose clone allocates (`Rc` and `Arc` only increment a

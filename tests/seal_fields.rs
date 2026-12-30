@@ -277,7 +277,7 @@ fn checks_code_in_every_location() {
         fn inner(a: &Attr) -> usize { a.text.len() } // SEALED
         struct S;
         impl S {
-            fn f(a: &Attr) -> usize { a.text.len() } // UNSURE
+            fn f(a: &Attr) -> usize { a.text.len() } // SEALED
         }
         inner(a) + S::f(a)
     }

@@ -488,6 +488,21 @@ enum TypeHead {
     Outside(Ty),
 }
 
+/// The items and `use`s of a block, or of a `mod` in a body, for a caller that enters it with
+/// [`Scopes::enter`] when it no longer has the syntax tree at hand.
+#[derive(Debug, Clone)]
+pub struct BlockItems(Rc<BlockScope>);
+
+impl BlockItems {
+    pub fn of_block(block: &syn::Block) -> Self {
+        Self(Rc::new(BlockScope::of_block(block)))
+    }
+
+    pub fn of_module(items: &[Item]) -> Self {
+        Self(Rc::new(BlockScope::of_module(items)))
+    }
+}
+
 /// The scopes that enclose the current place in the body of a function of `module`, the innermost
 /// last.
 pub struct Scopes<'a> {
@@ -511,18 +526,20 @@ impl<'a> Scopes<'a> {
 
     /// Enters a block, around which `bound` variables are bound.
     pub fn enter_block(&mut self, block: &syn::Block, bound: usize) {
-        self.enter(BlockScope::of_block(block), bound);
+        self.enter(&BlockItems::of_block(block), bound);
     }
 
     /// Enters a `mod` in a body, around which `bound` variables are bound: none of them is in scope
     /// in it.
     pub fn enter_module(&mut self, items: &[Item], bound: usize) {
-        self.enter(BlockScope::of_module(items), bound);
+        self.enter(&BlockItems::of_module(items), bound);
     }
 
-    fn enter(&mut self, scope: BlockScope, bound: usize) {
+    /// Enters the block or the `mod` that has these items, around which `bound` variables are
+    /// bound.
+    pub fn enter(&mut self, items: &BlockItems, bound: usize) {
         self.frames.push(Frame {
-            scope: Rc::new(scope),
+            scope: Rc::clone(&items.0),
             bound,
         });
     }

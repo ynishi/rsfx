@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use anyhow::{Result, anyhow};
-use proc_macro2::{Delimiter, Span, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Group, Span, TokenStream, TokenTree};
 
 /// `using [mut] Effect = expr;`
 #[derive(Debug, Clone)]
@@ -27,6 +27,51 @@ pub struct Body {
     pub usings: BTreeMap<usize, Using>,
     /// The position of `with`, keyed by the position of the closure's first `|`.
     pub with_closures: BTreeMap<usize, usize>,
+}
+
+/// Parses each `{ .. }` among the tokens of a macro that is a block, and returns the tokens with
+/// `{}` in the place of each. A block inside another one is only part of that one.
+pub fn take_blocks(tokens: TokenStream, blocks: &mut Vec<syn::Block>) -> TokenStream {
+    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut rest = TokenStream::new();
+    for (at, token) in tokens.iter().enumerate() {
+        let TokenTree::Group(group) = token else {
+            rest.extend([token.clone()]);
+            continue;
+        };
+        let may_be_block = group.delimiter() == Delimiter::Brace && !is_item_body(&tokens[..at]);
+        let block = may_be_block
+            .then(|| syn::parse2::<syn::Block>(TokenStream::from(token.clone())))
+            .and_then(|block| block.ok());
+        let inside = match block {
+            Some(block) => {
+                blocks.push(block);
+                TokenStream::new()
+            }
+            // Such as the arms of a `match`: there may be blocks in it.
+            None => take_blocks(group.stream(), blocks),
+        };
+        rest.extend([TokenTree::Group(Group::new(group.delimiter(), inside))]);
+    }
+    rest
+}
+
+/// Whether the `{ .. }` after these tokens has the members of an `impl` or a trait, or the items of
+/// a `mod`: these could be parsed as a block, but are not in scope as the items of one.
+fn is_item_body(before: &[TokenTree]) -> bool {
+    let item = before.iter().rev().take_while(|token| match token {
+        TokenTree::Punct(p) => p.as_char() != ';',
+        TokenTree::Group(group) => group.delimiter() != Delimiter::Brace,
+        _ => true,
+    });
+    let words = item.filter_map(|token| match token {
+        TokenTree::Ident(word) => Some(word.to_string()),
+        _ => None,
+    });
+    let is_qualifier = |word: &str| matches!(word, "pub" | "unsafe" | "default" | "auto");
+    // From the last one to the first.
+    let first = words.filter(|word| !is_qualifier(word)).last();
+    first.is_some_and(|word| matches!(word.as_str(), "impl" | "trait" | "mod"))
 }
 
 /// Parses a body (`{ ... }`) whose `{` is on `first_line`.
