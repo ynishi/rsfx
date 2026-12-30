@@ -1,12 +1,12 @@
-// Proof tokens: `#[linear(ghost)]` structs that hold nothing at run time. `lower` can only follow
-// `check`, and what `check` found cannot be forgotten.
+// Proof tokens: zero-sized `#[linear(ghost)]` structs. `lower` can only be called after
+// `check`, and the warnings that `check` found cannot be dropped silently.
 
 mod check {
     /// The source was checked. Its field is private: only this module can make one.
     #[linear(ghost)]
     pub struct Checked(());
 
-    /// There are warnings nobody has been told of yet.
+    /// There are warnings that have not been reported yet.
     #[linear(ghost)]
     pub struct Unreported(());
 

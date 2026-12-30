@@ -122,12 +122,12 @@ fn main() with { Console } {
 const HELPER: &str = "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
     [features]\ndefault = [\"base\"]\nbase = []\nshared = []\nown = []\ndev = []\n";
 const HELPER_LIB: &str = "pub fn on() -> String {\n    let all = [(\"base\", cfg!(feature = \"base\")), (\"shared\", cfg!(feature = \"shared\")), (\"own\", cfg!(feature = \"own\")), (\"dev\", cfg!(feature = \"dev\"))];\n    all.iter().filter(|one| one.1).map(|one| one.0).collect::<Vec<_>>().join(\" \")\n}\n";
-const SPACE: &str = "[workspace]\nmembers = [\"member\", \"crates/helper\"]\nresolver = \"3\"\n\
+const WORKSPACE_MANIFEST: &str = "[workspace]\nmembers = [\"member\", \"crates/helper\"]\nresolver = \"3\"\n\
     [workspace.package]\nedition = \"2021\"\n[workspace.dependencies]\n";
 
-/// `rsfx <command>` on a program of the package `member`, in a workspace that has a crate `helper`
-/// in `crates/helper`. Given are what `[workspace.dependencies]` says, the rest of the member's
-/// manifest, and the program.
+/// Runs `rsfx <command>` on a program of the package `member`, in a workspace that has a crate
+/// `helper` in `crates/helper`. The arguments give the entries of `[workspace.dependencies]`, the
+/// rest of the manifest of the member, and the program.
 fn in_workspace(
     name: &str,
     shared: &str,
@@ -143,10 +143,10 @@ fn in_workspace(
         false => format!("edition = \"2024\"\n{member}"),
     };
     for (file, text) in [
-        ("Cargo.toml", format!("{SPACE}{shared}\n")),
+        ("Cargo.toml", format!("{WORKSPACE_MANIFEST}{shared}\n")),
         ("crates/helper/Cargo.toml", HELPER.to_string()),
         ("crates/helper/src/lib.rs", HELPER_LIB.to_string()),
-        // It has no Rust of its own.
+        // The member has no Rust source files.
         (
             "member/Cargo.toml",
             format!("[package]\nname = \"member\"\nversion = \"0.1.0\"\n{member}\n"),
@@ -167,7 +167,8 @@ fn in_workspace(
     (out.status.success(), String::from_utf8(text).unwrap())
 }
 
-/// A program that holds only if `helper` has just these features.
+/// Returns a program whose property test passes only if exactly these features of `helper` are
+/// enabled.
 fn with_features(helper: &str, on: &str) -> String {
     format!(
         "#[property(cases = 2)]\nfn has(n: u64) -> bool {{ n == n && {helper}::on() == \"{on}\" }}\nfn main() {{}}\n"
@@ -223,7 +224,7 @@ fn a_package_inherits_dependencies_of_its_workspace() {
             "other",
             "base",
         ),
-        // Up to the edition 2021 `cargo` does not look at what the member says of the defaults.
+        // Up to edition 2021, `cargo` ignores the `default-features` setting of the member.
         (
             "edition",
             plain,
@@ -248,7 +249,7 @@ fn a_package_inherits_dependencies_of_its_workspace() {
 }
 
 #[test]
-fn a_test_has_the_dev_dependencies_too() {
+fn rsfx_test_includes_dev_dependencies() {
     let shared = "helper = { path = \"crates/helper\" }";
     let dev = "[dev-dependencies]\nhelper = { workspace = true, features = [\"dev\"] }";
     let (ok, text) = in_workspace(
@@ -282,7 +283,7 @@ fn a_test_has_the_dev_dependencies_too() {
 }
 
 #[test]
-fn a_dependency_that_the_workspace_does_not_have_is_named() {
+fn a_dependency_missing_from_the_workspace_is_named() {
     let member = "[dependencies]\nabsent.workspace = true";
     let (ok, text) = in_workspace("absent", "", member, "check", "fn main() {}\n");
     assert!(!ok, "{text}");

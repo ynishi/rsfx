@@ -67,8 +67,8 @@ fn fails_above_ten(x: u64) -> bool with {} {
     );
 }
 
-/// Whether `rsfx test` passes on this source, and what it says.
-fn tested(name: &str, src: &str, args: &[&str]) -> (bool, String) {
+/// Runs `rsfx test` on `src` and returns whether it passes, and its output.
+fn run_test(name: &str, src: &str, args: &[&str]) -> (bool, String) {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("pbt")
         .join(name);
@@ -83,55 +83,57 @@ fn tested(name: &str, src: &str, args: &[&str]) -> (bool, String) {
         .args(args)
         .output()
         .unwrap();
-    let said = [out.stdout, out.stderr].concat();
+    let output = [out.stdout, out.stderr].concat();
     (
         out.status.success(),
-        String::from_utf8_lossy(&said).into_owned(),
+        String::from_utf8_lossy(&output).into_owned(),
     )
 }
 
 #[test]
-fn what_was_never_tried_does_not_pass() {
+fn property_with_no_tested_case_does_not_pass() {
     let never = "#[property]\nfn never(a: u64) -> bool with {} requires a > 5 && a < 5 { false }\n";
-    let (ok, said) = tested("never", never, &[]);
-    assert!(!ok, "{said}");
+    let (ok, output) = run_test("never", never, &[]);
+    assert!(!ok, "{output}");
     assert!(
-        said.contains("NOT TESTED never: none of the inputs"),
-        "{said}"
+        output.contains("NOT TESTED never: no generated input"),
+        "{output}"
     );
-    assert!(said.contains("`a > 5 && a < 5`"), "{said}");
+    assert!(output.contains("`a > 5 && a < 5`"), "{output}");
 
     let bad = "#[property]\nfn bad(a: u64) -> bool with {} { false }\n";
-    let (ok, said) = tested("no_cases", bad, &["--cases", "0"]);
-    assert!(!ok && said.contains("0 cases were asked for"), "{said}");
+    let (ok, output) = run_test("no_cases", bad, &["--cases", "0"]);
+    assert!(!ok && output.contains("0 cases were requested"), "{output}");
 
-    // A condition with quotes and braces is said as it is written.
+    // A condition with quotes and braces is printed verbatim.
     let quoted =
         "#[property]\nfn q(a: u64) -> bool with {} requires format!(\"{a}\") == \"x\" { false }\n";
-    let (ok, said) = tested("quoted", quoted, &[]);
+    let (ok, output) = run_test("quoted", quoted, &[]);
     assert!(
-        !ok && said.contains("`format!(\"{a}\") == \"x\"`"),
-        "{said}"
+        !ok && output.contains("`format!(\"{a}\") == \"x\"`"),
+        "{output}"
     );
 }
 
 #[test]
-fn a_property_may_say_nothing_of_an_input() {
+fn property_may_discard_inputs() {
     let some = "#[property]\nfn some(a: u64) -> Option<bool> with {} { if a < 500 { return None; } Some(a >= 500) }\n";
-    let (ok, said) = tested("some_said", some, &[]);
-    assert!(ok && said.contains("PASS some (1000 cases"), "{said}");
+    let (ok, output) = run_test("some_said", some, &[]);
+    assert!(ok && output.contains("PASS some (1000 cases"), "{output}");
     let rare = "#[property]\nfn rare(a: u64) -> Option<bool> with {} { (a > 5000 && a % 100 == 7).then_some(true) }\n";
-    let (ok, said) = tested("rare", rare, &[]);
+    let (ok, output) = run_test("rare", rare, &[]);
     assert!(
-        ok && said.contains(" of 1000 cases were such that it says something"),
-        "{said}"
+        ok && output.contains(" of 1000 cases were not discarded"),
+        "{output}"
     );
-    // What speaks of nothing did not pass.
+    // A property that discards every input does not pass.
     let none = "#[property]\nfn none(a: u64) -> Option<bool> with {} { let _ = a; None }\n";
-    let (ok, said) = tested("none_said", none, &[]);
+    let (ok, output) = run_test("none_said", none, &[]);
     assert!(
-        !ok && said.contains("NOT TESTED none: it says nothing (`None`) of any of the"),
-        "{said}"
+        !ok && output.contains(
+            "NOT TESTED none: the property discarded all 50000 inputs it was called with"
+        ),
+        "{output}"
     );
     fails_at(
         "wrong_said",
@@ -142,7 +144,7 @@ fn a_property_may_say_nothing_of_an_input() {
 }
 
 #[test]
-fn what_no_case_came_to_is_said() {
+fn reports_lines_no_case_covered() {
     let src = r#"
 fn open(key: u64) -> Result<u64, String> { if key % 1_000_003 == 77 && key > 9_000_000 { Ok(key) } else { Err("shut".into()) } }
 #[property]
@@ -182,51 +184,54 @@ fn shy(a: u64) -> Option<bool> with {} {
 fn refuses(key: u64) -> Result<u64, String> ensures result.as_ref().map_or(true, |n| *n > 9) { open(key) }
 fn finds(n: u8) -> Option<u8> ensures result != Some(3) { (n > 3).then_some(n) }
 "#;
-    let (ok, said) = tested("came_to", src, &["--seed", "5"]);
-    assert!(ok, "{said}");
+    let (ok, output) = run_test("came_to", src, &["--seed", "5"]);
+    assert!(ok, "{output}");
     assert!(
-        said.contains("PASS hollow (1000 cases, base_seed=5); no case came to line 8\n"),
-        "{said}"
+        output.contains(
+            "PASS hollow (1000 cases, base_seed=5); line 8 was not covered by any case\n"
+        ),
+        "{output}"
     );
     assert!(
-        said.contains("PASS sound (1000 cases, base_seed=5)\n"),
-        "{said}"
+        output.contains("PASS sound (1000 cases, base_seed=5)\n"),
+        "{output}"
     );
     assert!(
-        said.contains("PASS seldom (1000 cases, base_seed=5); few came to line 24 ("),
-        "{said}"
+        output.contains("PASS seldom (1000 cases, base_seed=5); covered by few cases: line 24 ("),
+        "{output}"
     );
-    // What it came to before it said nothing counts, too.
+    // Lines covered before a case is discarded count, too.
     assert!(
-        said.contains("PASS shy (1000 cases, base_seed=5)\n"),
-        "{said}"
-    );
-    assert!(
-        said.contains("PASS refuses (1000 cases, base_seed=5); it gave `Err` each time\n"),
-        "{said}"
+        output.contains("PASS shy (1000 cases, base_seed=5)\n"),
+        "{output}"
     );
     assert!(
-        said.contains("PASS finds (1000 cases, base_seed=5)\n"),
-        "{said}"
+        output
+            .contains("PASS refuses (1000 cases, base_seed=5); it returned `Err` in every case\n"),
+        "{output}"
+    );
+    assert!(
+        output.contains("PASS finds (1000 cases, base_seed=5)\n"),
+        "{output}"
     );
 }
 
 #[test]
-fn few_cases_are_said_to_be_few() {
+fn reports_a_low_number_of_satisfying_cases() {
     let few =
         "#[property]\nfn few(a: u64) -> bool with {} requires a > 5000 && a % 100 == 7 { true }\n";
-    let (ok, said) = tested("few", few, &[]);
-    assert!(ok, "{said}");
-    let met = said
+    let (ok, output) = run_test("few", few, &[]);
+    assert!(ok, "{output}");
+    let satisfied = output
         .split_once("PASS few (only ")
-        .and_then(|(_, rest)| rest.split_once(" of 1000 cases met"));
-    let met: u32 = met.expect(&said).0.parse().unwrap();
-    assert!((1..1000).contains(&met), "{said}");
+        .and_then(|(_, rest)| rest.split_once(" of 1000 cases satisfied"));
+    let satisfied: u32 = satisfied.expect(&output).0.parse().unwrap();
+    assert!((1..1000).contains(&satisfied), "{output}");
 }
 
 #[test]
-fn a_property_that_is_not_run_is_said() {
-    let not = r#"
+fn skipped_properties_are_reported() {
+    let skipped = r#"
 pub struct A(u64);
 impl A {
     #[property]
@@ -248,39 +253,41 @@ mod low {
     fn there(a: u64) -> bool with {} { false }
 }
 "#;
-    let (ok, said) = tested("not", not, &[]);
-    assert!(!ok, "{said}");
+    let (ok, output) = run_test("not", skipped, &[]);
+    assert!(!ok, "{output}");
     assert!(
-        said.contains("SKIPPED A::own: there is no way to make a `A`: its fields"),
-        "{said}"
+        output.contains("SKIPPED A::own: cannot generate a value of type `A`: its fields"),
+        "{output}"
     );
     assert!(
-        said.contains("SKIPPED low::Of::of: it is generic"),
-        "{said}"
+        output.contains("SKIPPED low::Of::of: it is generic"),
+        "{output}"
     );
     assert!(
-        said.contains("SKIPPED low::any: it is generic, and there is no type to try as `T: Known`"),
-        "{said}"
+        output.contains(
+            "SKIPPED low::any: it is generic, and `rsfx test` has no concrete type for `T: Known`"
+        ),
+        "{output}"
     );
     assert!(
-        said.contains("SKIPPED low::there: its `cfg` leaves it out"),
-        "{said}"
+        output.contains("SKIPPED low::there: it is excluded by `#[cfg]`"),
+        "{output}"
     );
 
     let fine = "#[property]\nfn fine(a: u64) -> bool with {} { a == a }\n";
-    let (ok, said) = tested("some", &format!("{fine}{not}"), &[]);
+    let (ok, output) = run_test("some", &format!("{fine}{skipped}"), &[]);
     assert!(
-        ok && said.contains("1 PROPERTY TEST(S) PASSED, 5 SKIPPED"),
-        "{said}"
+        ok && output.contains("1 PROPERTY TEST(S) PASSED, 5 SKIPPED"),
+        "{output}"
     );
 
-    let (ok, said) = tested("none", "fn f() {}\n", &[]);
-    assert!(ok && said.contains("NO PROPERTY TESTS"), "{said}");
+    let (ok, output) = run_test("none", "fn f() {}\n", &[]);
+    assert!(ok && output.contains("NO PROPERTY TESTS"), "{output}");
 }
 
 #[test]
 fn a_property_in_a_module_or_an_impl_is_run() {
-    // What it names is private to where it stands.
+    // The items that a property names are private to its module.
     let src = r#"
 type Seen = { Clock, mut Draw };
 mod ports {
@@ -328,61 +335,62 @@ mod outer {
     }
 }
 "#;
-    let (ok, said) = tested("inside", src, &[]);
-    assert!(!ok, "{said}");
+    let (ok, output) = run_test("inside", src, &[]);
+    assert!(!ok, "{output}");
     assert!(
-        said.contains("PASS outer::inner::same (1000 cases"),
-        "{said}"
+        output.contains("PASS outer::inner::same (1000 cases"),
+        "{output}"
     );
     assert!(
-        said.contains("PASS outer::inner::Page::new (1000 cases"),
-        "{said}"
+        output.contains("PASS outer::inner::Page::new (1000 cases"),
+        "{output}"
     );
     assert!(
-        said.contains("FAILED outer::inner::Page::same") && said.contains("a=7654322)"),
-        "{said}"
+        output.contains("FAILED outer::inner::Page::same") && output.contains("a=7654322)"),
+        "{output}"
     );
     assert!(
-        said.contains("FAILED outer::inner::drawn") && said.contains("most=Some(77))"),
-        "{said}"
+        output.contains("FAILED outer::inner::drawn") && output.contains("most=Some(77))"),
+        "{output}"
     );
     assert!(
-        said.contains("FAILED outer::tests::in_tests") && said.contains("a=5)"),
-        "{said}"
+        output.contains("FAILED outer::tests::in_tests") && output.contains("a=5)"),
+        "{output}"
     );
-    assert!(!said.contains("SKIPPED"), "{said}");
+    assert!(!output.contains("SKIPPED"), "{output}");
 }
 
 #[test]
-fn what_cannot_be_given_is_said() {
-    let other = "mod m {\n    #[effect]\n    pub trait Clock { fn millis(&self) -> i64; }\n    #[property]\n    fn p(a: u64) -> bool with { Clock } { Clock::millis() == 0 }\n}\n";
-    let (ok, said) = tested("other_clock", other, &[]);
+fn unsupported_inputs_are_reported() {
+    let other_clock = "mod m {\n    #[effect]\n    pub trait Clock { fn millis(&self) -> i64; }\n    #[property]\n    fn p(a: u64) -> bool with { Clock } { Clock::millis() == 0 }\n}\n";
+    let (ok, output) = run_test("other_clock", other_clock, &[]);
     assert!(
-        !ok && said.contains("property `m::p` requires effect `Clock`"),
-        "{said}"
+        !ok && output.contains("property `m::p` has effect `Clock`"),
+        "{output}"
     );
 
-    let made = "pub struct Id(u64);\n#[property]\nfn p(id: Id) -> bool with {} { true }\n";
-    let (ok, said) = tested("no_input", made, &[]);
+    let no_generator = "pub struct Id(u64);\n#[property]\nfn p(id: Id) -> bool with {} { true }\n";
+    let (ok, output) = run_test("no_input", no_generator, &[]);
     assert!(
-        !ok && said.contains("SKIPPED p: there is no way to make a `Id`"),
-        "{said}"
+        !ok && output.contains("SKIPPED p: cannot generate a value of type `Id`"),
+        "{output}"
     );
 }
 
-/// The property fails, and this is the smallest that makes it fail.
+/// Asserts that the property fails for the reason `why`, with `smallest` as the minimal
+/// counterexample.
 fn fails_at(name: &str, src: &str, smallest: &str, why: &str) {
-    let (ok, said) = tested(name, src, &[]);
-    assert!(!ok, "{said}");
+    let (ok, output) = run_test(name, src, &[]);
+    assert!(!ok, "{output}");
     assert!(
-        said.contains(&format!("minimal counterexample: {smallest}): ")),
-        "{said}"
+        output.contains(&format!("minimal counterexample: {smallest}): ")),
+        "{output}"
     );
-    assert!(said.contains(why), "{said}");
+    assert!(output.contains(why), "{output}");
 }
 
 #[test]
-fn what_fails_only_for_large_numbers_is_found() {
+fn finds_failures_that_need_large_numbers() {
     fails_at(
         "sum",
         "#[property]\nfn sum(a: u64, b: u64) -> u64 with {} ensures result >= a { a + b }\n",
@@ -410,19 +418,19 @@ fn what_fails_only_for_large_numbers_is_found() {
 }
 
 #[test]
-fn what_requires_bounds_does_not_overflow() {
+fn inputs_bounded_by_requires_do_not_overflow() {
     let bound = "const MOST: u64 = 1_000_000;\n#[property]\nfn sum(a: u64, b: u64) -> u64 with {} requires a <= MOST && b <= MOST ensures result >= a { a + b }\n";
-    let (ok, said) = tested("bound", bound, &[]);
-    assert!(ok && said.contains("PASS sum (1000 cases"), "{said}");
+    let (ok, output) = run_test("bound", bound, &[]);
+    assert!(ok && output.contains("PASS sum (1000 cases"), "{output}");
 
-    // A condition that itself does not fit is not met.
+    // A condition that itself overflows counts as not satisfied.
     let fits = "#[property]\nfn sum(a: u64, b: u64) -> u64 with {} requires a + b < u64::MAX ensures result >= a { a + b }\n";
-    let (ok, said) = tested("fits", fits, &[]);
-    assert!(ok && said.contains("PASS sum (1000 cases"), "{said}");
+    let (ok, output) = run_test("fits", fits, &[]);
+    assert!(ok && output.contains("PASS sum (1000 cases"), "{output}");
 }
 
 #[test]
-fn the_numbers_of_the_property_are_tried() {
+fn generates_the_literals_of_the_property() {
     fails_at(
         "literal",
         "#[property]\nfn literal(a: u64) -> bool with {} requires a > 5000 { a != 123_456_789 }\n",
@@ -450,13 +458,13 @@ fn the_numbers_of_the_property_are_tried() {
 }
 
 #[test]
-fn the_same_seed_says_the_same() {
+fn same_seed_gives_the_same_output() {
     let src = "#[property]\nfn p(a: u64, b: i32) -> bool with {} { a < 77_000 || b > -300 }\n";
-    let first = tested("again", src, &["--seed", "11"]);
+    let first = run_test("again", src, &["--seed", "11"]);
     assert!(
         !first.0 && first.1.contains("a=77000, b=-300"),
         "{}",
         first.1
     );
-    assert_eq!(first, tested("again", src, &["--seed", "11"]));
+    assert_eq!(first, run_test("again", src, &["--seed", "11"]));
 }

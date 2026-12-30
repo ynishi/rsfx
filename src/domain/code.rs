@@ -1,25 +1,25 @@
-//! The codes of diagnostics: [`RsfxCode`] for those of rsfx, and [`Code`] for what a diagnostic
-//! carries, one of those or any other.
+//! Diagnostic codes: [`RsfxCode`] lists the codes of rsfx, and [`Code`] is the code of a
+//! diagnostic, which is either one of those or a foreign code.
 //!
 //! ## Numbers
 //!
-//! An `E` is made as an error and a `W` as a warning. The hundreds of an error part the rules:
-//! `E00xx` what cannot be read, `E01xx` effects, `E02xx` what is used up and what may block,
-//! `E03xx` grades and states, `E04xx` the rules of a module or a function; the warnings are
-//! `W04xx`. A new code takes the next free number of its group, and is added to [`RsfxCode`] and to
-//! the page of the guide that has them all (`site/content/docs/diagnostics.md`).
+//! An `E` code is reported as an error and a `W` code as a warning. The hundreds digit of an error
+//! code groups the rules: `E00xx` parsing, `E01xx` effects, `E02xx` linear values and blocking,
+//! `E03xx` grades and states, `E04xx` module and function rules; the warnings are `W04xx`. A new
+//! code takes the next free number of its group. Add it to [`RsfxCode`] and to the diagnostics page
+//! of the guide (`site/content/docs/diagnostics.md`).
 //!
-//! The numbers are those of rsfx. `rustc` has some of them with another meaning (`E0106`), so the
-//! text alone does not say whose a code is: [`Code`] does.
+//! The numbers belong to rsfx. `rustc` uses some of them with another meaning (`E0106`), so the
+//! text alone does not identify the origin of a code: [`Code`] does.
 
 use std::fmt;
 
 use crate::domain::ast::Severity;
 
-/// The enum, its texts and, for the tests, all of it, from one list.
+/// Generates the enum, its `as_str` and, for tests, the list of all variants from one list.
 macro_rules! rsfx_codes {
     ($($(#[$doc:meta])* $name:ident,)*) => {
-        /// A code of rsfx.
+        /// A diagnostic code of rsfx.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum RsfxCode {
             $($(#[$doc])* $name,)*
@@ -29,7 +29,7 @@ macro_rules! rsfx_codes {
             #[cfg(test)]
             const ALL: &'static [Self] = &[$(Self::$name),*];
 
-            /// The code as it is written.
+            /// Returns the code as text.
             pub fn as_str(self) -> &'static str {
                 match self {
                     $(Self::$name => stringify!($name),)*
@@ -40,87 +40,89 @@ macro_rules! rsfx_codes {
 }
 
 rsfx_codes! {
-    /// rsfx cannot read this code, so it cannot check it.
+    /// rsfx cannot parse this code, so it cannot check it.
     E0001,
-    /// An effect is used that the function does not declare.
+    /// A function uses an effect that it does not declare.
     E0101,
-    /// `STM` is declared together with an effect that reaches outside of the program.
+    /// `STM` is declared together with an external I/O effect.
     E0102,
-    /// A name stands for no effect or alias, or for more than one, an alias has a mark, or a
-    /// `#[mock(..)]` cannot be read.
+    /// A name does not resolve to an effect or alias, or is ambiguous; an alias has a modifier; or
+    /// a `#[mock(..)]` cannot be parsed.
     E0103,
-    /// An effect is needed as `mut`, and is there without it.
+    /// An effect is needed as `mut`, but is declared without `mut`.
     E0104,
-    /// rsfx cannot tell which function is called, or no one text of Rust fits every `#[cfg(..)]`.
+    /// rsfx cannot resolve which function is called, or no single generated Rust is valid for every
+    /// `#[cfg(..)]` configuration.
     E0105,
     /// A `using` names no `#[effect]` trait or struct.
     E0106,
-    /// What rsfx follows is used in a macro or an `include!`, where it cannot.
+    /// Code that rsfx has to check is inside a macro call or an `include!`, where rsfx cannot check
+    /// it.
     E0107,
-    /// A `with |..|` closure is not given straight to a function with effects.
+    /// A `with |..|` closure is not passed directly to a function with effects.
     E0108,
-    /// The `with` of a method does not go with its trait.
+    /// The `with` clause of a method does not match its trait.
     E0109,
-    /// One capability would be lent twice, once of them as `mut`.
+    /// One capability would be borrowed twice at once, one of the borrows mutable.
     E0110,
-    /// A type parameter that stands for an effect cannot be made out, or is given too little.
+    /// The type parameter of an effect cannot be resolved, or gets only some of the effects it
+    /// needs.
     E0111,
-    /// An `#[effect]` struct cannot be a capability: it holds no port, or has type parameters.
+    /// An `#[effect]` struct cannot be a capability: it has no port field, or has type parameters.
     E0112,
-    /// An `ensures` or a `covers` cannot be held to: something is lent to be changed by the method of
-    /// a trait, or by a function with an `old(..)` that takes an argument apart in its head.
+    /// An `ensures` or `covers` cannot be checked: a function returns a mutable reference, and is a
+    /// method in a trait `impl`, or uses `old(..)` and destructures a parameter in its signature.
     E0113,
-    /// One name is declared as an effect in modules of two paths, or in those of one path and not
-    /// the same each time.
+    /// Two different `#[effect]` declarations have the same name.
     E0114,
-    /// No way the `#[cfg(..)]`s can go was found that gives a program.
+    /// No configuration of the `#[cfg(..)]` predicates was found that yields a program.
     E0115,
-    /// A `#[linear]` value is not used up.
+    /// A `#[linear]` value is not consumed.
     E0201,
-    /// A `#[linear]` struct has `Clone` or `Copy`.
+    /// A `#[linear]` struct implements `Clone` or `Copy`.
     E0202,
     /// A `#[linear]` value is held across an `.await`.
     E0203,
-    /// Blocking work is done in `async` code.
+    /// `async` code does blocking work.
     E0204,
-    /// A `#[linear(ghost)]` struct is something at run time.
+    /// A `#[linear(ghost)]` struct is not zero-sized, or implements `Drop`.
     E0205,
-    /// A `#[linear]` value is used again after a pattern took it apart.
+    /// A `#[linear]` value is used again after a pattern destructured it.
     E0206,
-    /// An effect is used more or less often than its grade says.
+    /// The number of uses of an effect does not match its grade.
     E0301,
-    /// An indexed effect is not in the state it has to be in.
+    /// An indexed effect is not in the required state.
     E0302,
-    /// An effect is above the `#[allow_effects(..)]` of the module.
+    /// A function declares an effect that the `#[allow_effects(..)]` of its module does not allow.
     E0401,
-    /// A module that `#[deps(..)]` does not list is used.
+    /// A module is used that `#[deps(..)]` does not list.
     E0402,
-    /// A public function under `#[require_contracts]` has no contract of substance.
+    /// A public function under `#[require_contracts]` has no non-vacuous contract.
     E0403,
-    /// A `#[no_alloc]` function allocates, or declares `Alloc`.
+    /// A `#[no_alloc]` function allocates, calls a function that does, or declares `Alloc`.
     E0404,
-    /// A type that a module `#[owns(..)]` is made outside of it.
+    /// A type that a module `#[owns(..)]` is constructed outside of that module.
     E0405,
-    /// What the `#[owns(..)]`s say goes in a circle, or has not exactly one root.
+    /// The `#[owns(..)]` declarations form a cycle, or do not have exactly one root.
     E0406,
-    /// A `#[no_contract]` cannot be read, or gives no reason.
+    /// A `#[no_contract]` cannot be parsed, or gives no reason.
     E0407,
-    /// An error is dropped without a word under `#[no_swallow]`.
+    /// An error is silently discarded under `#[no_swallow]`.
     E0408,
-    /// An `#[allow_swallow]` cannot be read, or gives no reason.
+    /// An `#[allow_swallow]` cannot be parsed, or gives no reason.
     E0409,
     /// A catch-all arm hides variants under `#[no_wildcard_match]`.
     E0410,
-    /// An `#[allow_wildcard_match]` cannot be read, or gives no reason.
+    /// An `#[allow_wildcard_match]` cannot be parsed, or gives no reason.
     E0411,
     /// A sealed field is used outside of its module.
     E0412,
-    /// A `#[seal_fields(..)]` cannot be read, names no field or one that another module seals, or
-    /// stands at no module.
+    /// A `#[seal_fields(..)]` cannot be parsed, names no field or a field that another module
+    /// seals, or is not on a `mod`.
     E0413,
-    /// An `old(..)` stands where there is no value from before the call.
+    /// An `old(..)` is where there is no value from before the call.
     E0414,
-    /// A contract says nothing.
+    /// A contract is vacuous.
     W0401,
     /// A `#[no_contract]` is not needed.
     W0402,
@@ -128,18 +130,18 @@ rsfx_codes! {
     W0403,
     /// An `#[allow_wildcard_match]` is not needed.
     W0404,
-    /// A field has the name of a sealed one, and whose it is is not known.
+    /// A field has the same name as a sealed field, and the type it belongs to is unknown.
     W0405,
-    /// Code is in no program that was found.
+    /// Code is not part of the program in any configuration that was found.
     W0406,
-    /// A `#[linear(ghost)]` struct can be made outside of its module, and so proves nothing.
+    /// A `#[linear(ghost)]` struct can be constructed outside of its module, so it proves nothing.
     W0407,
 }
 
 impl RsfxCode {
-    /// How grave a diagnostic with this code is when it is made: a `W` warns, any other is an
-    /// error. What is wrong in some of the ways the `#[cfg(..)]`s can go alone may be turned down to
-    /// a warning later (see [`judged`](crate::domain::judged)).
+    /// Returns the default severity of this code: a `W` code is a warning, any other code is an
+    /// error. An error that occurs only in some `#[cfg(..)]` configurations may be downgraded to a
+    /// warning later (see [`judged`](crate::domain::judged)).
     pub fn severity(self) -> Severity {
         if self.as_str().starts_with('W') {
             Severity::Warning
@@ -152,10 +154,10 @@ impl RsfxCode {
 /// The code of a diagnostic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Code {
-    /// One of rsfx.
+    /// A code of rsfx.
     Rsfx(RsfxCode),
-    /// Any other: one that rustc or Verus gives, or what stands for one where they give none. The
-    /// same text may be a code of rsfx, which means something else.
+    /// A foreign code: a code of rustc or Verus, or a placeholder where they give none. The same
+    /// text may also be a code of rsfx with a different meaning.
     Other(String),
 }
 
@@ -190,7 +192,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_code_has_a_text_of_its_own_and_a_w_alone_warns() {
+    fn each_code_has_a_unique_text_and_only_w_codes_warn() {
         let texts: BTreeSet<&str> = RsfxCode::ALL.iter().map(|code| code.as_str()).collect();
         assert_eq!(texts.len(), RsfxCode::ALL.len());
         for code in RsfxCode::ALL {
@@ -206,18 +208,18 @@ mod tests {
         }
     }
 
-    /// The page of the guide has a row for each code, in the order they stand here.
+    /// The guide page has one row for each code, in declaration order.
     #[test]
-    fn the_guide_has_each_code_once() {
+    fn the_guide_lists_each_code_once() {
         let page = include_str!("../../site/content/docs/diagnostics.md");
         let rows = page.lines().filter_map(|line| line.strip_prefix("| `"));
-        let told: Vec<&str> = rows.filter_map(|row| row.split('`').next()).collect();
+        let listed: Vec<&str> = rows.filter_map(|row| row.split('`').next()).collect();
         let all: Vec<&str> = RsfxCode::ALL.iter().map(|code| code.as_str()).collect();
-        assert_eq!(told, all);
+        assert_eq!(listed, all);
     }
 
     #[test]
-    fn a_code_of_another_is_not_one_of_rsfx_with_the_same_text() {
+    fn a_foreign_code_differs_from_an_rsfx_code_with_the_same_text() {
         assert_ne!(Code::Other("E0106".into()), RsfxCode::E0106);
     }
 }

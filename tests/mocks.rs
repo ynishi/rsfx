@@ -1,5 +1,5 @@
-//! `#[mock(Effect)]` marks a type of the program as a handler for `rsfx test`: values of it are
-//! made as any are, so a usecase is tried on many states of its store.
+//! `#[mock(Effect)]` marks a type of the program as a handler for `rsfx test`: its values are
+//! generated like those of any type, so a use case is tested with many states of its store.
 
 use std::path::Path;
 use std::process::Command;
@@ -26,7 +26,8 @@ fn rsfx(name: &str, command: &str, program: &str) -> (bool, String) {
     )
 }
 
-/// The Rust made of the `main.rsfx` that [`rsfx`] left under `name`, also where there are errors.
+/// The Rust generated from the `main.rsfx` that [`rsfx`] wrote under `name`. `--force` generates it
+/// even when there are errors.
 fn emitted(name: &str) -> String {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("mocks")
@@ -94,7 +95,7 @@ mod tests {
 "#;
 
 #[test]
-fn a_usecase_is_tried_on_many_states_of_its_store() {
+fn use_case_is_tested_with_many_store_states() {
     let (ok, text) = rsfx("bank", "test", &BANK.replace("APART", "a != b"));
     assert!(
         ok && text.contains("PASS bank::pay (1000 cases")
@@ -105,17 +106,19 @@ fn a_usecase_is_tried_on_many_states_of_its_store() {
         rsfx("bank-check", "check", &BANK.replace("APART", "a != b")),
         (true, "OK\n".to_string())
     );
-    // Paying oneself makes money: the state it takes is said with the arguments.
+    // Paying yourself creates money: the counterexample shows the required store state with the
+    // arguments.
     let (ok, text) = rsfx("same", "test", &BANK.replace("APART", "true"));
-    let state = "a=\"\", b=\"\", n=1, Clock=Still(0), Store=Memory::open(Memory::new(), \"\", 1))";
+    let counterexample =
+        "a=\"\", b=\"\", n=1, Clock=Still(0), Store=Memory::open(Memory::new(), \"\", 1))";
     assert!(
-        !ok && text.contains(&format!("minimal counterexample: {state}")),
+        !ok && text.contains(&format!("minimal counterexample: {counterexample}")),
         "{text}"
     );
 }
 
 #[test]
-fn the_mock_of_an_effect_of_the_program_is_none_for_the_one_of_rsfx_with_its_name() {
+fn mock_of_a_program_effect_does_not_handle_the_std_effect_of_the_same_name() {
     let program = "#[effect] trait Clock { fn now(&self) -> u64; }\nfn f(n: u64) -> u64 with { std::Clock } ensures result == n { let _ = std::time::SystemTime::now(); n }";
     let (_, text) = rsfx("std-name", "test", program);
     assert!(
@@ -125,34 +128,34 @@ fn the_mock_of_an_effect_of_the_program_is_none_for_the_one_of_rsfx_with_its_nam
 }
 
 #[test]
-fn a_mock_that_cannot_stand_for_its_effect_is_said() {
+fn unusable_mock_is_reported() {
     let ports = "#[effect] trait A { fn a(&self) -> u64; }\n#[effect] trait B { fn b(&mut self) -> u64; }\n";
     let uses = "fn f() -> u64 with { A, mut B } ensures result < 9 { A::a() + B::b() }\n";
     let handlers = "impl A for M { fn a(&self) -> u64 { 1 } }\nimpl B for M { fn b(&mut self) -> u64 { 1 } }\n";
-    for (name, mock, said) in [
+    for (name, mock, expected) in [
         (
             "none",
             "struct M;",
-            "SKIPPED f: it has the effect `A`, for which there is no mock (`#[mock(A)]` marks a type as one)",
+            "SKIPPED f: it has the effect `A`, for which there is no mock (add `#[mock(A)]` to a type that handles it)",
         ),
         (
             "both",
             "#[mock(A, B)] struct M;",
-            "SKIPPED f: its mock `M` would stand for `A` and for `B` as two values",
+            "SKIPPED f: its mock `M` handles both `A` and `B`, and each would get a separate value of it",
         ),
         (
             "closed",
             "#[mock(A, B)] pub struct M(u64);",
-            "SKIPPED f: of its mock, there is no way to make a `M`: its fields are private",
+            "SKIPPED f: for its mock, cannot generate a value of type `M`: its fields are private",
         ),
     ] {
         let (_, text) = rsfx(name, "test", &format!("{ports}{uses}{mock}\n{handlers}"));
-        assert!(text.contains(said), "{name}: {text}");
+        assert!(text.contains(expected), "{name}: {text}");
     }
     let left_out = "#[cfg(windows)] #[mock(A)] struct M;\n#[cfg(windows)] impl A for M { fn a(&self) -> u64 { 1 } }\nfn g() -> u64 with { A } ensures result < 9 { A::a() }\n";
     let (_, text) = rsfx("cfg", "test", &format!("{ports}{left_out}"));
     assert!(
-        text.contains("SKIPPED g: the `cfg` of its mock leaves it out"),
+        text.contains("SKIPPED g: its mock is excluded by `#[cfg]`"),
         "{text}"
     );
     let (ok, text) = rsfx(
@@ -160,31 +163,31 @@ fn a_mock_that_cannot_stand_for_its_effect_is_said() {
         "check",
         &format!("{ports}\n#[mock(\n  C)]\nstruct M;\nfn x() {{ let n: u64 = \"\"; }}"),
     );
-    assert!(!ok && text.contains("error[E0103] main.rsfx:4: `M` is marked as a mock of `C`, which is no `#[effect] trait`"), "{text}");
+    assert!(!ok && text.contains("error[E0103] main.rsfx:4: `M` is marked as a mock of `C`, which is not an `#[effect] trait`"), "{text}");
 }
 
 #[test]
-fn what_a_mark_names_is_read_or_said_to_be_unreadable() {
-    let nothing = "`Fixed` is marked as a mock of nothing: write `#[mock(Effect)]`";
-    // No effect is declared, so that each name that is read is said.
-    let clock = "`Fixed` is marked as a mock of `Clock`, which is no `#[effect] trait`";
-    let store = "`Fixed` is marked as a mock of `Store`, which is no `#[effect] trait`";
-    // Why it cannot be read is in the words of `syn`, but for the type arguments.
-    let unreadable = "`#[mock(..)]` on `Fixed` cannot be read (";
-    let typed = "`#[mock(..)]` on `Fixed` cannot be read (an effect takes no type arguments): write `#[mock(Effect)]`, or `#[mock(One, Two)]`";
-    let behind = "#[derive(Debug)]\n#[allow(dead_code)]\n#[mock(\"Clock\")]";
-    for (at, (mark, line, said)) in [
-        ("#[mock]", 2, &[nothing][..]),
-        ("#[mock()]", 2, &[nothing]),
+fn mock_attribute_arguments_are_parsed_or_reported() {
+    let no_effect = "`#[mock]` on `Fixed` names no effect: write `#[mock(Effect)]`";
+    // No effect is declared, so every parsed name is reported.
+    let clock = "`Fixed` is marked as a mock of `Clock`, which is not an `#[effect] trait`";
+    let store = "`Fixed` is marked as a mock of `Store`, which is not an `#[effect] trait`";
+    // The reason comes from `syn`, except for type arguments.
+    let unparsable = "`#[mock(..)]` on `Fixed` cannot be parsed (";
+    let type_arguments = "`#[mock(..)]` on `Fixed` cannot be parsed (an effect takes no type arguments): write `#[mock(Effect)]`, or `#[mock(One, Two)]`";
+    let after_attributes = "#[derive(Debug)]\n#[allow(dead_code)]\n#[mock(\"Clock\")]";
+    for (at, (mark, line, messages)) in [
+        ("#[mock]", 2, &[no_effect][..]),
+        ("#[mock()]", 2, &[no_effect]),
         ("#[mock(Clock)]", 2, &[clock]),
         ("#[mock(a::Clock, Store,)]", 2, &[clock, store]),
         ("#[mock{Clock}]", 2, &[clock]),
-        ("#[mock = \"Clock\"]", 2, &[unreadable]),
-        ("#[mock(1 + 2)]", 2, &[unreadable]),
-        ("#[mock(\"Clock\")]", 2, &[unreadable]),
-        ("#[mock(Clock Store)]", 2, &[unreadable]),
-        ("#[mock(Clock<u8>)]", 2, &[typed]),
-        (behind, 4, &[unreadable]),
+        ("#[mock = \"Clock\"]", 2, &[unparsable]),
+        ("#[mock(1 + 2)]", 2, &[unparsable]),
+        ("#[mock(\"Clock\")]", 2, &[unparsable]),
+        ("#[mock(Clock Store)]", 2, &[unparsable]),
+        ("#[mock(Clock<u8>)]", 2, &[type_arguments]),
+        (after_attributes, 4, &[unparsable]),
     ]
     .into_iter()
     .enumerate()
@@ -192,17 +195,21 @@ fn what_a_mark_names_is_read_or_said_to_be_unreadable() {
         let name = format!("mark-{at}");
         let (ok, text) = rsfx(&name, "check", &format!("\n{mark}\nstruct Fixed;"));
         assert!(!ok, "{mark}: {text}");
-        for said in said {
-            let said = format!("error[E0103] main.rsfx:{line}: {said}");
-            assert!(text.contains(&said), "{mark}: {text}");
-            // The reason is there, whatever its words, and the form to write behind it.
-            if let Some((_, reason)) = text.split_once(unreadable) {
+        for message in messages {
+            let diagnostic = format!("error[E0103] main.rsfx:{line}: {message}");
+            assert!(text.contains(&diagnostic), "{mark}: {text}");
+            // A reason is present, whatever its wording, followed by the form to write.
+            if let Some((_, reason)) = text.split_once(unparsable) {
                 assert!(!reason.starts_with(')'), "{mark}: {text}");
                 let form = "): write `#[mock(Effect)]`, or `#[mock(One, Two)]`\n";
                 assert!(reason.contains(form), "{mark}: {text}");
             }
         }
-        assert_eq!(text.matches("error[").count(), said.len(), "{mark}: {text}");
+        assert_eq!(
+            text.matches("error[").count(),
+            messages.len(),
+            "{mark}: {text}"
+        );
         let rust = emitted(&name);
         assert!(
             rust.contains("struct Fixed") && !rust.contains("mock"),
@@ -211,9 +218,9 @@ fn what_a_mark_names_is_read_or_said_to_be_unreadable() {
     }
 }
 
-/// The example of the guide, and what the guide says of it.
+/// Checks the guide's example and the results that the guide states for it.
 #[test]
-fn the_example_of_the_store_holds_and_finds_what_is_wrong() {
+fn mocked_store_example_passes_and_finds_a_seeded_bug() {
     let example = include_str!("../examples/mocked_store.rsfx");
     let (program, _) = example.split_once("\nfn main()").unwrap();
     let (ok, text) = rsfx("example", "test", program);
@@ -224,9 +231,13 @@ fn the_example_of_the_store_holds_and_finds_what_is_wrong() {
         "{text}"
     );
 
-    let looks = "        let left = has.checked_sub(amount)";
-    let empties = format!("        Accounts::put(from, 0);\n{looks}");
-    let (ok, text) = rsfx("example-wrong", "test", &program.replace(looks, &empties));
-    let state = "minimal counterexample: from=\"\", amount=2, Accounts=Memory::open(Memory::new(), \"\", 1)): property returned false";
-    assert!(!ok && text.contains(state), "{text}");
+    let target_line = "        let left = has.checked_sub(amount)";
+    let buggy = format!("        Accounts::put(from, 0);\n{target_line}");
+    let (ok, text) = rsfx(
+        "example-wrong",
+        "test",
+        &program.replace(target_line, &buggy),
+    );
+    let counterexample = "minimal counterexample: from=\"\", amount=2, Accounts=Memory::open(Memory::new(), \"\", 1)): property returned false";
+    assert!(!ok && text.contains(counterexample), "{text}");
 }

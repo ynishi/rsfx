@@ -1,4 +1,5 @@
-//! What the names of a program stand for: its effects, functions, methods and fields.
+//! Name resolution: the effects, functions, methods, fields and types that the names of a program
+//! refer to.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -14,7 +15,7 @@ use syn::visit::Visit;
 
 use crate::domain::ast::{
     Contract, ContractKind, Diagnostic, Effect, EffectMethod, EffectSet, EffectTraitDecl, FnDecl,
-    Given, ImplBlock, Item, LinearMark, Program, Qualifiers, Span, StateTransition,
+    ImplBlock, ImplicitEffect, Item, LinearMark, Program, Qualifiers, Span, StateTransition,
     UnresolvedEffect, Visibility, Why,
 };
 use crate::domain::body::parse_body;
@@ -24,17 +25,17 @@ use crate::domain::macros::{Expanded, Macros, expanded};
 use crate::domain::std_effects::{
     is_cell, outside_effect, static_effect, std_effect, std_method_effect,
 };
-use crate::domain::types::{COLLECTED, ITERATOR, Returns, is_container, is_primitive};
+use crate::domain::types::{COLLECTED, ITERATOR, ReturnTypes, is_container, is_primitive};
 
-/// Where a type was declared, as far as that is known. Two types may have one name.
+/// The module a type was declared in, as far as it is known. Two types may have the same name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Home {
     #[default]
     Unknown,
-    /// Not followed yet: the path it is written with. [`Symbols::settle`] follows it.
+    /// Not resolved yet: the path the type is written with. [`Symbols::resolve_type`] resolves it.
     Written(Vec<String>),
-    /// The same of a trait, where that is all that is known of a value: one of another crate does
-    /// not say where the type of the value is from.
+    /// The unresolved path of a trait, when the trait bound is all that is known of a value: a
+    /// trait of another crate does not tell which crate the type of the value is from.
     Bound(Vec<String>),
     /// In this module of the program, under this name.
     Own { module: String, name: String },
@@ -42,43 +43,44 @@ pub enum Home {
     Outside,
 }
 
-/// A type as far as the checks need it: its last name and its arguments.
+/// A type, with as much detail as the checks need: its last path segment and its type arguments.
 #[derive(Debug, Clone)]
 pub struct Ty {
     pub name: String,
     pub args: Vec<Ty>,
     pub by_ref: bool,
-    /// The other traits, where a trait is all that is known (`impl Read + Write`).
+    /// The other trait bounds, when trait bounds are all that is known (`impl Read + Write`).
     pub also: Vec<String>,
-    /// An `#[effect] struct` put together here: for the ports in it was asked then.
-    pub is_made: bool,
+    /// An `#[effect] struct` constructed in the code at hand: its ports were checked at the
+    /// construction.
+    pub is_constructed: bool,
     pub home: Home,
 }
 
-/// Where it was declared is left out: most checks know a type by its name alone.
+/// Equality ignores `home`: most checks identify a type by its name alone.
 impl PartialEq for Ty {
     fn eq(&self, other: &Self) -> bool {
         self.name == other.name
             && self.args == other.args
             && self.by_ref == other.by_ref
             && self.also == other.also
-            && self.is_made == other.is_made
+            && self.is_constructed == other.is_constructed
     }
 }
 
 impl Eq for Ty {}
 
-/// A type as it is written, with the module it is written in.
+/// A type as written, with the module it is written in.
 struct Written {
     ty: Ty,
-    /// The same with what stands in slices, arrays and iterators.
+    /// The same type, including the element types of slices, arrays and iterators.
     full: Ty,
     module: String,
 }
 
 const TUPLE: &str = "(..)";
 const UNKNOWN: &str = "_";
-/// The names of `[T]` and `[T; N]`, where they are read (`Ty::full`).
+/// The names that `Ty::full` gives to `[T]` and `[T; N]`.
 pub const SLICE: &str = "[]";
 pub const ARRAY: &str = "[;]";
 
@@ -93,7 +95,7 @@ impl Ty {
             args,
             by_ref: false,
             also: Vec::new(),
-            is_made: false,
+            is_constructed: false,
             home: Home::Unknown,
         }
     }
@@ -103,7 +105,8 @@ impl Ty {
         self
     }
 
-    /// The same, when it is not sure which of the types of its name it is.
+    /// Returns the type with `home` cleared, for when it is not certain which of the types with
+    /// this name it is.
     pub fn of_any_home(mut self) -> Self {
         self.home = Home::Unknown;
         self.args = self.args.into_iter().map(Self::of_any_home).collect();
@@ -143,14 +146,15 @@ impl Ty {
         self
     }
 
-    /// Whether an `#[effect] struct` that was put together here is in it.
-    pub fn holds_made(&self) -> bool {
-        self.is_made || self.args.iter().any(Self::holds_made)
+    /// Whether the type is, or has as a type argument, an `#[effect] struct` constructed here.
+    pub fn holds_constructed(&self) -> bool {
+        self.is_constructed || self.args.iter().any(Self::holds_constructed)
     }
 
-    /// The same, when it is not known which value of the type it is.
+    /// Returns the type without `is_constructed`, for when it is not known which value of the type it
+    /// is.
     pub fn any(mut self) -> Self {
-        self.is_made = false;
+        self.is_constructed = false;
         self.args = self.args.into_iter().map(Self::any).collect();
         self
     }
@@ -169,8 +173,8 @@ impl Ty {
         Some(inner)
     }
 
-    /// With its type parameters replaced by what they are; where that is not known, by nothing
-    /// known if `forget`.
+    /// Substitutes the type arguments for the type parameters. A parameter whose argument is
+    /// unknown becomes the unknown type if `forget`, and stays as it is otherwise.
     fn with_args(mut self, params: &[String], args: &[Ty], forget: bool) -> Self {
         if let Some(idx) = params.iter().position(|param| *param == self.name) {
             let by_ref = self.by_ref;
@@ -206,8 +210,8 @@ impl Ty {
         Self::read(ty, false)
     }
 
-    /// The same, with what stands in slices, arrays and iterators. The checks of effects and
-    /// linear values do not look into those.
+    /// The same as `of`, including the element types of slices, arrays and iterators. The checks
+    /// of effects and linear values ignore those.
     pub fn full(ty: &syn::Type) -> Self {
         Self::read(ty, true)
     }
@@ -238,7 +242,7 @@ impl Ty {
                 TUPLE,
                 tuple.elems.iter().map(|ty| Self::read(ty, full)).collect(),
             ),
-            // What is known of the value is what its trait says.
+            // The trait is all that is known of the value.
             syn::Type::TraitObject(ty) => Self::of_bounds(&ty.bounds).with_item(&ty.bounds, full),
             syn::Type::ImplTrait(ty) => Self::of_bounds(&ty.bounds).with_item(&ty.bounds, full),
             syn::Type::Slice(ty) if full => Self::with(SLICE, vec![Self::read(&ty.elem, full)]),
@@ -247,7 +251,7 @@ impl Ty {
         }
     }
 
-    /// Of `impl Iterator<Item = T>`, the `T`.
+    /// Takes the `T` of `impl Iterator<Item = T>`.
     fn with_item<'a>(
         mut self,
         bounds: impl IntoIterator<Item = &'a syn::TypeParamBound>,
@@ -292,7 +296,7 @@ impl Ty {
         .at(Home::Bound(first))
     }
 
-    /// What a method call on the value reaches through `Box`, `Rc` and `Arc`.
+    /// The type a method call auto-derefs to through `Box`, `Rc` and `Arc`.
     pub fn pointee(&self) -> &Self {
         match self.args.first() {
             Some(inner) if matches!(self.name.as_str(), "Box" | "Rc" | "Arc") => inner.pointee(),
@@ -300,7 +304,7 @@ impl Ty {
         }
     }
 
-    /// The type a text starts with (a `where` clause may follow it).
+    /// Parses the type at the start of a text (a `where` clause may follow it).
     fn parse(text: &str) -> Option<Self> {
         Self::parse_as(text, false)
     }
@@ -344,7 +348,7 @@ impl fmt::Display for Ty {
     }
 }
 
-/// How a method takes the value it is called on.
+/// The receiver of a method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Receiver {
     None,
@@ -352,13 +356,14 @@ pub enum Receiver {
     Value,
 }
 
-/// The type parameters a function names in its `with` (`fn f<S: Store>() with { mut S }`), with
-/// the effects they are bound by. Its caller says which effect each is.
+/// The effect type parameters of a function, named in its `with`
+/// (`fn f<S: Store>() with { mut S }`), with the effects that bound them. The caller determines the
+/// effect of each.
 pub type Open = BTreeMap<Effect, Vec<Effect>>;
 
-/// What has the name of an effect of rsfx, by its name.
+/// What shadows the name of an rsfx effect, with the name of that item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Taker<'a> {
+pub enum Shadowing<'a> {
     /// A type parameter of the function.
     TypeParam(&'a str),
     /// An `#[effect]` of the program.
@@ -368,169 +373,172 @@ pub enum Taker<'a> {
 #[derive(Debug, Clone)]
 pub struct FnSig {
     pub module: String,
-    /// The type whose `impl` holds it.
+    /// The type whose `impl` contains the function.
     pub owner: Option<String>,
     pub name: String,
     pub receiver: Receiver,
     pub effects: EffectSet,
     pub ret: Option<Ty>,
-    /// The same, with what stands in slices, arrays and iterators.
+    /// The same type, including the element types of slices, arrays and iterators.
     pub full_ret: Option<Ty>,
-    /// The effects a call hands it capabilities for: all of a function that rsfx lowers, those of
-    /// the `with` of an operation of an `#[effect] trait`.
+    /// The effects a call passes capabilities for: all of them for a function that rsfx lowers,
+    /// those of the `with` for an operation of an `#[effect] trait`.
     pub given: EffectSet,
     pub open: Open,
-    /// Whether it is a method of an `#[effect] trait` or of a handler: called on a value, and
-    /// not through a capability, it has the effect all the same.
+    /// Whether it is a method of an `#[effect] trait` or of a handler. A call on a value, without
+    /// a capability, still has the effect.
     pub handler: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct OpSig {
-    /// The module its trait is in.
+    /// The module of its trait.
     module: String,
     pub takes_mut: bool,
     pub ret: Option<Ty>,
     pub transition: Option<StateTransition>,
-    /// Its `with`: what a call hands to the handler.
+    /// Its `with`: the capabilities a call passes to the handler.
     pub given: EffectSet,
-    /// Whether no name of its `with` is refused.
+    /// Whether every name in its `with` is accepted.
     pub given_is_whole: bool,
 }
 
-/// What a call may mean.
+/// What a call may resolve to.
 pub enum Callee<'a> {
-    /// Something of the standard library that has an effect.
+    /// An item of the standard library that has an effect.
     Std(Effect),
-    /// Nothing the program declares with rsfx.
+    /// Not a declaration that rsfx knows.
     Unknown,
     Known(&'a FnSig),
-    /// Several functions of that name, which do not have the same effects.
+    /// Several functions of that name whose effects differ.
     Ambiguous,
 }
 
-/// An `#[effect] struct`: a value that holds ports. Its methods are what it can do.
+/// An `#[effect] struct`: a value that holds ports. Its methods are its operations.
 #[derive(Debug, Default)]
 pub struct PortStruct {
-    /// The effects of the ports in it; `mut` where it holds a port to change it.
+    /// The effects of its ports; `mut` where a port is held mutably.
     holds: EffectSet,
     lifetimes: usize,
-    /// Its type parameters are not known to who takes it as a capability.
+    /// Whether it has type parameters, which a user of it as a capability does not know.
     pub is_generic: bool,
 }
 
 #[derive(Default)]
 pub struct Symbols {
     pub effects: BTreeMap<String, Effect>,
-    /// The effects each effect holds through its supertraits.
+    /// The effects each effect implies through its supertraits.
     supers: BTreeMap<Effect, BTreeSet<Effect>>,
     port_structs: BTreeMap<Effect, PortStruct>,
     pub ops: HashMap<(Effect, String), OpSig>,
     pub fns: Vec<FnSig>,
-    /// The types a value of which must be consumed, with whether it may be dropped where a
-    /// function leaves by an error (`#[linear(or_error)]`).
+    /// The linear types (their values must be consumed), with whether a value may be dropped when
+    /// a function exits with an error (`#[linear(or_error)]`).
     linear: BTreeMap<String, bool>,
-    /// The structs marked `#[linear]`, by module and name, with their mark. What holds one is
-    /// linear, and not marked by that.
+    /// The structs marked `#[linear]`, by module and name, with their mark. A type that contains
+    /// one is linear too, but is not listed here.
     marked: BTreeMap<(String, String), LinearMark>,
-    /// The fields of each struct, and of each variant (`Enum::Variant`), in order.
+    /// The field names of each struct and variant (`Enum::Variant`), in declaration order.
     shapes: BTreeMap<String, Vec<String>>,
     variants: HashMap<String, Vec<String>>,
-    /// The structs without fields that are written without braces (`struct Name;`), by module and
-    /// name: their name is a value, too, and a pattern.
+    /// The unit structs (`struct Name;`), by module and name: their name is also a value and a
+    /// pattern.
     units: BTreeSet<(String, String)>,
-    /// The type parameters of each type, with those it holds a value of.
+    /// The type parameters of each type, and those of which it holds a value.
     params: HashMap<String, Vec<String>>,
     holds_params: BTreeSet<(String, usize)>,
-    /// The types with a `const` parameter, which a [`Ty`] does not tell.
+    /// The types with a `const` parameter, which a [`Ty`] does not record.
     const_params: BTreeSet<String>,
     pub fields: HashMap<(String, String), Ty>,
-    /// The same, read by `Ty::full`.
+    /// The same as `fields`, read by `Ty::full`.
     full_fields: HashMap<(String, String), Ty>,
-    /// The type of each field as it is written.
+    /// The type of each field as written.
     field_decls: HashMap<(String, String), syn::Type>,
-    /// The types with an `impl Drop`, by name alone.
+    /// The types with an `impl Drop`, by name only.
     drops: BTreeSet<String>,
     pub types: BTreeSet<String>,
-    /// The types and the traits by module and name, with the fields of those that are structs.
+    /// The types and traits, by module and name, with the field names of the structs.
     declared: BTreeMap<(String, String), Option<Vec<String>>>,
-    /// The module each of them, and each `type Name = ..;`, can be seen in, with all inside of it.
+    /// The module in which each of them, and each `type Name = ..;`, is visible, submodules
+    /// included.
     seen_in: HashMap<(String, String), String>,
-    /// The names more than one module has a type of: `shapes` and the fields know the last alone.
+    /// The type names declared in more than one module: `shapes` and the field maps keep only the
+    /// last declaration.
     shared_names: BTreeSet<String>,
-    /// The fields as their structs write them, until every alias is known.
+    /// The field types as written, until every alias is known.
     written_fields: HashMap<(String, String), Written>,
-    /// The `use`s of each module.
+    /// The `use` declarations of each module.
     imports: HashMap<String, ModuleImports>,
-    /// The modules, with the file each is in.
+    /// The modules, each with its file.
     modules: BTreeMap<String, Option<String>>,
     /// `type Name = Target;`, by module and name.
     aliases: HashMap<(String, String), Ty>,
     /// The `macro_rules!` of the program.
     macros: Macros,
-    /// The type of each `static`, by module and name, until every alias is known (`None`: it may
-    /// be changed, whatever it is). One name may have more than one, under a `#[cfg(..)]`.
+    /// The type of each `static`, by module and name, until every alias is known (`None`: a
+    /// `static mut`, whatever its type). One name may have several, under `#[cfg(..)]`.
     written_statics: Vec<((String, String), Option<Ty>)>,
-    /// The `static`s and `const`s, by module and name, with whether they are state that changes.
+    /// The `static`s and `const`s, by module and name, with whether each is mutable state.
     statics: HashMap<(String, String), bool>,
-    /// Where the paths asked for so far lead, by module and path, and by how many of its last
-    /// names a `use ..::*` brings (none for a path that is written as it is).
+    /// The cache of path resolution: keyed by module, path, and the number of trailing segments
+    /// that a `use ..::*` provides (zero for a path as written).
     #[allow(clippy::type_complexity)]
-    led: RefCell<HashMap<(String, Vec<String>, usize), Vec<Found>>>,
-    /// The same of [`Symbols::reach`]: by those, by who asked and by what the last name may be.
+    resolve_cache: RefCell<HashMap<(String, Vec<String>, usize), Vec<Found>>>,
+    /// The cache of [`Symbols::reach`]: keyed as above, plus `home` and the kind of the last
+    /// segment.
     #[allow(clippy::type_complexity)]
-    reached: RefCell<HashMap<(String, Vec<String>, usize, String, Last), Reach>>,
-    /// What each module declares that a path can name, by module and name, with the module it can
-    /// be seen in.
+    reach_cache: RefCell<HashMap<(String, Vec<String>, usize, String, Last), Reach>>,
+    /// The items that each module declares and a path can name, by module and name, with the
+    /// module in which each is visible.
     items: HashMap<(String, String), String>,
-    /// The functions of `extern "C" { .. }`, with the module they are in.
+    /// The functions of `extern "C" { .. }`, each with its module.
     foreign: Vec<(String, String)>,
-    /// [`Program::taken`].
-    taken: BTreeMap<Effect, String>,
+    /// [`Program::shadowed_effects`].
+    shadowed_effects: BTreeMap<Effect, String>,
 }
 
-/// Where a path written in a module leads to, as seen by who asks of `home`: the modules inside of
-/// it and around it are free ([`Symbols::reach`]).
+/// Where a path written in a module leads, as seen from a module `home`: the submodules and the
+/// enclosing modules of `home` are free ([`Symbols::reach`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reach {
     Free,
-    /// The first module it leads into that is not free.
+    /// The first module the path enters that is not free.
     Outside {
         module: String,
-        /// Whether a `use` that stands outside of `home` leads there, and not the path itself.
+        /// Whether it gets there through a `use` outside `home`, and not by the path itself.
         by_use: bool,
     },
-    /// Nothing that rsfx knows has the name.
+    /// No item that rsfx knows has the name.
     Unknown,
 }
 
-/// What the last name of a path may be.
+/// What the last segment of a path may name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Last {
     Item,
-    /// A module, too: the path of a `use` or of a glob.
+    /// A module as well: the path of a `use` or of a glob.
     Module,
 }
 
-/// What a `use` of a module leads to.
+/// The target of a `use` in a module.
 struct Use {
     path: Vec<String>,
-    /// The module it can be seen in, with all inside of it.
+    /// The module in which it is visible, submodules included.
     seen_in: String,
 }
 
-/// What `use` brings into a module, for who is inside of it and who takes it by a `use ..::*`.
+/// The names a `use` imports into a module, visible to its submodules and to a `use ..::*` of it.
 #[derive(Default)]
 struct ModuleImports {
-    /// By the name it has there.
+    /// By the name in that module.
     names: HashMap<String, Use>,
     globs: Vec<Use>,
 }
 
-/// What `use` brings into a module or a block.
+/// The names and globs a `use` imports into a module or a block.
 #[derive(Debug, Default, Clone)]
 pub struct Imports {
-    /// By the name it has here.
+    /// By the local name.
     pub names: HashMap<String, Vec<String>>,
     pub globs: Vec<Vec<String>>,
 }
@@ -560,7 +568,7 @@ impl Imports {
         if name != "self" {
             path.push(name.to_string());
         }
-        // `use a::b::{self}` is called `b` here.
+        // `use a::b::{self}` imports the name `b`.
         let here = if here == "self" {
             path.last().cloned().unwrap_or_default()
         } else {
@@ -569,28 +577,28 @@ impl Imports {
         self.names.insert(here, path);
     }
 
-    /// What a name stands for here, with the name as its `use` writes it: with an `r#` or without.
+    /// Looks up an imported name, with the spelling its `use` has: with or without `r#`.
     fn named(&self, name: &str) -> Option<(&String, &Vec<String>)> {
         let as_written = self.names.get_key_value(name);
         as_written.or_else(|| self.names.get_key_value(&respelled(name)?))
     }
 }
 
-/// A path followed through the `use`s to where it leads: names as seen from `module`.
+/// A path resolved through the `use`s to its target: a path as seen from `module`.
 #[derive(Debug, Clone)]
 pub struct Found {
     pub module: String,
     pub path: Vec<String>,
-    /// Whether a `use` names it on the way, and not only a `use ..::*` may bring it.
+    /// Whether an explicit `use` names it on the way, and not only a glob that may import it.
     pub by_use: bool,
 }
 
-/// What a type is, as far as who asks for a `#[linear]` struct needs it.
+/// The classification of a type, as far as the check of `#[linear]` structs needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeAt {
-    /// Of the standard library, by its path there (`marker::PhantomData`).
+    /// A type of the standard library, by its path in it (`marker::PhantomData`).
     Std(String),
-    /// A `#[linear]` struct of this name, with its mark.
+    /// A `#[linear]` struct with this name and mark.
     Linear(String, LinearMark),
     /// `()`.
     Unit,
@@ -611,29 +619,29 @@ impl fmt::Display for Variant {
     }
 }
 
-/// What a macro's text may do.
+/// The effects found in the tokens of a macro.
 #[derive(Default)]
 pub struct Hidden {
-    /// Effects of the standard library and of its macros.
+    /// The effects of the standard library and of its macros.
     pub effects: BTreeSet<Effect>,
-    /// The first name that needs a capability, which cannot be passed inside a macro.
+    /// The first name that needs a capability: a capability cannot be passed inside a macro.
     pub needs_capability: Option<String>,
 }
 
-/// A piece of code of the program, with where it stands.
+/// A piece of code of the program, with its location.
 #[derive(Clone)]
 pub struct Placed<'a> {
     pub func: Cow<'a, FnDecl>,
     pub module: String,
     pub owner: Option<String>,
-    /// Where the `owner` was declared.
+    /// The module the `owner` was declared in.
     pub owner_home: Home,
     /// The trait each type parameter in scope is bound by.
     pub bounds: HashMap<String, Ty>,
-    /// The effect it is a handler's method of (`impl EffectTrait for T`): the place where
-    /// effects happen.
+    /// The effect whose method it implements as a handler (`impl EffectTrait for T`): where the
+    /// effect is performed.
     pub handles: Option<Effect>,
-    /// Whether it stands in an `impl Trait for T`.
+    /// Whether it is in an `impl Trait for T`.
     pub of_trait: bool,
     /// The name of that trait.
     pub trait_name: Option<String>,
@@ -643,22 +651,22 @@ pub struct Placed<'a> {
     pub nameless: bool,
     /// A contract of a function: its name is that of the function.
     pub is_contract: bool,
-    /// Where its body starts in the Rust it was found in, which rsfx passes on.
+    /// The position of its body in the raw Rust it was found in, which rsfx emits unchanged.
     pub raw_at: Option<usize>,
-    /// The macro of the program that makes it, as [`Item::RawRust`] and
+    /// The macro of the program that it was expanded from, as [`Item::RawRust`] and
     /// [`RawMember`](crate::domain::ast::RawMember) have it.
-    pub made_by: Option<String>,
+    pub expanded_from: Option<String>,
 }
 
 impl Placed<'_> {
-    /// Make it the body of an operation, which has the `with` the operation declares.
-    fn take_with_of(&mut self, method: &EffectMethod) {
+    /// Makes it the body of an operation: it gets the `with` that the operation declares.
+    fn adopt_operation(&mut self, method: &EffectMethod) {
         let func = self.func.to_mut();
         func.effects = method.effects.clone();
-        // Said at the operation; here the `with` is only not all known.
+        // Reported at the operation; here the `with` is only marked as incomplete.
         let elsewhere = method.unresolved.iter().map(|one| UnresolvedEffect {
             name: one.name.clone(),
-            why: Why::SaidElsewhere,
+            why: Why::ReportedElsewhere,
         });
         func.unresolved = elsewhere.collect();
         func.declares = true;
@@ -667,7 +675,7 @@ impl Placed<'_> {
     }
 }
 
-/// The lines a function stands on, in its file.
+/// The line range of a function, in its file.
 #[derive(Debug, Clone)]
 pub struct Lines {
     file: Option<String>,
@@ -675,12 +683,12 @@ pub struct Lines {
 }
 
 impl Lines {
-    pub fn has(&self, said: &Diagnostic) -> bool {
-        self.file == said.file && self.lines.contains(&said.line)
+    pub fn has(&self, diagnostic: &Diagnostic) -> bool {
+        self.file == diagnostic.file && self.lines.contains(&diagnostic.line)
     }
 }
 
-/// Where every function of a program stands.
+/// Returns the line range of every function of a program.
 pub fn lines_of_functions(program: &Program) -> Vec<Lines> {
     let symbols = Symbols::of(program);
     let (code, _) = symbols.code_of(program);
@@ -713,7 +721,7 @@ impl<'a> Placed<'a> {
             nameless: false,
             is_contract: false,
             raw_at: None,
-            made_by: None,
+            expanded_from: None,
         }
     }
 }
@@ -724,17 +732,17 @@ impl Symbols {
         let methods = block.methods.iter();
         let mut methods: Vec<Placed<'a>> =
             methods.map(|func| Placed::function(func, module)).collect();
-        self.stand_in(block, module, &mut methods);
+        self.apply_impl_header(block, module, &mut methods);
         methods
     }
 
-    /// Say of what stands in an `impl` what the head of the block says of it.
-    fn stand_in(&self, block: &ImplBlock, module: &str, code: &mut [Placed<'_>]) {
+    /// Copies the information of an `impl` header to the items of the block.
+    fn apply_impl_header(&self, block: &ImplBlock, module: &str, code: &mut [Placed<'_>]) {
         let header = syn::parse_str::<syn::ItemImpl>(&format!("{} {{}}", block.header)).ok();
         let owner = header.as_ref().map(|header| Ty::of(&header.self_ty));
         let owner_home = owner
             .clone()
-            .map_or(Home::Unknown, |owner| self.settle(owner, module).home);
+            .map_or(Home::Unknown, |owner| self.resolve_type(owner, module).home);
         let owner = owner.map(|owner| owner.name);
         let of_trait = header.as_ref().and_then(|header| header.trait_.as_ref());
         let handles = of_trait.and_then(|(_, path, _)| self.effect_named(&names_of(path), module));
@@ -751,38 +759,38 @@ impl Symbols {
         }
     }
 
-    /// The names of the program, with those of what its macros make ([`expanded`]).
+    /// Collects the names of the program, including those in macro expansions ([`expanded`]).
     pub fn of(program: &Program) -> Self {
         let Expanded { program, macros } = expanded(program);
         let program = &*program;
         let mut symbols = Self {
-            taken: program.taken.clone(),
+            shadowed_effects: program.shadowed_effects.clone(),
             macros,
             ..Self::default()
         };
         symbols.collect_names(program, "", None);
         symbols.collect_drops(program, "");
-        symbols.settle_types();
-        symbols.spread_linear();
+        symbols.resolve_member_types();
+        symbols.propagate_linear();
         symbols.collect_supers(program, "");
         symbols.close_supers();
-        symbols.collect_held(program, "");
+        symbols.collect_port_fields(program, "");
         let (all_code, _) = symbols.code_of(program);
         let mut fns = Vec::new();
         for placed in all_code.into_iter().filter(|placed| !placed.nameless) {
             let func = &*placed.func;
-            let settled = |ty: Ty| {
+            let resolved = |ty: Ty| {
                 let ty = match &placed.owner {
                     Some(owner) => ty.replace_self(owner),
                     None => ty,
                 };
-                symbols.settle(ty, &placed.module)
+                symbols.resolve_type(ty, &placed.module)
             };
             let returns = func.return_type.as_deref();
-            let ret = returns.and_then(Ty::parse).map(settled);
-            let full_ret = returns.and_then(Ty::parse_full).map(settled);
+            let ret = returns.and_then(Ty::parse).map(resolved);
+            let full_ret = returns.and_then(Ty::parse_full).map(resolved);
             let params = params_of(func);
-            // A method of an `#[effect] struct` may use the ports in it.
+            // A method of an `#[effect] struct` may use its ports.
             let on_ports = match params.receiver {
                 Receiver::None => None,
                 _ if placed.handles.is_some() => None,
@@ -834,10 +842,10 @@ impl Symbols {
                 });
             }
         }
-        // What is behind a foreign function is not known; its call says so.
+        // The body of a foreign function is unknown; a call of it has the `Ffi` effect.
         for (module, name) in &symbols.foreign {
             let mut effects = EffectSet::empty();
-            effects.insert_mut(Given::Ffi.into(), false);
+            effects.insert_mut(ImplicitEffect::Ffi.into(), false);
             fns.push(FnSig {
                 module: module.clone(),
                 owner: None,
@@ -863,11 +871,11 @@ impl Symbols {
             match item {
                 Item::EffectTrait(decl) => {
                     self.effects.insert(decl.name.clone(), decl.effect.clone());
-                    // One that cannot be read is said by rustc.
+                    // rustc reports a trait that does not parse.
                     let read = syn::parse_str::<syn::ItemTrait>(&decl.raw_trait);
                     let vis = read.map_or(syn::Visibility::Inherited, |read| read.vis);
                     self.declare(decl.name.clone(), module, &vis, None);
-                    self.note_item(module, decl.name.clone(), seen_in(&vis, module));
+                    self.record_item(module, decl.name.clone(), seen_in(&vis, module));
                     for method in &decl.methods {
                         self.ops.insert(
                             (decl.effect.clone(), method.name.clone()),
@@ -884,7 +892,7 @@ impl Symbols {
                 }
                 Item::LinearStruct(decl, mark) => {
                     self.linear.insert(decl.name.clone(), mark.or_error);
-                    // Two of one name under a `#[cfg(..)]` are one.
+                    // Two structs of one name under `#[cfg(..)]` are one.
                     let key = (module.to_string(), decl.name.clone());
                     let held = self.marked.entry(key).or_default();
                     held.ghost |= mark.ghost;
@@ -902,13 +910,13 @@ impl Symbols {
                     let seen_in = match &func.visibility {
                         Visibility::Private => module.to_string(),
                         Visibility::Public => String::new(),
-                        Visibility::Limited(limit) => {
+                        Visibility::Restricted(limit) => {
                             syn::parse_str::<syn::Visibility>(&format!("pub{limit}"))
                                 .ok()
                                 .map_or_else(|| module.to_string(), |vis| seen_in(&vis, module))
                         }
                     };
-                    self.note_item(module, func.name.clone(), seen_in);
+                    self.record_item(module, func.name.clone(), seen_in);
                 }
                 Item::ModInline { name, program, .. } => {
                     self.collect_names(program, &submodule(module, name), file);
@@ -918,17 +926,18 @@ impl Symbols {
         }
     }
 
-    /// Note something a module declares that a path can name.
-    fn note_item(&mut self, module: &str, name: String, seen_in: String) {
+    /// Records an item that a module declares and a path can name.
+    fn record_item(&mut self, module: &str, name: String, seen_in: String) {
         let key = (module.to_string(), name);
         let known = self.items.entry(key).or_insert_with(|| seen_in.clone());
-        // Two of one name, as of a type and a value: the one that is seen the furthest.
+        // Two items of one name, such as a type and a value: keep the widest visibility.
         if is_within(known, &seen_in) {
             *known = seen_in;
         }
     }
 
-    /// Note the types that have an `impl Drop`, also one inside of a function or a constant.
+    /// Records the types that have an `impl Drop`, including an `impl` inside a function or a
+    /// constant.
     fn collect_drops(&mut self, program: &Program, module: &str) {
         for item in &program.items {
             let mut all = Implemented::default();
@@ -962,13 +971,13 @@ impl Symbols {
         }
     }
 
-    /// Whether a type of this name has an `impl Drop`: Rust moves nothing out of its value. Only
-    /// the name is compared, which may say so of one too many.
+    /// Whether a type of this name has an `impl Drop`, so that Rust does not allow moving out of
+    /// its value. Only the name is compared, so it may also return true for another type.
     pub fn has_drop(&self, name: &str) -> bool {
         self.drops.contains(name)
     }
 
-    /// The type of a field of a struct or of a variant (`Enum::Variant`), as it is written.
+    /// The type of a field of a struct or of a variant (`Enum::Variant`), as written.
     pub fn field_decl(&self, owner: &str, field: &str) -> Option<&syn::Type> {
         self.field_decls
             .get(&(owner.to_string(), field.to_string()))
@@ -977,7 +986,7 @@ impl Symbols {
     fn collect_raw_names(&mut self, raw: &str, module: &str) {
         for item in read_items(raw).unwrap_or_default() {
             if let Some((name, vis)) = declared_by(&item) {
-                self.note_item(module, name.to_string(), seen_in(vis, module));
+                self.record_item(module, name.to_string(), seen_in(vis, module));
             }
             match item {
                 syn::Item::Struct(decl) => {
@@ -1017,13 +1026,13 @@ impl Symbols {
                             syn::ForeignItem::Fn(item) => {
                                 let name = item.sig.ident.to_string();
                                 let seen_in = seen_in(&item.vis, module);
-                                self.note_item(module, name.clone(), seen_in);
+                                self.record_item(module, name.clone(), seen_in);
                                 self.foreign.push((module.to_string(), name));
                             }
                             syn::ForeignItem::Static(item) => {
                                 let name = item.ident.to_string();
                                 let seen_in = seen_in(&item.vis, module);
-                                self.note_item(module, name.clone(), seen_in);
+                                self.record_item(module, name.clone(), seen_in);
                                 let key = (module.to_string(), name);
                                 self.written_statics.push((key, None));
                             }
@@ -1052,7 +1061,7 @@ impl Symbols {
                 }
                 syn::Item::Const(item) => {
                     let key = (module.to_string(), item.ident.to_string());
-                    // A `static` of the name that is state stays so.
+                    // A mutable `static` of the same name stays mutable state.
                     self.statics.entry(key).or_insert(false);
                 }
                 syn::Item::Static(item) => {
@@ -1062,7 +1071,7 @@ impl Symbols {
                 syn::Item::Macro(item) => {
                     for item in thread_locals(&item.mac) {
                         let name = item.ident.to_string();
-                        self.note_item(module, name.clone(), seen_in(&item.vis, module));
+                        self.record_item(module, name.clone(), seen_in(&item.vis, module));
                         let key = (module.to_string(), name);
                         self.written_statics.push((key, static_type(&item)));
                     }
@@ -1072,7 +1081,7 @@ impl Symbols {
         }
     }
 
-    /// Note a type or a trait of a module, with its fields if it is a struct.
+    /// Records a type or a trait of a module, with its field names if it is a struct.
     fn declare(
         &mut self,
         name: String,
@@ -1117,9 +1126,9 @@ impl Symbols {
         self.shapes.insert(owner, names);
     }
 
-    /// What holds a linear value is linear itself, and may be dropped on an error only if all
-    /// in it may.
-    fn spread_linear(&mut self) {
+    /// A type that contains a linear value is linear too. It may be dropped on an error exit
+    /// only if all the linear values in it may.
+    fn propagate_linear(&mut self) {
         loop {
             let mut linear = self.linear.clone();
             let mut holds = self.holds_params.clone();
@@ -1148,7 +1157,8 @@ impl Symbols {
         }
     }
 
-    /// The parts of a value that are moved with it, as far as linear values are followed.
+    /// The type arguments whose values are moved with the value, as far as linear values are
+    /// tracked.
     fn parts<'t>(&self, ty: &'t Ty) -> Vec<&'t Ty> {
         if ty.by_ref {
             return Vec::new();
@@ -1177,12 +1187,13 @@ impl Symbols {
                     .any(|part| self.holds_by_value(part, param)))
     }
 
-    /// The type of a field of a struct or of a variant (`Enum::Variant`), of a value of `whole`.
+    /// The type of a field of a struct or of a variant (`Enum::Variant`), in a value of type
+    /// `whole`.
     pub fn field(&self, owner: &str, field: &str, whole: Option<&Ty>) -> Option<Ty> {
         self.field_among(&self.fields, owner, field, whole)
     }
 
-    /// The same, with what stands in slices, arrays and iterators.
+    /// The same as `field`, including the element types of slices, arrays and iterators.
     pub fn full_field(&self, owner: &str, field: &str, whole: Option<&Ty>) -> Option<Ty> {
         self.field_among(&self.full_fields, owner, field, whole)
     }
@@ -1217,67 +1228,80 @@ impl Symbols {
             .is_some_and(|all| all.iter().any(|one| one == variant))
     }
 
-    /// The variants of an enum of the program, in the order they are written (`None`: the name
-    /// is that of no enum of it).
+    /// The variants of an enum of the program, in declaration order (`None`: the program has no
+    /// enum of this name).
     pub fn variants_of(&self, name: &str) -> Option<&[String]> {
         self.variants.get(name).map(Vec::as_slice)
     }
 
-    /// Whether there is a value of `ty`, as rustc asks where it says that a pattern cannot fail
-    /// (`None`: rsfx does not know).
-    pub fn has_values(&self, ty: &Ty) -> Option<bool> {
-        self.has_values_within(ty, 0)
+    /// Whether `ty` is inhabited, as rustc decides it for irrefutable patterns (`None`: unknown
+    /// to rsfx).
+    pub fn is_inhabited(&self, ty: &Ty) -> Option<bool> {
+        self.is_inhabited_within(ty, 0)
     }
 
-    fn has_values_within(&self, ty: &Ty, depth: usize) -> Option<bool> {
-        // For rustc, there may be one behind a reference, whatever it is.
+    fn is_inhabited_within(&self, ty: &Ty, depth: usize) -> Option<bool> {
+        // For rustc, a reference may have a value whatever it refers to.
         if ty.by_ref {
             return Some(true);
         }
-        if depth > MOST_STEPS || self.shared_names.contains(&ty.name) {
+        if depth > MAX_STEPS || self.shared_names.contains(&ty.name) {
             return None;
         }
-        let of = |ty: &Ty| self.has_values_within(ty, depth + 1);
+        let of = |ty: &Ty| self.is_inhabited_within(ty, depth + 1);
         if let Some(variants) = self.variants.get(&ty.name) {
-            let ways = variants.iter();
-            return any_of(ways.map(|way| self.way_within(&ty.name, way, Some(ty), depth + 1)));
+            let variants = variants.iter();
+            return any_of(variants.map(|variant| {
+                self.variant_is_inhabited_within(&ty.name, variant, Some(ty), depth + 1)
+            }));
         }
         if self.is_struct(&ty.name) {
             let fields = self.fields_of(&ty.name).iter();
             let all = all_of(fields.map(|field| of(&self.full_field(&ty.name, field, Some(ty))?)));
-            // Where a field is private, rustc does not look at what is in it.
+            // rustc does not examine the type of a private field.
             return all.filter(|has| *has);
         }
         match ty.name.as_str() {
             "Infallible" => Some(false),
             TUPLE => all_of(ty.args.iter().map(of)),
             "Result" if ty.args.len() == 2 => any_of(ty.args.iter().map(of)),
-            // One without items has a value, whatever they are.
+            // An empty array is a value, whatever the element type.
             ARRAY => ty.args.first().and_then(of).filter(|has| *has),
             "Option" | "String" | "Box" | "Rc" | "Arc" | "PhantomData" => Some(true),
             name => (is_primitive(name) || is_container(name)).then_some(true),
         }
     }
 
-    /// Whether a value of `whole` may be this variant of the enum `of` (`None`: rsfx does not
-    /// know).
-    pub fn way_has_values(&self, of: &str, way: &str, whole: Option<&Ty>) -> Option<bool> {
-        self.way_within(of, way, whole, 0)
+    /// Whether the variant of the enum `of`, in a value of type `whole`, is inhabited (`None`:
+    /// unknown to rsfx).
+    pub fn variant_is_inhabited(
+        &self,
+        of: &str,
+        variant: &str,
+        whole: Option<&Ty>,
+    ) -> Option<bool> {
+        self.variant_is_inhabited_within(of, variant, whole, 0)
     }
 
-    fn way_within(&self, of: &str, way: &str, whole: Option<&Ty>, depth: usize) -> Option<bool> {
+    fn variant_is_inhabited_within(
+        &self,
+        of: &str,
+        variant: &str,
+        whole: Option<&Ty>,
+        depth: usize,
+    ) -> Option<bool> {
         if self.shared_names.contains(of) {
             return None;
         }
-        let owner = format!("{of}::{way}");
+        let owner = format!("{of}::{variant}");
         let fields = self.fields_of(&owner).iter();
         all_of(fields.map(|field| {
-            self.has_values_within(&self.full_field(&owner, field, whole)?, depth + 1)
+            self.is_inhabited_within(&self.full_field(&owner, field, whole)?, depth + 1)
         }))
     }
 
-    /// Whether two types are known to be one. A [`Ty`] does not tell all: whether a reference is
-    /// `mut`, how long an array is, or what a `const` parameter is.
+    /// Whether two types are known to be the same. A [`Ty`] does not record everything: the
+    /// mutability of a reference, the length of an array, or the value of a `const` parameter.
     pub fn is_one_type(&self, one: &Ty, other: &Ty) -> bool {
         let is_told = |ty: &Ty| {
             let has_all = |params: &Vec<String>| params.len() == ty.args.len();
@@ -1297,22 +1321,22 @@ impl Symbols {
             && args.all(|(one, other)| self.is_one_type(one, other))
     }
 
-    /// Whether it is a struct of the program (and no enum or variant).
+    /// Whether it is a struct of the program (not an enum or a variant).
     pub fn is_struct(&self, name: &str) -> bool {
         self.shapes.contains_key(name) && !name.contains("::")
     }
 
-    /// What a path to a type leads to, through `use` and `type`: of the places it may lead to,
-    /// the first that the program declares. `glob`: the path of the `use ..::*`, written in
-    /// `module`, that brings the path in.
+    /// What the path of a type resolves to, through `use` and `type`: of the candidates, the first
+    /// that the program declares. `glob`: the path of the `use ..::*`, written in `module`, that
+    /// imports the path.
     pub fn type_at(&self, path: &[String], module: &str, mut glob: Option<&[String]>) -> TypeAt {
         let mut path = path.to_vec();
         let mut module = module.to_string();
-        for _ in 0..MOST_STEPS {
-            // What a `type` leads on to is written at the `type`, and comes by no glob of ours.
+        for _ in 0..MAX_STEPS {
+            // The target of a `type` is written at the `type`, so our glob does not import it.
             let glob = glob.take();
-            // Up to a `type`: what it stands for may be private where the `type` is not.
-            let found = self.lead(glob, &path, &module, true);
+            // Stop at a `type`: its target may be private where the `type` is not.
+            let found = self.resolve(glob, &path, &module, true);
             let Some(first) = found.first() else { break };
             let is_std = first.path.first().is_some_and(|first| is_std(first));
             if let [_, inside @ ..] = first.path.as_slice()
@@ -1343,16 +1367,16 @@ impl Symbols {
         TypeAt::Other
     }
 
-    /// Whether a path leads to a type or a trait that the program declares, as seen from `module`.
-    /// `glob`: the path of the `use ..::*`, written in `module`, that brings the path in.
+    /// Whether a path resolves to a type or a trait that the program declares, as seen from
+    /// `module`. `glob`: the path of the `use ..::*`, written in `module`, that imports the path.
     pub fn is_own(&self, path: &[String], module: &str, glob: Option<&[String]>) -> bool {
-        let found = self.lead(glob, path, module, true);
+        let found = self.resolve(glob, path, module, true);
         self.own_among(&found, module, glob.is_some()).is_some()
     }
 
-    /// The first of these places where the program declares a type or a trait, by module and name.
-    /// A `use ..::*` brings only what can be seen from `module`. The first place of all comes by
-    /// none, unless `by_glob`: if it cannot be seen, rustc says so.
+    /// The first of these candidates where the program declares a type or a trait, by module and
+    /// name. A `use ..::*` imports only what is visible from `module`. The first candidate does not
+    /// come from a glob, unless `by_glob`: if it is not visible, rustc reports it.
     fn own_among(&self, found: &[Found], module: &str, by_glob: bool) -> Option<(String, String)> {
         found.iter().enumerate().find_map(|(at, found)| {
             let [name] = found.path.as_slice() else {
@@ -1365,11 +1389,12 @@ impl Symbols {
         })
     }
 
-    /// Where the type a path leads to was declared, through `use` and `type`. What cannot be told
-    /// (a type parameter, `T::Item`, a name of no `use`) is not said to be of another crate.
+    /// The module of the type a path resolves to, through `use` and `type`. A path that rsfx
+    /// cannot resolve (a type parameter, `T::Item`, a name of no `use`) is not reported as of
+    /// another crate.
     pub fn home_of(&self, path: &[String], module: &str, uses: &Imports) -> Home {
         let mut found = self.expand_with(path, module, uses);
-        for _ in 0..MOST_STEPS {
+        for _ in 0..MAX_STEPS {
             let own = found.iter().find_map(|found| match found.path.as_slice() {
                 [name] => Some((found.module.clone(), name.clone())),
                 _ => None,
@@ -1391,7 +1416,7 @@ impl Symbols {
                 found = self.expand(path, &module);
                 continue;
             }
-            // A crate has a small first letter, a type parameter a capital one.
+            // By convention, a crate name starts in lower case and a type parameter in upper case.
             let is_crate = |found: &Found| {
                 let first = found.path.first().and_then(|first| first.chars().next());
                 found.path.len() > 1 && first.is_some_and(|ch| ch.is_lowercase() || ch == '_')
@@ -1404,8 +1429,8 @@ impl Symbols {
         Home::Unknown
     }
 
-    /// With the path followed, if it is one.
-    pub fn followed(&self, home: Home, module: &str, uses: &Imports) -> Home {
+    /// Resolves the path of `home`, if it still holds one.
+    pub fn resolve_home(&self, home: Home, module: &str, uses: &Imports) -> Home {
         match home {
             Home::Written(path) => self.home_of(&path, module, uses),
             Home::Bound(path) => match self.home_of(&path, module, uses) {
@@ -1416,14 +1441,14 @@ impl Symbols {
         }
     }
 
-    /// The fields of a struct of the program (`None`: it is no struct of it).
+    /// The fields of a struct of the program (`None`: the program has no such struct).
     pub fn fields_at(&self, module: &str, name: &str) -> Option<&[String]> {
         let key = (module.to_string(), name.to_string());
         self.declared.get(&key)?.as_deref()
     }
 
-    /// Whether what is looked up by the name of a type of this home alone, as the type of a field
-    /// or what a method gives, is of that type: no other of the program has its name.
+    /// Whether a lookup by type name alone, such as of a field type or a method return type, finds
+    /// this type: no other type of the program has its name.
     pub fn is_only_one(&self, home: &Home) -> bool {
         matches!(home, Home::Own { name, .. } if !self.shared_names.contains(name))
     }
@@ -1437,14 +1462,15 @@ impl Symbols {
         !self.marked.is_empty()
     }
 
-    /// Whether the struct `name` is marked `#[linear]` itself, and does not only hold what is.
+    /// Whether the struct `name` is itself marked `#[linear]`, and not only linear because of
+    /// what it contains.
     pub fn is_marked(&self, name: &str) -> bool {
         self.marked.keys().any(|(_, marked)| marked == name)
     }
 
-    /// Whether a name leads to a `struct Name;` of the program: as a pattern it binds nothing, and
-    /// is what that struct is taken apart with. (`struct Name {}` is no value, and the pattern
-    /// `Name` a new variable.)
+    /// Whether a name resolves to a `struct Name;` of the program: as a pattern it binds nothing,
+    /// and it is the pattern that destructures that struct. (`struct Name {}` is not a value, and
+    /// the pattern `Name` binds a new variable.)
     pub fn is_unit_struct(&self, found: &[Found]) -> bool {
         found.iter().any(|found| match found.path.as_slice() {
             [name] => self.units.contains(&(found.module.clone(), name.clone())),
@@ -1452,8 +1478,8 @@ impl Symbols {
         })
     }
 
-    /// The variant the first of these paths that names one does. `owner` is the type `Self`
-    /// stands for there.
+    /// The variant named by the first of these candidates that names one. `owner` is the type that
+    /// `Self` refers to there.
     pub fn variant_among(&self, found: &[Found], owner: Option<&str>) -> Option<Variant> {
         found.iter().find_map(|found| {
             let [.., name, variant] = found.path.as_slice() else {
@@ -1467,8 +1493,8 @@ impl Symbols {
         })
     }
 
-    /// The type of a value put together from these fields: its type parameters are what they are.
-    pub fn built(&self, owner: &str, given: &[(String, Option<Ty>)]) -> Ty {
+    /// The type of a value constructed from these fields, with the type arguments they determine.
+    pub fn constructed_type(&self, owner: &str, given: &[(String, Option<Ty>)]) -> Ty {
         let name = owner.split("::").next().unwrap_or(owner);
         let of = |param: &String| {
             given.iter().find_map(|(field, ty)| {
@@ -1488,9 +1514,9 @@ impl Symbols {
         Ty::with(name, args.collect())
     }
 
-    /// The ways a value of `ty` may be, each with whether it holds something linear then (`None`:
-    /// it is no enum).
-    pub fn ways(&self, ty: &Ty) -> Option<Vec<(String, bool)>> {
+    /// The variants of the type of `ty`, each with whether it contains a linear value (`None`: it
+    /// is not an enum).
+    pub fn variants_with_linearity(&self, ty: &Ty) -> Option<Vec<(String, bool)>> {
         let holds = |ty: Option<&Ty>| ty.is_some_and(|ty| self.is_linear(ty));
         let named = |name: &str, holds: bool| (name.to_string(), holds);
         match ty.name.as_str() {
@@ -1515,7 +1541,7 @@ impl Symbols {
         }
     }
 
-    /// Note what a `use` of a module brings in.
+    /// Records the names that a `use` of a module imports.
     fn import_all(&mut self, module: &str, tree: &syn::UseTree, vis: &syn::Visibility) {
         let mut written = Imports::default();
         written.add(tree, &mut Vec::new());
@@ -1532,7 +1558,7 @@ impl Symbols {
         imports.globs.extend(written.globs.into_iter().map(of));
     }
 
-    /// Note one name that an item of a module stands for another by.
+    /// Records one name by which an item of a module refers to another (`type`, `extern crate`).
     fn import(
         &mut self,
         module: &str,
@@ -1547,40 +1573,40 @@ impl Symbols {
             .insert(here.to_string(), Use { path, seen_in });
     }
 
-    /// Follow the aliases in the types of fields and operations, now that all are known.
-    fn settle_types(&mut self) {
+    /// Resolves the aliases in the types of fields and operations, once all aliases are known.
+    fn resolve_member_types(&mut self) {
         let written = std::mem::take(&mut self.written_fields);
         self.full_fields = written
             .iter()
             .map(|(field, written)| {
                 (
                     field.clone(),
-                    self.settle(written.full.clone(), &written.module),
+                    self.resolve_type(written.full.clone(), &written.module),
                 )
             })
             .collect();
         self.fields = written
             .into_iter()
-            .map(|(field, written)| (field, self.settle(written.ty, &written.module)))
+            .map(|(field, written)| (field, self.resolve_type(written.ty, &written.module)))
             .collect();
         let mut ops = std::mem::take(&mut self.ops);
         for op in ops.values_mut() {
-            op.ret = op.ret.take().map(|ty| self.settle(ty, &op.module));
+            op.ret = op.ret.take().map(|ty| self.resolve_type(ty, &op.module));
         }
         self.ops = ops;
         for ((module, name), ty) in std::mem::take(&mut self.written_statics) {
             let changes = self.is_state(ty, &module);
-            // Of two with one name, either one that is state makes the name so.
+            // With two statics of one name, either one being mutable state makes the name so.
             *self.statics.entry((module, name)).or_default() |= changes;
         }
     }
 
-    /// Whether a `static` of this type, written in `module`, is state that changes.
+    /// Whether a `static` of this type, written in `module`, is mutable state.
     pub fn is_state(&self, ty: Option<Ty>, module: &str) -> bool {
-        ty.is_none_or(|ty| self.holds_cell(&self.settle(ty, module), &mut BTreeSet::new()))
+        ty.is_none_or(|ty| self.holds_cell(&self.resolve_type(ty, module), &mut BTreeSet::new()))
     }
 
-    /// Whether something in a value may change behind a shared reference to it.
+    /// Whether a value has interior mutability: it may change behind a shared reference.
     fn holds_cell(&self, ty: &Ty, seen: &mut BTreeSet<String>) -> bool {
         if ty.args.iter().any(|arg| self.holds_cell(arg, seen)) {
             return true;
@@ -1601,7 +1627,7 @@ impl Symbols {
         })
     }
 
-    /// Whether a path leads to a `static` that is state that changes.
+    /// Whether a path resolves to a `static` that is mutable state.
     pub fn names_state(&self, found: &[Found]) -> bool {
         let known = |found: &Found| match found.path.as_slice() {
             [name] => self
@@ -1613,8 +1639,8 @@ impl Symbols {
         found.iter().find_map(known).unwrap_or(false)
     }
 
-    /// Whether a path leads to a `const` or a `static` of a module: in a pattern, its name binds
-    /// nothing.
+    /// Whether a path resolves to a `const` or a `static` of a module: in a pattern, its name
+    /// binds nothing.
     pub fn is_constant(&self, found: &[Found]) -> bool {
         found.iter().any(|found| match found.path.as_slice() {
             [name] => self
@@ -1624,17 +1650,17 @@ impl Symbols {
         })
     }
 
-    /// The type with every name followed through `use` and `type` to the one it was declared by.
-    pub fn settle(&self, ty: Ty, module: &str) -> Ty {
-        self.settle_within(ty, module, 0)
+    /// The type with every name resolved through `use` and `type` to its declaration.
+    pub fn resolve_type(&self, ty: Ty, module: &str) -> Ty {
+        self.resolve_type_within(ty, module, 0)
     }
 
-    fn settle_within(&self, mut ty: Ty, module: &str, depth: usize) -> Ty {
-        ty.home = self.followed(ty.home, module, &Imports::default());
+    fn resolve_type_within(&self, mut ty: Ty, module: &str, depth: usize) -> Ty {
+        ty.home = self.resolve_home(ty.home, module, &Imports::default());
         ty.args = ty
             .args
             .into_iter()
-            .map(|arg| self.settle_within(arg, module, depth))
+            .map(|arg| self.resolve_type_within(arg, module, depth))
             .collect();
         for name in &mut ty.also {
             let found = self.expand(std::slice::from_ref(name), module);
@@ -1646,11 +1672,11 @@ impl Symbols {
                 *name = last;
             }
         }
-        if depth > MOST_STEPS || !ty.is_known() || ty.is_tuple() {
+        if depth > MAX_STEPS || !ty.is_known() || ty.is_tuple() {
             return ty;
         }
         if let Some(target) = self.aliases.get(&(module.to_string(), ty.name.clone())) {
-            let mut target = self.settle_within(target.clone(), module, depth + 1);
+            let mut target = self.resolve_type_within(target.clone(), module, depth + 1);
             target.by_ref |= ty.by_ref;
             if ty.home != Home::Unknown {
                 target.home = ty.home;
@@ -1670,7 +1696,7 @@ impl Symbols {
                 .contains_key(&(found.module.clone(), name.clone()))
         {
             ty.name = name;
-            return self.settle_within(ty, &found.module, depth + 1);
+            return self.resolve_type_within(ty, &found.module, depth + 1);
         }
         ty.name = name;
         ty
@@ -1686,64 +1712,65 @@ impl Symbols {
         self.modules.get(module)?.as_deref()
     }
 
-    /// Where a path may lead, the likeliest first (the others come through `use ..::*`).
+    /// The candidates a path may resolve to, the likeliest first (the others come through
+    /// `use ..::*`).
     pub fn expand(&self, path: &[String], module: &str) -> Vec<Found> {
-        self.lead_once(None, path, module)
+        self.resolve_cached(None, path, module)
     }
 
-    /// Where `path` may lead when `use glob::*;`, written in `module`, brings in its first name.
-    /// A `use` of a module on the way, of a name or of a glob, is followed only where all the
-    /// globs that bring the name can see it. A `use` of a name that they cannot see still hides
-    /// what the globs of its module have by that name.
+    /// The candidates for `path` when `use glob::*;`, written in `module`, imports its first name.
+    /// A `use` along the path, of a name or of a glob, is resolved only if it is visible to all the
+    /// globs that import the name. A `use` of a name that is not visible to them still shadows
+    /// what the globs of its module import by that name.
     ///
-    /// A name is one here, whatever its namespace: where a `use` that cannot be seen has the name
-    /// of something of another namespace that a `pub use ..::*` of the same module brings, rustc
-    /// takes the latter, and it is not followed here.
+    /// Namespaces are not distinguished here: when an invisible `use` has the name of an item in
+    /// another namespace that a `pub use ..::*` of the same module imports, rustc takes the
+    /// latter, and it is not resolved here.
     pub fn expand_glob(&self, glob: &[String], path: &[String], module: &str) -> Vec<Found> {
-        self.lead_once(Some(glob), path, module)
+        self.resolve_cached(Some(glob), path, module)
     }
 
-    /// As [`Self::expand`], up to the first `type Name = ..;` on the way, if one is there.
+    /// The same as [`Self::expand`], but stops at the first `type Name = ..;` along the path.
     pub fn expand_to_alias(&self, path: &[String], module: &str) -> Vec<Found> {
-        self.lead(None, path, module, true)
+        self.resolve(None, path, module, true)
     }
 
-    /// Follow a path, and keep where it leads for who asks again.
-    fn lead_once(&self, glob: Option<&[String]>, path: &[String], module: &str) -> Vec<Found> {
+    /// Resolves a path and caches the result.
+    fn resolve_cached(&self, glob: Option<&[String]>, path: &[String], module: &str) -> Vec<Found> {
         let whole = [glob.unwrap_or_default(), path].concat();
-        let brought = glob.map_or(0, |_| path.len());
-        let asked = (module.to_string(), whole, brought);
-        if let Some(found) = self.led.borrow().get(&asked) {
+        let from_glob = glob.map_or(0, |_| path.len());
+        let key = (module.to_string(), whole, from_glob);
+        if let Some(found) = self.resolve_cache.borrow().get(&key) {
             return found.clone();
         }
-        let found = self.lead(glob, path, module, false);
-        self.led.borrow_mut().insert(asked, found.clone());
+        let found = self.resolve(glob, path, module, false);
+        self.resolve_cache.borrow_mut().insert(key, found.clone());
         found
     }
 
-    /// Follow a path from `module`; with `glob`, one that `use glob::*;` there brings in.
-    fn lead(
+    /// Resolves a path from `module`; with `glob`, a path that `use glob::*;` there imports.
+    fn resolve(
         &self,
         glob: Option<&[String]>,
         path: &[String],
         module: &str,
         to_alias: bool,
     ) -> Vec<Found> {
-        let brought = glob.map(|_| (path.len(), module.to_string()));
+        let globs = glob.map(|_| (path.len(), module.to_string()));
         let path = [glob.unwrap_or_default(), path].concat();
-        let way = Way {
+        let state = Resolution {
             len: path.len(),
             to_alias,
-            brought: brought.into_iter().collect(),
-            ..Way::default()
+            globs: globs.into_iter().collect(),
+            ..Resolution::default()
         };
         let mut found = Vec::new();
-        // It stays `Unknown`: no `home` is asked for.
+        // It stays `Unknown`: no `home` is given.
         let mut reach = Reach::Unknown;
-        self.follow(
+        self.resolve_step(
             path,
             module,
-            way,
+            state,
             &mut BTreeSet::new(),
             &mut found,
             &mut reach,
@@ -1751,7 +1778,7 @@ impl Symbols {
         found
     }
 
-    /// As [`Self::expand`], in a body that has `use`s of its own.
+    /// The same as [`Self::expand`], in a body that has its own `use`s.
     pub fn expand_with(&self, path: &[String], module: &str, uses: &Imports) -> Vec<Found> {
         let mut path = path.to_vec();
         if let Some(target) = path.first().and_then(|first| uses.names.get(first)) {
@@ -1764,14 +1791,14 @@ impl Symbols {
         found
     }
 
-    /// The type a function gives back, of a value of `whole` when it is a method.
+    /// The return type of a function; for a method, on a value of type `whole`.
     pub fn full_return(&self, placed: &Placed<'_>, whole: Option<&Ty>) -> Option<Ty> {
         let ty = Ty::parse_full(placed.func.return_type.as_deref()?)?;
         let ty = match &placed.owner {
             Some(owner) => ty.replace_self(owner),
             None => ty,
         };
-        let ty = self.settle(ty, &placed.module);
+        let ty = self.resolve_type(ty, &placed.module);
         let params = placed
             .owner
             .as_ref()
@@ -1780,13 +1807,13 @@ impl Symbols {
         Some(ty.with_args(params.map_or(&[][..], Vec::as_slice), args, true))
     }
 
-    /// Where a path written in `module` leads to, as far as `#[deps(..)]` of `home` asks: the
-    /// first module it leads into that is not free. Free are the modules inside of `home` and those
-    /// around it.
+    /// Where a path written in `module` leads, for the `#[deps(..)]` of `home`: the first module
+    /// it enters that is not free. The free modules are the submodules and the enclosing
+    /// modules of `home`.
     ///
-    /// The `use`s on the way are followed, but not one that stands inside of `home` and leads
-    /// outside itself: that is said at the `use`, and what it brings is `Free`. `uses`: those of
-    /// the body the path stands in.
+    /// The `use`s along the path are resolved, except a `use` that is inside `home` and imports
+    /// from outside it: that is reported at the `use`, and what it imports is `Free`. `uses`: the
+    /// `use`s of the body that contains the path.
     pub fn reach(
         &self,
         path: &[String],
@@ -1795,15 +1822,15 @@ impl Symbols {
         home: &str,
         last: Last,
     ) -> Reach {
-        match self.opened(path, module, uses, home, last) {
-            Some(path) => self.reach_opened(&path, module, uses, home, last),
+        match self.expand_first_use(path, module, uses, home, last) {
+            Some(path) => self.reach_with_globs(&path, module, uses, home, last),
             None => Reach::Free,
         }
     }
 
-    /// The path with what it starts with written out, where a `use` of the body brings that by its
-    /// name; `None` where that `use` leads outside.
-    fn opened(
+    /// Replaces the first name of the path with its full path, where a `use` of the body imports it
+    /// by name; `None` where that `use` imports from outside.
+    fn expand_first_use(
         &self,
         path: &[String],
         module: &str,
@@ -1814,8 +1841,8 @@ impl Symbols {
         let Some((first, rest)) = path.split_first() else {
             return Some(Vec::new());
         };
-        // `use low;` brings nothing that the path did not say without it. The `low` of
-        // `use low::low;` is the module, and so is that of `low::f` behind it.
+        // `use low;` adds nothing to the path. The `low` of `use low::low;` is the module, and so
+        // is the `low` in `low::f` after it.
         let is_longer = !rest.is_empty() || last == Last::Module;
         let named = uses.named(first).filter(|(_, target)| {
             let is_itself = target.as_slice() == std::slice::from_ref(first);
@@ -1824,18 +1851,18 @@ impl Symbols {
         let Some((name, target)) = named else {
             return Some(path.to_vec());
         };
-        // It may start with what another `use` brings, but not with what it brings itself.
+        // The target may start with a name of another `use`, but not with the name it imports.
         let mut others = uses.clone();
         others.names.remove(name);
-        let target = self.opened(target, module, &others, home, Last::Module)?;
-        let own = self.reach_opened(&target, module, &others, home, Last::Module);
-        let is_said = matches!(own, Reach::Outside { .. });
-        (!is_said).then(|| [target.as_slice(), rest].concat())
+        let target = self.expand_first_use(target, module, &others, home, Last::Module)?;
+        let own = self.reach_with_globs(&target, module, &others, home, Last::Module);
+        let is_reported = matches!(own, Reach::Outside { .. });
+        (!is_reported).then(|| [target.as_slice(), rest].concat())
     }
 
-    /// [`Self::reach`] of a path that starts with no name a `use` of the body brings, but for those
-    /// that its globs do.
-    fn reach_opened(
+    /// [`Self::reach`] of a path whose first name no `use` of the body imports by name; its globs
+    /// may import it.
+    fn reach_with_globs(
         &self,
         path: &[String],
         module: &str,
@@ -1843,25 +1870,26 @@ impl Symbols {
         home: &str,
         last: Last,
     ) -> Reach {
-        let mut reach = self.reach_once(None, path, module, home, last);
+        let mut reach = self.reach_cached(None, path, module, home, last);
         for glob in &uses.globs {
             if reach != Reach::Unknown {
                 break;
             }
-            // One that leads outside is said at the `use`, and not again by what it brings.
-            let Some(glob) = self.opened(glob, module, uses, home, Last::Module) else {
+            // A glob that imports from outside is reported at the `use`, and not at each use of
+            // its names.
+            let Some(glob) = self.expand_first_use(glob, module, uses, home, Last::Module) else {
                 continue;
             };
-            let own = self.reach_once(None, &glob, module, home, Last::Module);
+            let own = self.reach_cached(None, &glob, module, home, Last::Module);
             if !matches!(own, Reach::Outside { .. }) {
-                reach = self.reach_once(Some(&glob), path, module, home, last);
+                reach = self.reach_cached(Some(&glob), path, module, home, last);
             }
         }
         reach
     }
 
-    /// Follow a path for [`Self::reach`], and keep the answer for who asks again.
-    fn reach_once(
+    /// Resolves a path for [`Self::reach`] and caches the result.
+    fn reach_cached(
         &self,
         glob: Option<&[String]>,
         path: &[String],
@@ -1870,61 +1898,61 @@ impl Symbols {
         last: Last,
     ) -> Reach {
         let whole = [glob.unwrap_or_default(), path].concat();
-        let brought = glob.map_or(0, |_| path.len());
-        let asked = (
+        let from_glob = glob.map_or(0, |_| path.len());
+        let key = (
             module.to_string(),
             whole.clone(),
-            brought,
+            from_glob,
             home.to_string(),
             last,
         );
-        if let Some(known) = self.reached.borrow().get(&asked) {
+        if let Some(known) = self.reach_cache.borrow().get(&key) {
             return known.clone();
         }
-        // A glob may lead to itself: who asks again on the way is told nothing.
-        self.reached
+        // A glob may lead back to itself: a recursive query for the same key gets `Unknown`.
+        self.reach_cache
             .borrow_mut()
-            .insert(asked.clone(), Reach::Unknown);
-        let way = Way {
+            .insert(key.clone(), Reach::Unknown);
+        let state = Resolution {
             len: whole.len(),
             to_alias: true,
-            brought: glob
+            globs: glob
                 .map(|_| (path.len(), module.to_string()))
                 .into_iter()
                 .collect(),
-            asked: Some(Asked {
+            query: Some(ReachQuery {
                 home,
                 last,
                 outside: None,
                 used: false,
             }),
-            ..Way::default()
+            ..Resolution::default()
         };
         let mut reach = Reach::Unknown;
-        self.follow(
+        self.resolve_step(
             whole,
             module,
-            way,
+            state,
             &mut BTreeSet::new(),
             &mut Vec::new(),
             &mut reach,
         );
-        self.reached.borrow_mut().insert(asked, reach.clone());
+        self.reach_cache.borrow_mut().insert(key, reach.clone());
         reach
     }
 
-    /// What [`Self::reach`] says of a place a path was followed to (`Unknown`: nothing yet, or it
-    /// is not asked).
-    fn judged(&self, module: &str, path: &[String], way: &Way<'_>) -> Reach {
-        match &way.asked {
-            Some(asked) if self.is_there(module, path, way) => asked.answer(),
+    /// The result of [`Self::reach`] for a candidate that a path resolved to (`Unknown`: not
+    /// declared there, or not a `reach` query).
+    fn reach_at(&self, module: &str, path: &[String], state: &Resolution<'_>) -> Reach {
+        match &state.query {
+            Some(query) if self.is_declared(module, path, state) => query.reach(),
             _ => Reach::Unknown,
         }
     }
 
-    /// The name of a path as `module` knows it, where that is the other way to write it: `low` for
-    /// `r#low`, or the other way round.
-    fn known_as(&self, module: &str, name: &str) -> Option<String> {
+    /// The other spelling of a name (`low` for `r#low`, or the reverse), where `module` knows only
+    /// that one.
+    fn other_spelling(&self, module: &str, name: &str) -> Option<String> {
         let imports = self.imports.get(module);
         let knows = |name: &str| {
             self.modules.contains_key(&submodule(module, name))
@@ -1936,56 +1964,56 @@ impl Symbols {
         respelled(name).filter(|other| knows(other) && !knows(name))
     }
 
-    /// Whether `module` declares the first name of `path` that a `use ..::*` on the way brings (the
-    /// first name of all, where none does), and whether the globs can see it. What stands behind
-    /// that name is not asked about.
-    fn is_there(&self, module: &str, path: &[String], way: &Way<'_>) -> bool {
-        let longest = way.brought.keys().next_back();
+    /// Whether `module` declares, visibly to the globs, the first name of `path` that a
+    /// `use ..::*` along the path imports (the first name of the path, if there is no glob). The
+    /// segments after that name are not checked.
+    fn is_declared(&self, module: &str, path: &[String], state: &Resolution<'_>) -> bool {
+        let longest = state.globs.keys().next_back();
         let at = longest.map_or(0, |length| path.len().saturating_sub(*length));
         let declared = |name: &String| self.items.get(&(module.to_string(), name.clone()));
         let seen_in = match (path.get(..at), path.get(at)) {
             (Some([]), Some(name)) => declared(name),
-            // `use low::Kind::*;` brings the variants of `Kind`.
+            // `use low::Kind::*;` imports the variants of `Kind`.
             (Some([of]), Some(name)) if self.has_variant(of, name) => declared(of),
             _ => None,
         };
-        seen_in.is_some_and(|seen_in| way.sees(seen_in, path.len() - at))
+        seen_in.is_some_and(|seen_in| state.can_see(seen_in, path.len() - at))
     }
 
-    fn follow(
+    fn resolve_step(
         &self,
         mut path: Vec<String>,
         module: &str,
-        way: Way<'_>,
-        seen: &mut BTreeSet<Seen>,
+        state: Resolution<'_>,
+        visited: &mut BTreeSet<Visited>,
         found: &mut Vec<Found>,
         reached: &mut Reach,
     ) {
-        // `reach` has its answer.
+        // `reach` already has its result.
         if *reached != Reach::Unknown {
             return;
         }
-        if way.asked.is_some()
+        if state.query.is_some()
             && let Some(first) = path.first_mut()
-            && let Some(known) = self.known_as(module, first)
+            && let Some(known) = self.other_spelling(module, first)
         {
             *first = known;
         }
-        // Who comes by other globs may see more here.
-        let been = (
+        // A visit through other globs may see more here.
+        let key = (
             module.to_string(),
             path.clone(),
-            way.brought.clone(),
-            way.asked.as_ref().and_then(|asked| asked.outside.clone()),
+            state.globs.clone(),
+            state.query.as_ref().and_then(|query| query.outside.clone()),
         );
-        if !seen.insert(been) {
+        if !visited.insert(key) {
             return;
         }
-        let mut next = Way {
-            steps: way.steps + 1,
-            ..way
+        let mut next = Resolution {
+            steps: state.steps + 1,
+            ..state
         };
-        let by_use = way.by_use;
+        let by_use = state.by_use;
         let here = |path: Vec<String>| Found {
             module: module.to_string(),
             path,
@@ -1994,12 +2022,12 @@ impl Symbols {
         let Some((first, rest)) = path.split_first() else {
             return;
         };
-        if way.steps > MOST_STEPS {
-            *reached = self.judged(module, &path, &next);
+        if state.steps > MAX_STEPS {
+            *reached = self.reach_at(module, &path, &next);
             found.push(here(path));
             return;
         }
-        let last = next.asked.as_ref().map(|asked| asked.last);
+        let last = next.query.as_ref().map(|query| query.last);
         if !rest.is_empty() || last == Some(Last::Module) {
             let from = match first.as_str() {
                 "crate" => Some(String::new()),
@@ -2008,73 +2036,73 @@ impl Symbols {
                 _ => Some(submodule(module, first)).filter(|sub| self.modules.contains_key(sub)),
             };
             if let Some(from) = from {
-                // The path is shorter then: that comes to an end by itself.
-                next.steps = way.steps;
-                // The names that are gone from the path hold no more for what stands at their place.
-                next.brought.retain(|behind, _| *behind <= rest.len());
+                // The path gets shorter here, so this recursion terminates by itself.
+                next.steps = state.steps;
+                // Globs recorded for removed names do not apply to the names that take their place.
+                next.globs.retain(|behind, _| *behind <= rest.len());
                 if !matches!(first.as_str(), "crate" | "self" | "super") {
-                    next = Way {
+                    next = Resolution {
                         len: rest.len(),
-                        guesses: 0,
+                        glob_guesses: 0,
                         ..next
                     };
                 }
                 next.enter(&from);
-                if let Some(certain) = next.certain() {
+                if let Some(certain) = next.certain_reach() {
                     *reached = certain;
                     return;
                 }
-                // The path is that of a module, and of a free one.
+                // The path names a module, and a free one.
                 if rest.is_empty() {
                     *reached = Reach::Free;
                     return;
                 }
-                self.follow(rest.to_vec(), &from, next, seen, found, reached);
+                self.resolve_step(rest.to_vec(), &from, next, visited, found, reached);
                 return;
             }
         }
-        if way.to_alias
+        if state.to_alias
             && self
                 .aliases
                 .contains_key(&(module.to_string(), first.clone()))
         {
-            *reached = self.judged(module, &path, &next);
+            *reached = self.reach_at(module, &path, &next);
             found.push(here(path));
             return;
         }
         let imports = self.imports.get(module);
-        // `use anyhow::anyhow;`: `anyhow::Result` is of the crate still. Of `mod f;` with
-        // `use f::f;`, `reach` asks about the module.
+        // `use anyhow::anyhow;`: `anyhow::Result` still refers to the crate. With `mod f;` and
+        // `use f::f;`, `reach` checks the module.
         let starts_with_itself = |one: &&Use| {
             let of_own_module =
-                next.asked.is_some() && self.modules.contains_key(&submodule(module, first));
+                next.query.is_some() && self.modules.contains_key(&submodule(module, first));
             one.path.first() == Some(first) && !of_own_module
         };
-        // The `low` of `use low::low;` may be the module that a glob brings: `reach` looks there.
+        // The `low` of `use low::low;` may be a module that a glob imports: `reach` checks that.
         let is_longer = !rest.is_empty() || last == Some(Last::Module);
         let named = imports
             .and_then(|imports| imports.names.get(first))
-            .filter(|one| next.asked.is_none() || !is_longer || !starts_with_itself(one));
-        // What is declared here by the name may still be meant: it may be of another namespace.
-        let is_hidden = named.is_some_and(|one| !next.sees(&one.seen_in, path.len()));
+            .filter(|one| next.query.is_none() || !is_longer || !starts_with_itself(one));
+        // A local declaration of this name may still be meant: it may be in another namespace.
+        let is_hidden = named.is_some_and(|one| !next.can_see(&one.seen_in, path.len()));
         if let Some(one) = named
             && !is_hidden
             && one.path.as_slice() != std::slice::from_ref(first)
         {
-            if let Some(asked) = &mut next.asked {
-                if !is_within(module, asked.home) {
-                    asked.used = true;
+            if let Some(query) = &mut next.query {
+                if !is_within(module, query.home) {
+                    query.used = true;
                 } else if matches!(
-                    self.reach_once(None, &one.path, module, asked.home, Last::Module),
+                    self.reach_cached(None, &one.path, module, query.home, Last::Module),
                     Reach::Outside { .. }
                 ) {
-                    // It is said at the `use`, and not again by what it brings.
+                    // It is reported at the `use`, and not again for what it imports.
                     *reached = Reach::Free;
                     return;
                 }
             }
             let whole: Vec<String> = one.path.iter().chain(rest).cloned().collect();
-            if next.asked.is_none() && one.path.first() == Some(first) {
+            if next.query.is_none() && one.path.first() == Some(first) {
                 found.push(match rest {
                     [] => Found {
                         by_use: true,
@@ -2084,67 +2112,69 @@ impl Symbols {
                 });
                 return;
             }
-            // The `use` writes where the name is, and rustc says whether that can be seen.
+            // The `use` states where the name is, and rustc checks its visibility.
             let length = path.len();
-            next.brought.retain(|behind, _| *behind < length);
-            next = Way {
+            next.globs.retain(|behind, _| *behind < length);
+            next = Resolution {
                 len: whole.len(),
-                guesses: 0,
-                // Of a longer path, the `use` names what the last name is looked for in.
+                glob_guesses: 0,
+                // For a longer path, the `use` names the scope in which the last name is looked up.
                 by_use: by_use || rest.is_empty(),
                 ..next
             };
-            // Past an outside module, a `use` that names what a glob brought shows that it is there.
-            if let Some(certain) = next.certain() {
+            // Beyond an outside module, a `use` that names what a glob imported proves that it is
+            // there.
+            if let Some(certain) = next.certain_reach() {
                 *reached = certain;
                 return;
             }
-            self.follow(whole, module, next, seen, found, reached);
+            self.resolve_step(whole, module, next, visited, found, reached);
             return;
         }
-        // What a glob names may itself come through a glob, and that is all: every glob behind
-        // every other would have no end.
-        if path.len() > way.len {
-            next = Way {
+        // The name that a glob imports may itself come through a glob, but only one level: nesting
+        // every glob inside every other would not terminate.
+        if path.len() > state.len {
+            next = Resolution {
                 len: path.len(),
-                guesses: way.guesses + 1,
+                glob_guesses: state.glob_guesses + 1,
                 ..next
             };
         }
         let is_std = is_std(first);
-        if next.guesses > 1 && !is_std {
+        if next.glob_guesses > 1 && !is_std {
             return;
         }
         let whole = path.clone();
-        *reached = self.judged(module, &path, &next);
+        *reached = self.reach_at(module, &path, &next);
         found.push(here(path));
         if is_std || is_hidden || *reached != Reach::Unknown {
             return;
         }
         for glob in imports.into_iter().flat_map(|imports| &imports.globs) {
-            if !next.sees(&glob.seen_in, whole.len()) {
+            if !next.can_see(&glob.seen_in, whole.len()) {
                 continue;
             }
             let mut next = next.clone();
-            if let Some(asked) = &mut next.asked {
-                if !is_within(module, asked.home) {
-                    asked.used = true;
+            if let Some(query) = &mut next.query {
+                if !is_within(module, query.home) {
+                    query.used = true;
                 } else if matches!(
-                    self.reach_once(None, &glob.path, module, asked.home, Last::Module),
+                    self.reach_cached(None, &glob.path, module, query.home, Last::Module),
                     Reach::Outside { .. }
                 ) {
-                    // It is said at the `use`, and not again by what it brings.
+                    // It is reported at the `use`, and not again for what it imports.
                     continue;
                 }
             }
-            next.bring(module, whole.len());
+            next.add_glob(module, whole.len());
             let through = glob.path.iter().chain(&whole).cloned().collect();
-            self.follow(through, module, next, seen, found, reached);
+            self.resolve_step(through, module, next, visited, found, reached);
         }
     }
 
-    /// All the code of a program: what rsfx reads itself, and the bodies and initializers in the
-    /// Rust it passes on. Also said: the Rust it cannot read, and the files it did not find.
+    /// All the code of a program: what rsfx parses itself, and the bodies and initializers in the
+    /// Rust it passes through. Also returns diagnostics for the Rust it cannot parse and the files
+    /// it did not find.
     pub fn code_of<'a>(&self, program: &'a Program) -> (Vec<Placed<'a>>, Vec<Diagnostic>) {
         let mut code = Vec::new();
         let mut unreadable = Vec::new();
@@ -2169,39 +2199,40 @@ impl Symbols {
                         let start = code.len();
                         let text = format!("impl T {{ {} }}", member.text);
                         self.collect_raw_code(&text, member.span.line, module, code, unreadable);
-                        // What a macro makes stands where the methods do, and in a handler as one
-                        // of its. So does a call that is not followed: it may make methods.
-                        if member.made_by.is_some()
+                        // A macro expansion is in the same place as the methods, so in a handler it
+                        // is one of the handler's. So is a macro call that is not expanded: it may
+                        // expand to methods.
+                        if member.expanded_from.is_some()
                             || syn::parse_str::<syn::ImplItemMacro>(&member.text).is_ok()
                         {
-                            self.stand_in(block, module, &mut code[start..]);
+                            self.apply_impl_header(block, module, &mut code[start..]);
                         }
                         for placed in &mut code[start..] {
-                            placed.made_by.clone_from(&member.made_by);
+                            placed.expanded_from.clone_from(&member.expanded_from);
                         }
                     }
                 }
                 Item::RawRust {
                     text,
                     span,
-                    made_by,
+                    expanded_from,
                     ..
                 } => {
                     self.collect_raw_code(text, span.line, module, code, unreadable);
                     for placed in &mut code[from..] {
-                        placed.made_by.clone_from(made_by);
+                        placed.expanded_from.clone_from(expanded_from);
                     }
                 }
                 Item::EffectTrait(decl) => {
                     let line = decl.span.line;
                     let start = code.len();
                     self.collect_raw_code(&decl.raw_trait, line, module, code, unreadable);
-                    // What has no name, such as a call of a macro, is no operation.
+                    // An item without a name, such as a macro call, is not an operation.
                     for placed in code[start..].iter_mut().filter(|placed| !placed.nameless) {
                         if let Some(method) = decl.methods.iter().find(|m| {
                             m.declares && m.body_range.is_some() && m.name == placed.func.name
                         }) {
-                            placed.take_with_of(method);
+                            placed.adopt_operation(method);
                         }
                     }
                 }
@@ -2212,16 +2243,16 @@ impl Symbols {
                     ..
                 } => {
                     let message = format!("rsfx cannot check the module `{name}`: {missing}");
-                    // The number of `rustc` for this, which rsfx says in its place.
-                    let said = Diagnostic::other("E0583", message, span.line);
-                    unreadable.push(said.in_file(self.file_of(module)));
+                    // rsfx emits the `rustc` code for this error in place of `rustc`.
+                    let diagnostic = Diagnostic::other("E0583", message, span.line);
+                    unreadable.push(diagnostic.in_file(self.file_of(module)));
                 }
                 Item::ModInline { name, program, .. } => {
                     self.collect_code(program, &submodule(module, name), code, unreadable);
                 }
                 _ => {}
             }
-            // Those of a module are there already.
+            // The contracts of a module's items were added by the recursion.
             if !matches!(item, Item::ModInline { .. }) {
                 let contracts: Vec<Placed<'a>> =
                     code[from..].iter().flat_map(contracts_of).collect();
@@ -2241,12 +2272,12 @@ impl Symbols {
         let items = match read_items(text) {
             Ok(items) => items,
             Err(error) => {
-                let said = Diagnostic::new(
+                let diagnostic = Diagnostic::new(
                     RsfxCode::E0001,
-                    format!("rsfx cannot read this item, so it cannot check it: {error}"),
+                    format!("rsfx cannot parse this item, so it cannot check it: {error}"),
                     line + error.span().start().line - 1,
                 );
-                unreadable.push(said.in_file(self.file_of(module)));
+                unreadable.push(diagnostic.in_file(self.file_of(module)));
                 return;
             }
         };
@@ -2261,7 +2292,7 @@ impl Symbols {
                 }
                 syn::Item::Impl(block) => {
                     let owner = Ty::of(&block.self_ty);
-                    let owner_home = self.settle(owner.clone(), module).home;
+                    let owner_home = self.resolve_type(owner.clone(), module).home;
                     let owner = owner.name;
                     let handles = block
                         .trait_
@@ -2318,12 +2349,12 @@ impl Symbols {
         }
     }
 
-    /// The same, with whether it is handed the port to change it (`&mut dyn Store`, or `&mut S`
-    /// where `S: Store`).
-    pub fn handed_ports(&self, placed: &Placed<'_>) -> EffectSet {
+    /// The same as [`Self::parameter_effects`], with whether the port is received mutably (`&mut dyn Store`,
+    /// or `&mut S` where `S: Store`).
+    pub fn parameter_ports(&self, placed: &Placed<'_>) -> EffectSet {
         let (func, module) = (&*placed.func, &*placed.module);
         let mut ports = EffectSet::empty();
-        for effect in self.handed(placed) {
+        for effect in self.parameter_effects(placed) {
             ports.insert_mut(effect, false);
         }
         if ports.is_empty() {
@@ -2401,8 +2432,8 @@ impl Symbols {
         }
     }
 
-    /// The ports in every `#[effect] struct`.
-    fn collect_held(&mut self, program: &Program, module: &str) {
+    /// Collects the ports of every `#[effect] struct`.
+    fn collect_port_fields(&mut self, program: &Program, module: &str) {
         for item in &program.items {
             match item {
                 Item::EffectStruct(decl) => {
@@ -2432,14 +2463,15 @@ impl Symbols {
                         .insert(Effect::Custom(decl.name.clone()), known);
                 }
                 Item::ModInline { name, program, .. } => {
-                    self.collect_held(program, &submodule(module, name));
+                    self.collect_port_fields(program, &submodule(module, name));
                 }
                 _ => {}
             }
         }
     }
 
-    /// The effects the names in a type stand for, those of its type parameters' bounds included.
+    /// The effects that the names in a type refer to, including those of the bounds of its type
+    /// parameters.
     fn ports_named(
         &self,
         names: &[String],
@@ -2458,7 +2490,7 @@ impl Symbols {
             .collect()
     }
 
-    /// The effect an `#[effect] struct` of this name is.
+    /// The effect of the `#[effect] struct` of this name.
     fn port_struct(&self, name: &str) -> Option<&Effect> {
         let effect = self.effects.get(name)?;
         self.is_port_struct(effect).then_some(effect)
@@ -2472,7 +2504,7 @@ impl Symbols {
         &self.port_structs
     }
 
-    /// The effects of the ports in an `#[effect] struct`, and in those within it.
+    /// The effects of the ports of an `#[effect] struct`, including those of nested ones.
     pub fn held_in(&self, effect: &Effect) -> EffectSet {
         let mut all = EffectSet::empty();
         let mut seen = BTreeSet::new();
@@ -2497,20 +2529,21 @@ impl Symbols {
         all
     }
 
-    /// Whether an `#[effect] struct` holds a port for `effect`, and if so, whether to change it.
-    /// Who has the struct may use the port in it, but has no capability for its effect.
+    /// Whether an `#[effect] struct` holds a port for `effect`, and if so, whether mutably. The
+    /// holder of the struct may use the port through it, but has no capability for the effect.
     pub fn port_within(&self, held: &Effect, effect: &Effect) -> Option<bool> {
         let within = self.held_in(held);
         let ports = within
             .specs()
             .filter(|spec| self.covers(&spec.effect, effect));
         let ports: Vec<bool> = ports.map(|spec| spec.is_mut).collect();
-        // One within one is not a port itself.
-        let nested = self.is_port_struct(effect) && held != effect && self.nests(held, effect);
+        // A nested `#[effect] struct` is not itself a port.
+        let nested =
+            self.is_port_struct(effect) && held != effect && self.contains_nested(held, effect);
         (!ports.is_empty() || nested).then(|| nested || ports.contains(&true))
     }
 
-    fn nests(&self, held: &Effect, effect: &Effect) -> bool {
+    fn contains_nested(&self, held: &Effect, effect: &Effect) -> bool {
         let mut seen = BTreeSet::new();
         let mut open = vec![held];
         while let Some(one) = open.pop() {
@@ -2533,7 +2566,7 @@ impl Symbols {
             .iter()
             .find(|(_, declared)| *declared == effect);
         match (declared, self.port_structs.get(effect)) {
-            // What is no effect of the program is a type parameter.
+            // What is not an effect of the program is a type parameter.
             (None, _) => effect.to_string(),
             (Some((name, _)), None) => format!("dyn {name}"),
             (Some((name, _)), Some(known)) if known.lifetimes == 0 => name.clone(),
@@ -2543,7 +2576,7 @@ impl Symbols {
         }
     }
 
-    /// The supertraits of the supertraits, too.
+    /// Adds the transitive supertraits.
     fn close_supers(&mut self) {
         loop {
             let mut more = Vec::new();
@@ -2567,7 +2600,7 @@ impl Symbols {
         }
     }
 
-    /// Whether who holds `held` holds `effect`: the same one, or a supertrait of it.
+    /// Whether holding `held` gives `effect`: it is the same effect, or a supertrait of `held`.
     pub fn covers(&self, held: &Effect, effect: &Effect) -> bool {
         held == effect
             || self
@@ -2610,7 +2643,7 @@ impl Symbols {
     /// The effects a value of this type carries, when all that is known of it is its traits.
     pub fn ports(&self, ty: &Ty) -> Vec<Effect> {
         let ty = ty.pointee();
-        if ty.is_made {
+        if ty.is_constructed {
             return Vec::new();
         }
         let own = std::iter::once(&ty.name).chain(&ty.also);
@@ -2619,17 +2652,15 @@ impl Symbols {
             .collect()
     }
 
-    /// The functions in the Rust that rsfx passes on.
+    /// The functions in the Rust that rsfx passes through.
     pub fn functions_in_raw(&self, text: &str, line: usize, module: &str) -> Vec<Placed<'_>> {
         let mut code = Vec::new();
-        // What cannot be read is said by the check.
+        // The check reports what cannot be parsed.
         self.collect_raw_code(text, line, module, &mut code, &mut Vec::new());
         code
     }
 
-    /// The effects the head of a function hands it by its parameters: it has no `with`, and
-    /// takes ports as ordinary arguments.
-    /// Build a `Placed` for a default method with `with { .. }` inside an `#[effect] trait`.
+    /// Builds a `Placed` for a default method with `with { .. }` inside an `#[effect] trait`.
     pub fn default_method_placed<'a>(
         &self,
         decl: &EffectTraitDecl,
@@ -2647,14 +2678,16 @@ impl Symbols {
         );
         for mut placed in code {
             if !placed.nameless && placed.func.name == method.name {
-                placed.take_with_of(method);
+                placed.adopt_operation(method);
                 return Some(placed);
             }
         }
         None
     }
 
-    pub fn handed(&self, placed: &Placed<'_>) -> BTreeSet<Effect> {
+    /// The effects a function receives through its parameters when it has no `with` and takes
+    /// ports as ordinary arguments.
+    pub fn parameter_effects(&self, placed: &Placed<'_>) -> BTreeSet<Effect> {
         let (func, module) = (&*placed.func, &*placed.module);
         if func.declares {
             if let Some(owner) = placed.owner.as_deref()
@@ -2665,7 +2698,7 @@ impl Symbols {
             }
             return BTreeSet::new();
         }
-        // A `where` clause stands behind the type that is returned.
+        // A `where` clause follows the return type.
         let bounds = func
             .return_type
             .as_deref()
@@ -2710,15 +2743,16 @@ impl Symbols {
         effects
     }
 
-    /// What the text of a macro may do, as far as its names tell.
+    /// The effects that the tokens of a macro may have, as far as their names show.
     pub fn hidden_in(&self, tokens: TokenStream, module: &str) -> Hidden {
         let mut hidden = Hidden::default();
         self.scan(tokens, module, &mut BTreeSet::new(), &mut hidden);
         hidden
     }
 
-    /// The same of a `macro_rules!` of the program that `path` names in `module` (`None`: it has
-    /// none of that name). Its names are read from there, as rustc reads them.
+    /// The same as [`Self::hidden_in`], for a `macro_rules!` of the program that `path` names in
+    /// `module` (`None`: there is none of that name). Its names are resolved in `module`, as rustc
+    /// resolves them.
     pub fn hidden_in_macro(&self, path: &[String], module: &str) -> Option<Hidden> {
         let tokens = self.macro_rules(path, module)?;
         let mut hidden = Hidden::default();
@@ -2737,7 +2771,7 @@ impl Symbols {
         self.macro_rules(&names_of(&call.path), module).is_some()
     }
 
-    /// `seen` holds the paths of the macros that were read already.
+    /// `seen` holds the paths of the macros that were already scanned.
     fn scan(
         &self,
         tokens: TokenStream,
@@ -2755,7 +2789,7 @@ impl Symbols {
                     at += 1;
                     continue;
                 }
-                // `static NAME: ..`: declared here, and not used.
+                // `static NAME: ..`: a declaration, not a use.
                 TokenTree::Ident(ident)
                     if ident == "static" && !(at > 0 && punct(at - 1, '\'')) =>
                 {
@@ -2830,12 +2864,12 @@ impl Symbols {
         }
     }
 
-    /// Whether a value of `ty` must be consumed: a linear type, or what may hold one.
+    /// Whether a value of `ty` must be consumed: a linear type, or a type that may contain one.
     pub fn is_linear(&self, ty: &Ty) -> bool {
         self.linear_kind(ty).is_some()
     }
 
-    /// Whether it is linear, and if so, whether it may be dropped where a function leaves by an
+    /// Whether it is linear, and if so, whether it may be dropped when a function exits with an
     /// error.
     pub fn linear_kind(&self, ty: &Ty) -> Option<bool> {
         if ty.by_ref {
@@ -2855,34 +2889,37 @@ impl Symbols {
         open.contains_key(effect) || self.effects.values().any(|known| known == effect)
     }
 
-    /// The effect `using <name> = ..` hands a handler for: one of the program, which the name
-    /// stands for as in a `with`, and never one of rsfx.
+    /// The effect for which `using <name> = ..` supplies a handler: an effect of the program,
+    /// resolved from the name as in a `with`, and never an rsfx effect.
     pub fn used_as(&self, name: &str) -> Effect {
         let here = declared_as(name, self.effects.keys().map(String::as_str));
-        // A `with` is settled on the whole program. Where a `#[cfg(..)]` leaves the declaration
-        // out of this way of it, the name still stands for the same one.
-        let anywhere = || declared_as(name, self.taken.values().map(String::as_str));
+        // A `with` is resolved against the whole program. Where a `#[cfg(..)]` removes the
+        // declaration in this configuration, the name still refers to the same effect.
+        let anywhere = || declared_as(name, self.shadowed_effects.values().map(String::as_str));
         let declared = here.or_else(anywhere).unwrap_or(name);
         Effect::Custom(declared.to_string())
     }
 
-    /// Who has the name of this effect of rsfx where a function has these type parameters in its
-    /// `with`, so that the name alone does not stand for it.
-    pub fn taker<'a>(&'a self, effect: &Effect, open: &'a Open) -> Option<Taker<'a>> {
+    /// What shadows the name of this rsfx effect in a function with these type parameters in its
+    /// `with`, so that the plain name does not refer to it.
+    pub fn shadowing<'a>(&'a self, effect: &Effect, open: &'a Open) -> Option<Shadowing<'a>> {
         if matches!(effect, Effect::Custom(_)) {
             return None;
         }
         let mut params = open.keys();
         let param = params.find(|param| Effect::of_rsfx(param.name()).as_ref() == Some(effect));
         match param {
-            Some(param) => Some(Taker::TypeParam(param.name())),
-            None => self.taken.get(effect).map(|name| Taker::Declared(name)),
+            Some(param) => Some(Shadowing::TypeParam(param.name())),
+            None => self
+                .shadowed_effects
+                .get(effect)
+                .map(|name| Shadowing::Declared(name)),
         }
     }
 
-    /// The name of an effect as it is said: `std::Clock` for one of rsfx whose name is taken.
+    /// The display name of an effect: `std::Clock` for an rsfx effect whose name is shadowed.
     pub fn shown(&self, effect: &Effect, open: &Open) -> String {
-        match self.taker(effect, open) {
+        match self.shadowing(effect, open) {
             Some(_) => format!("std::{effect}"),
             None => effect.to_string(),
         }
@@ -2897,7 +2934,7 @@ impl Symbols {
             .collect()
     }
 
-    /// The function a path names, by the places the path may lead to.
+    /// The function that a path names, from the candidates the path may resolve to.
     pub fn function(&self, found: &[Found], owner: Option<&str>) -> Callee<'_> {
         for place in found {
             if let Some(effect) = std_effect(&place.path) {
@@ -2928,10 +2965,10 @@ impl Symbols {
         )
     }
 
-    /// Whether `name(..)` in `module` is a call of what the program has by that name: a function, a
+    /// Whether `name(..)` in `module` calls an item of the program with that name: a function, a
     /// `struct Name(..);`, a variant of an enum, a `const` or a `static` that holds one, or what a
-    /// `use` names. What only a `use krate::*;` may bring from another crate is not known, and not
-    /// counted.
+    /// `use` names. A name that only a `use krate::*;` may import from another crate is unknown,
+    /// and not counted.
     pub fn is_called(&self, name: &str, module: &str) -> bool {
         let found = self.expand(&[name.to_string()], module);
         found.iter().any(|found| match found.path.as_slice() {
@@ -3000,9 +3037,9 @@ impl Symbols {
     }
 }
 
-/// The names a program has.
+/// The names that exist in a program.
 #[derive(Debug, Default)]
-pub struct NamesThere {
+pub struct ProgramNames {
     /// Those of each module: what it declares, and what a `use` names.
     pub of_modules: BTreeSet<(String, String)>,
     /// The functions of each type or trait, and the variants of each enum.
@@ -3011,16 +3048,16 @@ pub struct NamesThere {
 }
 
 impl Symbols {
-    pub fn names_there(&self) -> NamesThere {
+    pub fn program_names(&self) -> ProgramNames {
         let mut of_modules: BTreeSet<(String, String)> = self.declared.keys().cloned().collect();
         of_modules.extend(self.aliases.keys().cloned());
         of_modules.extend(self.statics.keys().cloned());
         of_modules.extend(self.foreign.iter().cloned());
-        let brought = self.imports.iter().flat_map(|(module, all)| {
+        let imported = self.imports.iter().flat_map(|(module, all)| {
             let names = all.names.keys();
             names.map(move |name| (module.clone(), name.clone()))
         });
-        of_modules.extend(brought);
+        of_modules.extend(imported);
         let modules = self.modules.keys().filter(|module| !module.is_empty());
         of_modules.extend(modules.map(|module| {
             let name = module.rsplit("::").next().unwrap_or_default();
@@ -3036,7 +3073,7 @@ impl Symbols {
         for (of, variants) in &self.variants {
             of_types.extend(variants.iter().map(|one| (of.clone(), one.clone())));
         }
-        NamesThere {
+        ProgramNames {
             of_modules,
             of_types,
             effects: self.effects.keys().cloned().collect(),
@@ -3044,7 +3081,7 @@ impl Symbols {
     }
 }
 
-impl Returns for Symbols {
+impl ReturnTypes for Symbols {
     fn of_path(&self, found: &[Found], owner: Option<&str>, _: &HashMap<String, Ty>) -> Option<Ty> {
         match self.function(found, owner) {
             Callee::Known(sig) => sig.full_ret.clone(),
@@ -3074,7 +3111,7 @@ fn choose(candidates: Vec<&FnSig>) -> Callee<'_> {
             if rest.iter().all(same) {
                 Callee::Known(first)
             } else if candidates.iter().all(|sig| sig.effects.is_empty()) {
-                // Whichever it is, it has no effect.
+                // Every candidate has no effect.
                 Callee::Unknown
             } else {
                 Callee::Ambiguous
@@ -3088,7 +3125,7 @@ fn choose(candidates: Vec<&FnSig>) -> Callee<'_> {
 struct Implemented(Vec<(Vec<String>, String)>);
 
 impl Implemented {
-    // What cannot be read is said by the check of its code.
+    // The check of the code reports what cannot be parsed.
     fn in_text(&mut self, text: &str) {
         if let Ok(file) = syn::parse_str::<syn::File>(text) {
             self.visit_file(&file);
@@ -3114,7 +3151,7 @@ impl<'ast> Visit<'ast> for Implemented {
     }
 }
 
-/// The code of an item that rsfx passes on as it is.
+/// The code of an item that rsfx passes through unchanged.
 struct RawCode<'t> {
     text: &'t str,
     /// The line the text starts on.
@@ -3165,14 +3202,14 @@ impl RawCode<'_> {
             nameless: true,
             is_contract: false,
             raw_at: None,
-            made_by: None,
+            expanded_from: None,
         }
     }
 
     fn value(&self, name: &impl Spanned, value: &impl Spanned) -> Placed<'static> {
         let body = format!("{{ {} }}", self.slice(value.span()));
         let mut placed = self.code(self.slice(name.span()), body, value.span());
-        // It has a `{ ` that the text has not.
+        // The `{ ` added above is not in the source text.
         placed.raw_at = value.span().byte_range().start.checked_sub(2);
         placed
     }
@@ -3199,7 +3236,8 @@ impl RawCode<'_> {
     }
 }
 
-/// What a function checks when it is called and when it gives back; it runs, and has no effect.
+/// The contracts of a function, as code. They run when it is called and when it returns, and have
+/// no effect.
 fn contracts_of<'a>(placed: &Placed<'a>) -> Vec<Placed<'a>> {
     placed
         .func
@@ -3211,7 +3249,7 @@ fn contracts_of<'a>(placed: &Placed<'a>) -> Vec<Placed<'a>> {
                 line: contract.span.line,
                 module: &placed.module,
             };
-            let body = format!("{{ {} }}", contract.read_through());
+            let body = format!("{{ {} }}", contract.expr_without_old());
             let mut code = raw.code(
                 placed.func.name.clone(),
                 body,
@@ -3225,10 +3263,10 @@ fn contracts_of<'a>(placed: &Placed<'a>) -> Vec<Placed<'a>> {
         .collect()
 }
 
-/// The contracts of a function as code that is handed what the function is, and `result`.
+/// The contracts of a function as code that takes the function's parameters, and `result`.
 pub fn contracts_with_args<'a>(placed: &Placed<'a>) -> Vec<Placed<'a>> {
     let func = &*placed.func;
-    // A `where` clause may stand behind the type.
+    // A `where` clause may follow the type.
     let given = func.return_type.as_deref().and_then(|text| {
         let first = |input: ParseStream<'_>| {
             let ty: syn::Type = input.parse()?;
@@ -3249,11 +3287,11 @@ pub fn contracts_with_args<'a>(placed: &Placed<'a>) -> Vec<Placed<'a>> {
         let mut code = placed.clone();
         code.is_contract = true;
         let func = code.func.to_mut();
-        // `requires` speaks of what is there before there is a `result`.
+        // `requires` cannot refer to `result`, which does not exist yet.
         if contract.kind != ContractKind::Requires {
             func.params = format!("{params}{comma} result: {given})");
         }
-        func.body = format!("{{ {} }}", contract.read_through());
+        func.body = format!("{{ {} }}", contract.expr_without_old());
         (func.span, func.body_span) = (contract.span, contract.span);
         func.contracts.clear();
         code
@@ -3287,7 +3325,7 @@ pub fn thread_locals(mac: &syn::Macro) -> Vec<syn::ItemStatic> {
     {
         return Vec::new();
     }
-    // The `;` behind the last one may be left out.
+    // The `;` after the last one may be omitted.
     let mut tokens = mac.tokens.clone();
     tokens.extend([TokenTree::Punct(proc_macro2::Punct::new(
         ';',
@@ -3305,7 +3343,7 @@ pub fn thread_locals(mac: &syn::Macro) -> Vec<syn::ItemStatic> {
     parser.parse2(tokens).unwrap_or_default()
 }
 
-/// Whether one of these holds (`None`: not known, unless another one says it).
+/// Whether any of these holds (`None`: unknown, unless another one is true).
 pub fn any_of(all: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
     let mut any = Some(false);
     for one in all {
@@ -3318,7 +3356,7 @@ pub fn any_of(all: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
     any
 }
 
-/// Whether all of these hold (`None`: not known, unless one says that it does not).
+/// Whether all of these hold (`None`: unknown, unless one is false).
 fn all_of(all: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
     any_of(all.into_iter().map(|one| one.map(|holds| !holds))).map(|any| !any)
 }
@@ -3330,7 +3368,7 @@ fn type_params(generics: &syn::Generics) -> Vec<String> {
         .collect()
 }
 
-/// Whether a port of this type may be changed: it is owned, or behind `&mut`.
+/// Whether a port of this type may be mutated: it is owned, or behind `&mut`.
 fn may_change(ty: &syn::Type, names: &[String]) -> bool {
     let shared = matches!(ty, syn::Type::Reference(ty) if ty.mutability.is_none());
     !shared || names.iter().any(|name| name == "mut")
@@ -3360,32 +3398,31 @@ fn read_items(text: &str) -> syn::Result<Vec<syn::Item>> {
     syn::parse_str::<syn::File>(text).map(|file| file.items)
 }
 
-/// The globs a name is followed through, by how many of the last names of the path there were from
-/// the name each brings on: the innermost module that has all the modules they are written in.
-/// All of them are inside of a module just when that one is, and one module for each length keeps
-/// the ways through a program few.
-type Brought = BTreeMap<usize, String>;
+/// The globs along a path, keyed by the number of trailing segments from the name each glob
+/// imports: the value is the innermost module that contains all the modules the globs are written
+/// in. All of those modules are inside a module exactly when this one is, and one module per
+/// length keeps the number of search states small.
+type GlobsOnPath = BTreeMap<usize, String>;
 
-/// What [`Symbols::follow`] has been to: module, path, the globs on the way, and what
-/// [`Asked::outside`] says.
-type Seen = (String, Vec<String>, Brought, Option<(String, bool)>);
+/// A state that [`Symbols::resolve_step`] has visited: module, path, the globs along the path, and
+/// the value of [`ReachQuery::outside`].
+type Visited = (String, Vec<String>, GlobsOnPath, Option<(String, bool)>);
 
-/// What [`Symbols::reach`] asks of the way, with what is known of it so far.
+/// The query of [`Symbols::reach`] during resolution, with what is known so far.
 #[derive(Clone)]
-struct Asked<'h> {
-    /// Who asks: the modules inside of it and around it are free.
+struct ReachQuery<'h> {
+    /// The module that asks: its submodules and enclosing modules are free.
     home: &'h str,
     last: Last,
-    /// The first module on the way that is not free, with whether a `use` outside of `home` led
-    /// there.
+    /// The first module entered that is not free, with whether a `use` outside of `home` led to it.
     outside: Option<(String, bool)>,
-    /// Whether a `use` outside of `home` was followed.
+    /// Whether a `use` outside of `home` was resolved.
     used: bool,
 }
 
-impl Asked<'_> {
-    /// Where the way leads to, if it ends here.
-    fn answer(&self) -> Reach {
+impl ReachQuery<'_> {
+    /// The result, if resolution ends here.
+    fn reach(&self) -> Reach {
         match &self.outside {
             Some((module, by_use)) => Reach::Outside {
                 module: module.clone(),
@@ -3396,64 +3433,66 @@ impl Asked<'_> {
     }
 }
 
-/// How far a name was followed.
+/// The state of a path resolution.
 #[derive(Default, Clone)]
-struct Way<'h> {
-    /// `None` where it is not [`Symbols::reach`] that asks.
-    asked: Option<Asked<'h>>,
+struct Resolution<'h> {
+    /// `None` when the caller is not [`Symbols::reach`].
+    query: Option<ReachQuery<'h>>,
     steps: usize,
-    /// How long the path was when its beginning was last known, or guessed.
+    /// The length of the path when its first name was last known or guessed.
     len: usize,
-    /// How often a glob was put before a beginning that is not known.
-    guesses: usize,
-    /// Whether an alias ends it.
+    /// How many times the path of a glob was prefixed, as a guess, to a first name that is not
+    /// known.
+    glob_guesses: usize,
+    /// Whether resolution stops at a type alias.
     to_alias: bool,
     /// [`Found::by_use`].
     by_use: bool,
-    /// Those on the way.
-    brought: Brought,
+    /// The globs along the path.
+    globs: GlobsOnPath,
 }
 
-impl Way<'_> {
-    /// Note that the path has led into `module`.
+impl Resolution<'_> {
+    /// Records that the path has entered `module`.
     fn enter(&mut self, module: &str) {
-        let Some(asked) = &mut self.asked else {
+        let Some(query) = &mut self.query else {
             return;
         };
-        let is_free = is_within(module, asked.home) || is_within(asked.home, module);
-        if !is_free && asked.outside.is_none() {
-            asked.outside = Some((module.to_string(), asked.used));
+        let is_free = is_within(module, query.home) || is_within(query.home, module);
+        if !is_free && query.outside.is_none() {
+            query.outside = Some((module.to_string(), query.used));
         }
     }
 
-    /// The answer, where an outside module was entered and no name is left that a glob brought:
-    /// the path itself leads there. With such a name, it is not sure that the glob brings it from
-    /// there.
-    fn certain(&self) -> Option<Reach> {
-        let asked = self.asked.as_ref()?;
-        let is_certain = asked.outside.is_some() && self.brought.is_empty();
-        is_certain.then(|| asked.answer())
+    /// The result, once an outside module was entered and no name remains that a glob imported:
+    /// the path itself leads there. With such a name, it is not certain that the glob imports it
+    /// from there.
+    fn certain_reach(&self) -> Option<Reach> {
+        let query = self.query.as_ref()?;
+        let is_certain = query.outside.is_some() && self.globs.is_empty();
+        is_certain.then(|| query.reach())
     }
 
-    /// Note a glob, written in `module`, that brings the first name of a path of this length.
-    fn bring(&mut self, module: &str, length: usize) {
-        let common = self.brought.entry(length);
+    /// Records a glob, written in `module`, that imports the first name of a path of this length.
+    fn add_glob(&mut self, module: &str, length: usize) {
+        let common = self.globs.entry(length);
         let common = common.or_insert_with(|| module.to_string());
         while !is_within(module, common) {
             *common = parent(common).to_string();
         }
     }
 
-    /// Whether a `use` that can be seen in `seen_in` may be followed for the first name of a path
-    /// of this length: all the globs that bring that name must be able to see it.
-    fn sees(&self, seen_in: &str, length: usize) -> bool {
-        let common = self.brought.get(&length);
+    /// Whether a `use` visible in `seen_in` may be resolved for the first name of a path of this
+    /// length: all the globs that import the name must be able to see it.
+    fn can_see(&self, seen_in: &str, length: usize) -> bool {
+        let common = self.globs.get(&length);
         common.is_none_or(|common| is_within(common, seen_in))
     }
 }
 
-/// How far a name is followed through `use`s: enough for any program, and an end for a circle.
-pub const MOST_STEPS: usize = 8;
+/// The maximum number of resolution steps through `use`s: enough for any program, and a bound for
+/// cycles.
+pub const MAX_STEPS: usize = 8;
 
 pub fn submodule(module: &str, name: &str) -> String {
     if module.is_empty() {
@@ -3463,7 +3502,7 @@ pub fn submodule(module: &str, name: &str) -> String {
     }
 }
 
-/// Whether a module is `outer`, or stands inside of it.
+/// Whether a module is `outer`, or is nested in it.
 pub fn is_within(module: &str, outer: &str) -> bool {
     outer.is_empty()
         || module
@@ -3471,7 +3510,7 @@ pub fn is_within(module: &str, outer: &str) -> bool {
             .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
 }
 
-/// The module that what is declared in `module` can be seen in, with all inside of it.
+/// The module in which an item declared in `module` is visible, submodules included.
 pub fn seen_in(vis: &syn::Visibility, module: &str) -> String {
     match vis {
         syn::Visibility::Public(_) => String::new(),
@@ -3480,7 +3519,7 @@ pub fn seen_in(vis: &syn::Visibility, module: &str) -> String {
     }
 }
 
-/// The module that names of modules lead to from `module`, by themselves: no `use` is followed.
+/// The module that a path of module names refers to from `module`, without resolving any `use`.
 pub fn module_at(names: &[String], module: &str) -> String {
     names
         .iter()
@@ -3492,7 +3531,7 @@ pub fn module_at(names: &[String], module: &str) -> String {
         })
 }
 
-/// A name without an `r#` that it does not need: `r#low` is `low`, and `r#match` is no `match`.
+/// A name without an unnecessary `r#`: `r#low` becomes `low`, and `r#match` stays.
 pub fn bare(name: &str) -> &str {
     match name.strip_prefix("r#") {
         Some(rest) if syn::parse_str::<syn::Ident>(rest).is_ok() => rest,
@@ -3500,7 +3539,7 @@ pub fn bare(name: &str) -> &str {
     }
 }
 
-/// The other way to write a name, with an `r#` or without; a keyword has none.
+/// The other spelling of a name, with or without `r#`; a keyword has none.
 fn respelled(name: &str) -> Option<String> {
     let bare = bare(name);
     match name.starts_with("r#") {
@@ -3525,7 +3564,7 @@ pub fn names_of(path: &syn::Path) -> Vec<String> {
     path.segments.iter().map(|s| s.ident.to_string()).collect()
 }
 
-/// The names of a path in an expression: `<Type>::name` is `Type::name`.
+/// The segments of a path in an expression: `<Type>::name` is `Type::name`.
 pub fn names_of_expr(path: &syn::ExprPath) -> Vec<String> {
     let mut names = names_of(&path.path);
     if let Some(on) = &path.qself
@@ -3537,10 +3576,10 @@ pub fn names_of_expr(path: &syn::ExprPath) -> Vec<String> {
     names
 }
 
-/// The trait each type parameter is bound by, where it stands and in the `where` clause.
+/// The trait bounding each type parameter, inline or in the `where` clause.
 fn bounds_of(generics: &syn::Generics) -> HashMap<String, Ty> {
     let mut bounds = HashMap::new();
-    // A parameter may be bound where it stands and in the `where` clause.
+    // A parameter may have bounds inline and in the `where` clause.
     let mut add = |name: String, ty: Ty| {
         if ty.is_known() {
             match bounds.entry(name) {
@@ -3567,7 +3606,7 @@ fn bounds_of(generics: &syn::Generics) -> HashMap<String, Ty> {
     bounds
 }
 
-/// The head of a function, read.
+/// The parsed head of a function.
 pub struct Params {
     pub receiver: Receiver,
     /// `&mut self`.
@@ -3578,7 +3617,7 @@ pub struct Params {
     pub closure_type_params: BTreeSet<String>,
 }
 
-/// The head of a function as Rust (a `where` clause stands behind the type it returns).
+/// The head of a function as Rust (a `where` clause follows the return type).
 pub fn head_of(func: &FnDecl) -> String {
     let ret = func.return_type.as_deref().unwrap_or("()");
     format!("fn f{}{} -> {ret} {{}}", func.generics, func.params)
@@ -3612,21 +3651,21 @@ fn closure_type_params_of(generics: &syn::Generics) -> BTreeSet<String> {
     set
 }
 
-/// An item of an `extern "C" { .. }` as if no `safe` or `unsafe` stood before it: `syn` leaves
-/// those with a `safe`, and a `static` with an `unsafe`, unread.
+/// An item of an `extern "C" { .. }` as if it had no `safe` or `unsafe`: `syn` does not parse an
+/// item with `safe`, nor a `static` with `unsafe`.
 pub fn foreign_item(item: &syn::ForeignItem) -> Cow<'_, syn::ForeignItem> {
     let syn::ForeignItem::Verbatim(tokens) = item else {
         return Cow::Borrowed(item);
     };
     let mut tokens: Vec<TokenTree> = tokens.clone().into_iter().collect();
-    // The first of these words: it stands before any name, and those of an attribute or of a
-    // `pub(in ..)` are in a group.
+    // The first of these words: it precedes any name, and the ones in an attribute or in a
+    // `pub(in ..)` are inside a group.
     let qualifier = |token: &TokenTree| matches!(token, TokenTree::Ident(word) if word == "safe" || word == "unsafe");
     let Some(at) = tokens.iter().position(qualifier) else {
         return Cow::Borrowed(item);
     };
     tokens.remove(at);
-    // What is still not read is what `rustc` refuses, such as a function with a body.
+    // What still does not parse is rejected by `rustc`, such as a function with a body.
     match syn::parse2::<syn::ForeignItem>(tokens.into_iter().collect()) {
         Ok(syn::ForeignItem::Verbatim(_)) | Err(_) => Cow::Borrowed(item),
         Ok(read) => Cow::Owned(read),
@@ -3674,8 +3713,8 @@ mod tests {
     use crate::domain::parser::parse_program;
 
     #[test]
-    fn a_foreign_item_is_read_as_without_its_safe_or_unsafe() {
-        // Its kind, name, visibility and number of attributes; `None` where it is not read.
+    fn a_foreign_item_is_parsed_as_without_its_safe_or_unsafe() {
+        // Its kind, name, visibility and number of attributes; `None` where it does not parse.
         let read = |text: &str| {
             let item: syn::ForeignItem = syn::parse_str(text).unwrap();
             match &*foreign_item(&item) {
@@ -3719,8 +3758,8 @@ mod tests {
     }
 
     #[test]
-    fn a_call_among_members_is_looked_at_where_its_macro_is_of_the_program() {
-        // What a program is made of before a macro is followed: each call is one value.
+    fn a_member_macro_call_is_code_only_if_the_macro_is_local() {
+        // The code of a program before macro expansion: each call is one value.
         let values = |src: &str| -> Vec<(String, Option<String>)> {
             let program = parse_program(src).unwrap();
             let symbols = Symbols::of(&program);
@@ -3738,7 +3777,7 @@ mod tests {
         ] {
             let of = |name: &str| values(&format!("{m}{}", block.replace("NAME", name)));
             assert_eq!(of("m"), [("m".to_string(), Some(owner.to_string()))]);
-            // Nothing is known of what one of another crate makes.
+            // Nothing is known about the expansion of a macro of another crate.
             assert!(of("other::made").is_empty(), "{block}");
         }
     }
@@ -3783,33 +3822,33 @@ mod app {
     }
 
     #[test]
-    fn a_path_is_followed_to_the_first_module_that_is_not_free() {
+    fn a_path_is_resolved_to_the_first_module_that_is_not_free() {
         let symbols = Symbols::of(&parse_program(PROGRAM).unwrap());
         for (path, home, want) in [
             ("crate::low::f", "app", outside("low", false)),
             ("super::low::T", "app", outside("low", false)),
-            // By `use super::*;`, which brings the module.
+            // By `use super::*;`, which imports the module.
             ("low::T", "app", outside("low", false)),
             // By a `use` of the root.
             ("crate::f", "app", outside("low", true)),
             ("f", "app", outside("low", true)),
-            // Of the module it has the name of.
+            // Of the module with the same name.
             ("crate::act", "app", outside("act", true)),
             // By a glob of the root.
             ("T", "app", outside("low", true)),
             ("Way::Few", "app", outside("low", true)),
             ("Few", "app", outside("low", true)),
             ("Kind", "app", outside("low", true)),
-            // A module that says it again has it.
+            // A module that re-exports it has it.
             ("crate::face::f", "app", outside("face", false)),
-            // What the root declares is its own, an alias, too.
+            // What the root declares is its own, including an alias.
             ("crate::Id", "app", Reach::Free),
             ("crate::app::own", "app", Reach::Free),
             ("self::own", "app", Reach::Free),
             // No glob of the root can see these.
             ("private", "app", Reach::Unknown),
             ("Result", "app", Reach::Unknown),
-            // Nothing of the program.
+            // Not an item of the program.
             ("u8", "app", Reach::Unknown),
             ("Some", "app", Reach::Unknown),
             ("std::io::Read", "app", Reach::Unknown),
@@ -3818,29 +3857,29 @@ mod app {
             ("crate::out::low::h", "out::app", outside("out::low", false)),
             ("super::low::h", "out::app", outside("out::low", false)),
         ] {
-            let said = symbols.reach(&names(path), home, &Imports::default(), home, Last::Item);
-            assert_eq!(said, want, "`{path}` as seen from `{home}`");
+            let reach = symbols.reach(&names(path), home, &Imports::default(), home, Last::Item);
+            assert_eq!(reach, want, "`{path}` as seen from `{home}`");
         }
     }
 
     #[test]
-    fn a_use_that_starts_with_the_name_it_brings() {
+    fn a_use_that_starts_with_the_name_it_imports() {
         let program = "mod low { pub fn low() {} pub fn f() {} }\n\
             mod app { use super::*; use low::low; use anyhow::anyhow; }";
         let symbols = Symbols::of(&parse_program(program).unwrap());
         for (path, last, want) in [
-            // The `use` itself: its `low` is the module that the glob brings.
+            // The `use` itself: its `low` is the module that the glob imports.
             ("low::low", Last::Module, outside("low", false)),
             ("low::f", Last::Item, outside("low", false)),
-            // It is said at the `use`.
+            // It is reported at the `use`.
             ("low", Last::Item, Reach::Free),
             ("anyhow::anyhow", Last::Module, Reach::Unknown),
             ("anyhow::Result", Last::Item, Reach::Unknown),
             ("anyhow", Last::Item, Reach::Unknown),
         ] {
             let none = Imports::default();
-            let said = symbols.reach(&names(path), "app", &none, "app", last);
-            assert_eq!(said, want, "`{path}`");
+            let reach = symbols.reach(&names(path), "app", &none, "app", last);
+            assert_eq!(reach, want, "`{path}`");
         }
     }
 
@@ -3853,13 +3892,13 @@ mod app {
             ("crate::app", Reach::Free),
         ] {
             let none = Imports::default();
-            let said = symbols.reach(&names(path), "app", &none, "app", Last::Module);
-            assert_eq!(said, want, "`{path}`");
+            let reach = symbols.reach(&names(path), "app", &none, "app", Last::Module);
+            assert_eq!(reach, want, "`{path}`");
         }
     }
 
     #[test]
-    fn a_use_inside_is_followed_unless_it_leads_outside_itself() {
+    fn an_inner_use_is_resolved_unless_it_imports_from_outside() {
         let program = r#"
 mod low { pub fn f() {} }
 mod r#deep { pub fn f() {} }
@@ -3878,13 +3917,13 @@ mod app {
             ("crate::r#low::f", outside("low", false)),
             ("crate::deep::f", outside("r#deep", false)),
         ] {
-            let said = symbols.reach(&names(path), "app", &none, "app", Last::Item);
-            assert_eq!(said, want, "`{path}`");
+            let reach = symbols.reach(&names(path), "app", &none, "app", Last::Item);
+            assert_eq!(reach, want, "`{path}`");
         }
     }
 
     #[test]
-    fn what_a_use_of_a_body_brings_is_said_at_the_use() {
+    fn an_import_by_a_use_in_a_body_is_reported_at_the_use() {
         let symbols = Symbols::of(&parse_program(PROGRAM).unwrap());
         let mut uses = Imports::default();
         uses.names.insert("f".to_string(), names("crate::low::f"));
@@ -3893,14 +3932,14 @@ mod app {
         // `out::app` has no `use` of its own.
         for (path, want) in [
             ("f", Reach::Free),
-            // `use super::*;` is followed to what is around.
+            // `use super::*;` is resolved to the enclosing module.
             ("g", Reach::Free),
             ("low::h", outside("out::low", false)),
-            // The other glob leads outside, and is not followed.
+            // The other glob imports from outside, and is not resolved.
             ("Kind", Reach::Unknown),
         ] {
-            let said = symbols.reach(&names(path), "out::app", &uses, "out::app", Last::Item);
-            assert_eq!(said, want, "`{path}`");
+            let reach = symbols.reach(&names(path), "out::app", &uses, "out::app", Last::Item);
+            assert_eq!(reach, want, "`{path}`");
         }
     }
 }

@@ -1,8 +1,8 @@
-// What Verus proves, and what it is not given.
+// What Verus verifies, and which functions it is not given.
 
 const MOST: u64 = 100;
 
-/// Without the `requires`, `n + 1` may overflow, and Verus says so.
+/// Without the `requires`, `n + 1` may overflow, and Verus reports it.
 fn half_up(n: u64) -> u64
     requires n < 1_000
     ensures result * 2 >= n
@@ -16,19 +16,19 @@ fn cap(n: u64) -> u64
     if n > MOST { MOST } else { n }
 }
 
-/// It has no contract, so nothing is known of what it gives.
+/// It has no contract, so nothing is assumed about its return value.
 fn scaled(n: u64) -> u64 {
     n / 3
 }
 
-/// Holds by what `cap` promises, whatever `scaled` gives.
+/// Verified from the `ensures` of `cap`, whatever `scaled` returns.
 fn limited(n: u64) -> u64
     ensures result <= MOST
 {
     cap(scaled(n))
 }
 
-/// It prints, so it is not given to Verus. Its `requires` is checked when it runs.
+/// It prints, so it is not given to Verus. Its `requires` is checked at run time.
 fn show(n: u64)
     with { Console }
     requires n <= MOST

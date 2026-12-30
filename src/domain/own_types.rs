@@ -1,5 +1,6 @@
-//! How `rsfx test` comes to values of the program's own types: through what others may make them
-//! with, so that no value is tried that the program itself could not hold.
+//! How `rsfx test` constructs values of the program's own types: through the constructors, fields,
+//! and methods that other code may use, so that it never tests a value that the program itself could
+//! not construct.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -7,14 +8,14 @@ use quote::ToTokens;
 
 use crate::domain::ast::{FnDecl, Item, Program};
 use crate::domain::cfg::{self, Pred};
-use crate::domain::fitted::{Fitted, bounds_on, type_for};
+use crate::domain::fitted::{Instantiation, bounds_on, type_for};
 use crate::domain::macros::expanded;
 use crate::domain::symbols::{Symbols, head_of, names_of, submodule};
 
 /// A type by its module and name.
 type Key = (String, String);
 
-/// How often a `type Name = ..;` is followed.
+/// The maximum depth of `type Name = ..;` aliases that are resolved.
 const MOST_ALIASES: usize = 8;
 
 /// The types of the standard library that need no `use`.
@@ -23,13 +24,13 @@ const PRELUDE: [&str; 21] = [
     "char", "String", "Option", "Vec", "Box", "Result", "u128", "i128",
 ];
 
-/// How a value is handed to who takes it.
+/// How an argument is passed: by value or by reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Handed {
+pub enum PassBy {
     Value,
-    Lent,
+    Ref,
     /// `&mut`
-    LentMut,
+    RefMut,
 }
 
 /// How a generated function argument transforms the sampled value before returning it.
@@ -46,74 +47,74 @@ enum FnReturn {
     LeakSlice,
 }
 
-/// What is made for an argument: `Vec<T>` for `&[T]`, `T` for `impl Into<T>`.
+/// The value to generate for a parameter: a `Vec<T>` for `&[T]`, a `T` for `impl Into<T>`.
 #[derive(Clone)]
-pub struct Given {
-    pub made: syn::Type,
-    pub handed: Handed,
-    /// The type under which the argument is known, as far as one can be written.
-    pub seen_as: String,
-    /// How many arguments it takes, if it is a function.
-    takes: Option<usize>,
+pub struct ParamGen {
+    pub generated: syn::Type,
+    pub pass_by: PassBy,
+    /// The type of the argument's `let` binding, as far as it can be written.
+    pub binding_ty: String,
+    /// The number of parameters, if the argument is a function.
+    arity: Option<usize>,
     /// Return-value adaptation for generated function arguments.
     fn_return: FnReturn,
 }
 
-impl Given {
+impl ParamGen {
     pub fn of(ty: &syn::Type) -> Self {
-        let value = |made: syn::Type| Self {
-            seen_as: made.to_token_stream().to_string(),
-            made,
-            handed: Handed::Value,
-            takes: None,
+        let value = |generated: syn::Type| Self {
+            binding_ty: generated.to_token_stream().to_string(),
+            generated,
+            pass_by: PassBy::Value,
+            arity: None,
             fn_return: FnReturn::Direct,
         };
-        let (behind, handed) = match ty {
-            syn::Type::Reference(lent) if lent.mutability.is_some() => {
-                (&*lent.elem, Handed::LentMut)
+        let (referent, pass_by) = match ty {
+            syn::Type::Reference(reference) if reference.mutability.is_some() => {
+                (&*reference.elem, PassBy::RefMut)
             }
-            syn::Type::Reference(lent) => (&*lent.elem, Handed::Lent),
-            _ => (ty, Handed::Value),
+            syn::Type::Reference(reference) => (&*reference.elem, PassBy::Ref),
+            _ => (ty, PassBy::Value),
         };
-        if let Some((made, takes, seen_as, fn_return)) = function(behind, handed) {
+        if let Some((generated, arity, binding_ty, fn_return)) = function(referent, pass_by) {
             return Self {
-                made,
-                handed,
-                seen_as,
-                takes: Some(takes),
+                generated,
+                pass_by,
+                binding_ty,
+                arity: Some(arity),
                 fn_return,
             };
         }
         match ty {
             syn::Type::Paren(inner) => Self::of(&inner.elem),
             syn::Type::Group(inner) => Self::of(&inner.elem),
-            syn::Type::Reference(lent) if !is_static(lent) => {
-                let mut seen_as = lent.clone();
-                seen_as.lifetime = None;
+            syn::Type::Reference(reference) if !is_static(reference) => {
+                let mut binding_ty = reference.clone();
+                binding_ty.lifetime = None;
                 Self {
-                    made: match &*lent.elem {
-                        syn::Type::Slice(row) => {
-                            let of = &row.elem;
+                    generated: match &*reference.elem {
+                        syn::Type::Slice(slice) => {
+                            let of = &slice.elem;
                             syn::parse_quote!(::std::vec::Vec<#of>)
                         }
                         syn::Type::Path(path) if path.path.is_ident("str") => {
                             syn::parse_quote!(String)
                         }
-                        // What stands for it is made in its place.
+                        // Generate the concrete type that replaces the `impl Trait`.
                         of @ syn::Type::ImplTrait(_) => {
                             let of = Self::of(of);
-                            *seen_as.elem = of.made.clone();
-                            of.made
+                            *binding_ty.elem = of.generated.clone();
+                            of.generated
                         }
                         of => of.clone(),
                     },
-                    handed: if lent.mutability.is_some() {
-                        Handed::LentMut
+                    pass_by: if reference.mutability.is_some() {
+                        PassBy::RefMut
                     } else {
-                        Handed::Lent
+                        PassBy::Ref
                     },
-                    seen_as: seen_as.to_token_stream().to_string(),
-                    takes: None,
+                    binding_ty: binding_ty.to_token_stream().to_string(),
+                    arity: None,
                     fn_return: FnReturn::Direct,
                 }
             }
@@ -125,17 +126,17 @@ impl Given {
         }
     }
 
-    /// A made value as it is handed over.
-    pub fn hand(&self, name: &str) -> String {
-        let name = &match self.takes {
+    /// The expression that passes the generated value `name` as the argument.
+    pub fn pass(&self, name: &str) -> String {
+        let name = &match self.arity {
             None => name.to_string(),
-            Some(takes) => {
-                let args: Vec<String> = (0..takes).map(|at| format!("__rsfx_a{at}")).collect();
+            Some(arity) => {
+                let args: Vec<String> = (0..arity).map(|at| format!("__rsfx_a{at}")).collect();
                 let keys: String = args
                     .iter()
                     .map(|arg| format!("(&&crate::__RsfxKey(&{arg})).key(), "))
                     .collect();
-                let call = format!("{name}.give(&[{keys}])");
+                let call = format!("{name}.call(&[{keys}])");
                 let body = match self.fn_return {
                     FnReturn::Direct => call,
                     FnReturn::OkWrap => format!("::std::result::Result::Ok({call})"),
@@ -155,30 +156,30 @@ impl Given {
                 )
             }
         };
-        match self.handed {
-            Handed::Value => name.to_string(),
-            Handed::Lent => format!("&{name}"),
-            Handed::LentMut => format!("&mut {name}"),
+        match self.pass_by {
+            PassBy::Value => name.to_string(),
+            PassBy::Ref => format!("&{name}"),
+            PassBy::RefMut => format!("&mut {name}"),
         }
     }
 
-    /// The argument by its name, for who asks about it.
+    /// The `let` statement that binds the argument to its pattern, for a `requires` to use.
     pub fn bind(&self, pattern: &str, name: &str) -> String {
-        let value = self.hand(name);
-        let lend = if self.takes.is_some() && self.handed == Handed::Value {
+        let value = self.pass(name);
+        let borrow = if self.arity.is_some() && self.pass_by == PassBy::Value {
             "&mut "
         } else {
             ""
         };
-        format!("let {pattern}: {} = {lend}{value}; ", self.seen_as)
+        format!("let {pattern}: {} = {borrow}{value}; ", self.binding_ty)
     }
 }
 
-/// Of `impl Fn(A) -> R` or `dyn Fn(A) -> R`: what is made for it, how many arguments it takes,
-/// the type of a reference to it, and how its return value is adapted.
-fn function(ty: &syn::Type, handed: Handed) -> Option<(syn::Type, usize, String, FnReturn)> {
+/// For `impl Fn(A) -> R` or `dyn Fn(A) -> R`, returns the type to generate, the number of
+/// parameters, the type of a reference to it, and how to adapt its return value.
+fn function(ty: &syn::Type, pass_by: PassBy) -> Option<(syn::Type, usize, String, FnReturn)> {
     let bounds = match ty {
-        syn::Type::Paren(inner) => return function(&inner.elem, handed),
+        syn::Type::Paren(inner) => return function(&inner.elem, pass_by),
         syn::Type::ImplTrait(ty) => &ty.bounds,
         syn::Type::TraitObject(ty) => &ty.bounds,
         _ => return None,
@@ -200,21 +201,21 @@ fn function(ty: &syn::Type, handed: Handed) -> Option<(syn::Type, usize, String,
         }
     }
     let of = of?;
-    let gives = match &of.output {
+    let output = match &of.output {
         syn::ReturnType::Default => syn::parse_quote!(()),
         syn::ReturnType::Type(_, ty) => (**ty).clone(),
     };
-    let (made_inner, fn_return, seen_gives) = adapt_fn_return(&gives);
+    let (generated_output, fn_return, binding_output) = adapt_fn_return(&output);
     let inputs = &of.inputs;
-    let seen_as = match handed {
-        Handed::Lent => quote::quote!(&dyn Fn(#inputs) -> #seen_gives),
-        _ => quote::quote!(&mut dyn FnMut(#inputs) -> #seen_gives),
+    let binding_ty = match pass_by {
+        PassBy::Ref => quote::quote!(&dyn Fn(#inputs) -> #binding_output),
+        _ => quote::quote!(&mut dyn FnMut(#inputs) -> #binding_output),
     }
     .to_string();
     Some((
-        syn::parse_quote!(crate::__RsfxFn<#made_inner>),
+        syn::parse_quote!(crate::__RsfxFn<#generated_output>),
         of.inputs.len(),
-        seen_as,
+        binding_ty,
         fn_return,
     ))
 }
@@ -224,14 +225,15 @@ fn adapt_fn_return(ty: &syn::Type) -> (syn::Type, FnReturn, syn::Type) {
     match ty {
         syn::Type::Paren(inner) => adapt_fn_return(&inner.elem),
         syn::Type::Group(inner) => adapt_fn_return(&inner.elem),
-        syn::Type::Reference(lent) if lent.mutability.is_none() => match &*lent.elem {
+        syn::Type::Reference(reference) if reference.mutability.is_none() => match &*reference.elem
+        {
             syn::Type::Path(path) if path.path.is_ident("str") => (
                 syn::parse_quote!(String),
                 FnReturn::LeakStr,
                 syn::parse_quote!(&'static str),
             ),
-            syn::Type::Slice(row) => {
-                let elem = &row.elem;
+            syn::Type::Slice(slice) => {
+                let elem = &slice.elem;
                 (
                     syn::parse_quote!(::std::vec::Vec<#elem>),
                     FnReturn::LeakSlice,
@@ -267,62 +269,65 @@ fn adapt_fn_return(ty: &syn::Type) -> (syn::Type, FnReturn, syn::Type) {
     }
 }
 
-/// Whether it is lent for good: such a value is made and never given back.
-fn is_static(lent: &syn::TypeReference) -> bool {
-    lent.mutability.is_none()
-        && lent
+/// Whether the reference is a shared `&'static` one: `rsfx test` leaks a generated value to make it.
+fn is_static(reference: &syn::TypeReference) -> bool {
+    reference.mutability.is_none()
+        && reference
             .lifetime
             .as_ref()
             .is_some_and(|lifetime| lifetime.ident == "static")
 }
 
-/// One way to a value of a type.
-struct Way {
+/// A way to construct a value of a type: a constructor, a struct literal, an enum variant, or a
+/// method that takes a value of the type.
+#[derive(Clone)]
+struct Constructor {
     /// `Name::new`, `Name`, `Name::Variant`.
     path: String,
-    /// The types it is given: `::<u64>`.
-    given: String,
-    /// The fields it names, if it names them.
+    /// The generic arguments of the call: `::<u64>`.
+    turbofish: String,
+    /// The names of the fields, for a struct literal with named fields.
     fields: Option<Vec<String>>,
     /// Whether it is written without arguments: `Name::Variant`.
     is_unit: bool,
-    args: Vec<Given>,
-    /// What stands behind the call, to come to the value.
-    after: &'static str,
-    /// Whether it may refuse what it is given.
-    may_refuse: bool,
-    /// Whether it goes on from a value of the type, its first argument: a method.
-    is_step: bool,
+    args: Vec<ParamGen>,
+    /// The suffix of the call that gets the value out of its return type: `?` or `.ok()?`.
+    suffix: &'static str,
+    /// Whether the call may fail on its arguments.
+    is_fallible: bool,
+    /// Whether it is a method: its first argument is a value of the type.
+    is_method: bool,
 }
 
-struct Own {
+struct OwnType {
     cfg: String,
-    /// `<T: Clone, const N: usize>` and `<'static, T, N>`, with the names of the types in it.
+    /// `<T: Clone, const N: usize>` and `<'static, T, N>`, with the names of the type parameters.
     generics: String,
     args: String,
     /// ` where T: Ord`
-    asked: String,
+    where_clause: String,
     params: Vec<String>,
-    /// Which of those must be more than the type itself asks, for there to be a way.
-    strict: BTreeSet<usize>,
-    ways: Vec<Way>,
-    /// Why there is none.
-    why: Option<String>,
+    /// The indices of the type parameters that a constructor bounds more than the type declaration
+    /// does.
+    extra_bounded: BTreeSet<usize>,
+    constructors: Vec<Constructor>,
+    /// Why no value of the type can be generated.
+    reason: Option<String>,
 }
 
-/// What must be made to make a value of some type.
+/// The types of the program that are needed to construct a value of some type.
 #[derive(Default, Clone)]
 struct Needs {
     own: BTreeSet<Key>,
-    /// Those that may be left out: what stands in an `Option` or a `Vec`.
-    may_lack: BTreeSet<Key>,
+    /// Those that a value can do without: type arguments of an `Option` or a `Vec`.
+    optional: BTreeSet<Key>,
 }
 
 pub struct OwnTypes<'a> {
     symbols: &'a Symbols,
-    types: BTreeMap<Key, Own>,
+    types: BTreeMap<Key, OwnType>,
     aliases: HashMap<Key, syn::Type>,
-    /// How far each type is from one that needs no other.
+    /// The depth of each type: 0 for a type that needs no other type of the program.
     ranks: BTreeMap<Key, usize>,
 }
 
@@ -334,61 +339,69 @@ impl<'a> OwnTypes<'a> {
             aliases: HashMap::new(),
             ranks: BTreeMap::new(),
         };
-        let made = expanded(program);
+        let expansion = expanded(program);
         let mut found = Found::default();
-        found.module(&made.program, program, "");
+        found.module(&expansion.program, program, "");
         found.settle();
         for (key, ty) in &found.types {
             own.types.insert(
                 key.clone(),
-                ty.read(&key.1, found.makers.get(key).map_or(&[], Vec::as_slice)),
+                ty.read(
+                    &key.1,
+                    found.constructors.get(key).map_or(&[], Vec::as_slice),
+                ),
             );
         }
-        for key in found.twice {
-            let why = "it is there in more than one form".to_string();
-            own.types.insert(key, Own::none(String::new(), Some(why)));
+        for key in found.duplicates {
+            let reason = "it has more than one definition".to_string();
+            own.types
+                .insert(key, OwnType::none(String::new(), Some(reason)));
         }
         own.aliases = found.aliases;
         own.settle();
         own
     }
 
-    /// Leaves the ways that come to an end.
+    /// Keeps the constructors whose recursion terminates.
     fn settle(&mut self) {
         let keys: Vec<Key> = self.types.keys().cloned().collect();
         let mut needs: BTreeMap<Key, Vec<Result<Needs, String>>> = BTreeMap::new();
         for key in &keys {
-            let of_way = |way: &Way| {
+            let needs_of = |ctor: &Constructor| {
                 let mut all = Needs::default();
-                for (at, arg) in way.args.iter().enumerate() {
-                    let of_arg = |ty: String| match &way.fields {
-                        Some(fields) => format!("its `{}` is a `{ty}`", fields[at]),
-                        None => format!("`{}` takes a `{ty}`", way.path),
+                for (at, arg) in ctor.args.iter().enumerate() {
+                    let of_arg = |ty: String| match &ctor.fields {
+                        Some(fields) => format!("field `{}` has type `{ty}`", fields[at]),
+                        None if ctor.is_method => {
+                            format!("method `{}` takes a `{ty}`", ctor.path)
+                        }
+                        None => format!("constructor `{}` takes a `{ty}`", ctor.path),
                     };
-                    self.needs(&arg.made, key, false, 0, &mut all)
+                    self.needs(&arg.generated, key, false, 0, &mut all)
                         .map_err(of_arg)?;
                 }
                 Ok(all)
             };
             needs.insert(
                 key.clone(),
-                self.types[key].ways.iter().map(of_way).collect(),
+                self.types[key].constructors.iter().map(needs_of).collect(),
             );
         }
         let mut alive: BTreeSet<Key> = keys.iter().cloned().collect();
         let ranks = loop {
-            let is_way = |way: &&Needs| {
-                way.own
+            let is_usable = |needs: &&Needs| {
+                needs
+                    .own
                     .iter()
-                    .chain(&way.may_lack)
+                    .chain(&needs.optional)
                     .all(|key| alive.contains(key))
             };
             let mut ranks: BTreeMap<Key, usize> = BTreeMap::new();
             loop {
                 let mut more = Vec::new();
                 for key in alive.iter().filter(|key| !ranks.contains_key(*key)) {
-                    let ways = needs[key].iter().flatten().filter(is_way);
-                    let rank = ways.filter_map(|way| rank_of(way, &ranks)).min();
+                    let usable = needs[key].iter().flatten().filter(is_usable);
+                    let rank = usable.filter_map(|needs| rank_of(needs, &ranks)).min();
                     more.extend(rank.map(|rank| (key.clone(), rank)));
                 }
                 if more.is_empty() {
@@ -405,60 +418,62 @@ impl<'a> OwnTypes<'a> {
             let Some(own) = self.types.get_mut(key) else {
                 continue;
             };
-            let of_ways = needs.remove(key).unwrap_or_default();
-            let first = of_ways.iter().find_map(|way| match way {
-                Err(why) => Some(why.clone()),
-                Ok(way) => {
-                    let missing = way
+            let of_constructors = needs.remove(key).unwrap_or_default();
+            let first = of_constructors.iter().find_map(|needs| match needs {
+                Err(reason) => Some(reason.clone()),
+                Ok(needs) => {
+                    let missing = needs
                         .own
                         .iter()
-                        .chain(&way.may_lack)
+                        .chain(&needs.optional)
                         .find(|key| !ranks.contains_key(*key));
                     missing.map(|(_, name)| match *name == key.1 {
-                        true => "to make one takes another".to_string(),
-                        false => format!("it needs a `{name}`"),
+                        true => "it is recursive and has no base case".to_string(),
+                        false => format!("it requires a `{name}`"),
                     })
                 }
             });
-            let mut fits = of_ways.iter().map(|way| {
-                way.as_ref().is_ok_and(|way| {
-                    way.own
+            let mut fits = of_constructors.iter().map(|needs| {
+                needs.as_ref().is_ok_and(|needs| {
+                    needs
+                        .own
                         .iter()
-                        .chain(&way.may_lack)
+                        .chain(&needs.optional)
                         .all(|key| ranks.contains_key(key))
                 })
             });
-            own.ways.retain(|_| fits.next().unwrap_or(false));
-            if own.ways.is_empty() && own.why.is_none() {
-                own.why = first;
+            own.constructors.retain(|_| fits.next().unwrap_or(false));
+            if own.constructors.is_empty() && own.reason.is_none() {
+                own.reason = first;
             }
         }
         self.ranks = ranks;
     }
 
-    /// What a value of a type needs; `Err` with the type there is no way to.
+    /// Adds the types that a value of `ty` needs to `all`; `Err` with the type that cannot be
+    /// generated.
     fn needs(
         &self,
         ty: &syn::Type,
         at: &Key,
-        may_lack: bool,
+        optional: bool,
         depth: usize,
         all: &mut Needs,
     ) -> Result<(), String> {
-        let none = || Err(written(ty));
+        let none = || Err(display_type(ty));
         match ty {
-            syn::Type::Paren(inner) => self.needs(&inner.elem, at, may_lack, depth, all),
-            syn::Type::Group(inner) => self.needs(&inner.elem, at, may_lack, depth, all),
-            syn::Type::Array(row) => self.needs(&row.elem, at, may_lack, depth, all),
-            syn::Type::Reference(lent) if is_static(lent) => match &*lent.elem {
+            syn::Type::Paren(inner) => self.needs(&inner.elem, at, optional, depth, all),
+            syn::Type::Group(inner) => self.needs(&inner.elem, at, optional, depth, all),
+            syn::Type::Array(array) => self.needs(&array.elem, at, optional, depth, all),
+            syn::Type::Reference(reference) if is_static(reference) => match &*reference.elem {
                 syn::Type::Path(path) if path.path.is_ident("str") => Ok(()),
-                syn::Type::Slice(row) => self.needs(&row.elem, at, true, depth, all),
-                of => self.needs(of, at, may_lack, depth, all),
+                syn::Type::Slice(slice) => self.needs(&slice.elem, at, true, depth, all),
+                of => self.needs(of, at, optional, depth, all),
             },
             syn::Type::Tuple(parts) if parts.elems.len() <= 6 => parts
                 .elems
                 .iter()
-                .try_for_each(|part| self.needs(part, at, may_lack, depth, all)),
+                .try_for_each(|part| self.needs(part, at, optional, depth, all)),
             syn::Type::Path(path) if path.qself.is_none() => {
                 let names = names_of(&path.path);
                 let args = path.path.segments.last().map(|last| &last.arguments);
@@ -475,28 +490,28 @@ impl<'a> OwnTypes<'a> {
                 if let ([name], Some(own)) = (names.as_slice(), self.types.get(at))
                     && own.params.contains(name)
                 {
-                    // Whoever names the type says what it is.
+                    // The caller chooses the type argument for a parameter of the type itself.
                     return Ok(());
                 }
                 let mut need = |key: Key| {
-                    let strict = &self.types[&key].strict;
+                    let extra_bounded = &self.types[&key].extra_bounded;
                     if args
                         .iter()
                         .enumerate()
-                        .any(|(at, arg)| strict.contains(&at) && !is_plain(arg))
+                        .any(|(at, arg)| extra_bounded.contains(&at) && !is_plain(arg))
                     {
                         return none();
                     }
-                    if may_lack {
-                        all.may_lack.insert(key)
+                    if optional {
+                        all.optional.insert(key)
                     } else {
                         all.own.insert(key)
                     };
                     args.iter()
-                        .try_for_each(|arg| self.needs(arg, at, may_lack, depth, all))
+                        .try_for_each(|arg| self.needs(arg, at, optional, depth, all))
                 };
                 if names == ["crate", "__RsfxFn"] {
-                    // It has one value at least.
+                    // A generated function always has at least one return value.
                     return args
                         .iter()
                         .try_for_each(|arg| self.needs(arg, at, false, depth, all));
@@ -504,7 +519,7 @@ impl<'a> OwnTypes<'a> {
                 if names == ["Self"] && self.types.contains_key(at) {
                     return need(at.clone());
                 }
-                // An `impl` may stand in another module than its type.
+                // An `impl` may be in another module than its type.
                 let names = if names == ["Self"] {
                     vec![at.1.clone()]
                 } else {
@@ -521,7 +536,7 @@ impl<'a> OwnTypes<'a> {
                     }
                     if let Some(target) = self.aliases.get(&key).filter(|_| depth < MOST_ALIASES) {
                         return self
-                            .needs(target, &key, may_lack, depth + 1, all)
+                            .needs(target, &key, optional, depth + 1, all)
                             .or_else(|_| none());
                     }
                 }
@@ -538,25 +553,25 @@ impl<'a> OwnTypes<'a> {
                     && found
                         .first()
                         .is_some_and(|f| f.path.iter().any(|s| s == "io"));
-                let may_lack = match (in_std.as_str(), args.len()) {
+                let optional = match (in_std.as_str(), args.len()) {
                     ("Option" | "Vec" | "VecDeque" | "BTreeSet" | "HashSet", 1)
                     | ("BTreeMap" | "HashMap", 2) => true,
-                    ("Box" | "Rc" | "Arc", 1) | ("Result", 2) => may_lack,
-                    ("Result", 1) if is_io_result => may_lack,
+                    ("Box" | "Rc" | "Arc", 1) | ("Result", 2) => optional,
+                    ("Result", 1) if is_io_result => optional,
                     ("Duration" | "PathBuf", 0) => return Ok(()),
                     ("u128" | "i128", _) => return none(),
                     (name, 0) if PRELUDE.contains(&name) => return Ok(()),
                     _ => return none(),
                 };
                 args.into_iter()
-                    .try_for_each(|arg| self.needs(arg, at, may_lack, depth, all))
+                    .try_for_each(|arg| self.needs(arg, at, optional, depth, all))
             }
             _ => none(),
         }
     }
 
-    /// The types of the program a value of this one needs, in a module and, if it stands in an
-    /// `impl`, of a type; `Err` with why there is no way to one.
+    /// Returns the types of the program that a value of `ty` needs, as used in a module and, inside
+    /// an `impl`, in the `impl` of `owner`; `Err` with why no value can be generated.
     pub fn needed(
         &self,
         ty: &syn::Type,
@@ -565,26 +580,28 @@ impl<'a> OwnTypes<'a> {
     ) -> Result<BTreeSet<Key>, String> {
         let at = (module.to_string(), owner.unwrap_or_default().to_string());
         let mut all = Needs::default();
-        let no_way = |ty: &str, why: Option<&str>| {
-            let why = why.map(|why| format!(": {why}")).unwrap_or_default();
-            format!("there is no way to make a `{ty}`{why}")
+        let cannot_generate = |ty: &str, reason: Option<&str>| {
+            let reason = reason
+                .map(|reason| format!(": {reason}"))
+                .unwrap_or_default();
+            format!("cannot generate a value of type `{ty}`{reason}")
         };
         self.needs(ty, &at, false, 0, &mut all)
-            .map_err(|ty| no_way(&ty, None))?;
-        let needed: BTreeSet<Key> = all.own.into_iter().chain(all.may_lack).collect();
+            .map_err(|ty| cannot_generate(&ty, None))?;
+        let needed: BTreeSet<Key> = all.own.into_iter().chain(all.optional).collect();
         match needed.iter().find(|key| !self.ranks.contains_key(*key)) {
-            Some(key) => Err(no_way(&key.1, self.why(key).as_deref())),
+            Some(key) => Err(cannot_generate(&key.1, self.reason(key).as_deref())),
             None => Ok(needed),
         }
     }
 
-    /// Why there is no way to a type, down to what is missing.
-    fn why(&self, key: &Key) -> Option<String> {
-        self.types.get(key).and_then(|own| own.why.clone())
+    /// Returns why no value of the type can be generated, including the missing type.
+    fn reason(&self, key: &Key) -> Option<String> {
+        self.types.get(key).and_then(|own| own.reason.clone())
     }
 
-    /// What makes the values of these types and of all they need, by the module it stands in.
-    pub fn makers(&self, of: BTreeSet<Key>) -> BTreeMap<String, String> {
+    /// Returns the generator `impl`s of these types and of all the types they need, by module.
+    pub fn generator_impls(&self, of: BTreeSet<Key>) -> BTreeMap<String, String> {
         let mut out: BTreeMap<String, String> = BTreeMap::new();
         let mut done = BTreeSet::new();
         let mut left: Vec<Key> = of.into_iter().collect();
@@ -594,57 +611,61 @@ impl<'a> OwnTypes<'a> {
             }
             let own = &self.types[&key];
             let mut ranks = Vec::new();
-            for way in &own.ways {
+            for ctor in &own.constructors {
                 let mut all = Needs::default();
-                for arg in &way.args {
-                    // It was found to be there.
-                    let _ = self.needs(&arg.made, &key, false, 0, &mut all);
+                for arg in &ctor.args {
+                    // `settle` kept only constructors whose arguments can be generated.
+                    let _ = self.needs(&arg.generated, &key, false, 0, &mut all);
                 }
                 ranks.push(rank_of(&all, &self.ranks).unwrap_or(usize::MAX));
-                left.extend(all.own.into_iter().chain(all.may_lack));
+                left.extend(all.own.into_iter().chain(all.optional));
             }
             out.entry(key.0.clone())
                 .or_default()
-                .push_str(&own.maker(&key.1, &ranks));
+                .push_str(&own.generator_impl(&key.1, &ranks));
         }
         out
     }
 }
 
-fn rank_of(way: &Needs, ranks: &BTreeMap<Key, usize>) -> Option<usize> {
-    let ranks: Option<Vec<usize>> = way.own.iter().map(|key| ranks.get(key).copied()).collect();
+fn rank_of(needs: &Needs, ranks: &BTreeMap<Key, usize>) -> Option<usize> {
+    let ranks: Option<Vec<usize>> = needs
+        .own
+        .iter()
+        .map(|key| ranks.get(key).copied())
+        .collect();
     ranks.map(|ranks| ranks.into_iter().max().map_or(0, |most| most + 1))
 }
 
-impl Own {
-    fn none(cfg: String, why: Option<String>) -> Self {
+impl OwnType {
+    fn none(cfg: String, reason: Option<String>) -> Self {
         Self {
             cfg,
             generics: String::new(),
             args: String::new(),
-            asked: String::new(),
+            where_clause: String::new(),
             params: Vec::new(),
-            strict: BTreeSet::new(),
-            ways: Vec::new(),
-            why,
+            extra_bounded: BTreeSet::new(),
+            constructors: Vec::new(),
+            reason,
         }
     }
 
-    fn maker(&self, name: &str, ranks: &[usize]) -> String {
+    fn generator_impl(&self, name: &str, ranks: &[usize]) -> String {
         const GEN: &str = "crate::__RsfxGen";
-        let types = |way: &Way| -> Vec<String> {
-            way.args
+        let types = |ctor: &Constructor| -> Vec<String> {
+            ctor.args
                 .iter()
-                .map(|arg| arg.made.to_token_stream().to_string())
+                .map(|arg| arg.generated.to_token_stream().to_string())
                 .collect()
         };
         let (mut samples, mut shrinks, mut builds, mut shows) =
             (String::new(), String::new(), String::new(), String::new());
-        for (at, way) in self.ways.iter().enumerate() {
-            let all = |method: &str, after: &str| -> String {
-                types(way)
+        for (at, ctor) in self.constructors.iter().enumerate() {
+            let all = |method: &str, suffix: &str| -> String {
+                types(ctor)
                     .iter()
-                    .map(|ty| format!("<{ty} as {GEN}>::{method}{after}, "))
+                    .map(|ty| format!("<{ty} as {GEN}>::{method}{suffix}, "))
                     .collect()
             };
             samples.push_str(&format!(
@@ -652,81 +673,89 @@ impl Own {
                 all("sample", "(inputs, attempt)?")
             ));
             shrinks.push_str(&format!("&[{}], ", all("shrink", "")));
-            let made: String = types(way)
+            let part_builds: String = types(ctor)
                 .iter()
                 .enumerate()
                 .map(|(at, ty)| {
                     format!("let mut __rsfx_{at} = <{ty} as {GEN}>::build(&parts[{at}])?; ")
                 })
                 .collect();
-            let given = way
+            let values = ctor
                 .args
                 .iter()
                 .enumerate()
-                .map(|(at, arg)| arg.hand(&format!("__rsfx_{at}")));
-            let call = match &way.fields {
-                _ if way.is_unit => way.path.clone(),
+                .map(|(at, arg)| arg.pass(&format!("__rsfx_{at}")));
+            let call = match &ctor.fields {
+                _ if ctor.is_unit => ctor.path.clone(),
                 Some(fields) => {
                     let set: Vec<String> = fields
                         .iter()
-                        .zip(given)
+                        .zip(values)
                         .map(|(name, value)| format!("{name}: {value}"))
                         .collect();
-                    format!("{} {{ {} }}", way.path, set.join(", "))
+                    format!("{} {{ {} }}", ctor.path, set.join(", "))
                 }
                 None => format!(
                     "{}{}({})",
-                    way.path,
-                    way.given,
-                    given.collect::<Vec<_>>().join(", ")
+                    ctor.path,
+                    ctor.turbofish,
+                    values.collect::<Vec<_>>().join(", ")
                 ),
             };
-            let is_changed = way.is_step && way.args[0].handed == Handed::LentMut;
-            builds.push_str(&match is_changed {
-                true => format!("{at} => {{ {made}let _ = {call}; Some(__rsfx_0) }} "),
+            let is_mutator = ctor.is_method && ctor.args[0].pass_by == PassBy::RefMut;
+            builds.push_str(&match is_mutator {
+                true => format!("{at} => {{ {part_builds}let _ = {call}; Some(__rsfx_0) }} "),
                 false => format!(
-                    "{at} => {{ {made}let made = {call}{}; Some(made) }} ",
-                    way.after
+                    "{at} => {{ {part_builds}let __rsfx_value = {call}{}; Some(__rsfx_value) }} ",
+                    ctor.suffix
                 ),
             });
-            let fields = way.fields.clone().unwrap_or_default();
-            let form = match &way.fields {
-                _ if way.is_unit => "crate::__RsfxForm::Unit".to_string(),
+            let fields = ctor.fields.clone().unwrap_or_default();
+            let form = match &ctor.fields {
+                _ if ctor.is_unit => "crate::__RsfxForm::Unit".to_string(),
                 Some(_) => format!("crate::__RsfxForm::Fields(&{fields:?})"),
                 None => "crate::__RsfxForm::Call".to_string(),
             };
             shows.push_str(&format!(
                 "({:?}, {form}, &[{}]), ",
-                way.path,
+                ctor.path,
                 all("show", "")
             ));
         }
-        let begin = self.ways.iter().filter(|way| !way.is_step).count();
-        let may_refuse: Vec<bool> = self.ways.iter().map(|way| way.may_refuse).collect();
+        let first_method = self
+            .constructors
+            .iter()
+            .filter(|ctor| !ctor.is_method)
+            .count();
+        let fallible: Vec<bool> = self
+            .constructors
+            .iter()
+            .map(|ctor| ctor.is_fallible)
+            .collect();
         format!(
             r#"
-{cfg}impl{generics} {GEN} for {name}{args}{asked} {{
+{cfg}impl{generics} {GEN} for {name}{args}{where_clause} {{
     fn sample(inputs: &mut crate::__RsfxInputs<'_>, attempt: usize) -> Option<crate::__RsfxTree> {{
-        inputs.way::<Self>({name:?}, attempt, &{ranks:?}, {begin}, &{may_refuse:?}, &|way, inputs, attempt| Some(match way {{ {samples}_ => return None }}))
+        inputs.construct::<Self>({name:?}, attempt, &{ranks:?}, {first_method}, &{fallible:?}, &|ctor, inputs, attempt| Some(match ctor {{ {samples}_ => return None }}))
     }}
-    fn shrink(tree: &crate::__RsfxTree) -> Vec<crate::__RsfxTree> {{ crate::__rsfx_shrink_way::<Self>(tree, {begin}, &[{shrinks}]) }}
+    fn shrink(tree: &crate::__RsfxTree) -> Vec<crate::__RsfxTree> {{ crate::__rsfx_shrink_constructed::<Self>(tree, {first_method}, &[{shrinks}]) }}
     #[allow(clippy::all)]
     fn build(tree: &crate::__RsfxTree) -> Option<Self> {{
-        let (way, parts) = tree.way();
-        match way {{ {builds}_ => None }}
+        let (ctor, parts) = tree.ctor();
+        match ctor {{ {builds}_ => None }}
     }}
-    fn show(tree: &crate::__RsfxTree) -> String {{ crate::__rsfx_show_way(tree, &[{shows}]) }}
+    fn show(tree: &crate::__RsfxTree) -> String {{ crate::__rsfx_show_constructed(tree, &[{shows}]) }}
 }}
 "#,
             cfg = self.cfg,
             generics = self.generics,
             args = self.args,
-            asked = self.asked,
+            where_clause = self.where_clause,
         )
     }
 }
 
-/// Whether a type is all that can be asked by the common traits: `Ord`, `Hash`, `Clone`, `Default`.
+/// Whether a type implements all the common traits: `Ord`, `Hash`, `Clone`, `Default`.
 fn is_plain(ty: &syn::Type) -> bool {
     let syn::Type::Path(path) = ty else {
         return false;
@@ -749,22 +778,23 @@ struct Declared {
     is_port: bool,
 }
 
-/// A function that gives a value of its type, or changes one.
-struct Maker {
-    way: Way,
+/// A function that returns a value of its type, or mutates one.
+struct ConstructorFn {
+    ctor: Constructor,
     is_public: bool,
     /// It is `Default::default`.
     is_default: bool,
-    /// What it asks of the types beyond the declaration, by their place.
-    asks: Vec<(usize, String)>,
+    /// The bounds on the type parameters beyond the declaration's, by parameter index.
+    extra_bounds: Vec<(usize, String)>,
 }
 
 #[derive(Default)]
 struct Found {
     types: BTreeMap<Key, Declared>,
-    twice: BTreeSet<Key>,
-    makers: BTreeMap<Key, Vec<Maker>>,
-    /// The functions of `impl`s, until every type is known: by module, with the `impl`'s head.
+    duplicates: BTreeSet<Key>,
+    constructors: BTreeMap<Key, Vec<ConstructorFn>>,
+    /// The functions of `impl`s, kept until every type is known: the module, the `impl`'s header,
+    /// the function's attributes, whether it is `pub`, and its signature.
     methods: Vec<(
         String,
         syn::ItemImpl,
@@ -776,41 +806,42 @@ struct Found {
 }
 
 impl Declared {
-    fn read(&self, name: &str, makers: &[Maker]) -> Own {
-        let mut own = Own::none(cfg::text_of(&self.attrs), None);
-        let refuse = |why: &str| Some(why.to_string());
-        let held = Fitted::default();
+    fn read(&self, name: &str, constructors: &[ConstructorFn]) -> OwnType {
+        let mut own = OwnType::none(cfg::text_of(&self.attrs), None);
+        let because = |reason: &str| Some(reason.to_string());
+        let instantiation = Instantiation::default();
         if self.is_port {
-            own.why = refuse("it holds capabilities");
+            own.reason = because("it holds capabilities");
             return own;
         }
         self.read_generics(&mut own);
-        // What others may put together from its fields may have any; else what is refused by who
-        // makes it must not be tried.
+        // If other code can construct it from its fields, any field values are valid. Otherwise only
+        // the values that its constructors return are tested.
         let has = |only_public: bool| {
-            makers.iter().any(|maker| {
-                !maker.is_default && !maker.way.is_step && (maker.is_public || !only_public)
+            constructors.iter().any(|one| {
+                !one.is_default && !one.ctor.is_method && (one.is_public || !only_public)
             })
         };
         if !self.is_open && (has(false) || self.is_public) {
-            let all = makers
+            let all = constructors
                 .iter()
-                .filter(|maker| maker.is_default || maker.is_public || !has(true));
-            let mut all: Vec<&Maker> = all.collect();
-            // One that asks for more is there for fewer values: it is left where another begins.
+                .filter(|one| one.is_default || one.is_public || !has(true));
+            let mut all: Vec<&ConstructorFn> = all.collect();
+            // A constructor with extra bounds exists for fewer types: drop it if a constructor
+            // without them exists.
             if all
                 .iter()
-                .any(|maker| !maker.way.is_step && maker.asks.is_empty())
+                .any(|one| !one.ctor.is_method && one.extra_bounds.is_empty())
             {
-                all.retain(|maker| maker.asks.is_empty());
+                all.retain(|one| one.extra_bounds.is_empty());
             }
-            own.ways = all.iter().map(|maker| maker.way.again()).collect();
-            self.ask_more(&mut own, all.iter().flat_map(|maker| &maker.asks));
-            // First those that begin.
-            own.ways.sort_by_key(|way| way.is_step);
-            if own.ways.iter().all(|way| way.is_step) {
-                own.ways.clear();
-                own.why = refuse("its fields are private, and it has no constructor");
+            own.constructors = all.iter().map(|one| one.ctor.clone()).collect();
+            self.add_bounds(&mut own, all.iter().flat_map(|one| &one.extra_bounds));
+            // Methods last.
+            own.constructors.sort_by_key(|ctor| ctor.is_method);
+            if own.constructors.iter().all(|ctor| ctor.is_method) {
+                own.constructors.clear();
+                own.reason = because("its fields are private, and it has no constructor");
             }
             return own;
         }
@@ -819,16 +850,16 @@ impl Declared {
                 Some(variant) => format!("{name}::{variant}"),
                 None => name.to_string(),
             };
-            let given = |field: &syn::Field| Given {
-                made: held.held(&field.ty),
-                handed: Handed::Value,
-                seen_as: String::new(),
-                takes: None,
+            let param_gen = |field: &syn::Field| ParamGen {
+                generated: instantiation.instantiate(&field.ty),
+                pass_by: PassBy::Value,
+                binding_ty: String::new(),
+                arity: None,
                 fn_return: FnReturn::Direct,
             };
-            own.ways.push(Way {
+            own.constructors.push(Constructor {
                 path,
-                given: String::new(),
+                turbofish: String::new(),
                 fields: match fields {
                     syn::Fields::Named(fields) => Some(
                         fields
@@ -841,21 +872,21 @@ impl Declared {
                     _ => None,
                 },
                 is_unit: matches!(fields, syn::Fields::Unit),
-                args: fields.iter().map(given).collect(),
-                after: "",
-                may_refuse: false,
-                is_step: false,
+                args: fields.iter().map(param_gen).collect(),
+                suffix: "",
+                is_fallible: false,
+                is_method: false,
             });
         }
-        if own.ways.is_empty() {
-            own.why = refuse("it has no value");
+        if own.constructors.is_empty() {
+            own.reason = because("it has no variant that can be constructed");
         }
         own
     }
 }
 
 impl Declared {
-    fn read_generics(&self, own: &mut Own) {
+    fn read_generics(&self, own: &mut OwnType) {
         let (mut generics, mut args) = (Vec::new(), Vec::new());
         for param in &self.generics.params {
             match param {
@@ -888,20 +919,20 @@ impl Declared {
         (own.generics, own.args) = (listed(generics), listed(args));
     }
 
-    /// The types of the declaration have to be these, too.
-    fn ask_more<'m>(&self, own: &mut Own, asks: impl Iterator<Item = &'m (usize, String)>) {
-        let asks: BTreeSet<&(usize, String)> = asks.collect();
+    /// Adds the bounds to the `where` clause of the generator `impl`.
+    fn add_bounds<'m>(&self, own: &mut OwnType, bounds: impl Iterator<Item = &'m (usize, String)>) {
+        let bounds: BTreeSet<&(usize, String)> = bounds.collect();
         let mut of_types: Vec<String> = Vec::new();
-        for (at, bound) in asks {
-            own.strict.insert(*at);
+        for (at, bound) in bounds {
+            own.extra_bounded.insert(*at);
             of_types.push(format!("{}: {bound}", own.params[*at]));
         }
         if !of_types.is_empty() {
-            own.asked = format!(" where {}", of_types.join(", "));
+            own.where_clause = format!(" where {}", of_types.join(", "));
         }
     }
 
-    /// The traits it asks of one of its types.
+    /// Returns the trait bounds of one of its type parameters.
     fn bounds(&self, name: &str) -> Vec<String> {
         let param = self
             .generics
@@ -911,7 +942,8 @@ impl Declared {
     }
 }
 
-/// The traits a parameter is bound by, as written; a value that is made always has a size.
+/// Returns the trait bounds of a parameter, as written. `?Sized` is dropped: a generated value is
+/// always sized.
 fn traits_of(generics: &syn::Generics, param: &syn::TypeParam) -> Vec<String> {
     let bounds = bounds_on(generics, param);
     let traits = bounds.iter().filter(|bound| match bound {
@@ -925,22 +957,10 @@ fn traits_of(generics: &syn::Generics, param: &syn::TypeParam) -> Vec<String> {
         .collect()
 }
 
-impl Way {
-    fn again(&self) -> Self {
-        Self {
-            path: self.path.clone(),
-            given: self.given.clone(),
-            fields: self.fields.clone(),
-            args: self.args.clone(),
-            ..*self
-        }
-    }
-}
-
 impl Found {
-    /// `written` is the module as the program writes it. What makes a value is written behind the
-    /// items of its module, so that there is no place for that of a type in a `mod` that a macro
-    /// makes: it is not known here.
+    /// `written` is the module as written in the source. A generator `impl` is appended to the
+    /// items of its module in the source, so a type in a `mod` that is expanded from a macro has no
+    /// place for one: it is not collected.
     fn module(&mut self, program: &Program, written: &Program, module: &str) {
         for item in &program.items {
             match item {
@@ -984,7 +1004,7 @@ impl Found {
     }
 
     fn raw(&mut self, text: &str, module: &str, is_port: bool) {
-        // One that cannot be read is an error of rustc.
+        // rustc reports text that does not parse.
         for item in syn::parse_file(text)
             .map(|file| file.items)
             .unwrap_or_default()
@@ -1054,39 +1074,40 @@ impl Found {
                 attr.path().is_ident("derive")
                     && attr.meta.to_token_stream().to_string().contains("Default")
             });
-            // One with types asks it of them, too.
+            // A derived `Default` of a generic type has bounds on the type parameters, too.
             if derives_default && declared.generics.type_params().next().is_none() {
-                self.makers
+                self.constructors
                     .entry(key.clone())
                     .or_default()
                     .push(default_of(&name));
             }
             if self.types.insert(key.clone(), declared).is_some() {
-                self.twice.insert(key);
+                self.duplicates.insert(key);
             }
         }
     }
 
     fn settle(&mut self) {
         for (module, block, attrs, is_public, sig) in std::mem::take(&mut self.methods) {
-            self.maker(&block, &attrs, is_public, &sig, &module);
+            self.add_constructor(&block, &attrs, is_public, &sig, &module);
         }
     }
 
-    /// The names the type itself gives its types, for those of an `impl` of it; `None` where the
-    /// `impl` is of some of its values only.
+    /// Maps the type parameters of an `impl` of the type to those of its declaration, and returns
+    /// the extra bounds of the `impl`; `None` if the `impl` applies to only some instances of the
+    /// type.
     fn names_in(
         &self,
         block: &syn::ItemImpl,
         args: &syn::PathArguments,
         key: &Key,
-    ) -> Option<(Fitted, Vec<(usize, String)>)> {
+    ) -> Option<(Instantiation, Vec<(usize, String)>)> {
         let declared = self.types.get(key)?;
         let own: Vec<&syn::TypeParam> = declared.generics.type_params().collect();
         if declared.generics.const_params().next().is_some() {
             return None;
         }
-        let given: Vec<&syn::Type> = match args {
+        let type_args: Vec<&syn::Type> = match args {
             syn::PathArguments::AngleBracketed(args) => {
                 let types = args.args.iter().filter_map(|arg| match arg {
                     syn::GenericArgument::Type(ty) => Some(ty),
@@ -1096,23 +1117,23 @@ impl Found {
             }
             _ => Vec::new(),
         };
-        if own.len() != given.len() {
+        if own.len() != type_args.len() {
             return None;
         }
-        let (mut names, mut asks) = (Vec::new(), Vec::new());
-        for (at, (own, given)) in own.iter().zip(given).enumerate() {
-            let syn::Type::Path(given) = given else {
+        let (mut names, mut extra_bounds) = (Vec::new(), Vec::new());
+        for (at, (own, arg)) in own.iter().zip(type_args).enumerate() {
+            let syn::Type::Path(arg) = arg else {
                 return None;
             };
-            let given = given.path.get_ident()?;
+            let arg = arg.path.get_ident()?;
             let param = block
                 .generics
                 .type_params()
-                .find(|param| param.ident == *given)?;
-            let asked = declared.bounds(&own.ident.to_string());
+                .find(|param| param.ident == *arg)?;
+            let declared_bounds = declared.bounds(&own.ident.to_string());
             let more = traits_of(&block.generics, param)
                 .into_iter()
-                .filter(|bound| !asked.contains(bound));
+                .filter(|bound| !declared_bounds.contains(bound));
             for bound in more {
                 const COMMON: [&str; 8] = [
                     "Clone",
@@ -1133,15 +1154,16 @@ impl Found {
                 if !COMMON.contains(&name.as_str()) {
                     return None;
                 }
-                asks.push((at, bound));
+                extra_bounds.push((at, bound));
             }
-            names.push((given.to_string(), own.ident.clone()));
+            names.push((arg.to_string(), own.ident.clone()));
         }
-        Some((Fitted::names(names), asks))
+        Some((Instantiation::renaming(names), extra_bounds))
     }
 
-    /// Keeps a function that makes a value of its type, if it can be called with values alone.
-    fn maker(
+    /// Records a function that constructs a value of its type, if it can be called with generated
+    /// values alone.
+    fn add_constructor(
         &mut self,
         block: &syn::ItemImpl,
         attrs: &[syn::Attribute],
@@ -1162,41 +1184,45 @@ impl Found {
         };
         let name = last.ident.to_string();
         let key = (module.to_string(), name.clone());
-        let Some((names, asks)) = self.names_in(block, &last.arguments, &key) else {
+        let Some((names, extra_bounds)) = self.names_in(block, &last.arguments, &key) else {
             return;
         };
         let kept = Pred::of(&block.attrs).is_none() && Pred::of(attrs).is_none();
         if let Some((_, of_trait, _)) = &block.trait_ {
             if kept && of_trait.is_ident("Default") && sig.ident == "default" {
-                self.makers.entry(key).or_default().push(default_of(&name));
+                self.constructors
+                    .entry(key)
+                    .or_default()
+                    .push(default_of(&name));
             }
             return;
         }
         let is_plain = sig.asyncness.is_none() && sig.unsafety.is_none();
-        let Ok(fitted) = Fitted::of(&sig.generics) else {
+        let Ok(instantiation) = Instantiation::of(&sig.generics) else {
             return;
         };
-        let fitted = names.and(&fitted);
-        // What a value may hold has to outlive the call that makes it.
-        let holds = self.types[&key].generics.lifetimes().next().is_some();
-        let taken = |ty: &syn::Type| {
-            if holds {
-                fitted.held(ty)
+        let instantiation = names.and(&instantiation);
+        // If the type has a lifetime parameter, the value may borrow from an argument, which then
+        // has to outlive the call.
+        let borrows = self.types[&key].generics.lifetimes().next().is_some();
+        let param_type = |ty: &syn::Type| {
+            if borrows {
+                instantiation.instantiate(ty)
             } else {
-                fitted.taken(ty)
+                instantiation.instantiate_param(ty)
             }
         };
         let receiver = sig.receiver();
-        let changes =
+        let is_mutator =
             receiver.is_some_and(|this| this.reference.is_some() && this.mutability.is_some());
         let itself = |ty: &syn::Type| {
             let same =
                 |path: &syn::Path| path.segments.len() == 1 && path.segments[0].ident == name;
             matches!(ty, syn::Type::Path(path) if path.path.is_ident("Self") || same(&path.path))
         };
-        let after = match &sig.output {
-            // What it gives is not asked for: it is what it does to the value.
-            _ if changes => "",
+        let suffix = match &sig.output {
+            // A `&mut self` method: its return value is ignored, the mutated receiver is the value.
+            _ if is_mutator => "",
             syn::ReturnType::Default => return,
             syn::ReturnType::Type(_, ty) if itself(ty) => "",
             syn::ReturnType::Type(_, ty) => {
@@ -1214,13 +1240,13 @@ impl Found {
                 }
             }
         };
-        let args: Option<Vec<Given>> = sig
+        let args: Option<Vec<ParamGen>> = sig
             .inputs
             .iter()
             .map(|input| match input {
-                syn::FnArg::Typed(input) => Some(Given::of(&taken(&input.ty))),
+                syn::FnArg::Typed(input) => Some(ParamGen::of(&param_type(&input.ty))),
                 syn::FnArg::Receiver(this) if this.colon_token.is_none() => {
-                    Some(Given::of(&this.ty))
+                    Some(ParamGen::of(&this.ty))
                 }
                 syn::FnArg::Receiver(_) => None,
             })
@@ -1228,27 +1254,30 @@ impl Found {
         let (true, true, Some(args)) = (kept, is_plain, args) else {
             return;
         };
-        let way = Way {
+        let ctor = Constructor {
             path: format!("{name}::{}", sig.ident),
-            given: fitted.given.clone(),
+            turbofish: instantiation.turbofish.clone(),
             fields: None,
             is_unit: false,
             args,
-            after,
-            may_refuse: true,
-            is_step: receiver.is_some(),
+            suffix,
+            is_fallible: true,
+            is_method: receiver.is_some(),
         };
-        self.makers.entry(key).or_default().push(Maker {
-            way,
-            is_public,
-            is_default: false,
-            asks,
-        });
+        self.constructors
+            .entry(key)
+            .or_default()
+            .push(ConstructorFn {
+                ctor,
+                is_public,
+                is_default: false,
+                extra_bounds,
+            });
     }
 }
 
-/// A type as one writes it.
-fn written(ty: &syn::Type) -> String {
+/// Formats a type as source code is usually written.
+fn display_type(ty: &syn::Type) -> String {
     let mut text = ty.to_token_stream().to_string();
     for (from, to) in [
         (" <", "<"),
@@ -1266,27 +1295,27 @@ fn written(ty: &syn::Type) -> String {
     text
 }
 
-fn default_of(name: &str) -> Maker {
+fn default_of(name: &str) -> ConstructorFn {
     let path = format!("{name}::default");
-    let way = Way {
+    let ctor = Constructor {
         path,
-        given: String::new(),
+        turbofish: String::new(),
         fields: None,
         is_unit: false,
         args: Vec::new(),
-        after: "",
-        may_refuse: true,
-        is_step: false,
+        suffix: "",
+        is_fallible: true,
+        is_method: false,
     };
-    Maker {
-        way,
+    ConstructorFn {
+        ctor,
         is_public: true,
         is_default: true,
-        asks: Vec::new(),
+        extra_bounds: Vec::new(),
     }
 }
 
-/// The head of a function that has no effect.
+/// The signature of a function that is not `async` or `unsafe` and has no effect.
 fn signature(func: &FnDecl) -> Option<syn::Signature> {
     if !func.effects.is_empty() || func.qualifiers.is_async || func.qualifiers.is_unsafe {
         return None;

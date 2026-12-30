@@ -1,11 +1,11 @@
-//! What a `#[cfg(..)]` can ask of the targets that rustc has built in.
+//! The values of the `cfg` options on the targets built into rustc.
 //!
 //! `just targets` writes the table from the rustc that `rust-toolchain.toml` names, and
-//! `tests/targets.rs` compares the two. Of the targets that answer alike there is one, which the
-//! comment behind it names. What a compiler flag changes (`target_feature`, `panic`) is no part
-//! of it.
+//! `tests/targets.rs` compares the two. Targets with the same values appear once; the trailing
+//! comment names that target. Options that compiler flags change (`target_feature`, `panic`) are
+//! not included.
 
-/// What one target answers.
+/// The `cfg` options of one target.
 pub struct Target {
     os: &'static str,
     families: &'static [&'static str],
@@ -19,7 +19,7 @@ pub struct Target {
 }
 
 impl Target {
-    /// Whether `key = "value"`, or `key` alone, holds there.
+    /// Whether `key = "value"`, or `key` alone, is set on the target.
     pub fn has(&self, key: &str, value: Option<&str>) -> bool {
         let Some(value) = value else {
             return matches!(key, "unix" | "windows") && self.families.contains(&key);

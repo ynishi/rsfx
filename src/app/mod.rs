@@ -10,18 +10,20 @@ use serde::Serialize;
 
 use crate::app::port::{ExecOutput, RustCompiler, SourceStore, VerusVerifier};
 use crate::domain::ast::{Diagnostic, Item, Program};
-use crate::domain::cfg::On;
+use crate::domain::cfg::CfgSet;
 use crate::domain::cfg_strip::{strip, without_cfgs};
-use crate::domain::cfg_ways::{Doubt, OneWay, Package, apart, has_cfg, ways};
+use crate::domain::cfg_ways::{
+    Configuration, Package, SuspectedError, configurations, distinguishing_condition, has_cfg,
+};
 use crate::domain::effect_check::{check_effects, effects_declared_twice};
 use crate::domain::effect_names;
-use crate::domain::judged::{Judged, Lacks, Looked, doubted, judge};
+use crate::domain::judged::{CheckResult, Coverage, UnresolvedNames, doubt_note, judge};
 use crate::domain::lower::{CoversIn, LoweredRust, lower_to_rust, lower_with};
 use crate::domain::old;
 use crate::domain::parser::read_source;
-use crate::domain::pbt_lower::{Asked, LeftOut, LoweredPbt, lower_to_pbt};
+use crate::domain::pbt_lower::{LeftOut, LoweredPbt, TestOptions, lower_to_pbt};
 use crate::domain::symbols::{Lines, lines_of_functions};
-use crate::domain::test_code::{tests_hold_something_to_try, without_tests};
+use crate::domain::test_code::{has_testable_test_code, without_tests};
 use crate::domain::verus_lower::{LoweredVerus, Refused, Uncovered, lower_to_verus};
 
 #[derive(Debug, Clone, Serialize)]
@@ -30,7 +32,8 @@ pub struct CheckReport {
     #[serde(serialize_with = "report_json::diagnostics")]
     pub diagnostics: Vec<Diagnostic>,
     pub rustc_stderr: String,
-    pub looked: Looked,
+    #[serde(rename = "looked")]
+    pub coverage: Coverage,
 }
 
 #[derive(Debug, Clone)]
@@ -45,47 +48,48 @@ pub struct RunReport {
     pub exec: Option<ExecOutput>,
 }
 
-/// Load an `.rsfx` entry file and put the file of every `mod foo;` in its place.
+/// Loads an `.rsfx` entry file and replaces every `mod foo;` with the contents of its file.
 pub fn load_program(store: &dyn SourceStore, entry: &Path) -> Result<Program> {
-    read_program(store, entry).map(settled)
+    read_program(store, entry).map(resolve_names)
 }
 
-/// The same before the names of its effects are settled, and what an `old(..)` stands for.
+/// Like [`load_program`], but before the effect names and the `old(..)` expressions are resolved.
 fn read_program(store: &dyn SourceStore, entry: &Path) -> Result<Program> {
     read_file(store, entry, dir_of(entry), &mut Vec::new())
 }
 
-fn settled(mut program: Program) -> Program {
+fn resolve_names(mut program: Program) -> Program {
     effect_names::resolve(&mut program);
     old::resolve(&mut program);
     program
 }
 
-/// Read a file whose child modules are in `below`. `open` are the files that led here.
+/// Reads a file whose child modules are in `below`. `stack` is the files whose `mod` declarations
+/// led to this one.
 fn read_file(
     store: &dyn SourceStore,
     file: &Path,
     below: &Path,
-    open: &mut Vec<PathBuf>,
+    stack: &mut Vec<PathBuf>,
 ) -> Result<Program> {
     let source = store.read_source(file)?;
     let mut program =
         read_source(&source).map_err(|error| anyhow!("{}: {error}", file.display()))?;
     program.file = Some(file.display().to_string());
-    open.push(file.to_path_buf());
-    read_modules(store, &mut program, below, dir_of(file), open)?;
-    open.pop();
+    stack.push(file.to_path_buf());
+    read_modules(store, &mut program, below, dir_of(file), stack)?;
+    stack.pop();
     Ok(program)
 }
 
-/// Read the modules of a program whose child modules are in `below`; what a `#[path]` says starts
-/// from `beside`.
+/// Reads the modules of a program whose child modules are in `below`; a `#[path]` is relative to
+/// `beside`.
 fn read_modules(
     store: &dyn SourceStore,
     program: &mut Program,
     below: &Path,
     beside: &Path,
-    open: &mut Vec<PathBuf>,
+    stack: &mut Vec<PathBuf>,
 ) -> Result<()> {
     for item in &mut program.items {
         let (docs, attrs, visibility, name, contract, missing, span) = match item {
@@ -99,46 +103,49 @@ fn read_modules(
                 span,
             } => (docs, attrs, visibility, name, contract, missing, span),
             Item::ModInline { name, program, .. } => {
-                let below = below.join(bare(name));
-                read_modules(store, program, &below, &below, open)?;
+                let below = below.join(unraw(name));
+                read_modules(store, program, &below, &below, stack)?;
                 continue;
             }
             _ => continue,
         };
-        let (path, inner) = match module_file(attrs, bare(name), below, beside) {
+        let (path, inner) = match module_file(attrs, unraw(name), below, beside) {
             Ok(found) => found,
             Err(why) => {
                 *missing = Some(why);
                 continue;
             }
         };
-        if open.contains(&path) {
-            *missing = Some(format!("`{}` is a module of itself", path.display()));
+        if stack.contains(&path) {
+            *missing = Some(format!(
+                "circular modules: `{}` includes itself",
+                path.display()
+            ));
             continue;
         }
-        let read = read_file(store, &path, &inner, open)?;
+        let module = read_file(store, &path, &inner, stack)?;
         *item = Item::ModInline {
             docs: docs.clone(),
             attrs: attrs.clone(),
             visibility: visibility.clone(),
             name: name.clone(),
             contract: contract.clone(),
-            program: read,
+            program: module,
             span: *span,
         };
     }
     Ok(())
 }
 
-/// The file of `mod name;` and the directory its own child modules are in, as rustc looks for them.
+/// The file of `mod name;` and the directory of its child modules, found as rustc finds them.
 fn module_file(
     attrs: &str,
     name: &str,
     below: &Path,
     beside: &Path,
 ) -> std::result::Result<(PathBuf, PathBuf), String> {
-    if let Some(said) = path_attr(attrs) {
-        let path = beside.join(said);
+    if let Some(value) = path_attr(attrs) {
+        let path = beside.join(value);
         if !path.exists() {
             return Err(format!("there is no file `{}`", path.display()));
         }
@@ -152,7 +159,7 @@ fn module_file(
         (true, false) => Ok((direct, inner)),
         (false, true) => Ok((nested, inner)),
         (true, true) => Err(format!(
-            "its file is `{}` or `{}`, and both are there",
+            "the module has two files, `{}` and `{}`: remove one of them",
             direct.display(),
             nested.display()
         )),
@@ -164,14 +171,14 @@ fn module_file(
     }
 }
 
-/// What `#[path = ".."]` says.
+/// The value of `#[path = ".."]`.
 fn path_attr(attrs: &str) -> Option<String> {
-    let read = syn::parse_str::<syn::ItemMod>(&format!("{attrs}\nmod m;")).ok()?;
-    let said = read
+    let item = syn::parse_str::<syn::ItemMod>(&format!("{attrs}\nmod m;")).ok()?;
+    let attr = item
         .attrs
         .into_iter()
         .find(|attr| attr.path().is_ident("path"))?;
-    match said.meta {
+    match attr.meta {
         syn::Meta::NameValue(syn::MetaNameValue {
             value:
                 syn::Expr::Lit(syn::ExprLit {
@@ -188,14 +195,15 @@ fn dir_of(file: &Path) -> &Path {
     file.parent().unwrap_or_else(|| Path::new("."))
 }
 
-/// The name of `r#type` in a path.
-fn bare(name: &str) -> &str {
+/// The name without the `r#` prefix, as in a file path.
+fn unraw(name: &str) -> &str {
     name.strip_prefix("r#").unwrap_or(name)
 }
 
-/// Do some work on each of these, several at once, and give the results in their order.
-fn at_once<T: Send, R: Send>(all: Vec<T>, work: &(dyn Fn(T) -> R + Sync)) -> Vec<R> {
-    /// As much as a main thread has, and more: a program that fits there fits here.
+/// Runs `work` on each item in parallel and returns the results in the order of the items.
+fn parallel_map<T: Send, R: Send>(all: Vec<T>, work: &(dyn Fn(T) -> R + Sync)) -> Vec<R> {
+    /// At least the stack size of a main thread, so that a program that does not overflow there
+    /// does not overflow here.
     const STACK: usize = 16 << 20;
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let threads = threads.min(all.len());
@@ -211,7 +219,7 @@ fn at_once<T: Send, R: Send>(all: Vec<T>, work: &(dyn Fn(T) -> R + Sync)) -> Vec
             thread.spawn_scoped(scope, || take().collect::<Vec<_>>())
         };
         let started: Vec<_> = (0..threads).map_while(|nth| start(nth).ok()).collect();
-        // What no thread took is done here.
+        // The current thread processes the items that no other thread has taken.
         let mut done: Vec<_> = take().collect();
         for thread in started {
             match thread.join() {
@@ -225,19 +233,19 @@ fn at_once<T: Send, R: Send>(all: Vec<T>, work: &(dyn Fn(T) -> R + Sync)) -> Vec
     done.into_iter().map(|(_, one)| one).collect()
 }
 
-/// What there is to say of a program that `compiler` is to compile.
-fn judged(program: &Program, compiler: &dyn RustCompiler) -> Result<Judged> {
-    Ok(judge(program, &compiler.package()?, &at_once))
+/// Checks every configuration of a program that `compiler` is to compile.
+fn judged(program: &Program, compiler: &dyn RustCompiler) -> Result<CheckResult> {
+    Ok(judge(program, &compiler.package()?, &parallel_map))
 }
 
-/// Generated Rust, with what is said of the program.
+/// Generated Rust, with the diagnostics of the program.
 pub struct Emitted {
     pub code: String,
     pub diagnostics: Vec<Diagnostic>,
-    pub looked: Looked,
+    pub coverage: Coverage,
 }
 
-/// Parse, check effects, and return the lowered standard Rust source.
+/// Parses, checks effects, and returns the lowered standard Rust source.
 pub fn emit_rust(
     store: &dyn SourceStore,
     compiler: &dyn RustCompiler,
@@ -248,12 +256,12 @@ pub fn emit_rust(
     let lowered = lower_to_rust(&program, &judged.changes);
     Ok(Emitted {
         code: lowered.code,
-        diagnostics: judged.said,
-        looked: judged.looked,
+        diagnostics: judged.diagnostics,
+        coverage: judged.coverage,
     })
 }
 
-/// Run effect/STM checking followed by `rustc` metadata checking with span reverse-mapping.
+/// Runs effect/STM checking, then `rustc` metadata checking with the spans mapped back.
 pub fn check_source(
     store: &dyn SourceStore,
     compiler: &dyn RustCompiler,
@@ -262,10 +270,10 @@ pub fn check_source(
 ) -> Result<CheckReport> {
     let program = load_program(store, input)?;
     let judged = judged(&program, compiler)?;
-    let mut said = judged.said;
-    // What is said of the body of a function leaves the rest as it is, for rustc to look at.
-    let errors: Vec<&Diagnostic> = said.iter().filter(|d| d.is_error()).collect();
-    let wrong: Option<Vec<Lines>> = match errors.is_empty() {
+    let mut diagnostics = judged.diagnostics;
+    // If every error is within a function, rustc can still check the rest of the program.
+    let errors: Vec<&Diagnostic> = diagnostics.iter().filter(|d| d.is_error()).collect();
+    let failed: Option<Vec<Lines>> = match errors.is_empty() {
         true => Some(Vec::new()),
         false => {
             let functions = lines_of_functions(&program);
@@ -275,14 +283,15 @@ pub fn check_source(
                 .collect()
         }
     };
-    // rustc would speak of effects that are mixed up, too. The line does not tell: an operation
-    // with a body may stand on that of its declaration.
-    let Some(wrong) = wrong.filter(|_| effects_declared_twice(&program).is_empty()) else {
+    // With a duplicate effect definition, rustc would report errors about the conflated effects,
+    // too. The line numbers cannot filter them out: an operation with a body may be on the line of
+    // its declaration.
+    let Some(failed) = failed.filter(|_| effects_declared_twice(&program).is_empty()) else {
         return Ok(CheckReport {
             ok: false,
-            diagnostics: said,
+            diagnostics,
             rustc_stderr: String::new(),
-            looked: judged.looked,
+            coverage: judged.coverage,
         });
     };
 
@@ -295,23 +304,23 @@ pub fn check_source(
         .any(|item| matches!(item, Item::Function(f) if f.name == "main"));
     let rustc = compiler.check(&gen_rs, work_dir, is_lib)?;
     let mut report = rustc_report(rustc, &lowered);
-    report.looked = judged.looked;
-    let has_errors = said.iter().any(Diagnostic::is_error);
+    report.coverage = judged.coverage;
+    let has_errors = diagnostics.iter().any(Diagnostic::is_error);
     if has_errors {
         report.ok = false;
-        // A call without its capability is wrong for rustc, too, in words that help nobody.
+        // rustc rejects a call without its capability, too, with a message that does not help.
         report
             .diagnostics
-            .retain(|one| !wrong.iter().any(|function| function.has(one)));
+            .retain(|one| !failed.iter().any(|function| function.has(one)));
     }
-    if !said.is_empty() {
-        said.append(&mut report.diagnostics);
-        report.diagnostics = said;
+    if !diagnostics.is_empty() {
+        diagnostics.append(&mut report.diagnostics);
+        report.diagnostics = diagnostics;
     }
     Ok(report)
 }
 
-/// What `rustc` said of the generated Rust, said of the `.rsfx` files.
+/// The diagnostics of `rustc` about the generated Rust, mapped to the `.rsfx` files.
 fn rustc_report(rustc: ExecOutput, lowered: &LoweredRust) -> CheckReport {
     let diagnostics = parse_rustc_json_diagnostics(&rustc.stderr, lowered);
     let rustc_stderr = if rustc.success || !diagnostics.is_empty() {
@@ -323,7 +332,7 @@ fn rustc_report(rustc: ExecOutput, lowered: &LoweredRust) -> CheckReport {
         ok: rustc.success,
         diagnostics,
         rustc_stderr,
-        looked: Looked::default(),
+        coverage: Coverage::default(),
     }
 }
 
@@ -347,7 +356,7 @@ fn parse_rustc_json_diagnostics(stderr: &str, lowered: &LoweredRust) -> Vec<Diag
             .and_then(|m| m.as_str())
             .unwrap_or("rustc error")
             .to_string();
-        // The count at the end is about no line.
+        // The final error count refers to no line.
         if message.starts_with("aborting due to") {
             continue;
         }
@@ -359,39 +368,40 @@ fn parse_rustc_json_diagnostics(stderr: &str, lowered: &LoweredRust) -> Vec<Diag
         let label = span
             .and_then(|sp| sp.get("label"))
             .and_then(|label| label.as_str());
-        let message = explained(message, label);
+        let message = with_label(message, label);
         let gen_line = span
             .and_then(|sp| sp.get("line_start"))
             .and_then(|l| l.as_u64())
             .unwrap_or(1) as usize;
         let (file, line) = lowered.map_to_source(gen_line);
-        let said = Diagnostic::other(code, message, line).in_file(file);
-        // A head that is written twice is wrong once.
-        if !out.contains(&said) {
-            out.push(said);
+        let diagnostic = Diagnostic::other(code, message, line).in_file(file);
+        // A signature that is generated twice reports each error once.
+        if !out.contains(&diagnostic) {
+            out.push(diagnostic);
         }
     }
     out
 }
 
-/// What rustc says of the place adds to what it says of the error: the type it found there.
-fn explained(message: String, label: Option<&str>) -> String {
-    let mut said = message;
-    if let Some(label) = label.filter(|label| !label.is_empty() && !said.contains(label)) {
-        said.push_str(&format!(": {label}"));
+/// Appends the label of the primary span, which adds to the message, such as the type that rustc
+/// found there.
+fn with_label(message: String, label: Option<&str>) -> String {
+    let mut text = message;
+    if let Some(label) = label.filter(|label| !label.is_empty() && !text.contains(label)) {
+        text.push_str(&format!(": {label}"));
     }
-    let found = said
+    let found = text
         .strip_prefix("expected value, found trait `")
         .and_then(|rest| rest.split('`').next());
     if let Some(name) = found.map(str::to_string) {
-        said.push_str(&format!(
-            " (an effect is no value: `{name}::operation(..)` uses it, `&{name}` and `&mut {name}` lend it)"
+        text.push_str(&format!(
+            " (an effect is not a value: call `{name}::operation(..)` to use it, or pass `&{name}` or `&mut {name}` to borrow it)"
         ));
     }
-    said
+    text
 }
 
-/// Check, lower, and compile `.rsfx` to a native binary via `rustc`.
+/// Checks, lowers, and compiles `.rsfx` to a native binary with `rustc`.
 pub fn build_source(
     store: &dyn SourceStore,
     compiler: &dyn RustCompiler,
@@ -401,14 +411,14 @@ pub fn build_source(
 ) -> Result<BuildReport> {
     let program = load_program(store, input)?;
     let judged = judged(&program, compiler)?;
-    let mut diagnostics = judged.said;
+    let mut diagnostics = judged.diagnostics;
     if diagnostics.iter().any(Diagnostic::is_error) {
         return Ok(BuildReport {
             check: CheckReport {
                 ok: false,
                 diagnostics,
                 rustc_stderr: String::new(),
-                looked: judged.looked,
+                coverage: judged.coverage,
             },
             output_bin: None,
         });
@@ -418,7 +428,7 @@ pub fn build_source(
     let gen_rs = work_dir.join(generated_rs_name(input));
     store.write_generated(&gen_rs, &lowered.code)?;
     let mut check = rustc_report(compiler.build(&gen_rs, output_bin)?, &lowered);
-    check.looked = judged.looked;
+    check.coverage = judged.coverage;
     if !diagnostics.is_empty() {
         diagnostics.append(&mut check.diagnostics);
         check.diagnostics = diagnostics;
@@ -427,7 +437,7 @@ pub fn build_source(
     Ok(BuildReport { check, output_bin })
 }
 
-/// Check, compile, and execute an `.rsfx` program.
+/// Checks, compiles, and executes an `.rsfx` program.
 pub fn run_source(
     store: &dyn SourceStore,
     compiler: &dyn RustCompiler,
@@ -461,66 +471,68 @@ fn generated_rs_name(input: &Path) -> String {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VerifyReport {
-    /// Whether all that could be proved was, in every way the `#[cfg(..)]`s can go, and rsfx has
-    /// nothing to say of the program.
+    /// Whether everything that Verus was given was verified, in every configuration, and rsfx
+    /// reports no error.
     pub ok: bool,
-    /// Whether Verus proved `verified_functions`, in every way that was looked at.
+    /// Whether Verus verified `verified_functions`, in every configuration that was checked.
     pub proved: bool,
-    /// Each in every way that has it.
+    /// Each verified in every configuration that has it.
     pub verified_functions: Vec<String>,
-    /// The functions without a contract that those call: nothing is assumed of what they give, and
-    /// whether they come to an end is not looked at.
-    pub unseen: Vec<String>,
+    /// The functions without a contract that those call: nothing is assumed about their return
+    /// values, and their termination is not checked.
+    #[serde(rename = "unseen")]
+    pub external_body: Vec<String>,
     /// The functions whose contracts Verus was not given.
     pub uncovered: Vec<Uncovered>,
     #[serde(serialize_with = "report_json::diagnostics")]
     pub diagnostics: Vec<Diagnostic>,
     pub verus_stdout: String,
     pub verus_stderr: String,
-    pub looked: Looked,
+    #[serde(rename = "looked")]
+    pub coverage: Coverage,
 }
 
-/// A text for Verus, and the ways of the program that it stands for.
+/// A Verus source, and the configurations of the program that lower to it.
 struct VerusText {
-    /// None where the program has no `#[cfg(..)]`.
-    ways: Vec<OneWay>,
+    /// Empty where the program has no `#[cfg(..)]`.
+    configurations: Vec<Configuration>,
     program: Program,
     lowered: LoweredVerus,
 }
 
-/// What Verus is given of a program: a text for all the ways that have the same.
+/// The Verus sources of a program: one for all configurations that lower to the same code.
 struct VerusTexts<'a> {
     all: Vec<VerusText>,
-    looked: Looked,
+    coverage: Coverage,
     program: &'a Program,
-    lacks: Lacks<'a>,
+    lacks: UnresolvedNames<'a>,
 }
 
 impl<'a> VerusTexts<'a> {
-    /// How the ways differ is asked of the texts, so that more of them can be looked at than are
-    /// proved.
+    /// Configurations are compared by their Verus sources, so that more of them can be covered than
+    /// are verified separately.
     fn of(program: &'a Program, package: &'a Package, refused: &Refused) -> Self {
         const MOST: usize = 1024;
-        let text = |program: Program, ways| VerusText {
+        let text = |program: Program, configurations| VerusText {
             lowered: lower_to_verus(&program, refused),
             program,
-            ways,
+            configurations,
         };
         let mut texts = Self {
             all: Vec::new(),
-            looked: Looked::default(),
+            coverage: Coverage::default(),
             program,
-            lacks: Lacks::new(program, package),
+            lacks: UnresolvedNames::new(program, package),
         };
-        let Some(chosen) = ways(program, package, MOST) else {
-            texts.looked.ways = 1;
+        let Some(chosen) = configurations(program, package, MOST) else {
+            texts.coverage.configurations = 1;
             texts.all.push(text(program.clone(), Vec::new()));
             return texts;
         };
-        texts.looked.ways = chosen.all.len();
-        texts.looked.part = chosen.part;
-        let all = at_once(chosen.all, &|way: OneWay| {
-            text(there_for_verus(program, &way), vec![way])
+        texts.coverage.configurations = chosen.all.len();
+        texts.coverage.part = chosen.part;
+        let all = parallel_map(chosen.all, &|way: Configuration| {
+            text(configured_for_verus(program, &way), vec![way])
         });
         for one in all {
             let is_same = |other: &&mut VerusText| {
@@ -528,38 +540,42 @@ impl<'a> VerusTexts<'a> {
                 one.code() == other.code() && one.uncovered == other.uncovered
             };
             match texts.all.iter_mut().find(is_same) {
-                Some(same) => same.ways.extend(one.ways),
+                Some(same) => same.configurations.extend(one.configurations),
                 None => texts.all.push(one),
             }
         }
         texts
     }
 
-    /// Where the ways of these texts are, of all.
-    fn place(&self, is_of: &dyn Fn(usize) -> bool) -> Option<String> {
-        let ways = |is: bool| -> Vec<&On> {
+    /// The condition that distinguishes the configurations of the selected texts from the others.
+    fn condition(&self, is_selected: &dyn Fn(usize) -> bool) -> Option<String> {
+        let on = |selected: bool| -> Vec<&CfgSet> {
             let texts = self.all.iter().enumerate();
-            let texts = texts.filter(|(at, _)| is_of(*at) == is);
-            let ways = texts.flat_map(|(_, text)| &text.ways);
-            ways.flat_map(|way| &way.on).collect()
+            let texts = texts.filter(|(at, _)| is_selected(*at) == selected);
+            let configurations = texts.flat_map(|(_, text)| &text.configurations);
+            configurations.flat_map(|way| &way.on).collect()
         };
-        apart(&ways(true), &ways(false))
+        distinguishing_condition(&on(true), &on(false))
     }
 
-    /// What to add to what is said of these texts: where they are, and why each of their ways is
-    /// likely to be no program, if it is.
-    fn said_of(&self, is_of: &dyn Fn(usize) -> bool) -> String {
-        let place = self.place(is_of);
-        let texts = self.all.iter().enumerate().filter(|(at, _)| is_of(*at));
-        let mut ways = texts.flat_map(|(_, text)| &text.ways);
-        let doubt = |way: &OneWay| {
-            let missing = || self.lacks.of(&there_for_verus(self.program, way));
+    /// The note to append to a diagnostic about the selected texts: their condition, and why their
+    /// configurations are probably invalid, if all of them are.
+    fn note_for(&self, is_selected: &dyn Fn(usize) -> bool) -> String {
+        let place = self.condition(is_selected);
+        let texts = self
+            .all
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| is_selected(*at));
+        let mut configurations = texts.flat_map(|(_, text)| &text.configurations);
+        let doubt = |way: &Configuration| {
+            let missing = || self.lacks.of(&configured_for_verus(self.program, way));
             way.doubt.clone().or_else(missing)
         };
-        let doubts: Option<Vec<Doubt>> = ways.by_ref().map(doubt).collect();
+        let doubts: Option<Vec<SuspectedError>> = configurations.by_ref().map(doubt).collect();
         let there = place.as_ref().map_or("wherever this is,", |_| "there");
         let doubt = doubts.and_then(|all| all.into_iter().next());
-        let doubt = doubt.map(|one| doubted(&one, there)).unwrap_or_default();
+        let doubt = doubt.map(|one| doubt_note(&one, there)).unwrap_or_default();
         match place {
             Some(place) => format!(" ({place}){doubt}"),
             None => doubt,
@@ -567,43 +583,44 @@ impl<'a> VerusTexts<'a> {
     }
 }
 
-/// The program in one of its ways, of which nothing is left to be asked where Verus runs.
-fn there_for_verus(program: &Program, way: &OneWay) -> Program {
+/// The program in one configuration, with every `#[cfg]` removed, so that nothing depends on where
+/// Verus runs.
+fn configured_for_verus(program: &Program, way: &Configuration) -> Program {
     let on = way.on.first().cloned().unwrap_or_default();
     without_cfgs(strip(program, &on).0)
 }
 
-/// What Verus is given of a program, with what is said of it.
+/// The Verus sources of a program, with its diagnostics.
 pub struct EmittedVerus {
-    /// Each with where it is (`None`: wherever the program is compiled).
+    /// Each with its `cfg` condition (`None`: in every configuration).
     pub texts: Vec<(Option<String>, LoweredVerus)>,
     pub diagnostics: Vec<Diagnostic>,
-    pub looked: Looked,
+    pub coverage: Coverage,
 }
 
-/// Parse, check effects, and return the lowered Verus verification source: one for each of the
-/// ways the `#[cfg(..)]`s can go that differ in it.
+/// Parses, checks effects, and returns the lowered Verus source: one for each group of
+/// configurations that lower to the same code.
 pub fn emit_verus(
     store: &dyn SourceStore,
     compiler: &dyn RustCompiler,
     input: &Path,
 ) -> Result<EmittedVerus> {
     let program = load_program(store, input)?;
-    let diagnostics = judged(&program, compiler)?.said;
+    let diagnostics = judged(&program, compiler)?.diagnostics;
     let package = compiler.package()?;
     let texts = VerusTexts::of(&program, &package, &Refused::by_rsfx(&diagnostics));
-    let places = (0..texts.all.len()).map(|at| texts.place(&|one| one == at));
+    let places = (0..texts.all.len()).map(|at| texts.condition(&|one| one == at));
     let places: Vec<Option<String>> = places.collect();
     let lowered = texts.all.into_iter().map(|text| text.lowered);
     Ok(EmittedVerus {
         texts: places.into_iter().zip(lowered).collect(),
         diagnostics,
-        looked: texts.looked,
+        coverage: texts.coverage,
     })
 }
 
-/// Run Layer 1 effect/linear/protocol checks followed by Layer 2 Verus verification. What the
-/// checks say of one function does not keep the others from being proved.
+/// Runs the Layer 1 effect/linear/protocol checks, then the Layer 2 Verus verification. An error of
+/// the checks in one function does not prevent the verification of the others.
 pub fn verify_source(
     store: &dyn SourceStore,
     compiler: &dyn RustCompiler,
@@ -612,19 +629,19 @@ pub fn verify_source(
     work_dir: &Path,
 ) -> Result<VerifyReport> {
     let program = load_program(store, input)?;
-    let said = judged(&program, compiler)?.said;
+    let diagnostics = judged(&program, compiler)?.diagnostics;
     let mut report = VerifyReport {
         ok: false,
         proved: false,
         verified_functions: Vec::new(),
-        unseen: Vec::new(),
+        external_body: Vec::new(),
         uncovered: Vec::new(),
-        diagnostics: said,
+        diagnostics,
         verus_stdout: String::new(),
         verus_stderr: String::new(),
-        looked: Looked::default(),
+        coverage: Coverage::default(),
     };
-    // Nothing is proved of a mixture of effects.
+    // Nothing is verified when two declarations define one effect.
     if !effects_declared_twice(&program).is_empty() {
         return Ok(report);
     }
@@ -632,176 +649,182 @@ pub fn verify_source(
     let verus_rs = work_dir.join(verus_rs_name(input));
     let package = compiler.package()?;
     let mut texts = VerusTexts::of(&program, &package, &refused);
-    let mut went = Vec::new();
+    let mut outcomes = Vec::new();
     for text in &mut texts.all {
-        went.push(prove(store, verifier, &verus_rs, text, refused.clone())?);
+        outcomes.push(prove(store, verifier, &verus_rs, text, refused.clone())?);
     }
-    report.looked = texts.looked.clone();
-    report.ok = report.looked.part.is_none()
-        && went.iter().all(|one| one.ok)
+    report.coverage = texts.coverage.clone();
+    report.ok = report.coverage.part.is_none()
+        && outcomes.iter().all(|one| one.ok)
         && !report.diagnostics.iter().any(Diagnostic::is_error);
 
-    // What holds in some ways alone is said with where it does.
-    for one in went.iter().flat_map(|one| &one.said) {
-        let mut said = one.clone();
-        let is_of = |at: usize| went[at].said.contains(one);
-        said.message.push_str(&texts.said_of(&is_of));
-        if !report.diagnostics.contains(&said) {
-            report.diagnostics.push(said);
+    // A result that holds in only some configurations states their condition.
+    for one in outcomes.iter().flat_map(|one| &one.diagnostics) {
+        let mut diagnostic = one.clone();
+        let is_selected = |at: usize| outcomes[at].diagnostics.contains(one);
+        diagnostic.message.push_str(&texts.note_for(&is_selected));
+        if !report.diagnostics.contains(&diagnostic) {
+            report.diagnostics.push(diagnostic);
         }
     }
     for one in texts.all.iter().flat_map(|text| &text.lowered.uncovered) {
-        let mut said = one.clone();
-        let is_of = |at: usize| texts.all[at].lowered.uncovered.contains(one);
-        said.reason.push_str(&texts.said_of(&is_of));
-        if !report.uncovered.contains(&said) {
-            report.uncovered.push(said);
+        let mut uncovered = one.clone();
+        let is_selected = |at: usize| texts.all[at].lowered.uncovered.contains(one);
+        uncovered.reason.push_str(&texts.note_for(&is_selected));
+        if !report.uncovered.contains(&uncovered) {
+            report.uncovered.push(uncovered);
         }
     }
-    let is_left_out = |name: &String| report.uncovered.iter().any(|one| one.function == *name);
-    for (text, one) in texts.all.iter().zip(&went) {
+    let is_uncovered = |name: &String| report.uncovered.iter().any(|one| one.function == *name);
+    for (text, one) in texts.all.iter().zip(&outcomes) {
         for name in &text.lowered.verified_functions {
-            if !is_left_out(name) && !report.verified_functions.contains(name) {
+            if !is_uncovered(name) && !report.verified_functions.contains(name) {
                 report.verified_functions.push(name.clone());
             }
         }
-        for name in &text.lowered.unseen {
-            if !report.unseen.contains(name) {
-                report.unseen.push(name.clone());
+        for name in &text.lowered.external_body {
+            if !report.external_body.contains(name) {
+                report.external_body.push(name.clone());
             }
         }
         if !report.verus_stderr.contains(&one.stderr) {
             report.verus_stderr.push_str(&one.stderr);
         }
     }
-    for (nth, one) in went.iter().enumerate() {
-        // Of many texts, what went well is said once, at the end.
-        if one.ok && went.len() > 1 {
+    for (nth, one) in outcomes.iter().enumerate() {
+        // With several texts, success is reported once, by the final summary.
+        if one.ok && outcomes.len() > 1 {
             continue;
         }
-        let place = texts.place(&|at| at == nth);
+        let place = texts.condition(&|at| at == nth);
         let place = place.map_or(String::new(), |place| format!(" ({place})"));
         let lines = one.stdout.lines().filter(|line| !line.trim().is_empty());
         let lines = lines.map(|line| format!("{line}{place}\n"));
         report.verus_stdout.extend(lines);
     }
-    report.proved = went.iter().all(|one| one.ok) && !report.verified_functions.is_empty();
+    report.proved = outcomes.iter().all(|one| one.ok) && !report.verified_functions.is_empty();
     Ok(report)
 }
 
-/// How the proof of one text went.
-struct Went {
-    /// Whether all that could be proved was.
+/// The result of verifying one text.
+struct ProofOutcome {
+    /// Whether everything that Verus was given was verified.
     ok: bool,
-    /// What Verus said of lines of the program.
-    said: Vec<Diagnostic>,
+    /// The errors of Verus about lines of the program.
+    diagnostics: Vec<Diagnostic>,
     stdout: String,
     stderr: String,
 }
 
-impl Went {
+impl ProofOutcome {
     fn without_a_run(ok: bool, stderr: String) -> Self {
         Self {
             ok,
-            said: Vec::new(),
+            diagnostics: Vec::new(),
             stdout: String::new(),
             stderr,
         }
     }
 }
 
-/// Prove one text, without what Verus cannot read of it, which is left out of `text`.
+/// Verifies one text. The parts that Verus rejects are removed from `text`.
 fn prove(
     store: &dyn SourceStore,
     verifier: &dyn VerusVerifier,
     verus_rs: &Path,
     text: &mut VerusText,
     mut refused: Refused,
-) -> Result<Went> {
-    // What Verus said when it was last run, but for what is reported as left out.
-    let mut unsaid = String::new();
+) -> Result<ProofOutcome> {
+    // The output of the previous run of Verus, except the errors that are reported as uncovered.
+    let mut earlier_stderr = String::new();
     loop {
         let lowered = &text.lowered;
-        // With nothing to prove there is nothing to run; that is no proof of what was left out.
+        // With nothing to verify, Verus is not run; that does not verify the uncovered functions.
         if lowered.verified_functions.is_empty() {
-            return Ok(Went::without_a_run(lowered.uncovered.is_empty(), unsaid));
+            return Ok(ProofOutcome::without_a_run(
+                lowered.uncovered.is_empty(),
+                earlier_stderr,
+            ));
         }
         store.write_generated(verus_rs, lowered.code())?;
-        let read = verifier.verify(verus_rs, false)?;
-        if read.success {
+        let parsed = verifier.verify(verus_rs, false)?;
+        if parsed.success {
             break;
         }
-        // What Verus cannot read keeps it from proving the rest: it is left out, and said.
-        let lines = verus_lines(&read.stderr);
+        // A construct that Verus rejects prevents it from verifying the rest: the part that
+        // contains it is removed and reported.
+        let lines = verus_lines(&parsed.stderr);
         let errors = verus_errors(&lines);
-        let wrong = errors
+        let unresolved = errors
             .iter()
-            .filter(|error| error.is_wrong() && error.is_in_contract(lowered));
-        let wrong: Vec<Diagnostic> = wrong.map(|error| error.of_source(lowered)).collect();
-        if !wrong.is_empty() {
-            return Ok(Went {
-                said: wrong,
-                ..Went::without_a_run(false, verus_text(&lines, true))
+            .filter(|error| error.is_unresolved_name() && error.is_in_contract(lowered));
+        let unresolved: Vec<Diagnostic> = unresolved
+            .map(|error| error.to_diagnostic(lowered))
+            .collect();
+        if !unresolved.is_empty() {
+            return Ok(ProofOutcome {
+                diagnostics: unresolved,
+                ..ProofOutcome::without_a_run(false, verus_text(&lines, true))
             });
         }
-        let mut left_out = false;
+        let mut removed = false;
         for error in &errors {
-            let why = format!("Verus says: {}", error.message);
-            left_out |= error
+            let why = format!("Verus reports: {}", error.message);
+            removed |= error
                 .lines
                 .iter()
                 .any(|line| refused.add(lowered, *line, &why));
         }
-        if !left_out {
-            return Ok(Went {
-                stdout: read.stdout,
-                ..Went::without_a_run(false, verus_text(&lines, false))
+        if !removed {
+            return Ok(ProofOutcome {
+                stdout: parsed.stdout,
+                ..ProofOutcome::without_a_run(false, verus_text(&lines, false))
             });
         }
-        unsaid = verus_text(&lines, true);
+        earlier_stderr = verus_text(&lines, true);
         text.lowered = lower_to_verus(&text.program, &refused);
     }
     let out = verifier.verify(verus_rs, true)?;
     let lines = verus_lines(&out.stderr);
-    let said: Vec<Diagnostic> = verus_errors(&lines)
+    let diagnostics: Vec<Diagnostic> = verus_errors(&lines)
         .iter()
-        .map(|error| error.of_source(&text.lowered))
+        .map(|error| error.to_diagnostic(&text.lowered))
         .collect();
     let stderr = match out.success {
         true => String::new(),
-        false => verus_text(&lines, !said.is_empty()),
+        false => verus_text(&lines, !diagnostics.is_empty()),
     };
-    Ok(Went {
+    Ok(ProofOutcome {
         ok: out.success,
-        said,
+        diagnostics,
         stdout: out.stdout,
         stderr,
     })
 }
 
-/// An error of Verus, by the lines of the generated code.
+/// An error of Verus, located by the lines of the generated code.
 struct VerusError {
     message: String,
     code: String,
-    /// The line it is about comes first.
+    /// The line of the primary span comes first.
     lines: Vec<usize>,
 }
 
 impl VerusError {
-    /// `None`: the message is no error, or about no line.
-    fn read(said: &serde_json::Value) -> Option<Self> {
-        if said["level"] != "error" {
+    /// `None`: the message is not an error, or has no line.
+    fn read(json: &serde_json::Value) -> Option<Self> {
+        if json["level"] != "error" {
             return None;
         }
-        let mut spans = said["spans"].as_array()?.clone();
+        let mut spans = json["spans"].as_array()?.clone();
         spans.sort_by_key(|span| span["is_primary"] != true);
         let lines: Vec<usize> = spans
             .iter()
             .filter_map(|span| Some(span["line_start"].as_u64()? as usize))
             .collect();
-        // Behind the first note it says how Verus could be taught.
-        let message = said["message"].as_str()?.split(" (note: ").next()?;
-        let code = said["code"]["code"].as_str().unwrap_or("VERUS");
+        // The notes suggest how to add support to Verus; drop them.
+        let message = json["message"].as_str()?.split(" (note: ").next()?;
+        let code = json["code"]["code"].as_str().unwrap_or("VERUS");
         (!lines.is_empty()).then(|| Self {
             message: message.to_string(),
             code: code.to_string(),
@@ -809,9 +832,9 @@ impl VerusError {
         })
     }
 
-    /// A name that is wrong in any reading. Others may be fine as Rust: numbers are of other types
-    /// in a contract of Verus, and it has two kinds of functions.
-    fn is_wrong(&self) -> bool {
+    /// An unresolved name, which is an error in Rust, too. Other errors may be valid as Rust:
+    /// numbers have other types in a contract of Verus, and Verus has two kinds of functions.
+    fn is_unresolved_name(&self) -> bool {
         matches!(self.code.as_str(), "E0425" | "E0433")
     }
 
@@ -822,22 +845,22 @@ impl VerusError {
             .is_some_and(|source| source.in_contract)
     }
 
-    fn of_source(&self, lowered: &LoweredVerus) -> Diagnostic {
+    fn to_diagnostic(&self, lowered: &LoweredVerus) -> Diagnostic {
         let source = self.lines.iter().find_map(|line| lowered.source(*line));
-        let said = Diagnostic::other(
+        let diagnostic = Diagnostic::other(
             &self.code,
             &self.message,
             source.map_or(0, |source| source.line),
         );
-        said.in_file(source.and_then(|source| source.file.as_deref()))
+        diagnostic.in_file(source.and_then(|source| source.file.as_deref()))
     }
 }
 
 /// A line of the error output of Verus.
 enum VerusLine<'a> {
-    /// A message in JSON, as `rustc` writes them.
+    /// A message in JSON, in the format of `rustc`.
     Message(serde_json::Value),
-    /// Anything else: what a crash says, or a solver that cannot run.
+    /// Anything else, such as the output of a crash or of a solver that cannot run.
     Plain(&'a str),
 }
 
@@ -845,48 +868,48 @@ fn verus_lines(stderr: &str) -> Vec<VerusLine<'_>> {
     let lines = stderr.lines().filter(|line| !line.trim().is_empty());
     lines
         .map(|line| match serde_json::from_str(line) {
-            Ok(said) if is_message(&said) => VerusLine::Message(said),
+            Ok(json) if is_message(&json) => VerusLine::Message(json),
             _ => VerusLine::Plain(line),
         })
         .collect()
 }
 
-fn is_message(said: &serde_json::Value) -> bool {
-    said["level"].is_string() && said["message"].is_string()
+fn is_message(json: &serde_json::Value) -> bool {
+    json["level"].is_string() && json["message"].is_string()
 }
 
-/// The errors that are about a line.
+/// The errors that have a line.
 fn verus_errors(lines: &[VerusLine<'_>]) -> Vec<VerusError> {
     lines
         .iter()
         .filter_map(|line| match line {
-            VerusLine::Message(said) => VerusError::read(said),
+            VerusLine::Message(json) => VerusError::read(json),
             VerusLine::Plain(_) => None,
         })
         .collect()
 }
 
-/// What it wrote, as a person reads it and in the order it was written. `is_reported`: rsfx says
-/// itself what the errors about a line are; left is what has no other place, without the count of
-/// the errors and without the warnings, which are about the generated code.
-fn verus_text(lines: &[VerusLine<'_>], is_reported: bool) -> String {
+/// The output of Verus in human-readable form, in the original order. `errors_are_reported`: rsfx
+/// reports the errors that have a line itself, so only the errors without a line are kept, without
+/// the error count and without the warnings, which are about the generated code.
+fn verus_text(lines: &[VerusLine<'_>], errors_are_reported: bool) -> String {
     let mut text = String::new();
     for line in lines {
-        let said = match line {
+        let rendered = match line {
             VerusLine::Plain(line) => *line,
-            VerusLine::Message(said) => {
-                let message = said["message"].as_str().unwrap_or_default();
-                let has_no_other_place = said["level"] == "error"
-                    && VerusError::read(said).is_none()
+            VerusLine::Message(json) => {
+                let message = json["message"].as_str().unwrap_or_default();
+                let has_no_line = json["level"] == "error"
+                    && VerusError::read(json).is_none()
                     && !message.starts_with("aborting due to");
-                if is_reported && !has_no_other_place {
+                if errors_are_reported && !has_no_line {
                     continue;
                 }
-                said["rendered"].as_str().unwrap_or(message)
+                json["rendered"].as_str().unwrap_or(message)
             }
         };
-        text.push_str(said);
-        if !said.ends_with('\n') {
+        text.push_str(rendered);
+        if !rendered.ends_with('\n') {
             text.push('\n');
         }
     }
@@ -912,54 +935,55 @@ pub struct TestReport {
     pub stderr: String,
 }
 
-/// Emit the generated deterministic PBT runner Rust source: of the program that is there where the
+/// Returns the Rust source of the deterministic PBT runner, for the program as configured where the
 /// runner is compiled.
 pub fn emit_test(
     store: &dyn SourceStore,
     compiler: &dyn RustCompiler,
     input: &Path,
     work_dir: &Path,
-    asked: &Asked,
+    asked: &TestOptions,
 ) -> Result<(LoweredPbt, Vec<Diagnostic>)> {
-    let read = read_program(store, input)?;
-    let on = match has_cfg(&read) {
+    let source = read_program(store, input)?;
+    let on = match has_cfg(&source) {
         true => Some(compiler.test_cfg(work_dir)?),
         false => None,
     };
     let checked = |program: Program| {
-        let whole = settled(program);
-        let there = match &on {
+        let whole = resolve_names(program);
+        let configured = match &on {
             Some(on) => strip(&whole, on).0,
             None => whole.clone(),
         };
-        // One effect is one in every way.
-        let mut said = effects_declared_twice(&whole);
-        if said.is_empty() {
-            said = check_effects(&there);
+        // An effect must be defined once across all configurations.
+        let mut diagnostics = effects_declared_twice(&whole);
+        if diagnostics.is_empty() {
+            diagnostics = check_effects(&configured);
         }
-        (whole, there, said)
+        (whole, configured, diagnostics)
     };
-    // Test code has a part in it only where it holds something to try, or to try with. Where it
-    // has none, no name may stand for what it declares: what is wrong there is not said.
-    let all = tests_hold_something_to_try(&read).then(|| checked(read.clone()));
-    let (whole, there, diagnostics) = match all {
-        Some((whole, there, said)) if !said.iter().any(Diagnostic::is_error) => {
-            (whole, there, said)
+    // Test code is included only if it contains something to test, or to test with. Otherwise no
+    // name outside may refer to its declarations, and its errors are not reported.
+    let with_tests = has_testable_test_code(&source).then(|| checked(source.clone()));
+    let (whole, configured, diagnostics) = match with_tests {
+        Some((whole, configured, found)) if !found.iter().any(Diagnostic::is_error) => {
+            (whole, configured, found)
         }
-        _ => checked(without_tests(&read)),
+        _ => checked(without_tests(&source)),
     };
-    let left_out = LeftOut::of(&whole, &there);
-    let lowered = lower_to_pbt(&there, &left_out, asked)?;
+    let left_out = LeftOut::of(&whole, &configured);
+    let lowered = lower_to_pbt(&configured, &left_out, asked)?;
     Ok((lowered, diagnostics))
 }
 
-/// Run Layer 1 checks, compile the deterministic PBT runner, and execute all `#[property]` tests.
+/// Runs the Layer 1 checks, compiles the deterministic PBT runner, and executes all `#[property]`
+/// tests.
 pub fn test_source(
     store: &dyn SourceStore,
     compiler: &dyn RustCompiler,
     input: &Path,
     work_dir: &Path,
-    asked: &Asked,
+    asked: &TestOptions,
 ) -> Result<TestReport> {
     let (
         LoweredPbt {
@@ -1032,15 +1056,15 @@ mod tests {
     use crate::domain::parser::parse_program;
 
     #[test]
-    fn what_is_done_at_once_keeps_its_order() {
+    fn parallel_map_keeps_the_order() {
         let all: Vec<u64> = (0..200).collect();
-        let squares = at_once(all.clone(), &|one| {
-            // The first take the longest.
+        let squares = parallel_map(all.clone(), &|one| {
+            // The first items take the longest.
             std::thread::sleep(std::time::Duration::from_micros(200 - one));
             one * one
         });
         assert_eq!(squares, all.iter().map(|one| one * one).collect::<Vec<_>>());
-        assert!(at_once(Vec::<u64>::new(), &|one| one).is_empty());
+        assert!(parallel_map(Vec::<u64>::new(), &|one| one).is_empty());
     }
 
     #[test]

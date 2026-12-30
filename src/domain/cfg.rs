@@ -1,6 +1,6 @@
-//! What a `#[cfg(..)]` asks for.
+//! `#[cfg(..)]` predicates.
 //!
-//! One that cannot be read is taken to ask for nothing. rustc refuses it wherever it is compiled.
+//! An unparsable predicate is treated as absent. rustc rejects it wherever it compiles it.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -11,7 +11,7 @@ use quote::ToTokens;
 use syn::parse::{Parse, ParseStream, Parser};
 use syn::spanned::Spanned;
 
-/// One thing a `#[cfg(..)]` may ask for: `unix`, `feature = "a"`.
+/// A configuration option that a `#[cfg(..)]` predicate tests: `unix`, `feature = "a"`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Atom {
     key: String,
@@ -47,23 +47,23 @@ impl fmt::Display for Atom {
 impl FromStr for Atom {
     type Err = syn::Error;
 
-    /// As it is written in a `#[cfg(..)]`.
+    /// Parses the option as written in a `#[cfg(..)]`.
     fn from_str(text: &str) -> syn::Result<Self> {
         match syn::parse_str(text)? {
             Pred::Is(atom) => Ok(atom),
             _ => Err(syn::Error::new(
                 Span::call_site(),
-                "this is more than one predicate",
+                "expected a single configuration option, such as `unix` or `feature = \"a\"`",
             )),
         }
     }
 }
 
-/// The predicates that hold somewhere. No other one does.
+/// The options that are set in one configuration. All other options are unset.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub struct On(BTreeSet<Atom>);
+pub struct CfgSet(BTreeSet<Atom>);
 
-impl On {
+impl CfgSet {
     pub fn has(&self, atom: &Atom) -> bool {
         self.0.contains(atom)
     }
@@ -73,31 +73,31 @@ impl On {
     }
 }
 
-impl FromIterator<Atom> for On {
+impl FromIterator<Atom> for CfgSet {
     fn from_iter<T: IntoIterator<Item = Atom>>(all: T) -> Self {
         Self(all.into_iter().collect())
     }
 }
 
-/// What a `#[cfg(..)]` says.
+/// A `#[cfg(..)]` predicate.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Pred {
-    /// Also `true`, of nothing.
+    /// `all(..)`. The empty list is `true`.
     All(Vec<Pred>),
-    /// Also `false`, of nothing.
+    /// `any(..)`. The empty list is `false`.
     Any(Vec<Pred>),
     Not(Box<Pred>),
     Is(Atom),
 }
 
 impl Pred {
-    /// What stands behind all the `#[cfg(..)]`s among some attributes.
+    /// The conjunction of all the `#[cfg(..)]`s among some attributes.
     pub fn of(attrs: &[syn::Attribute]) -> Self {
         let cfgs = attrs.iter().filter(|attr| attr.path().is_ident("cfg"));
         Self::All(cfgs.filter_map(|attr| attr.parse_args().ok()).collect())
     }
 
-    /// The same of the text of some attributes.
+    /// Like `of`, for attributes given as text.
     pub fn of_text(attrs: &str) -> Self {
         match attrs.contains("cfg") {
             true => Self::of(&outer(attrs)),
@@ -105,7 +105,7 @@ impl Pred {
         }
     }
 
-    /// Both this and that.
+    /// The conjunction of the two predicates.
     pub fn and(&self, other: &Self) -> Self {
         let parts = |one: &Self| match one {
             Self::All(all) => all.clone(),
@@ -114,32 +114,32 @@ impl Pred {
         Self::All([parts(self), parts(other)].concat())
     }
 
-    /// Whether it asks for nothing: it holds everywhere.
+    /// Whether the predicate is trivially true: it holds in every configuration.
     pub fn is_none(&self) -> bool {
         matches!(self, Self::All(all) if all.is_empty())
     }
 
-    /// Whether it is written so that it never holds.
+    /// Whether the predicate is written as the constant `false`.
     pub fn is_never(&self) -> bool {
         matches!(self, Self::Any(all) if all.is_empty())
     }
 
-    pub fn holds(&self, on: &On) -> bool {
-        self.settled(&|atom| Some(on.has(atom))) == Some(true)
+    pub fn holds(&self, on: &CfgSet) -> bool {
+        self.eval(&|atom| Some(on.has(atom))) == Some(true)
     }
 
-    /// Whether it may hold where `atom` does, and cannot where `atom` does not, whatever the others
-    /// say.
+    /// Whether the predicate requires `atom`: it may hold when `atom` is set and cannot hold when
+    /// `atom` is unset, whatever the values of the other options.
     pub fn needs(&self, atom: &Atom) -> bool {
-        let never = |known: &dyn Fn(&Atom) -> Option<bool>| self.settled(known) == Some(false);
+        let never = |known: &dyn Fn(&Atom) -> Option<bool>| self.eval(known) == Some(false);
         !never(&|_| None) && never(&|one| (one == atom).then_some(false))
     }
 
-    /// Whether it holds, as far as that is known of the predicates in it.
-    fn settled(&self, is: &dyn Fn(&Atom) -> Option<bool>) -> Option<bool> {
+    /// Evaluates the predicate under a partial assignment. `None`: the result is unknown.
+    fn eval(&self, is: &dyn Fn(&Atom) -> Option<bool>) -> Option<bool> {
         let list = |all: &[Self], ends: bool| {
-            let mut all = all.iter().map(|one| one.settled(is));
-            // One that is `ends` settles it, whether the others are known or not.
+            let mut all = all.iter().map(|one| one.eval(is));
+            // One operand equal to `ends` decides the result, even if other operands are unknown.
             let known = all.try_fold(Some(!ends), |whole, one| match one {
                 Some(one) if one == ends => Err(()),
                 None => Ok(None),
@@ -150,19 +150,19 @@ impl Pred {
         match self {
             Self::All(all) => list(all, false),
             Self::Any(all) => list(all, true),
-            Self::Not(one) => one.settled(is).map(|one| !one),
+            Self::Not(one) => one.eval(is).map(|one| !one),
             Self::Is(atom) => is(atom),
         }
     }
 
-    /// Whether there is a predicate in it.
-    pub fn is_named(&self) -> bool {
+    /// Whether the predicate tests any option.
+    pub fn has_atoms(&self) -> bool {
         let mut atoms = BTreeSet::new();
         self.atoms(&mut atoms);
         !atoms.is_empty()
     }
 
-    /// The predicates in it.
+    /// Collects the options that the predicate tests.
     pub fn atoms(&self, out: &mut BTreeSet<Atom>) {
         match self {
             Self::All(all) | Self::Any(all) => all.iter().for_each(|one| one.atoms(out)),
@@ -194,7 +194,7 @@ impl Parse for Pred {
                 ("all", _) => Ok(Self::All(all)),
                 ("any", _) => Ok(Self::Any(all)),
                 ("not", 1) => Ok(Self::Not(Box::new(all.remove(0)))),
-                _ => Err(syn::Error::new(path.span(), "this is no predicate")),
+                _ => Err(syn::Error::new(path.span(), "invalid `cfg` predicate")),
             };
         }
         let value = match input.parse::<Option<syn::Token![=]>>()? {
@@ -205,15 +205,15 @@ impl Parse for Pred {
     }
 }
 
-/// The attributes in a text of them.
+/// Parses the outer attributes in a text of attributes.
 pub fn outer(attrs: &str) -> Vec<syn::Attribute> {
-    // What cannot be read is an error of rustc.
+    // rustc reports attributes that cannot be parsed.
     syn::Attribute::parse_outer
         .parse_str(attrs)
         .unwrap_or_default()
 }
 
-/// The outer attributes of any piece of Rust.
+/// The outer attributes of any syntax node.
 pub fn attrs_of(node: &impl ToTokens) -> Vec<syn::Attribute> {
     let tokens = node.to_token_stream();
     let first = tokens.clone().into_iter().next();
@@ -228,15 +228,15 @@ pub fn attrs_of(node: &impl ToTokens) -> Vec<syn::Attribute> {
     read.parse2(tokens).unwrap_or_default()
 }
 
-/// The `#[cfg(..)]`s among some attributes, as they stand before something on its line: what is
-/// made for an item is there when the item is.
+/// The `#[cfg(..)]`s among some attributes, as text to put before an item on the same line. Code
+/// generated for an item is then compiled exactly when the item is.
 pub fn text_of(attrs: &[syn::Attribute]) -> String {
     let cfgs = attrs.iter().filter(|attr| attr.path().is_ident("cfg"));
     cfgs.map(|attr| format!("{} ", attr.to_token_stream()))
         .collect()
 }
 
-/// The same of the text of some attributes.
+/// Like `text_of`, for attributes given as text.
 pub fn text_in(attrs: &str) -> String {
     text_of(&outer(attrs))
 }
@@ -249,7 +249,7 @@ mod tests {
         syn::parse_str(text).unwrap()
     }
 
-    fn on(all: &[&str]) -> On {
+    fn on(all: &[&str]) -> CfgSet {
         let atom = |one: &&str| match one.split_once('=') {
             Some((key, value)) => Atom::new(key, Some(value)),
             None => Atom::new(one, None),
@@ -258,7 +258,7 @@ mod tests {
     }
 
     #[test]
-    fn a_predicate_holds_as_rustc_has_it() {
+    fn a_predicate_evaluates_as_in_rustc() {
         let holds = |text: &str, all: &[&str]| pred(text).holds(&on(all));
         assert!(holds("unix", &["unix"]) && !holds("unix", &["windows"]));
         assert!(holds("feature = \"a\"", &["feature=a"]));
@@ -266,7 +266,7 @@ mod tests {
         assert!(holds("not(any(unix, windows))", &[]));
         assert!(!holds("not(any(unix, windows))", &["windows"]));
         assert!(holds("all(unix, not(feature = \"a\"),)", &["unix"]));
-        // Of nothing, and as a word.
+        // The empty lists, and the boolean literals.
         assert!(holds("all()", &[]) && !holds("any()", &[]));
         assert!(holds("true", &[]) && !holds("false", &[]));
         assert!(syn::parse_str::<Pred>("not(unix, windows)").is_err());
@@ -274,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn a_predicate_needs_what_it_cannot_hold_without() {
+    fn a_predicate_requires_the_options_it_cannot_hold_without() {
         let test = Atom::new("test", None);
         for (text, needs) in [
             ("test", true),
@@ -283,7 +283,7 @@ mod tests {
             ("not(not(test))", true),
             ("any(test, unix)", false),
             ("not(test)", false),
-            // It never holds.
+            // The predicate is never true.
             ("all(test, any())", false),
             ("unix", false),
         ] {

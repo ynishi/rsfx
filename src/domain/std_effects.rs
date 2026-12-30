@@ -1,11 +1,11 @@
-//! Which names of the standard library reach outside the program, and by which effect. What is
-//! not named here is taken to be pure.
+//! The effects of the standard library: which of its items interact with the outside of the
+//! program, and with which effect. An item that is not listed here is assumed to be pure.
 
-use crate::domain::ast::{Effect, Given};
+use crate::domain::ast::{Effect, ImplicitEffect};
 use crate::domain::symbols::{Ty, is_std};
 
-/// The effect of a path to a function (or a type's function) of the standard library, followed
-/// through its `use`s: `std::fs::write`, `std::time::Instant::now`.
+/// The effect of a path to a function (or an associated function) of the standard library, with
+/// its `use`s resolved: `std::fs::write`, `std::time::Instant::now`.
 pub fn std_effect(path: &[String]) -> Option<Effect> {
     let path: Vec<&str> = path.iter().map(String::as_str).collect();
     let (root, path) = path.split_first()?;
@@ -15,14 +15,14 @@ pub fn std_effect(path: &[String]) -> Option<Effect> {
     match path {
         ["fs" | "os", _, ..] => Some(Effect::Fs),
         ["path", "Path" | "PathBuf", method] => std_method_effect(Some(&Ty::named("Path")), method),
-        // They ask for the current directory, and for `RUST_BACKTRACE`.
+        // They read the current directory, and `RUST_BACKTRACE`.
         ["path", "absolute"] | ["backtrace", "Backtrace", "capture" | "force_capture"] => {
-            Some(Given::Env.into())
+            Some(ImplicitEffect::Env.into())
         }
-        ["panic", "set_hook" | "take_hook" | "update_hook"] => Some(Given::Process.into()),
+        ["panic", "set_hook" | "take_hook" | "update_hook"] => Some(ImplicitEffect::Process.into()),
         ["hash", "RandomState", "new" | "default"]
         | ["collections", "hash_map", "RandomState", "new" | "default"] => {
-            Some(Given::Random.into())
+            Some(ImplicitEffect::Random.into())
         }
         [
             "net",
@@ -31,16 +31,18 @@ pub fn std_effect(path: &[String]) -> Option<Effect> {
         ] => Some(Effect::Net),
         ["io", "stdin" | "stdout" | "stderr", ..] => Some(Effect::Console),
         ["time", "Instant" | "SystemTime", "now" | "elapsed"] => Some(Effect::Clock),
-        ["env", name, ..] if *name != "consts" => Some(Given::Env.into()),
-        ["process", "Command" | "exit" | "abort" | "id", ..] => Some(Given::Process.into()),
+        ["env", name, ..] if *name != "consts" => Some(ImplicitEffect::Env.into()),
+        ["process", "Command" | "exit" | "abort" | "id", ..] => {
+            Some(ImplicitEffect::Process.into())
+        }
         ["thread", "sleep"] => Some(Effect::Blocking),
-        ["thread", _, ..] => Some(Given::Thread.into()),
+        ["thread", _, ..] => Some(ImplicitEffect::Thread.into()),
         _ => None,
     }
 }
 
-/// The effect of a method of the standard library that reaches outside from a plain value.
-/// `owner`: the value's type, where it is known.
+/// The effect of a method of the standard library that performs I/O although its receiver is a
+/// plain value. `owner`: the receiver type, where it is known.
 pub fn std_method_effect(owner: Option<&Ty>, name: &str) -> Option<Effect> {
     let on = |types: &[&str]| owner.is_none_or(|owner| types.contains(&owner.name.as_str()));
     match name {
@@ -56,9 +58,9 @@ pub fn std_method_effect(owner: Option<&Ty>, name: &str) -> Option<Effect> {
     }
 }
 
-/// The effect of what a type of the standard library stands for, where that is something outside:
-/// an open file, a socket, a child process, the other end of a channel. Of `dyn Write` and
-/// `impl Read` nothing is said, for they may as well be in memory.
+/// The effect of the external resource that a type of the standard library represents: an open
+/// file, a socket, a child process, the other end of a channel. `dyn Write` and `impl Read` have
+/// none here, because they may be in memory.
 pub fn outside(ty: &Ty) -> Option<Effect> {
     let ty = ty.pointee();
     Some(match ty.name.as_str() {
@@ -67,20 +69,22 @@ pub fn outside(ty: &Ty) -> Option<Effect> {
             return ty.args.first().and_then(outside);
         }
         "File" | "DirEntry" | "OpenOptions" | "DirBuilder" | "ReadDir" => Effect::Fs,
-        // As their paths are (`std::os::..`).
+        // `Fs`, the effect of their paths (`std::os::..`).
         "UnixStream" | "UnixListener" | "UnixDatagram" => Effect::Fs,
         "TcpStream" | "TcpListener" | "UdpSocket" | "Incoming" => Effect::Net,
         "Stdin" | "StdinLock" | "Stdout" | "StdoutLock" | "Stderr" | "StderrLock" => {
             Effect::Console
         }
-        "Command" | "Child" | "ChildStdin" | "ChildStdout" | "ChildStderr" => Given::Process.into(),
+        "Command" | "Child" | "ChildStdin" | "ChildStdout" | "ChildStderr" => {
+            ImplicitEffect::Process.into()
+        }
         "Receiver" | "Sender" | "SyncSender" | "JoinHandle" | "ScopedJoinHandle" | "Condvar"
-        | "Barrier" => Given::Thread.into(),
+        | "Barrier" => ImplicitEffect::Thread.into(),
         _ => return None,
     })
 }
 
-/// The effect of a method called on such a value; not all of them reach what it stands for.
+/// The effect of a method called on such a value; not every method accesses the resource.
 pub fn outside_effect(ty: &Ty, name: &str) -> Option<Effect> {
     let ty = ty.pointee();
     let reaches = match ty.name.as_str() {
@@ -186,8 +190,8 @@ fn is_of_socket(name: &str) -> bool {
         )
 }
 
-/// Whether a function of the standard library reads from or writes to what it is given:
-/// `std::io::copy`, `std::io::Write::write_all`. Given is the method it stands for.
+/// Whether a function of the standard library reads from or writes to its arguments:
+/// `std::io::copy`, `std::io::Write::write_all`. Returns the equivalent method name.
 pub fn io_function(path: &[String]) -> Option<&str> {
     let path: Vec<&str> = path.iter().map(String::as_str).collect();
     match path.as_slice() {
@@ -197,8 +201,8 @@ pub fn io_function(path: &[String]) -> Option<&str> {
     }
 }
 
-/// The types of the standard library that let a value change behind a shared reference: a
-/// `static` of one is state that every function shares.
+/// The types of the standard library with interior mutability: a `static` of one is mutable state
+/// that all functions share.
 pub fn is_cell(name: &str) -> bool {
     name.starts_with("Atomic")
         || matches!(
@@ -223,10 +227,11 @@ pub fn is_cell(name: &str) -> bool {
 
 /// The effect of using such a `static`.
 pub fn static_effect() -> Effect {
-    Given::Static.into()
+    ImplicitEffect::Static.into()
 }
 
-/// Whether every module has a type or a trait of this name, or a variant.
+/// Whether the name is in scope in every module: a type, trait or variant of the prelude, or
+/// `Self`.
 pub fn is_prelude(name: &str) -> bool {
     matches!(
         name,

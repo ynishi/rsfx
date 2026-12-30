@@ -22,13 +22,13 @@ Pure Rust-based language with typed effects, linear resources, and verifiable co
    Side effects are declared on function signatures (`with { Clock, mut Store }`) and discharged by scoped handlers (`using`). Pure functions (`with {}`) cannot perform undeclared I/O, mutate globals, or call effectful operations.
 
 2. **Linear Resources & Protocols (`#[linear]`, grades, transitions)**
-   Linear values must be consumed exactly once across every branch, `?` early return, and `.await` boundary. Graded effects (`Effect[n]`) and indexed transitions (`Effect(A -> B)`) enforce protocol discipline at compile time. `#[linear(ghost)]` marks a proof token that holds nothing at run time.
+   Linear values must be consumed exactly once across every branch, `?` early return, and `.await` boundary. Graded effects (`Effect[n]`) and indexed transitions (`Effect(A -> B)`) enforce protocol discipline at compile time. `#[linear(ghost)]` marks a zero-sized proof token.
 
 3. **Module & Resource Contracts (`#[allow_effects]`, `#[deps]`, `#[owns]`, `#[seal_fields]`, `#[no_swallow]`, `#[no_wildcard_match]`, `#[no_alloc]`)**
-   Module attributes enforce dependency direction, aggregate ownership roots, fields left to one module, effect ceilings, contract coverage (`#[require_contracts]`), errors that are not dropped, `match`es without a catch-all, and allocation-free hot paths statically.
+   Module attributes statically enforce dependency direction, aggregate ownership roots, sealed fields (fields that only one module may access), effect ceilings, contract coverage (`#[require_contracts]`), no swallowed errors, `match`es without a catch-all arm, and allocation-free hot paths.
 
 4. **Gradual Verification (`requires` / `ensures` / `covers`, `#[property]`, Verus)**
-   Contracts are plain Rust expressions, with one word more (`old(..)`, a value from before the call): checked at runtime (`requires` / debug `ensures`), exercised automatically by deterministic property-based testing (`rsfx test`), and selectively lowered to `verus!` for SMT proofs (`rsfx emit-verus` / `rsfx verify`). A `covers` clause is for `rsfx test` alone: it fails when no passing case meets the condition.
+   Contracts are plain Rust expressions with one addition, `old(..)`, the value of an expression before the call. They are checked at run time (`requires` / debug `ensures`), tested automatically by deterministic property-based testing (`rsfx test`), and selectively lowered to `verus!` for SMT proofs (`rsfx emit-verus` / `rsfx verify`). Only `rsfx test` uses a `covers` clause: the test fails when no passing case satisfies the condition.
 
 ## Minimal Example
 
@@ -67,18 +67,18 @@ fn publish(channel: &str, token: ApprovalToken) -> u64
 # With cargo
 cargo install rsfx --locked
 
-# Or with mise, for yourself
+# Or with mise, for your user account
 mise use -g cargo:rsfx
 
-# Or with mise, for one project: the version stands in its mise.toml
+# Or with mise, for one project: its mise.toml records the version
 mise use --pin cargo:rsfx
 ```
 
-`rsfx verify` also needs [Verus](https://github.com/verus-lang/verus) in your `PATH`; nothing else does.
+`rsfx verify` also needs [Verus](https://github.com/verus-lang/verus) in your `PATH`; no other command does.
 
 ## Quick Start
 
-With a checkout of this repository, for its `examples/`:
+These commands use the `examples/` of this repository, so run them in a checkout:
 
 ```sh
 # Type-check effects, linear resources, contracts, and rustc borrow rules
@@ -100,9 +100,9 @@ rsfx --manifest-path path/to/Cargo.toml check path/to/main.rsfx
 
 ## Documentation
 
-- [Guide](https://ynishi.github.io/rsfx/docs/): the concepts above in full, with examples that run.
-- [Changelog](CHANGELOG.md): what is new, and what to change when you upgrade.
-- [Contributing](CONTRIBUTING.md): how to build and test `rsfx` itself. Its design is in the RustDoc (`cargo doc --no-deps --open`).
+- [Guide](https://ynishi.github.io/rsfx/docs/): the concepts above in full, with runnable examples.
+- [Changelog](CHANGELOG.md): new features, and the changes to make when you upgrade.
+- [Contributing](CONTRIBUTING.md): how to build and test `rsfx` itself. The RustDoc describes its design (`cargo doc --no-deps --open`).
 
 ## License
 

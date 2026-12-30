@@ -5,23 +5,23 @@ weight: 3
 
 Rust's affine type system prevents double-use, while `#[linear]` in `rsfx` also prevents silently dropping a value without consuming it.
 
-Taking a `#[linear]` struct apart (`let Token { id } = token;`) consumes it, too: `token` cannot be used after that, also where Rust alone would only copy what is bound. To read a field and keep the value, write `token.id`.
+Destructuring a `#[linear]` struct (`let Token { id } = token;`) also consumes it: `token` cannot be used afterwards, even where plain Rust would only copy the bound fields. To read a field and keep the value, write `token.id`.
 
-This holds also where the pattern may fail or stands inside of another one, such as in a `match` with a `_` arm, a tuple or an `Option` (`Some(Token { id })`): the value is consumed on the way on which the pattern matched, and is still there on the others.
+This also applies to a refutable or nested pattern, such as in a `match` with a `_` arm, a tuple, or an `Option` (`Some(Token { id })`): the value is consumed on the control-flow path where the pattern matched, and remains available on the other paths.
 
-A closure that takes a linear struct of its surroundings apart can be called once only (`FnOnce`).
+A closure that destructures a captured linear struct can be called only once (`FnOnce`).
 
-Such an inner pattern is left as it is where `rsfx` does not know that Rust would allow the move, and that nothing is dropped sooner: in the condition of a `while let`, behind a `ref mut`, or in an assignment (`Token { id: n } = token;`), for example. There `rsfx check` refuses a second use itself (`E0206`), such as in the next round of the loop. To name another part of the value, or `let _ = token;`, is no use of what was taken apart, and a new value may be used again.
+`rsfx` leaves such a nested pattern unchanged in the generated Rust when it cannot tell that Rust would allow the move and that nothing would be dropped earlier: for example in the condition of a `while let`, behind a `ref mut`, or in an assignment (`Token { id: n } = token;`). There `rsfx check` rejects a second use itself (`E0206`), such as in the next iteration of the loop. Binding another part of the value, or `let _ = token;`, is not a use of the destructured struct, and a new value assigned to the variable may be used.
 
-Some patterns only look at a value: those of `matches!(..)`, of an indexed place (`v[0]`), of a `static`, of what is behind a pointer other than a `Box`, and, in the guard of an arm, of a name that the arm binds. A value that a variable holds is still in it afterwards, and is to be used once; what is in a `static` or behind such a pointer is not the variable's, and nothing is asked of it. Take a field that is not `Copy` with `ref` or `..` there: a name for it in `matches!(..)` moves it out of the value, and Rust refuses one on an indexed place (`E0508`).
+Some patterns only inspect a value: patterns in `matches!(..)`, patterns on an indexed place (`v[0]`), on a `static`, or on data behind a pointer other than a `Box`, and, in a match guard, patterns on a binding of the arm. A value held by a variable is still there afterwards and must still be consumed once. A value in a `static` or behind such a pointer does not belong to the variable, so `rsfx` does not require it to be consumed. In these patterns, bind a field that is not `Copy` with `ref`, or skip it with `..`: a by-value binding in `matches!(..)` moves the field out of the value, and Rust rejects a move out of an indexed place (`E0508`).
 
-A second use is not refused yet:
+`rsfx` does not reject a second use in these cases:
 
-- of a place whose type `rsfx` does not know, or that goes through a type it does not know, since that may be a reference: `rsfx` does not follow such a value at all;
-- of a variable of which a pattern takes apart a field (`w.t`) without moving it: the variable is followed as a whole;
-- in a second call of a closure, where the struct has an `impl Drop` or a field that is not known to be `Copy`, or the pattern a `ref` (a use of the variable itself after the closure is refused);
-- of a parameter of a function that is declared inside of another one, where its pattern does not move;
-- of a name in the arguments of a macro that `rsfx` cannot read, which may stand for something else there.
+- a place whose type `rsfx` cannot infer, or a path through such a type, because it may be a reference: `rsfx` does not track such a value at all;
+- a variable of which a pattern destructures a field (`w.t`) without moving it: `rsfx` tracks the variable as a whole;
+- a second call of a closure, when the struct has an `impl Drop` or a field that is not known to be `Copy`, or the pattern has a `ref` (a use of the variable itself after the closure is rejected);
+- a parameter of a nested function (one declared inside another function), when its pattern does not move the value;
+- a name in the arguments of a macro that `rsfx` cannot parse, because the name may refer to something else there.
 
 ## 1-to-1 linear consumption, grades, and state transitions
 
@@ -35,9 +35,9 @@ Linear tokens pair naturally with Rust newtypes and phantom state types:
 
 {{< file-example "order_domain.rsfx" >}}
 
-A `#[linear]` struct has no `Clone` and no `Copy`, by `derive` or by hand (`E0202`). `rsfx` does not see a method of your own that makes a second value. Give the struct a private field, as in `pub struct Proof(());`, and only its own module, and those inside of it, can make one.
+A `#[linear]` struct must not implement `Clone` or `Copy`, neither by `derive` nor by a hand-written `impl` (`E0202`). `rsfx` does not detect a method of your own that creates a second value. Give the struct a private field, as in `pub struct Proof(());`, so that only its own module and the modules nested in it can construct one.
 
-A linear struct that holds nothing at run time, such as the proof that a step was taken, has a page of its own: [Proof Tokens](../proof-tokens/).
+A zero-sized linear struct, such as a proof that a step was taken, has its own page: [Proof Tokens](../proof-tokens/).
 
 ## Structured concurrency and `.await` safety
 

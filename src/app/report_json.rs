@@ -1,10 +1,10 @@
-//! The form of a diagnostic in the JSON of a report.
+//! The JSON form of a diagnostic in a report.
 
 use serde::{Serialize, Serializer};
 
 use crate::domain::ast::Diagnostic;
 
-/// A diagnostic as the reports write it, its fields in this order.
+/// A diagnostic as serialized in reports, with the JSON keys in this order.
 #[derive(Serialize)]
 struct DiagnosticJson<'a> {
     severity: &'static str,
@@ -15,20 +15,20 @@ struct DiagnosticJson<'a> {
 }
 
 impl<'a> From<&'a Diagnostic> for DiagnosticJson<'a> {
-    fn from(said: &'a Diagnostic) -> Self {
+    fn from(diagnostic: &'a Diagnostic) -> Self {
         Self {
-            severity: said.severity.as_str(),
-            code: said.code.to_string(),
-            message: &said.message,
-            file: said.file.as_deref(),
-            line: said.line,
+            severity: diagnostic.severity.as_str(),
+            code: diagnostic.code.to_string(),
+            message: &diagnostic.message,
+            file: diagnostic.file.as_deref(),
+            line: diagnostic.line,
         }
     }
 }
 
 /// For `#[serde(serialize_with = "..")]` on the diagnostics of a report.
-pub fn diagnostics<S: Serializer>(said: &[Diagnostic], serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(said.iter().map(DiagnosticJson::from))
+pub fn diagnostics<S: Serializer>(all: &[Diagnostic], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(all.iter().map(DiagnosticJson::from))
 }
 
 #[cfg(test)]
@@ -37,7 +37,7 @@ mod tests {
     use crate::domain::code::RsfxCode;
 
     #[test]
-    fn a_diagnostic_is_written_field_by_field_without_what_it_is_about() {
+    fn a_diagnostic_is_serialized_field_by_field_without_its_about_field() {
         #[derive(Serialize)]
         struct Report {
             #[serde(serialize_with = "diagnostics")]

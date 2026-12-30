@@ -1,5 +1,5 @@
-//! `rsfx test` as it is used on a crate: with its manifest, one function at a time, and without
-//! the code that is there for `cargo test`.
+//! `rsfx test` on a crate: with its manifest, for one function at a time, and without the code
+//! that exists only for `cargo test`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -39,7 +39,7 @@ mod page {
 "#;
 
 #[test]
-fn only_what_is_asked_for_is_tried() {
+fn only_option_selects_properties() {
     let dir = write("only", &[("main.rsfx", PROGRAM)]);
     let (ok, text) = rsfx(
         &dir,
@@ -64,19 +64,19 @@ fn only_what_is_asked_for_is_tried() {
         !ok && text.contains("FAILED page::broken") && text.contains("PASS page::Page::new"),
         "{text}"
     );
-    // A name nothing has is a mistake, and no success.
+    // A name that matches nothing is an error, not a success.
     let (ok, text) = rsfx(
         &dir,
         &["test", "main.rsfx", "--work-dir", "work", "--only", "Pgae"],
     );
     assert!(
-        !ok && text.contains("nothing that `rsfx test` tries has `Pgae` in its name"),
+        !ok && text.contains("no property to test has `Pgae` in its name"),
         "{text}"
     );
 }
 
 #[test]
-fn test_code_with_nothing_to_try_has_no_part_in_it() {
+fn test_code_is_ignored_by_rsfx_test() {
     let tests = r#"
 fn kept(n: u64) -> u64 ensures result == n { n }
 #[cfg(test)]
@@ -95,10 +95,10 @@ mod tests {
         ok && text.contains("ALL 1 PROPERTY TEST(S) PASSED"),
         "{text}"
     );
-    // `check` sees it still.
+    // `check` still checks the test code.
     let (ok, text) = rsfx(&dir, &["check", "main.rsfx", "--work-dir", "work"]);
     assert!(!ok && text.contains("error[E0101] main.rsfx:6: "), "{text}");
-    // Where the program itself does what it does not say, nothing is run.
+    // If the program itself has an undeclared effect, nothing runs.
     let loud = "fn loud(n: u64) -> u64 ensures result == n { std::fs::write(\"must-not-be-there\", \"x\").unwrap(); n }\n";
     let dir = write("loud", &[("main.rsfx", loud)]);
     let (ok, text) = rsfx(&dir, &["test", "main.rsfx", "--work-dir", "work"]);
@@ -110,7 +110,7 @@ mod tests {
 }
 
 #[test]
-fn the_features_of_the_manifest_hold() {
+fn manifest_features_apply() {
     let manifest = "[package]\nname = \"own\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\ndefault = [\"wide\"]\nwide = []\nother = []\n";
     let program = r#"
 #[cfg(feature = "wide")]
@@ -138,14 +138,14 @@ fn other(n: u64) -> u64 ensures result > n { n }
     );
     assert!(
         ok && text.contains("PASS cut (1000 cases")
-            && text.contains("SKIPPED other: its `cfg` leaves it out"),
+            && text.contains("SKIPPED other: it is excluded by `#[cfg]`"),
         "{text}"
     );
 }
 
 #[test]
-fn what_a_cfg_chooses_is_what_there_is_on_this_machine() {
-    let of = |uses: [&str; 2]| {
+fn cfg_selects_the_items_for_the_host() {
+    let program_with = |uses: [&str; 2]| {
         format!(
             "mod small {{ pub struct T {{ pub n: u8 }} }}\nmod big {{ pub struct U {{ pub name: String }} }}\n{}\n#[property]\nfn holds(t: T) -> bool {{ let _ = t; true }}\n",
             uses.join("\n")
@@ -155,7 +155,7 @@ fn what_a_cfg_chooses_is_what_there_is_on_this_machine() {
         "#[cfg(any(unix, windows))]\nuse small::T;",
         "#[cfg(not(any(windows, unix)))]\nuse big::U as T;",
     );
-    let texts = [of([small, big]), of([big, small])];
+    let texts = [program_with([small, big]), program_with([big, small])];
     let files = [("first.rsfx", &*texts[0]), ("last.rsfx", &*texts[1])];
     let dir = write("chosen", &files);
     for (file, _) in files {

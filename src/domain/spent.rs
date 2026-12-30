@@ -1,71 +1,76 @@
-//! What a pattern took apart of a variable where Rust was not told to move it, and whether a
-//! later use of the variable touches that.
+//! The linear structs that a pattern destructured out of a variable where the generated Rust has
+//! no move for them, and whether a later use of the variable accesses one of them.
 //!
 //! ```text
-//! a pattern takes a linear struct apart
-//!   +-- the walk writes a move -------> rustc refuses a second use
-//!   +-- it cannot write one ----------> the place is kept --> a use that touches it: `E0206`
+//! a pattern destructures a linear struct
+//!   +-- the walk writes a move -------> rustc rejects a second use
+//!   +-- it cannot write one ----------> the location is recorded --> a use that accesses it: `E0206`
 //! ```
 //!
-//! The walk ([`flow`](crate::domain::flow)) keeps a [`Spent`] in the variable for each such
-//! struct, on the way on which the pattern matched, and asks [`Spent::is_touched`] of each later
-//! use. A new value at the place, or around it, ends what is kept of it.
+//! The walk ([`flow`](crate::domain::flow)) records a [`Destructured`] in the variable for each such
+//! struct, on the control-flow path where the pattern matched, and calls [`Destructured::is_accessed`]
+//! for each later use. A new value at the location, or at an enclosing one, removes the record.
 //!
 //! Its error:
 //!
-//! - [`E0206`](crate::domain::code::RsfxCode::E0206): said also of a use in the next round of a
-//!   loop. Take the value apart where it is used for the last time, give the variable a new value
-//!   first, or, where the value is to be kept, only look at it (`token.id`).
+//! - [`E0206`](crate::domain::code::RsfxCode::E0206): also reported for a use in the next
+//!   iteration of a loop. Destructure the value at its last use, or assign the variable a new
+//!   value first. If the value must be kept, only read its fields (`token.id`).
 
 use syn::punctuated::Punctuated;
 use syn::{Pat, Token};
 
 use crate::domain::pattern::{field_at, is_rest};
 
-/// A step into a value.
+/// A step of a path into a value.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Step {
-    /// The field, by its name or its number, or the variant.
+    /// The field, by name or index, or the variant.
     pub name: String,
-    /// How many parts the tuple, tuple struct, variant or array has that the step goes into, so
-    /// that what stands behind a `..` can be counted; `0` of a step by a name.
-    pub among: usize,
+    /// The arity of the tuple, tuple struct, variant or array that the step enters, used to count
+    /// the positions after a `..`; `0` for a step by name.
+    pub arity: usize,
 }
 
-/// A linear struct that a pattern took apart, and that Rust was not told to move.
+/// A linear struct that a pattern destructured, with no move in the generated Rust.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Spent {
-    /// Where it was in the variable: the fields and variants the pattern went through.
+pub struct Destructured {
+    /// Its location in the variable: the fields and variants the pattern went through.
     pub at: Vec<Step>,
-    /// The byte the pattern starts at.
-    pub by: usize,
-    /// The line the pattern starts on.
+    /// The byte where the pattern starts.
+    pub pattern_at: usize,
+    /// The line where the pattern starts.
     pub line: usize,
 }
 
-/// How a place is used, as far as it says what of it.
+/// How a place is used: which parts of it the use accesses.
 pub enum Use<'a> {
-    /// All that is in it.
+    /// The whole value.
     Whole,
-    /// All but these fields: `S { a, ..place }`.
+    /// All fields except these: `S { a, ..place }`.
     Without(&'a [String]),
-    /// What a pattern looks at.
+    /// The parts that matching against this pattern reads or moves.
     By(&'a Pat),
-    /// What a pattern that matched already does where the guard of its arm holds: it binds its
-    /// names, and takes the linear structs in it apart. What tells that it matches was read in
-    /// front of the guard.
+    /// The parts that an already matched pattern accesses where the guard of its arm is true: it
+    /// binds its names and destructures the linear structs in it. The parts that decide whether
+    /// it matches were read before the guard.
     Bound(&'a Pat),
 }
 
-/// Whether a value may be of another variant than the one a path of a pattern names (`None`: not
-/// known).
-pub type OneOfMore<'a> = dyn Fn(&syn::Path) -> Option<bool> + 'a;
+/// Whether a value may be of another variant than the one that the path of a pattern names
+/// (`None`: unknown).
+pub type OtherVariants<'a> = dyn Fn(&syn::Path) -> Option<bool> + 'a;
 
-impl Spent {
-    /// Whether a use of `place`, a place in the same variable, as `how` says, touches what was
-    /// taken apart.
-    pub fn is_touched(&self, place: &[String], how: &Use<'_>, one_of_more: &OneOfMore<'_>) -> bool {
-        // Neither is inside of the other.
+impl Destructured {
+    /// Whether a use of `place`, a place in the same variable, in the way `how` describes,
+    /// accesses the destructured struct.
+    pub fn is_accessed(
+        &self,
+        place: &[String],
+        how: &Use<'_>,
+        other_variants: &OtherVariants<'_>,
+    ) -> bool {
+        // Neither contains the other.
         if self
             .at
             .iter()
@@ -74,19 +79,19 @@ impl Spent {
         {
             return false;
         }
-        // What is left of the way from the place to what was taken.
-        let left = &self.at[place.len().min(self.at.len())..];
+        // The remaining path from the place to the destructured struct.
+        let rest = &self.at[place.len().min(self.at.len())..];
         match how {
             Use::Whole => true,
-            Use::Without(fields) => left
+            Use::Without(fields) => rest
                 .first()
                 .is_none_or(|field| !fields.contains(&field.name)),
-            Use::By(pat) => looks_at(pat, left, false, one_of_more),
-            Use::Bound(pat) => looks_at(pat, left, true, one_of_more),
+            Use::By(pat) => accesses(pat, rest, false, other_variants),
+            Use::Bound(pat) => accesses(pat, rest, true, other_variants),
         }
     }
 
-    /// Whether a new value at `place` stands where all that was taken apart stood.
+    /// Whether a new value at `place` replaces the whole destructured struct.
     pub fn is_replaced_by(&self, place: &[String]) -> bool {
         self.at.len() >= place.len()
             && self
@@ -97,12 +102,12 @@ impl Spent {
     }
 }
 
-/// Whether a pattern that is held against a value looks at what stands at `at` in it. Of one that
-/// `has_matched`, only what it binds and takes apart counts: see [`Use::Bound`].
-fn looks_at(pat: &Pat, at: &[Step], has_matched: bool, one_of_more: &OneOfMore<'_>) -> bool {
-    let again = |pat: &Pat| looks_at(pat, at, has_matched, one_of_more);
-    // Where there are other variants, which one it is has to be read.
-    let reads_way = |path: &syn::Path| !has_matched && one_of_more(path) != Some(false);
+/// Whether a pattern matched against a value accesses the part at `at`. For a pattern that
+/// `has_matched`, only its bindings and destructurings count: see [`Use::Bound`].
+fn accesses(pat: &Pat, at: &[Step], has_matched: bool, other_variants: &OtherVariants<'_>) -> bool {
+    let again = |pat: &Pat| accesses(pat, at, has_matched, other_variants);
+    // If there are other variants, the discriminant has to be read.
+    let reads_discriminant = |path: &syn::Path| !has_matched && other_variants(path) != Some(false);
     match pat {
         Pat::Wild(_) | Pat::Rest(_) => false,
         Pat::Paren(inner) => again(&inner.pat),
@@ -110,41 +115,42 @@ fn looks_at(pat: &Pat, at: &[Step], has_matched: bool, one_of_more: &OneOfMore<'
         Pat::Reference(inner) => again(&inner.pat),
         Pat::Or(cases) => cases.cases.iter().any(again),
         Pat::Tuple(tuple) if !at.is_empty() => {
-            part_looked_at(&tuple.elems, at, has_matched, one_of_more)
+            part_accessed(&tuple.elems, at, has_matched, other_variants)
         }
         Pat::Slice(slice) if !at.is_empty() => {
-            part_looked_at(&slice.elems, at, has_matched, one_of_more)
+            part_accessed(&slice.elems, at, has_matched, other_variants)
         }
         Pat::TupleStruct(parts) if !at.is_empty() => {
-            let inside = behind(&parts.path, at);
-            reads_way(&parts.path) || part_looked_at(&parts.elems, inside, has_matched, one_of_more)
+            let inside = after_path(&parts.path, at);
+            reads_discriminant(&parts.path)
+                || part_accessed(&parts.elems, inside, has_matched, other_variants)
         }
         Pat::Struct(parts) if !at.is_empty() => {
-            reads_way(&parts.path)
-                || match behind(&parts.path, at).split_first() {
+            reads_discriminant(&parts.path)
+                || match after_path(&parts.path, at).split_first() {
                     None => true,
                     Some((field, inside)) => parts
                         .fields
                         .iter()
                         .filter(|part| is_member(&part.member, &field.name))
-                        .any(|part| looks_at(&part.pat, inside, has_matched, one_of_more)),
+                        .any(|part| accesses(&part.pat, inside, has_matched, other_variants)),
                 }
         }
         Pat::Lit(_) | Pat::Range(_) | Pat::Const(_) if has_matched => false,
-        // A unit struct is taken apart by its path; that of a variant or a constant is only read.
+        // A path pattern destructures a unit struct; a variant or a constant is only read.
         Pat::Path(_) if has_matched => at.is_empty(),
-        // What stands against the struct itself reads or takes it; a name, a literal or a
-        // constant reads all that is where it stands.
+        // A pattern at the struct itself reads or moves it; a name, a literal or a constant
+        // reads everything at its position.
         _ => true,
     }
 }
 
-/// The same for the parts of a tuple, a tuple struct, a variant or an array.
-fn part_looked_at(
+/// Like [`accesses`], for the parts of a tuple, a tuple struct, a variant or an array.
+fn part_accessed(
     parts: &Punctuated<Pat, Token![,]>,
     at: &[Step],
     has_matched: bool,
-    one_of_more: &OneOfMore<'_>,
+    other_variants: &OtherVariants<'_>,
 ) -> bool {
     let Some((step, inside)) = at.split_first() else {
         return true;
@@ -154,23 +160,22 @@ fn part_looked_at(
     };
     let rest = parts.iter().position(is_rest);
     parts.iter().enumerate().any(|(idx, part)| {
-        let from = field_at(idx, rest, parts.len(), step.among);
-        // `name @ ..` binds all that the others leave.
+        let from = field_at(idx, rest, parts.len(), step.arity);
+        // `name @ ..` binds all the elements that the other patterns do not match.
         let wide = if rest == Some(idx) {
-            (step.among + 1).saturating_sub(parts.len())
+            (step.arity + 1).saturating_sub(parts.len())
         } else {
             1
         };
-        (from..from + wide).contains(&field) && looks_at(part, inside, has_matched, one_of_more)
+        (from..from + wide).contains(&field) && accesses(part, inside, has_matched, other_variants)
     })
 }
 
-/// What is left of `at` behind the path of a pattern: a variant is a step of its own, a struct is
-/// none.
-fn behind<'s>(path: &syn::Path, at: &'s [Step]) -> &'s [Step] {
+/// The rest of `at` after the path of a pattern: a variant adds a step, a struct adds none.
+fn after_path<'s>(path: &syn::Path, at: &'s [Step]) -> &'s [Step] {
     let is_step = |step: &Step| {
-        let way = path.segments.last();
-        way.is_some_and(|way| way.ident == step.name)
+        let segment = path.segments.last();
+        segment.is_some_and(|segment| segment.ident == step.name)
     };
     match at.split_first() {
         Some((step, inside)) if is_step(step) => inside,
@@ -190,17 +195,17 @@ mod tests {
     use syn::Pat;
     use syn::parse::Parser;
 
-    use super::{Spent, Step, Use};
+    use super::{Destructured, Step, Use};
 
-    /// What was taken at these steps, each with the number of parts there.
-    fn taken(at: &[(&str, usize)]) -> Spent {
-        let step = |(name, among): &(&str, usize)| Step {
+    /// A struct destructured at these steps, each with the arity there.
+    fn taken(at: &[(&str, usize)]) -> Destructured {
+        let step = |(name, arity): &(&str, usize)| Step {
             name: name.to_string(),
-            among: *among,
+            arity: *arity,
         };
-        Spent {
+        Destructured {
             at: at.iter().map(step).collect(),
-            by: 0,
+            pattern_at: 0,
             line: 1,
         }
     }
@@ -209,8 +214,8 @@ mod tests {
         steps.iter().map(ToString::to_string).collect()
     }
 
-    /// `Some` is one of two variants; every other path is that of a struct, or of the one variant.
-    fn one_of_more(path: &syn::Path) -> Option<bool> {
+    /// `Some` is one of two variants; every other path names a struct, or the only variant.
+    fn other_variants(path: &syn::Path) -> Option<bool> {
         Some(
             path.segments
                 .last()
@@ -219,36 +224,36 @@ mod tests {
     }
 
     #[test]
-    fn a_place_touches_what_it_is_in_and_what_is_in_it() {
+    fn a_place_touches_its_enclosing_and_inner_places() {
         let cases: [(&[&str], bool); 4] = [
             (&[], true),
             (&["0"], true),
             (&["0", "id"], true),
             (&["1"], false),
         ];
-        for (at, is_touched) in cases {
-            let said = taken(&[("0", 2)]).is_touched(&place(at), &Use::Whole, &one_of_more);
-            assert_eq!(said, is_touched, "{at:?}");
+        for (at, is_accessed) in cases {
+            let actual = taken(&[("0", 2)]).is_accessed(&place(at), &Use::Whole, &other_variants);
+            assert_eq!(actual, is_accessed, "{at:?}");
         }
     }
 
     #[test]
-    fn a_field_that_is_written_anew_is_not_used() {
+    fn a_field_that_is_overwritten_is_not_used() {
         let fields = place(&["a"]);
         let without = Use::Without(&fields);
-        assert!(!taken(&[("a", 0)]).is_touched(&[], &without, &one_of_more));
-        assert!(taken(&[("b", 0)]).is_touched(&[], &without, &one_of_more));
-        assert!(taken(&[]).is_touched(&[], &without, &one_of_more));
+        assert!(!taken(&[("a", 0)]).is_accessed(&[], &without, &other_variants));
+        assert!(taken(&[("b", 0)]).is_accessed(&[], &without, &other_variants));
+        assert!(taken(&[]).is_accessed(&[], &without, &other_variants));
     }
 
     #[test]
-    fn a_pattern_touches_only_what_it_looks_at() {
+    fn a_pattern_touches_only_what_it_accesses() {
         let first: &[(&str, usize)] = &[("0", 2)];
         let some: &[(&str, usize)] = &[("Some", 0), ("0", 1)];
-        let way: &[(&str, usize)] = &[("A", 0), ("0", 1)];
+        let variant: &[(&str, usize)] = &[("A", 0), ("0", 1)];
         let in_field: &[(&str, usize)] = &[("B", 0), ("t", 0)];
         let third: &[(&str, usize)] = &[("2", 3)];
-        for (at, pat, is_touched) in [
+        for (at, pat, is_accessed) in [
             (first, "_", false),
             (first, "p", true),
             (first, "(_, n)", false),
@@ -260,8 +265,8 @@ mod tests {
             (&[], "T { id: _ }", true),
             (some, "Some(_)", true),
             (some, "None", true),
-            (way, "E::A(_)", false),
-            (way, "E::A(t)", true),
+            (variant, "E::A(_)", false),
+            (variant, "E::A(t)", true),
             (in_field, "E::B { k, .. }", false),
             (in_field, "E::B { t: _ }", false),
             (in_field, "E::B { t }", true),
@@ -270,17 +275,17 @@ mod tests {
             (third, "[_, tail @ ..]", true),
         ] {
             let parsed = Pat::parse_multi.parse_str(pat).unwrap();
-            let said = taken(at).is_touched(&[], &Use::By(&parsed), &one_of_more);
-            assert_eq!(said, is_touched, "{at:?} {pat}");
+            let actual = taken(at).is_accessed(&[], &Use::By(&parsed), &other_variants);
+            assert_eq!(actual, is_accessed, "{at:?} {pat}");
         }
     }
 
-    /// Which variant it is, and what a literal says, was read in front of the guard.
+    /// The discriminant and the literals were read before the guard.
     #[test]
-    fn a_pattern_that_matched_touches_only_what_it_binds_and_takes_apart() {
+    fn a_pattern_that_matched_touches_only_what_it_binds_and_destructures() {
         let first: &[(&str, usize)] = &[("0", 2)];
         let some: &[(&str, usize)] = &[("Some", 0), ("0", 1)];
-        for (at, pat, is_touched) in [
+        for (at, pat, is_accessed) in [
             (some, "Some(_)", false),
             (some, "Some(n)", true),
             (some, "Some(ref n)", true),
@@ -293,13 +298,13 @@ mod tests {
             (&[], "m::P", true),
         ] {
             let parsed = Pat::parse_multi.parse_str(pat).unwrap();
-            let said = taken(at).is_touched(&[], &Use::Bound(&parsed), &one_of_more);
-            assert_eq!(said, is_touched, "{at:?} {pat}");
+            let actual = taken(at).is_accessed(&[], &Use::Bound(&parsed), &other_variants);
+            assert_eq!(actual, is_accessed, "{at:?} {pat}");
         }
     }
 
     #[test]
-    fn a_new_value_replaces_what_is_at_its_place_and_inside_of_it() {
+    fn a_new_value_replaces_its_place_and_the_inner_places() {
         let cases: [(&[&str], bool); 4] = [
             (&[], true),
             (&["0"], true),
@@ -307,8 +312,8 @@ mod tests {
             (&["1"], false),
         ];
         for (at, is_replaced) in cases {
-            let said = taken(&[("0", 2)]).is_replaced_by(&place(at));
-            assert_eq!(said, is_replaced, "{at:?}");
+            let actual = taken(&[("0", 2)]).is_replaced_by(&place(at));
+            assert_eq!(actual, is_replaced, "{at:?}");
         }
     }
 }

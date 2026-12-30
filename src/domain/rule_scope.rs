@@ -1,13 +1,13 @@
-//! Where a static contract attribute holds: on a `mod` it reaches every function, method and
-//! nested submodule, those of an external `mod sub;` file among them; on a function or `impl`
-//! method it reaches that one.
+//! The scope of a static contract attribute: on a `mod` it applies to every function, method and
+//! nested submodule, including those of an external `mod sub;` file; on a function or `impl`
+//! method it applies to that item only.
 
 use std::collections::BTreeSet;
 
 use crate::domain::ast::{Attr, FnDecl, Item, ModuleContract, Program};
 use crate::domain::symbols::{Placed, submodule};
 
-/// The part of a program one rule holds in.
+/// The part of a program that one rule applies to.
 pub struct RuleScope {
     modules: BTreeSet<String>,
     function_mark: fn(&Attr) -> bool,
@@ -15,8 +15,8 @@ pub struct RuleScope {
 }
 
 impl RuleScope {
-    /// Reads the scope from the program: `module_mark` says whether a `mod` carries the rule,
-    /// `function_mark` whether an attribute of a function does.
+    /// Computes the scope from the program: `module_mark` tells whether a `mod` has the rule's
+    /// attribute, and `function_mark` whether an attribute of a function is the rule's.
     pub fn of(
         program: &Program,
         module_mark: fn(&ModuleContract) -> bool,
@@ -33,28 +33,28 @@ impl RuleScope {
         }
     }
 
-    /// Whether the rule holds for this piece of code.
+    /// Whether the rule applies to this piece of code.
     pub fn covers(&self, placed: &Placed<'_>) -> bool {
         self.modules.contains(&placed.module) || is_marked(&placed.func, self.function_mark)
     }
 
-    /// Whether the rule holds nowhere. A check that has an opt-out still has to look at the
-    /// opt-outs then.
+    /// Whether the rule applies nowhere. A check that has an opt-out must still check the opt-outs
+    /// then.
     pub fn is_empty(&self) -> bool {
         self.is_empty
     }
 }
 
-/// Whether any function or `impl` method of the program answers `pred`.
+/// Whether any function or `impl` method of the program satisfies `pred`.
 pub fn any_function(program: &Program, pred: impl Fn(&FnDecl) -> bool) -> bool {
-    some_function(program, &pred)
+    any_function_dyn(program, &pred)
 }
 
-fn some_function(program: &Program, pred: &dyn Fn(&FnDecl) -> bool) -> bool {
+fn any_function_dyn(program: &Program, pred: &dyn Fn(&FnDecl) -> bool) -> bool {
     program.items.iter().any(|item| match item {
         Item::Function(func) => pred(func),
         Item::ImplBlock(block) => block.methods.iter().any(pred),
-        Item::ModInline { program, .. } => some_function(program, pred),
+        Item::ModInline { program, .. } => any_function_dyn(program, pred),
         _ => false,
     })
 }

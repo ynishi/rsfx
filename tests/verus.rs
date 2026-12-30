@@ -1,9 +1,9 @@
-//! What `rsfx emit-verus` writes is a whole program: without the contracts, `rustc` takes it.
+//! `rsfx emit-verus` writes a complete program: without the contracts, `rustc` accepts it.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Stands in for Verus: `verus! { .. }` is what is in it.
+/// A stub of `vstd`: `verus! { .. }` expands to its contents.
 const VSTD: &str = "pub mod prelude { pub use crate::verus; }
 #[macro_export] macro_rules! verus { ($($all:tt)*) => { $($all)* }; }";
 
@@ -69,13 +69,13 @@ fn write(name: &str, files: &[(&str, &str)]) -> PathBuf {
 }
 
 #[test]
-fn what_is_emitted_is_whole() {
+fn emitted_program_compiles_without_contracts() {
     let dir = write("whole", &FILES);
     let rsfx = env!("CARGO_BIN_EXE_rsfx");
-    let (ok, code, said) = run(&dir, rsfx, &["emit-verus", "main.rsfx"]);
-    assert!(ok, "{said}");
+    let (ok, code, stderr) = run(&dir, rsfx, &["emit-verus", "main.rsfx"]);
+    assert!(ok, "{stderr}");
     assert_eq!(
-        said,
+        stderr,
         "NOT COVERED math::printed math.rsfx:6: it uses `format!`\n"
     );
     for function in ["half", "new", "add", "total", "get", "keep"] {
@@ -113,12 +113,13 @@ fn what_is_emitted_is_whole() {
         "vstd=libvstd.rlib",
         "plain.rs",
     ];
-    let (ok, _, said) = run(&dir, "rustc", &check);
-    assert!(ok, "{said}\n{code}");
+    let (ok, _, stderr) = run(&dir, "rustc", &check);
+    assert!(ok, "{stderr}\n{code}");
 }
 
-/// Verus as far as `rsfx` asks it: it cannot read a line with `odd`, finds no `lost` in a contract,
-/// and proves all but what says `result == 3`. Each is said of the first such line.
+/// A fake Verus with the behaviour that `rsfx` relies on: it does not support a line with `odd`,
+/// cannot resolve `lost` in a contract, and proves everything except `result == 3`. It reports each
+/// at the first such line.
 #[cfg(unix)]
 const VERUS: &str = r#"#!/bin/sh
 for last; do case "$last" in *.rs) file=$last;; esac; done
@@ -154,7 +155,7 @@ fn verify(dir: &Path, verus: Option<&Path>, file: &str) -> (bool, String) {
 
 #[cfg(unix)]
 #[test]
-fn verify_says_what_was_proved_and_what_was_not() {
+fn verify_reports_verified_and_unverified_functions() {
     use std::os::unix::fs::PermissionsExt;
     let a = "fn a(n: u64) -> u64 ensures result == n { n }\n";
     let loud = "fn b(n: u64) with { Console } requires n > 0 { println!(\"{n}\"); }\n";
@@ -164,7 +165,7 @@ fn verify_says_what_was_proved_and_what_was_not() {
         ("proved.rsfx", format!("{a}{main}")),
         ("none.rsfx", format!("{loud}{main}")),
         ("empty.rsfx", main.to_string()),
-        // What cannot be read is left out, and who calls it: the rest is proved.
+        // An unsupported function and its callers are not covered; the rest is verified.
         (
             "odd.rsfx",
             format!(
@@ -185,7 +186,7 @@ fn verify_says_what_was_proved_and_what_was_not() {
             "lost.rsfx",
             format!("{a}fn b(n: u64)\n    requires lost > 0\n{{}}\n{main}"),
         ),
-        // What rsfx says of one function leaves the proof of the others.
+        // An rsfx error in one function does not stop the verification of the others.
         (
             "said.rsfx",
             format!(
@@ -201,7 +202,7 @@ fn verify_says_what_was_proved_and_what_was_not() {
     let dir = write("report", &files);
     let bin = dir.join("bin");
     std::fs::set_permissions(bin.join("verus"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    for (file, ok, said) in [
+    for (file, ok, expected) in [
         (
             "both.rsfx",
             true,
@@ -218,14 +219,14 @@ fn verify_says_what_was_proved_and_what_was_not() {
             "odd.rsfx",
             true,
             "warning[W0401] odd.rsfx:6: vacuous `requires` contract on function `c`: it is always `true`\n\
-             NOT COVERED b odd.rsfx:2: Verus says: odd is not supported\n\
+             NOT COVERED b odd.rsfx:2: Verus reports: odd is not supported\n\
              NOT COVERED c odd.rsfx:6: it calls `b`, which is not covered itself\n\
              VERIFIED (1 function(s): a), 2 NOT COVERED\n",
         ),
         (
             "odd_type.rsfx",
             true,
-            "NOT COVERED b odd_type.rsfx:3: of `T`, which it needs: Verus says: odd is not supported\n\
+            "NOT COVERED b odd_type.rsfx:3: in `T`, which it depends on: Verus reports: odd is not supported\n\
              VERIFIED (1 function(s): a), 1 NOT COVERED\n",
         ),
         (
@@ -239,7 +240,7 @@ fn verify_says_what_was_proved_and_what_was_not() {
             "error[E0101] said.rsfx:4: function `b` calls function `std::process::exit` requiring effect `Process`, which is neither declared in `with { ... }` nor provided by `using Process = ...`\n\
              warning[W0401] said.rsfx:6: vacuous `requires` contract on function `c`: it is always `true`\n\
              error[E0101] said.rsfx:7: function `d` calls macro `println` requiring effect `Console`, which is neither declared in `with { ... }` nor provided by `using Console = ...`\n\
-             NOT COVERED b said.rsfx:2: rsfx says E0101 of line 4\n\
+             NOT COVERED b said.rsfx:2: rsfx reports E0101 at line 4\n\
              NOT COVERED c said.rsfx:6: it calls `b`, which is not covered itself\n\
              VERIFIED (1 function(s): a), 2 NOT COVERED, 2 error(s) of rsfx\n",
         ),
@@ -252,7 +253,7 @@ fn verify_says_what_was_proved_and_what_was_not() {
     ] {
         assert_eq!(
             verify(&dir, Some(&bin), file),
-            (ok, said.to_string()),
+            (ok, expected.to_string()),
             "{file}"
         );
     }
@@ -260,7 +261,7 @@ fn verify_says_what_was_proved_and_what_was_not() {
 
 #[test]
 #[ignore = "needs `verus` in PATH"]
-fn verus_proves_what_holds_and_refuses_what_does_not() {
+fn verus_proves_true_contracts_and_rejects_false_ones() {
     let holds = "const MOST: &str = \"most\";\n\
          fn wait(tries: u64, seed: u64) -> u64\n    with {}\n    requires tries >= 1\n    ensures result <= 200\n\
          {\n    let most = (4u64 << tries.min(6)).min(200);\n    let half = most / 2;\n    half + seed % (most - half + 1)\n}\n\
@@ -269,7 +270,7 @@ fn verus_proves_what_holds_and_refuses_what_does_not() {
          fn asks(n: u64) -> u64\n    ensures result <= 9\n{ let m = unknown(n); if m > 9 { 9 } else { m } }\n\
          fn odd(n: f64) -> f64\n    ensures result.abs() >= n\n{ n }\nfn main() {}\n";
     let tighter = holds.replace("result <= 200", "result <= 199");
-    // Nothing is assumed of what a function without a contract gives.
+    // Nothing is assumed about the result of a function without a contract.
     let assumes = holds.replace("if m > 9 { 9 } else { m }", "m");
     let overflows = holds.replace("(most - half + 1)", "(most - half + 1) + seed");
     let mut files = FILES.to_vec();
@@ -280,14 +281,14 @@ fn verus_proves_what_holds_and_refuses_what_does_not() {
         ("assumes.rsfx", &assumes),
     ]);
     let dir = write("real", &files);
-    let (ok, said) = verify(&dir, None, "holds.rsfx");
+    let (ok, output) = verify(&dir, None, "holds.rsfx");
     assert!(
-        said.contains("NOT LOOKED INTO, for want of a contract: unknown\n"),
-        "{said}"
+        output.contains("NO CONTRACT, so nothing is assumed about: unknown\n"),
+        "{output}"
     );
     assert!(
-        ok && said.ends_with("VERIFIED (3 function(s): wait, named, asks), 1 NOT COVERED\n"),
-        "{said}"
+        ok && output.ends_with("VERIFIED (3 function(s): wait, named, asks), 1 NOT COVERED\n"),
+        "{output}"
     );
     for (file, error) in [
         (
@@ -303,10 +304,10 @@ fn verus_proves_what_holds_and_refuses_what_does_not() {
             "error[VERUS] overflows.rsfx:9: possible arithmetic underflow/overflow",
         ),
     ] {
-        let (ok, said) = verify(&dir, None, file);
-        assert!(!ok && said.contains(error), "{file}: {said}");
+        let (ok, output) = verify(&dir, None, file);
+        assert!(!ok && output.contains(error), "{file}: {output}");
     }
-    // A function that is there on one platform alone, and one that calls it.
+    // A `cap` for Windows, a `cap` for other platforms, and a function that calls it.
     let cap = |most: u64| {
         format!(
             "pub fn cap(n: u64) -> u64 ensures result <= {most} {{ if n > {most} {{ {most} }} else {{ n }} }}"
@@ -327,18 +328,18 @@ fn verus_proves_what_holds_and_refuses_what_does_not() {
         );
         let file = format!("cap{nth}.rsfx");
         std::fs::write(dir.join(&file), text).unwrap();
-        let (ok, said) = verify(&dir, None, &file);
+        let (ok, output) = verify(&dir, None, &file);
         let error = format!("error[VERUS] {file}:8: postcondition not satisfied (where `windows`)");
-        assert!(!ok && said.contains(&error), "{said}");
+        assert!(!ok && output.contains(&error), "{output}");
     }
-    // A program of many modules is read as a whole.
-    let (_, said) = verify(&dir, None, "main.rsfx");
-    assert!(!said.contains("error[E"), "{said}");
+    // A program with many modules is verified without rustc errors.
+    let (_, output) = verify(&dir, None, "main.rsfx");
+    assert!(!output.contains("error[E"), "{output}");
 }
 
 #[test]
 #[ignore = "needs `verus` in PATH"]
-fn verus_proves_what_an_ensures_says_of_a_mut_argument() {
+fn verus_proves_postconditions_on_mut_arguments() {
     let holds = "fn set(n: &mut u32) ensures *n == 3 { *n = 3; }\n\
          struct Counter { n: u64 }\n\
          impl Counter {\n    fn reset(&mut self) ensures self.n == 0 { self.n = 0; }\n}\n\
@@ -348,21 +349,21 @@ fn verus_proves_what_an_ensures_says_of_a_mut_argument() {
          fn main() {}\n";
     let wrong = holds.replace("*n == 3", "*n == 4");
     let dir = write("lent", &[("holds.rsfx", holds), ("wrong.rsfx", &wrong)]);
-    let (ok, said) = verify(&dir, None, "holds.rsfx");
+    let (ok, output) = verify(&dir, None, "holds.rsfx");
     assert!(
-        ok && said.ends_with("VERIFIED (5 function(s): set, Counter::reset, add, sets, fills)\n"),
-        "{said}"
+        ok && output.ends_with("VERIFIED (5 function(s): set, Counter::reset, add, sets, fills)\n"),
+        "{output}"
     );
-    let (ok, said) = verify(&dir, None, "wrong.rsfx");
+    let (ok, output) = verify(&dir, None, "wrong.rsfx");
     assert!(
-        !ok && said.contains("error[VERUS] wrong.rsfx:1: postcondition not satisfied"),
-        "{said}"
+        !ok && output.contains("error[VERUS] wrong.rsfx:1: postcondition not satisfied"),
+        "{output}"
     );
 }
 
 #[test]
 #[ignore = "needs `verus` in PATH"]
-fn verus_proves_what_an_ensures_says_of_the_value_before_the_call() {
+fn verus_proves_postconditions_that_use_old() {
     let holds = "fn bump(n: &mut u32) requires *n < 10 ensures *n == old(*n) + 1 { *n += 1; }\n\
          fn add(v: &mut Vec<u64>)\n    ensures v.len() == old(v.len()) + 1\n{ v.push(1); }\n\
          struct Two { a: u64, b: u64 }\n\
@@ -372,37 +373,37 @@ fn verus_proves_what_an_ensures_says_of_the_value_before_the_call() {
          fn count(findings: Findings) -> usize ensures result == old(findings.all.len()) { findings.all.len() }\n\
          fn main() {}\n";
     let wrong = holds.replace("old(*n) + 1", "old(*n) + 2");
-    let lent = "fn is_there(o: Option<&mut u32>) -> bool ensures result == old(o.is_some()) { o.is_some() }\nfn main() {}\n";
+    let option_mut = "fn is_there(o: Option<&mut u32>) -> bool ensures result == old(o.is_some()) { o.is_some() }\nfn main() {}\n";
     let files = [
         ("holds.rsfx", holds),
         ("wrong.rsfx", &wrong),
-        ("lent.rsfx", lent),
+        ("lent.rsfx", option_mut),
     ];
     let dir = write("before", &files);
-    let (ok, said) = verify(&dir, None, "holds.rsfx");
+    let (ok, output) = verify(&dir, None, "holds.rsfx");
     assert!(
-        ok && said.ends_with("VERIFIED (5 function(s): bump, add, Two::join, swap, count)\n"),
-        "{said}"
+        ok && output.ends_with("VERIFIED (5 function(s): bump, add, Two::join, swap, count)\n"),
+        "{output}"
     );
-    let (ok, said) = verify(&dir, None, "wrong.rsfx");
+    let (ok, output) = verify(&dir, None, "wrong.rsfx");
     assert!(
-        !ok && said.contains("error[VERUS] wrong.rsfx:1: postcondition not satisfied"),
-        "{said}"
+        !ok && output.contains("error[VERUS] wrong.rsfx:1: postcondition not satisfied"),
+        "{output}"
     );
-    let (ok, said) = verify(&dir, None, "lent.rsfx");
-    let why =
-        "NOT COVERED is_there lent.rsfx:1: its contract speaks of what `o` lends before the call\n";
-    assert!(!ok && said.contains(why), "{said}");
+    let (ok, output) = verify(&dir, None, "lent.rsfx");
+    let why = "NOT COVERED is_there lent.rsfx:1: its contract has an `old(..)` of `o`, which contains a `&mut`\n";
+    assert!(!ok && output.contains(why), "{output}");
 }
 
-/// Verus asks its own machine about a `#[cfg(..)]`: what is proved there is no proof for another.
+/// Verus evaluates `#[cfg(..)]` for the host only: a proof there proves nothing about other
+/// configurations.
 #[cfg(unix)]
 #[test]
-fn what_is_wrong_in_one_way_is_not_verified() {
+fn error_in_any_cfg_configuration_fails_verification() {
     use std::os::unix::fs::PermissionsExt;
-    let of = |cfg: &str| {
+    let program_with = |cfg: &str| {
         let [one, other] = [cfg.to_string(), format!("not({cfg})")];
-        // Of the way that is wrong, as of the other, everything has a `#[cfg(..)]` of its own.
+        // In both configurations, each item has its own `#[cfg(..)]`.
         format!(
             "struct T {{ #[cfg({one})] n: u64, #[cfg({other})] m: u64 }}\n#[cfg({one})]\nimpl T {{\n    fn a(&self, #[cfg({one})] n: u64) -> u64 ensures result == 3 {{ #[cfg({one})] {{ n }} }}\n}}\n\
              #[cfg({other})]\nfn b(n: u64) -> u64 ensures result == n {{ n }}\nfn main() {{}}\n"
@@ -412,8 +413,8 @@ fn what_is_wrong_in_one_way_is_not_verified() {
         .map(|nth| format!("    #[cfg(feature = \"f{nth}\")]\n    {{ n += 1; }}\n"))
         .collect();
     let files = [
-        ("windows.rsfx", of("windows")),
-        ("feature.rsfx", of("feature = \"a\"")),
+        ("windows.rsfx", program_with("windows")),
+        ("feature.rsfx", program_with("feature = \"a\"")),
         (
             "same.rsfx",
             "#[cfg(windows)]\nfn w() {}\nfn a(n: u64) -> u64 ensures result == n { n }\n#[cfg(test)]\nmod tests {}\nfn main() {}\n"
@@ -433,7 +434,7 @@ fn what_is_wrong_in_one_way_is_not_verified() {
             "many.rsfx",
             format!("fn a() -> u64\n    ensures result <= 11\n{{\n    let mut n = 0;\n{many}    n\n}}\nfn main() {{}}\n"),
         ),
-        // Of eleven features one is there, so that there are eleven ways and no more.
+        // Exactly one of eleven features is enabled, so there are exactly eleven configurations.
         ("one.rsfx", {
             let all: Vec<String> = (0..11).map(|nth| format!("feature = \"c{nth}\"")).collect();
             let size = |nth: usize| format!("#[cfg({})]\nconst SIZE: u64 = {nth};\n", all[nth]);
@@ -446,7 +447,7 @@ fn what_is_wrong_in_one_way_is_not_verified() {
                 all.join(", ")
             )
         }),
-        // A crate for two platforms, which does not say so.
+        // A crate written for two platforms only, which does not declare that.
         (
             "third.rsfx",
             "#[cfg(unix)]\nmod imp { pub fn cap() -> u64 ensures result == 1 { 1 } }\n#[cfg(windows)]\nmod imp { pub fn cap() -> u64 ensures result == 2 { 2 } }\n\
@@ -459,7 +460,7 @@ fn what_is_wrong_in_one_way_is_not_verified() {
     let dir = write("ways", &files);
     let bin = dir.join("bin");
     std::fs::set_permissions(bin.join("verus"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    for (file, ok, said) in [
+    for (file, ok, expected) in [
         (
             "windows.rsfx",
             false,
@@ -475,10 +476,10 @@ fn what_is_wrong_in_one_way_is_not_verified() {
         (
             "third.rsfx",
             false,
-            "error[VERUS] third.rsfx:7: postcondition not satisfied (where `not(unix)` and `not(windows)`); there `imp::cap` is missing (third.rsfx:9), so that it is likely to be no program: say so with a `compile_error!`, or mend this\n\
-             NOT COVERED b third.rsfx:9: it uses `imp::cap`, which is of another crate (where `not(unix)` and `not(windows)`); there `imp::cap` is missing (third.rsfx:9), so that it is likely to be no program: say so with a `compile_error!`, or mend this\n",
+            "error[VERUS] third.rsfx:7: postcondition not satisfied (where `not(unix)` and `not(windows)`); there `imp::cap` is unresolved (third.rsfx:9), so this configuration is probably invalid: reject it with a `compile_error!`, or fix the name\n\
+             NOT COVERED b third.rsfx:9: it uses `imp::cap`, which is from another crate (where `not(unix)` and `not(windows)`); there `imp::cap` is unresolved (third.rsfx:9), so this configuration is probably invalid: reject it with a `compile_error!`, or fix the name\n",
         ),
-        // Two platforms have one text, and it is said of both.
+        // Two configurations give the same program, so the error is reported once for both.
         (
             "others.rsfx",
             false,
@@ -487,28 +488,29 @@ fn what_is_wrong_in_one_way_is_not_verified() {
         (
             "odd.rsfx",
             true,
-            "NOT COVERED a odd.rsfx:1: Verus says: odd is not supported (where `windows`)\n\
+            "NOT COVERED a odd.rsfx:1: Verus reports: odd is not supported (where `windows`)\n\
              VERIFIED (1 function(s): b), 1 NOT COVERED\n",
         ),
     ] {
         assert_eq!(
             verify(&dir, Some(&bin), file),
-            (ok, said.to_string()),
+            (ok, expected.to_string()),
             "{file}"
         );
     }
-    // What was not looked at is not said to be proved.
-    let (ok, said) = verify(&dir, Some(&bin), "many.rsfx");
+    // Unchecked configurations are not reported as verified.
+    let (ok, output) = verify(&dir, Some(&bin), "many.rsfx");
     assert!(
-        !ok && said.starts_with("PROVED in ")
-            && said.ends_with(
-                " of at most 2048 ways the `#[cfg(..)]`s can go, and not verified (1 function(s): a)\n"
+        !ok && output.starts_with("PROVED in ")
+            && output.ends_with(
+                " of at most 2048 `#[cfg(..)]` configurations, and not verified (1 function(s): a)\n"
             ),
-        "{said}"
+        "{output}"
     );
 }
 
-/// Verus that stops for a reason it says in plain text, beside what the program makes it say.
+/// A fake Verus that fails with a plain-text error, in addition to the diagnostics that the program
+/// triggers.
 #[cfg(unix)]
 const STOPPED_VERUS: &str = r#"#!/bin/sh
 for last; do case "$last" in *.rs) file=$last;; esac; done
@@ -536,7 +538,7 @@ exit 1
 
 #[cfg(unix)]
 #[test]
-fn what_verus_says_in_plain_text_is_shown_where_it_fails() {
+fn shows_plain_text_output_when_verus_fails() {
     use std::os::unix::fs::PermissionsExt;
     let files = [
         ("bin/verus", STOPPED_VERUS),
@@ -552,7 +554,7 @@ fn what_verus_says_in_plain_text_is_shown_where_it_fails() {
             "lost.rsfx",
             "fn a(n: u64)\n    requires lost > 0\n{}\nfn main() {}\n",
         ),
-        // The only one is left out: there is nothing to run Verus with again.
+        // The only function is excluded, so there is nothing left to run Verus on again.
         (
             "odd.rsfx",
             "fn a(n: u64) requires n > 0\n{\n    let odd = n;\n}\nfn main() {}\n",
@@ -562,7 +564,7 @@ fn what_verus_says_in_plain_text_is_shown_where_it_fails() {
     let bin = dir.join("bin");
     std::fs::set_permissions(bin.join("verus"), std::fs::Permissions::from_mode(0o755)).unwrap();
     let rest = "error: the solver stopped: out of memory\nerror: no line\n42\n";
-    for (file, said) in [
+    for (file, expected) in [
         (
             "stopped.rsfx",
             "warning: a warning\nerror: the solver stopped: out of memory\nerror: no line\n\
@@ -583,38 +585,38 @@ fn what_verus_says_in_plain_text_is_shown_where_it_fails() {
         (
             "odd.rsfx",
             format!(
-                "NOT COVERED a odd.rsfx:1: Verus says: odd is not supported\nNOTHING VERIFIED\nreading\n{rest}"
+                "NOT COVERED a odd.rsfx:1: Verus reports: odd is not supported\nNOTHING VERIFIED\nreading\n{rest}"
             ),
         ),
     ] {
-        assert_eq!(verify(&dir, Some(&bin), file), (false, said), "{file}");
+        assert_eq!(verify(&dir, Some(&bin), file), (false, expected), "{file}");
     }
 }
 
-/// The example of the guide, and what the guide says of it.
+/// Checks the guide's example and the results that the guide states for it.
 #[test]
 #[ignore = "needs `verus` in PATH"]
-fn the_example_of_the_limits_is_proved_as_the_guide_says() {
+fn verified_limits_example_matches_the_guide() {
     let example = include_str!("../examples/verified_limits.rsfx");
-    let unbound = example.replace("    requires n < 1_000\n", "");
-    let unknown = example.replace("    cap(scaled(n))", "    scaled(n)");
+    let no_requires = example.replace("    requires n < 1_000\n", "");
+    let uncapped = example.replace("    cap(scaled(n))", "    scaled(n)");
     let dir = write(
         "limits",
         &[
             ("main.rsfx", example),
-            ("unbound.rsfx", &unbound),
-            ("unknown.rsfx", &unknown),
+            ("unbound.rsfx", &no_requires),
+            ("unknown.rsfx", &uncapped),
         ],
     );
     let proved = "NOT COVERED show main.rsfx:32: it has the effect `Console`\n\
-         NOT LOOKED INTO, for want of a contract: scaled\n\
+         NO CONTRACT, so nothing is assumed about: scaled\n\
          VERIFIED (3 function(s): half_up, cap, limited), 1 NOT COVERED\n";
     assert_eq!(verify(&dir, None, "main.rsfx"), (true, proved.to_string()));
     for (file, error) in [
         ("unbound.rsfx", "possible arithmetic underflow/overflow"),
         ("unknown.rsfx", "postcondition not satisfied"),
     ] {
-        let (ok, said) = verify(&dir, None, file);
-        assert!(!ok && said.contains(error), "{file}: {said}");
+        let (ok, output) = verify(&dir, None, file);
+        assert!(!ok && output.contains(error), "{file}: {output}");
     }
 }

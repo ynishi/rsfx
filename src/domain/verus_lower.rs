@@ -1,14 +1,15 @@
-//! The functions with contracts (`requires` / `ensures`) as one Verus program, in the modules and
-//! `impl`s they stand in, with the types and constants they need and nothing else.
+//! Lowers the functions with contracts (`requires` / `ensures`) to one Verus program, in their
+//! modules and `impl`s, with only the types and constants that they need.
 //!
-//! Of a function without a contract that one of them calls, Verus is given the head alone: it looks
-//! at one function at a time, and at another only by its contract. Nothing is assumed of what it
-//! gives, and nobody looks into it (`unseen`).
+//! For a function without a contract that one of them calls, Verus is given only the signature
+//! (`#[verifier::external_body]`): Verus verifies one function at a time and knows the others only
+//! by their contracts. Nothing is assumed about its return value, and its body is not verified
+//! (`external_body`).
 //!
-//! What Verus could not read is left out, for one such function would keep it from proving any
-//! other; which those are, and why, is said (`Uncovered`). Here that is told of what the program
-//! itself says; what Verus has no words for, it says itself, and is asked again without
-//! (`Refused`).
+//! A function that Verus cannot handle is left out, because it would prevent the verification of
+//! all the others; each one is reported with the reason (`Uncovered`). This module finds the reasons
+//! that are visible in the program itself. When Verus rejects a construct with an error, rsfx runs
+//! it again without the part that contains the construct (`Refused`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
@@ -30,15 +31,15 @@ use crate::domain::std_effects::is_prelude;
 use crate::domain::symbols::{
     Callee, Found, Imports, Open, Placed, Receiver, Symbols, is_std, params_of, submodule,
 };
-use crate::domain::types::Reading;
+use crate::domain::types::BodyTypes;
 
 /// Generated Verus verification source.
 #[derive(Debug, Clone)]
 pub struct LoweredVerus {
     text: Text,
     pub verified_functions: Vec<String>,
-    /// The functions without a contract that those call.
-    pub unseen: Vec<String>,
+    /// The functions without a contract that those call, lowered as `external_body`.
+    pub external_body: Vec<String>,
     pub uncovered: Vec<Uncovered>,
 }
 
@@ -47,13 +48,13 @@ impl LoweredVerus {
         &self.text.code
     }
 
-    /// Where a line of the code comes from.
+    /// Returns the source of a line of the code.
     pub fn source(&self, line: usize) -> Option<&Source> {
         self.text.sources.get(&line)
     }
 }
 
-/// A function whose contract is not part of what Verus is given.
+/// A function whose contract is not in the Verus program.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Uncovered {
     pub function: String,
@@ -74,34 +75,38 @@ impl std::fmt::Display for Uncovered {
     }
 }
 
-/// The functions with contracts, each covered or said to be not.
+/// Lowers the functions with contracts; each is either covered or listed as uncovered.
 pub fn lower_to_verus(program: &Program, refused: &Refused) -> LoweredVerus {
-    // A macro may make the types that are needed.
+    // A needed type may come from a macro expansion.
     let symbols = Symbols::of(program);
-    let made = expanded(program);
-    let program = &*made.program;
+    let expansion = expanded(program);
+    let program = &*expansion.program;
     let mut scope = Scope {
         symbols: &symbols,
         items: HashMap::new(),
         functions: BTreeSet::new(),
         methods: BTreeSet::new(),
-        plain: BTreeMap::new(),
+        uncontracted: BTreeMap::new(),
         refused,
     };
     scope.collect(program, "");
-    let (given, plain): (Vec<Given<'_>>, Vec<Given<'_>>) = functions_of(program, "", &symbols)
+    let (contracted, uncontracted): (Vec<Candidate<'_>>, Vec<Candidate<'_>>) =
+        functions_of(program, "", &symbols)
+            .into_iter()
+            .partition(|one| one.placed.func.requires_and_ensures().next().is_some());
+    scope.uncontracted = uncontracted
         .into_iter()
-        .partition(|one| one.placed.func.promises().next().is_some());
-    scope.plain = plain.into_iter().map(|one| (one.key(), one)).collect();
+        .map(|one| (one.key(), one))
+        .collect();
     let mut covered = Vec::new();
     let mut uncovered = Vec::new();
-    for one in &given {
+    for one in &contracted {
         match scope.needs_of(one) {
             Ok(needs) => covered.push((one, needs)),
-            Err(reason) => uncovered.push(one.left_out(reason, &symbols)),
+            Err(reason) => uncovered.push(one.uncovered(reason, &symbols)),
         }
     }
-    // Who calls one that is left out is left out, too.
+    // A caller of an uncovered function is uncovered, too.
     loop {
         let has: BTreeSet<Key> = covered.iter().map(|(one, _)| one.key()).collect();
         let (stays, goes): (Vec<_>, Vec<_>) = covered
@@ -118,7 +123,7 @@ pub fn lower_to_verus(program: &Program, refused: &Refused) -> LoweredVerus {
                 .next()
                 .map(Key::to_string)
                 .unwrap_or_default();
-            uncovered.push(one.left_out(
+            uncovered.push(one.uncovered(
                 format!("it calls `{missing}`, which is not covered itself"),
                 &symbols,
             ));
@@ -126,16 +131,16 @@ pub fn lower_to_verus(program: &Program, refused: &Refused) -> LoweredVerus {
     }
     uncovered.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
 
-    let unseen: BTreeSet<Key> = covered
+    let external_body: BTreeSet<Key> = covered
         .iter()
-        .flat_map(|(_, needs)| needs.unseen.iter().cloned())
+        .flat_map(|(_, needs)| needs.external_body.iter().cloned())
         .collect();
     let mut output = Output {
         scope: &scope,
         functions: covered
             .iter()
             .map(|(one, _)| one.key())
-            .chain(unseen.iter().cloned())
+            .chain(external_body.iter().cloned())
             .collect(),
         items: covered
             .iter()
@@ -146,7 +151,7 @@ pub fn lower_to_verus(program: &Program, refused: &Refused) -> LoweredVerus {
             .flat_map(|(_, needs)| needs.modules.iter().cloned())
             .collect(),
     };
-    output.close(program);
+    output.add_enclosing_modules(program);
     let mut text = Text {
         line: 1,
         ..Text::default()
@@ -155,7 +160,7 @@ pub fn lower_to_verus(program: &Program, refused: &Refused) -> LoweredVerus {
     text.push("use vstd::prelude::*;\n\nverus! {\n\n");
     output.module(program, "", &mut text);
     text.push("} // verus!\n");
-    // Verus takes a file for a program.
+    // Verus treats the file as a binary crate, which needs a `main`.
     if !output.functions.iter().any(|key| key.is_main()) {
         text.push("\nfn main() {}\n");
     }
@@ -165,12 +170,12 @@ pub fn lower_to_verus(program: &Program, refused: &Refused) -> LoweredVerus {
             .iter()
             .map(|(one, _)| one.key().to_string())
             .collect(),
-        unseen: unseen.iter().map(Key::to_string).collect(),
+        external_body: external_body.iter().map(Key::to_string).collect(),
         uncovered,
     }
 }
 
-/// A function by where it stands.
+/// The path that identifies a function.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Key {
     module: String,
@@ -196,19 +201,19 @@ impl std::fmt::Display for Key {
     }
 }
 
-/// A function rsfx has read.
-struct Given<'a> {
+/// A function that rsfx has parsed, which may be given to Verus.
+struct Candidate<'a> {
     placed: Placed<'a>,
     /// The `impl` it is in.
     header: Option<String>,
 }
 
-impl Given<'_> {
+impl Candidate<'_> {
     fn key(&self) -> Key {
         key_of(&self.placed)
     }
 
-    fn left_out(&self, reason: String, symbols: &Symbols) -> Uncovered {
+    fn uncovered(&self, reason: String, symbols: &Symbols) -> Uncovered {
         Uncovered {
             function: self.key().to_string(),
             reason,
@@ -226,19 +231,19 @@ fn key_of(placed: &Placed<'_>) -> Key {
     }
 }
 
-/// The functions Verus may be given: not those in the Rust that rsfx passes on.
-fn functions_of<'a>(program: &'a Program, module: &str, symbols: &Symbols) -> Vec<Given<'a>> {
+/// The functions that may be given to Verus: not those in the Rust that rsfx passes through.
+fn functions_of<'a>(program: &'a Program, module: &str, symbols: &Symbols) -> Vec<Candidate<'a>> {
     let mut all = Vec::new();
     for item in &program.items {
         match item {
-            Item::Function(func) => all.push(Given {
+            Item::Function(func) => all.push(Candidate {
                 placed: Placed::function(func, module),
                 header: None,
             }),
             Item::ImplBlock(block) => {
                 let header = Some(header_of(block));
                 let methods = symbols.methods_of(block, module).into_iter();
-                all.extend(methods.map(|placed| Given {
+                all.extend(methods.map(|placed| Candidate {
                     placed,
                     header: header.clone(),
                 }));
@@ -255,16 +260,16 @@ fn functions_of<'a>(program: &'a Program, module: &str, symbols: &Symbols) -> Ve
 /// The header of an `impl` without its attributes.
 fn header_of(block: &ImplBlock) -> String {
     match syn::parse_str::<syn::ItemImpl>(&format!("{} {{}}", block.header)) {
-        Ok(read) => without_attrs(&block.header, &read.attrs),
+        Ok(item) => without_attrs(&block.header, &item.attrs),
         Err(_) => block.header.clone(),
     }
 }
 
-/// What a name of a module stands for.
+/// What a name declared in a module refers to.
 enum Kind {
-    /// A type, an alias or a constant, as Verus is given it.
+    /// A type, an alias or a constant, with the text that Verus is given.
     Item(String),
-    /// What Verus is not given.
+    /// An item that Verus is not given, by its kind.
     Other(&'static str),
 }
 
@@ -273,26 +278,26 @@ struct Scope<'a> {
     items: HashMap<(String, String), Kind>,
     /// Every function of the program.
     functions: BTreeSet<Key>,
-    /// Those without a contract that Verus may be given the head of.
-    plain: BTreeMap<Key, Given<'a>>,
+    /// The functions without a contract, whose signature Verus may be given.
+    uncontracted: BTreeMap<Key, Candidate<'a>>,
     /// The names of all methods of the program.
     methods: BTreeSet<String>,
     refused: &'a Refused,
 }
 
-/// What a function needs beside it.
+/// The other items that a function depends on.
 #[derive(Default)]
 struct Needs {
     calls: BTreeSet<Key>,
-    /// The functions without a contract among what it calls.
-    unseen: BTreeSet<Key>,
+    /// The functions without a contract that it calls.
+    external_body: BTreeSet<Key>,
     items: BTreeSet<(String, String)>,
-    /// The modules its paths lead through.
+    /// The modules that its paths go through.
     modules: BTreeSet<String>,
 }
 
-/// Where a piece of code stands, and the names in it that are of no item.
-struct Around<'n> {
+/// The context of a piece of code, and the names in it that do not refer to items.
+struct Context<'n> {
     module: &'n str,
     owner: Option<&'n str>,
     uses: &'n Imports,
@@ -338,15 +343,16 @@ impl Scope<'_> {
         for item in &file.items {
             let source = &text[item.span().byte_range()];
             let base = item.span().byte_range().start;
-            let given =
-                |attrs: Vec<&syn::Attribute>| Kind::Item(opened(clean(source, base, &attrs)));
+            let item_kind = |attrs: Vec<&syn::Attribute>| {
+                Kind::Item(make_pub(strip_attrs(source, base, &attrs)))
+            };
             match item {
                 syn::Item::Struct(item) => {
                     let attrs = item
                         .attrs
                         .iter()
                         .chain(item.fields.iter().flat_map(|field| &field.attrs));
-                    self.add(module, &item.ident.to_string(), given(attrs.collect()));
+                    self.add(module, &item.ident.to_string(), item_kind(attrs.collect()));
                 }
                 syn::Item::Enum(item) => {
                     let inner = item.variants.iter().flat_map(|variant| {
@@ -358,22 +364,22 @@ impl Scope<'_> {
                     self.add(
                         module,
                         &item.ident.to_string(),
-                        given(item.attrs.iter().chain(inner).collect()),
+                        item_kind(item.attrs.iter().chain(inner).collect()),
                     );
                 }
                 syn::Item::Const(item) => {
-                    let text = clean(source, base, &item.attrs.iter().collect::<Vec<_>>());
+                    let text = strip_attrs(source, base, &item.attrs.iter().collect::<Vec<_>>());
                     self.add(
                         module,
                         &item.ident.to_string(),
-                        Kind::Item(opened(with_static(text))),
+                        Kind::Item(make_pub(with_static(text))),
                     );
                 }
                 syn::Item::Type(item) => {
                     self.add(
                         module,
                         &item.ident.to_string(),
-                        given(item.attrs.iter().collect()),
+                        item_kind(item.attrs.iter().collect()),
                     );
                 }
                 syn::Item::Static(item) => {
@@ -390,56 +396,61 @@ impl Scope<'_> {
         }
     }
 
-    fn needs_of(&self, given: &Given<'_>) -> Result<Needs, String> {
-        let placed = &given.placed;
+    fn needs_of(&self, candidate: &Candidate<'_>) -> Result<Needs, String> {
+        let placed = &candidate.placed;
         let func = &*placed.func;
-        self.may_be_given(given)?;
+        self.check_eligible(candidate)?;
         let body =
             parse_body(&func.body, func.body_span.line).map_err(|error| error.to_string())?;
         if !body.usings.is_empty() || !body.with_closures.is_empty() {
-            return Err("it puts an effect together with `using`".to_string());
+            return Err("it provides an effect handler with `using` or `with`".to_string());
         }
         let mut uses = Imports::default();
         uses_and_names(tokens_of(&func.body)?, &mut uses, &mut BTreeSet::new());
-        let mut own = own_names(given)?;
-        Bound(&mut own).visit_block(&body.block);
-        let around = Around {
+        let mut own = own_names(candidate)?;
+        PatternNames(&mut own).visit_block(&body.block);
+        let context = Context {
             module: &placed.module,
             owner: placed.owner.as_deref(),
             uses: &uses,
             own: &own,
         };
         let mut needs = Needs::default();
-        self.head(given, &mut needs)?;
-        let lent = Lent::by(func);
-        for contract in func.promises() {
-            // What a constant in it is made with is no call of the contract.
+        self.scan_signature(candidate, &mut needs)?;
+        let muts = MutParams::of(func);
+        for contract in func.requires_and_ensures() {
+            // A call in the definition of a constant is not a call by the contract.
             let items = self.items.keys().cloned().collect();
             let mut own_calls = Needs {
                 items,
                 ..Needs::default()
             };
-            let tokens = tokens_of(&contract.read_through())?;
-            self.scan(tokens.clone(), &around, None, &mut own_calls)?;
-            self.scan(tokens, &around, None, &mut needs)?;
-            if let Some(called) = own_calls.calls.iter().chain(&own_calls.unseen).next() {
+            let tokens = tokens_of(&contract.expr_without_old())?;
+            self.scan(tokens.clone(), &context, None, &mut own_calls)?;
+            self.scan(tokens, &context, None, &mut needs)?;
+            if let Some(called) = own_calls
+                .calls
+                .iter()
+                .chain(&own_calls.external_body)
+                .next()
+            {
                 return Err(format!(
-                    "its contract calls `{called}`, which is no `spec` function"
+                    "its contract calls `{called}`, which is not a `spec` function"
                 ));
             }
-            for_verus(contract, &lent)?;
+            for_verus(contract, &muts)?;
         }
-        if let Some(reason) = self.turns_errors(placed, &tokens_of(&func.body)?) {
+        if let Some(reason) = self.error_conversion(placed, &tokens_of(&func.body)?) {
             return Err(reason);
         }
         let reading = read(placed, self.symbols);
-        self.scan(tokens_of(&func.body)?, &around, Some(&reading), &mut needs)?;
+        self.scan(tokens_of(&func.body)?, &context, Some(&reading), &mut needs)?;
         Ok(needs)
     }
 
-    /// Whether Verus may be given it at all.
-    fn may_be_given(&self, given: &Given<'_>) -> Result<(), String> {
-        let placed = &given.placed;
+    /// Checks whether Verus may be given the function at all, or returns why not.
+    fn check_eligible(&self, candidate: &Candidate<'_>) -> Result<(), String> {
+        let placed = &candidate.placed;
         let func = &*placed.func;
         if let Some(why) = self
             .refused
@@ -447,7 +458,7 @@ impl Scope<'_> {
         {
             return Err(why);
         }
-        if let Some(why) = self.refused.unread.get(&Part::Function(given.key())) {
+        if let Some(why) = self.refused.rejected.get(&Part::Function(candidate.key())) {
             return Err(why.clone());
         }
         if let Some(effect) = func.effects.iter().next() {
@@ -464,31 +475,32 @@ impl Scope<'_> {
         Ok(())
     }
 
-    /// What the head of a function needs.
-    fn head(&self, given: &Given<'_>, needs: &mut Needs) -> Result<(), String> {
-        let (placed, own) = (&given.placed, own_names(given)?);
+    /// Adds the items that the signature of a function depends on.
+    fn scan_signature(&self, candidate: &Candidate<'_>, needs: &mut Needs) -> Result<(), String> {
+        let (placed, own) = (&candidate.placed, own_names(candidate)?);
         let (uses, owner) = (&Imports::default(), placed.owner.as_deref());
-        let around = Around {
+        let context = Context {
             module: &placed.module,
             owner,
             uses,
             own: &own,
         };
         let func = &*placed.func;
-        let header = given.header.as_deref().unwrap_or_default();
+        let header = candidate.header.as_deref().unwrap_or_default();
         let returns = func.return_type.as_deref().unwrap_or_default();
         for text in [header, &func.generics, &func.params, returns] {
-            self.scan(tokens_of(text)?, &around, None, needs)?;
+            self.scan(tokens_of(text)?, &context, None, needs)?;
         }
         Ok(())
     }
 
-    /// Everything the names in a piece of code lead to. `reading`: the types in it, if it is a body.
+    /// Adds everything that the names in a piece of code depend on. `reading` has the types in the
+    /// code, if it is a function body.
     fn scan(
         &self,
         tokens: TokenStream,
-        around: &Around<'_>,
-        reading: Option<&Reading>,
+        context: &Context<'_>,
+        reading: Option<&BodyTypes>,
         needs: &mut Needs,
     ) -> Result<(), String> {
         let tokens: Vec<TokenTree> = tokens.into_iter().collect();
@@ -497,7 +509,7 @@ impl Scope<'_> {
         while at < tokens.len() {
             let first = match &tokens[at] {
                 TokenTree::Group(group) => {
-                    self.scan(group.stream(), around, reading, needs)?;
+                    self.scan(group.stream(), context, reading, needs)?;
                     at += 1;
                     continue;
                 }
@@ -527,7 +539,7 @@ impl Scope<'_> {
                 && path[0].starts_with(char::is_uppercase)
             {
                 // `Iterator<Item = T>`
-            } else if punct(at, '!') && !punct(at + 1, '=') && !is_word(&path[0]) {
+            } else if punct(at, '!') && !punct(at + 1, '=') && !is_keyword(&path[0]) {
                 if path.last().is_none_or(|name| name != "vec") {
                     return Err(format!("it uses `{}!`", path.join("::")));
                 }
@@ -538,7 +550,7 @@ impl Scope<'_> {
             {
                 let is_call = matches!(tokens.get(at), Some(TokenTree::Group(args))
                     if args.delimiter() == Delimiter::Parenthesis);
-                self.path(path, is_call, around, needs)?;
+                self.path(path, is_call, context, needs)?;
             }
         }
         Ok(())
@@ -547,14 +559,14 @@ impl Scope<'_> {
     fn method(
         &self,
         name: &proc_macro2::Ident,
-        reading: &Reading,
+        reading: &BodyTypes,
         needs: &mut Needs,
     ) -> Result<(), String> {
         let called = name.to_string();
         let Some(on) = reading.receivers.get(&name.span().byte_range().start) else {
             return if self.methods.contains(&called) {
                 Err(format!(
-                    "it calls `{called}` on a value whose type rsfx cannot tell"
+                    "it calls `{called}` on a value whose type rsfx cannot infer"
                 ))
             } else {
                 Ok(())
@@ -570,10 +582,10 @@ impl Scope<'_> {
                 needs,
             ),
             Callee::Ambiguous => Err(format!(
-                "it calls `{called}`, of which there is more than one"
+                "it calls `{called}`, which has more than one definition"
             )),
             Callee::Std(effect) => {
-                // What calls it has no `with`, and so no type parameter in one.
+                // The caller has no `with`, so no type parameter appears in one.
                 let effect = self.symbols.shown(&effect, &Open::new());
                 Err(format!(
                     "it calls `{called}`, which has the effect `{effect}`"
@@ -595,7 +607,7 @@ impl Scope<'_> {
                 );
                 if self.symbols.types.contains(&on.name) && !derived {
                     return Err(format!(
-                        "it calls `{called}` on `{}`, which a trait gives it",
+                        "it calls `{called}` on `{}`, a method that comes from a trait",
                         on.name
                     ));
                 }
@@ -604,8 +616,8 @@ impl Scope<'_> {
         }
     }
 
-    /// A `?` that turns one error into another does it with an `impl From` of the program.
-    fn turns_errors(&self, placed: &Placed<'_>, body: &TokenStream) -> Option<String> {
+    /// Returns why a `?` in the body may convert an error through an `impl From` of the program.
+    fn error_conversion(&self, placed: &Placed<'_>, body: &TokenStream) -> Option<String> {
         let error = self
             .symbols
             .full_return(placed, None)?
@@ -616,22 +628,22 @@ impl Scope<'_> {
         let mut from = self.functions.iter();
         let from = from.any(|key| key.owner.as_ref() == Some(&error) && key.name == "from");
         (from && has_question(body))
-            .then(|| format!("its `?` may turn an error into `{error}`, which a trait does"))
+            .then(|| format!("its `?` may convert an error into `{error}` through `From`"))
     }
 
     fn call(&self, key: Key, needs: &mut Needs) -> Result<(), String> {
-        let Some(plain) = self.plain.get(&key) else {
+        let Some(callee) = self.uncontracted.get(&key) else {
             needs.calls.insert(key);
             return Ok(());
         };
-        if needs.unseen.contains(&key) {
+        if needs.external_body.contains(&key) {
             return Ok(());
         }
-        let head = self
-            .may_be_given(plain)
-            .and_then(|()| self.head(plain, needs));
-        head.map_err(|reason| format!("it calls `{key}`: {reason}"))?;
-        needs.unseen.insert(key);
+        let signature = self
+            .check_eligible(callee)
+            .and_then(|()| self.scan_signature(callee, needs));
+        signature.map_err(|reason| format!("it calls `{key}`: {reason}"))?;
+        needs.external_body.insert(key);
         Ok(())
     }
 
@@ -639,17 +651,19 @@ impl Scope<'_> {
         &self,
         mut path: Vec<String>,
         is_call: bool,
-        around: &Around<'_>,
+        context: &Context<'_>,
         needs: &mut Needs,
     ) -> Result<(), String> {
         if path[0] == "Self" {
-            match around.owner {
+            match context.owner {
                 Some(owner) => path[0] = owner.to_string(),
                 None => return Ok(()),
             }
-        } else if around.own.contains(&path[0]) {
+        } else if context.own.contains(&path[0]) {
             // `let reach = reach(doing);`
-            let found = self.symbols.expand_with(&path, around.module, around.uses);
+            let found = self
+                .symbols
+                .expand_with(&path, context.module, context.uses);
             let functions = found
                 .into_iter()
                 .filter(|found| is_call && found.path.len() == 1);
@@ -663,11 +677,11 @@ impl Scope<'_> {
                 None => Ok(()),
             };
         }
-        // A field or a word of Rust, a name of a body's own `use`, or one of its functions.
+        // A field or a Rust keyword, a name of a body's own `use`, or one of its functions.
         let is_type = path[0].starts_with(|ch: char| ch.is_uppercase());
-        self.through(&path, around.module, needs);
-        // An alias is written itself, with what it stands for.
-        for Found { module, path, .. } in self.symbols.expand_to_alias(&path, around.module) {
+        self.add_modules(&path, context.module, needs);
+        // An alias is written out too, along with its target.
+        for Found { module, path, .. } in self.symbols.expand_to_alias(&path, context.module) {
             let key = (module, path[0].clone());
             if self.symbols.is_alias(&key)
                 && let Some(kind) = self.items.get(&key)
@@ -679,7 +693,9 @@ impl Scope<'_> {
                 break;
             }
         }
-        let found = self.symbols.expand_with(&path, around.module, around.uses);
+        let found = self
+            .symbols
+            .expand_with(&path, context.module, context.uses);
         for Found {
             module,
             path: found,
@@ -701,7 +717,7 @@ impl Scope<'_> {
                 return match of_type {
                     Some(key) => self.call(key.clone(), needs),
                     None => Err(format!(
-                        "it uses `{}`, which is made by a trait or stands in an `impl`",
+                        "it uses `{}`, which comes from a trait or is an associated item of an `impl`",
                         path.join("::")
                     )),
                 };
@@ -721,19 +737,19 @@ impl Scope<'_> {
             .find(|path| path.len() > 1);
         match outside {
             Some(path) if !is_std(&path[0]) && is_crate(&path[0]) => Err(format!(
-                "it uses `{}`, which is of another crate",
+                "it uses `{}`, which is from another crate",
                 path.join("::")
             )),
-            // A macro may have made it.
+            // It may come from a macro expansion.
             None if (is_type && !is_prelude(&path[0]))
                 || (is_call
                     && !is_type
                     && path.len() == 1
-                    && !is_word(&path[0])
+                    && !is_keyword(&path[0])
                     && path[0] != "drop") =>
             {
                 Err(format!(
-                    "it uses `{}`, which rsfx does not find",
+                    "it uses `{}`, which rsfx cannot resolve",
                     path.join("::")
                 ))
             }
@@ -741,14 +757,14 @@ impl Scope<'_> {
         }
     }
 
-    /// An item, and what it needs itself.
+    /// Adds an item, and what it depends on itself.
     fn item(&self, key: (String, String), kind: &Kind, needs: &mut Needs) -> Result<(), String> {
         let text = match kind {
             Kind::Item(text) => text,
-            Kind::Other(what) => return Err(format!("it uses the {what} `{}`", key.1)),
+            Kind::Other(kind) => return Err(format!("it uses the {kind} `{}`", key.1)),
         };
-        if let Some(why) = self.refused.unread.get(&Part::Item(key.clone())) {
-            return Err(format!("of `{}`, which it needs: {why}", key.1));
+        if let Some(why) = self.refused.rejected.get(&Part::Item(key.clone())) {
+            return Err(format!("in `{}`, which it depends on: {why}", key.1));
         }
         if !needs.items.insert(key.clone()) {
             return Ok(());
@@ -757,13 +773,13 @@ impl Scope<'_> {
         let mut own = BTreeSet::from([key.1.clone()]);
         generic_names(&tokens, &mut own);
         let (module, uses) = (&*key.0, &Imports::default());
-        let around = Around {
+        let context = Context {
             module,
             owner: Some(&key.1),
             uses,
             own: &own,
         };
-        // The names of the variants are no names of types.
+        // The names of the variants are not type names.
         let tokens = match syn::parse_str::<syn::ItemEnum>(text) {
             Ok(item) => {
                 let mut types = item.generics.to_token_stream();
@@ -775,18 +791,18 @@ impl Scope<'_> {
             }
             Err(_) => without_attr_tokens(tokens),
         };
-        self.scan(tokens, &around, None, needs)
-            .map_err(|reason| format!("of `{}`, which it needs: {reason}", key.1))
+        self.scan(tokens, &context, None, needs)
+            .map_err(|reason| format!("in `{}`, which it depends on: {reason}", key.1))
     }
 
-    /// The modules a path leads through.
-    fn through(&self, path: &[String], module: &str, needs: &mut Needs) {
+    /// Adds the modules that a path goes through.
+    fn add_modules(&self, path: &[String], module: &str, needs: &mut Needs) {
         for end in 1..path.len() {
             needs.modules.extend(self.module_at(&path[..end], module));
         }
     }
 
-    /// The module of the program a path names.
+    /// The module of the program that a path names.
     fn module_at(&self, path: &[String], module: &str) -> Option<String> {
         const INSIDE: &str = "{inside}";
         let mut path = path.to_vec();
@@ -799,7 +815,7 @@ impl Scope<'_> {
     }
 }
 
-/// What is written for Verus.
+/// The parts of the program that are written for Verus.
 struct Output<'a> {
     scope: &'a Scope<'a>,
     functions: BTreeSet<Key>,
@@ -808,8 +824,8 @@ struct Output<'a> {
 }
 
 impl Output<'_> {
-    /// Add the modules what is written stands in, and those its `use`s lead through.
-    fn close(&mut self, program: &Program) {
+    /// Adds the modules that enclose the written items, and those that their `use`s go through.
+    fn add_enclosing_modules(&mut self, program: &Program) {
         self.modules
             .extend(self.functions.iter().map(|key| key.module.clone()));
         self.modules
@@ -849,7 +865,7 @@ impl Output<'_> {
         }
     }
 
-    /// Whether a `use` brings in something that is written, or of the standard library.
+    /// Whether a `use` imports something that is written, or something from the standard library.
     fn is_used(&self, one: &Use, module: &str) -> bool {
         let path = one.import.path();
         if path.first().is_some_and(|root| is_std(root)) {
@@ -862,7 +878,7 @@ impl Output<'_> {
             return true;
         }
         match &one.import {
-            // The module is not in the program for Verus.
+            // The module is not in the Verus program.
             Import::Glob { .. } => false,
             Import::Named { path, .. } => self.found(path, module).iter().any(|found| {
                 let [name, rest @ ..] = found.path.as_slice() else {
@@ -955,97 +971,97 @@ impl Output<'_> {
     }
 }
 
-/// The names of the arguments of a function through which it may change what is of who calls it.
+/// The names of the parameters of a function through which it may modify data of its caller.
 #[derive(Default)]
-struct Lent {
-    /// Those that stand for what is behind a `&mut`.
+struct MutParams {
+    /// The parameters that are a `&mut` reference.
     whole: BTreeSet<String>,
     /// Those with a `&mut` somewhere in their type (`Option<&mut T>`).
     within: BTreeSet<String>,
 }
 
-impl Lent {
-    fn by(func: &FnDecl) -> Self {
+impl MutParams {
+    fn of(func: &FnDecl) -> Self {
         let params = params_of(func);
-        let mut lent = Self::default();
+        let mut muts = Self::default();
         if params.changes_self {
-            lent.whole.insert("self".to_string());
+            muts.whole.insert("self".to_string());
         }
         for param in &params.typed {
             let is_whole =
                 matches!(&*param.ty, syn::Type::Reference(ty) if ty.mutability.is_some());
             match &*param.pat {
                 syn::Pat::Ident(pat) if is_whole && pat.subpat.is_none() => {
-                    lent.whole.insert(pat.ident.to_string());
+                    muts.whole.insert(pat.ident.to_string());
                 }
-                pat if lends(&param.ty) => Bound(&mut lent.within).visit_pat(pat),
+                pat if contains_mut_ref(&param.ty) => PatternNames(&mut muts.within).visit_pat(pat),
                 _ => {}
             }
         }
-        lent
+        muts
     }
 }
 
-/// Whether a `&mut` is in a type.
-fn lends(ty: &syn::Type) -> bool {
-    struct Lends(bool);
-    impl<'ast> Visit<'ast> for Lends {
+/// Whether a type contains a `&mut`.
+fn contains_mut_ref(ty: &syn::Type) -> bool {
+    struct Finder(bool);
+    impl<'ast> Visit<'ast> for Finder {
         fn visit_type_reference(&mut self, ty: &'ast syn::TypeReference) {
             self.0 |= ty.mutability.is_some();
             syn::visit::visit_type_reference(self, ty);
         }
     }
-    let mut lends = Lends(false);
-    lends.visit_type(ty);
-    lends.0
+    let mut finder = Finder(false);
+    finder.visit_type(ty);
+    finder.0
 }
 
-/// Where a contract names an argument.
+/// One place where a contract names an argument.
 #[derive(Debug, Clone)]
 struct Place {
     at: Range<usize>,
-    /// `S { n }`: the field has to be named where its value is no longer its name.
+    /// `S { n }`: the field name must be written when the value is no longer just that name.
     shorthand: bool,
 }
 
-/// Where `expr` names one of the arguments `of`, or why that cannot be told.
+/// Returns the places where `expr` names one of the arguments `of`, or why they cannot be found.
 fn names_at(expr: &str, of: &BTreeSet<String>) -> Result<Vec<Place>, String> {
     if !of.iter().any(|name| names(expr, name)) {
         return Ok(Vec::new());
     }
     let expr = syn::parse_str::<syn::Expr>(expr.trim_end_matches(','))
-        .map_err(|_| "its contract cannot be read".to_string())?;
-    let mut named = Named {
+        .map_err(|_| "its contract cannot be parsed".to_string())?;
+    let mut finder = ArgumentFinder {
         of,
         places: Vec::new(),
         in_pattern: None,
         in_macro: None,
     };
-    named.visit_expr(&expr);
-    if let Some(name) = named.in_pattern {
+    finder.visit_expr(&expr);
+    if let Some(name) = finder.in_pattern {
         return Err(format!(
-            "a pattern in its contract has the name of its argument `{name}`, too"
+            "a pattern in its contract binds the name of its argument `{name}`"
         ));
     }
-    if let Some(name) = named.in_macro {
-        return Err(format!("its contract speaks of `{name}` in a macro"));
+    if let Some(name) = finder.in_macro {
+        return Err(format!("its contract uses `{name}` inside a macro"));
     }
-    named.places.sort_by_key(|place| place.at.start);
-    Ok(named.places)
+    finder.places.sort_by_key(|place| place.at.start);
+    Ok(finder.places)
 }
 
-/// Looks for [`names_at`] through an expression.
-struct Named<'n> {
+/// The visitor of [`names_at`].
+struct ArgumentFinder<'n> {
     of: &'n BTreeSet<String>,
     places: Vec<Place>,
-    /// An argument whose name a pattern gives to something else.
+    /// An argument whose name a pattern binds to something else.
     in_pattern: Option<String>,
-    /// An argument that stands among the tokens of a macro, where nothing can be told of it.
+    /// An argument among the tokens of a macro call, which cannot be analyzed.
     in_macro: Option<String>,
 }
 
-impl Named<'_> {
-    /// Where it stands, if this is the name of an argument and nothing else.
+impl ArgumentFinder<'_> {
+    /// The range of the name, if the expression is exactly the name of an argument.
     fn argument(&self, expr: &syn::ExprPath) -> Option<Range<usize>> {
         let name = expr.path.get_ident()?;
         (expr.qself.is_none() && self.of.contains(&name.to_string()))
@@ -1053,7 +1069,7 @@ impl Named<'_> {
     }
 }
 
-impl<'ast> Visit<'ast> for Named<'_> {
+impl<'ast> Visit<'ast> for ArgumentFinder<'_> {
     fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
         if let Some(at) = self.argument(expr) {
             self.places.push(Place {
@@ -1094,49 +1110,50 @@ impl<'ast> Visit<'ast> for Named<'_> {
     }
 }
 
-/// A contract as Verus is given it, or why it cannot be. In an `ensures`, an argument that is `lent`
-/// to be changed is what is behind the `&mut` when the body is done, as in the check at run time:
-/// Verus calls it `final(..)`. In an `old(..)` it is what was there before, which Verus calls
-/// `old(..)` of the argument alone: `old(v.len())` is `(old(v).len())`. A `requires` speaks of it as
-/// it came in, as Verus does. There is no line more or less.
-fn for_verus(contract: &Contract, lent: &Lent) -> Result<String, String> {
+/// Lowers a contract to Verus, or returns why it cannot be lowered. In an `ensures`, a `&mut`
+/// argument in `muts` denotes its referent after the body, as in the check at run time: Verus writes
+/// that as `final(..)`. Inside an `old(..)` it denotes the value before the call, and Verus applies
+/// `old(..)` to the argument alone: `old(v.len())` becomes `(old(v).len())`. A `requires` refers to
+/// the value on entry, as in Verus. The result has the same number of lines.
+fn for_verus(contract: &Contract, muts: &MutParams) -> Result<String, String> {
     let mut text = contract.expr.clone();
     if contract.kind != ContractKind::Ensures {
         return Ok(text);
     }
     let olds = match &contract.olds {
         Olds::Before(olds) => olds.as_slice(),
-        Olds::Misused(_) => return Err("its contract has an `old(..)` it cannot have".to_string()),
+        Olds::Misused(_) => return Err("its contract has a misused `old(..)`".to_string()),
     };
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     for old in olds {
-        // What it is before and after has other words in Verus for each type.
-        if let Some(place) = names_at(&contract.expr[old.inner.clone()], &lent.within)?.first() {
+        // For a `&mut` inside another type, how Verus writes the value before and after the call
+        // depends on the type.
+        if let Some(place) = names_at(&contract.expr[old.inner.clone()], &muts.within)?.first() {
             let name = &contract.expr[old.inner.clone()][place.at.clone()];
             return Err(format!(
-                "its contract speaks of what `{name}` lends before the call"
+                "its contract has an `old(..)` of `{name}`, which contains a `&mut`"
             ));
         }
         let word = old.whole.start..old.whole.start + Old::WORD.len();
         edits.push((word, String::new()));
-        // Without the comma that may stand there.
+        // Drop the trailing comma, if any.
         let end = old.inner.end..old.whole.end;
         let lines = contract.expr[end.clone()].matches('\n').count();
         edits.push((end, format!("{})", "\n".repeat(lines))));
     }
-    for place in names_at(&contract.read_through(), &lent.whole)? {
+    for place in names_at(&contract.expr_without_old(), &muts.whole)? {
         let is_before = olds.iter().any(|old| old.inner.contains(&place.at.start));
         let when = if is_before { Old::WORD } else { "final" };
         let name = &contract.expr[place.at.clone()];
-        let written = match place.shorthand {
+        let replacement = match place.shorthand {
             true => format!("{name}: {when}({name})"),
             false => format!("{when}({name})"),
         };
-        edits.push((place.at, written));
+        edits.push((place.at, replacement));
     }
     edits.sort_by_key(|(at, _)| at.start);
-    for (at, written) in edits.into_iter().rev() {
-        text.replace_range(at, &written);
+    for (at, replacement) in edits.into_iter().rev() {
+        text.replace_range(at, &replacement);
     }
     Ok(text)
 }
@@ -1155,7 +1172,7 @@ fn emit_fn(func: &FnDecl, file: Option<&str>, out: &mut Text) {
         (Some(ty.trim()), bounds)
     });
     let ret = match returns {
-        // It has a name of its own only where a contract speaks of it.
+        // The return value is named only when a contract refers to it.
         Some(ty) if ensures.iter().any(|one| names(&one.expr, "result")) => {
             format!(" -> (result: {ty})")
         }
@@ -1169,11 +1186,11 @@ fn emit_fn(func: &FnDecl, file: Option<&str>, out: &mut Text) {
     };
     let head = func.head_span.line;
     let (visibility, qualifiers) = (&func.visibility, func.qualifiers);
-    let is_seen = func.promises().next().is_some();
+    let is_seen = func.requires_and_ensures().next().is_some();
     if !is_seen {
         out.push("#[verifier::external_body]\n");
     }
-    // Verus does not read `mut self`, which is nothing to who calls it.
+    // Verus does not accept `mut self`; the `mut` makes no difference to a caller.
     let params = match func
         .params
         .trim_start_matches(['(', ' ', '\n'])
@@ -1192,13 +1209,14 @@ fn emit_fn(func: &FnDecl, file: Option<&str>, out: &mut Text) {
     if !bounds.is_empty() {
         out.from(&format!("{}\n", bounds.trim_end()), at(head, false));
     }
-    let lent = Lent::by(func);
+    let muts = MutParams::of(func);
     for (word, contracts) in [("requires", requires), ("ensures", ensures)] {
         if !contracts.is_empty() {
             out.push(&format!("    {word}\n"));
             for one in contracts {
-                // One that cannot be written so is of a function that is not given to Verus.
-                let expr = for_verus(one, &lent).unwrap_or_else(|_| one.expr.clone());
+                // A contract that cannot be lowered belongs to a function that is not given to
+                // Verus.
+                let expr = for_verus(one, &muts).unwrap_or_else(|_| one.expr.clone());
                 out.from(
                     &format!("        {},\n", expr.trim_end_matches(',')),
                     at(one.span.line, true),
@@ -1214,7 +1232,7 @@ fn emit_fn(func: &FnDecl, file: Option<&str>, out: &mut Text) {
     out.push("\n");
 }
 
-/// Where a line of the generated code comes from.
+/// The source of a line of the generated code.
 #[derive(Debug, Clone)]
 pub struct Source {
     pub file: Option<String>,
@@ -1222,7 +1240,7 @@ pub struct Source {
     pub in_contract: bool,
 }
 
-/// The generated code, with what each line of it is.
+/// The generated code, with the source and the part of its lines.
 #[derive(Debug, Clone, Default)]
 struct Text {
     code: String,
@@ -1238,7 +1256,7 @@ impl Text {
         self.code.push_str(text);
     }
 
-    /// Text whose first line comes from there, and the others from the lines after it.
+    /// Appends text whose first line comes from `first`, and the others from the lines after it.
     fn from(&mut self, text: &str, first: Source) {
         for offset in 0..text.lines().count() {
             self.sources.insert(
@@ -1267,57 +1285,68 @@ enum Part {
     Item((String, String)),
 }
 
-/// What is left out whatever else holds, with the reason.
+/// The parts that are left out in any case, with the reasons.
 #[derive(Debug, Clone, Default)]
 pub struct Refused {
-    /// What Verus could not read, with what it said.
-    unread: BTreeMap<Part, String>,
-    /// What rsfx itself says of the program: what is wrong already is not worth a proof.
-    said: Vec<Diagnostic>,
+    /// The parts that Verus rejected, with its error message.
+    rejected: BTreeMap<Part, String>,
+    /// The errors of rsfx itself: a function that is already wrong is not worth verifying.
+    diagnostics: Vec<Diagnostic>,
 }
 
 impl Refused {
-    pub fn by_rsfx(said: &[Diagnostic]) -> Self {
+    pub fn by_rsfx(diagnostics: &[Diagnostic]) -> Self {
         Self {
-            said: said.iter().filter(|d| d.is_error()).cloned().collect(),
+            diagnostics: diagnostics
+                .iter()
+                .filter(|d| d.is_error())
+                .cloned()
+                .collect(),
             ..Self::default()
         }
     }
 
-    /// What rsfx says of a function of this file.
+    /// Returns the reason to leave out a function of this file that rsfx reports an error in.
     fn of_function(&self, func: &FnDecl, file: Option<&str>) -> Option<String> {
         let end = func.body_span.line + func.body.matches('\n').count();
-        let mut said = self.said.iter().filter(|said| said.file.as_deref() == file);
-        let said = said.find(|said| (func.span.line..=end).contains(&said.line))?;
-        Some(format!("rsfx says {} of line {}", said.code, said.line))
+        let mut in_file = self
+            .diagnostics
+            .iter()
+            .filter(|d| d.file.as_deref() == file);
+        let found = in_file.find(|d| (func.span.line..=end).contains(&d.line))?;
+        Some(format!(
+            "rsfx reports {} at line {}",
+            found.code, found.line
+        ))
     }
 
-    /// Leave out what stands on this line. `false`: that is nothing that could be.
+    /// Leaves out the part that contains this line. Returns `false` if no part that can be left out
+    /// contains it.
     pub fn add(&mut self, lowered: &LoweredVerus, line: usize, why: &str) -> bool {
         let mut parts = lowered.text.parts.iter();
         let Some((_, part)) = parts.find(|(lines, _)| lines.contains(&line)) else {
             return false;
         };
-        self.unread
+        self.rejected
             .entry(part.clone())
             .or_insert_with(|| why.to_string());
         true
     }
 }
 
-/// One thing a `use` brings in.
+/// One import of a `use`.
 struct Use {
     visibility: String,
     import: Import,
 }
 
 enum Import {
-    /// A name, with the one behind `as` where it has another here.
+    /// A name, with its alias when `as` renames it.
     Named {
         path: Vec<String>,
         here: Option<String>,
     },
-    /// Every name in a module (`::*`).
+    /// A glob import (`::*`).
     Glob { path: Vec<String> },
 }
 
@@ -1392,7 +1421,8 @@ fn tokens_of(text: &str) -> Result<TokenStream, String> {
         .map_err(|error: proc_macro2::LexError| error.to_string())
 }
 
-/// The type parameters behind the name of an item, or at the start: they stand for no item.
+/// Collects the type parameters that follow the name of an item, or that start the tokens: they do
+/// not refer to items.
 fn generic_names(tokens: &TokenStream, names: &mut BTreeSet<String>) {
     let mut depth = 0usize;
     let mut starts = false;
@@ -1424,20 +1454,20 @@ fn generic_names(tokens: &TokenStream, names: &mut BTreeSet<String>) {
     }
 }
 
-/// The names that patterns give to values.
-struct Bound<'n>(&'n mut BTreeSet<String>);
+/// Collects the names that patterns bind.
+struct PatternNames<'n>(&'n mut BTreeSet<String>);
 
-impl<'ast> Visit<'ast> for Bound<'_> {
+impl<'ast> Visit<'ast> for PatternNames<'_> {
     fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
         let name = pat.ident.to_string();
-        // `None` and `MOST` in a pattern are no new names.
+        // `None` and `MOST` in a pattern bind no new names.
         if name.starts_with(|ch: char| !ch.is_uppercase()) {
             self.0.insert(name);
         }
         syn::visit::visit_pat_ident(self, pat);
     }
 
-    /// The items of a body stand in it.
+    /// The names of the items declared in a body are local to it.
     fn visit_item(&mut self, item: &'ast syn::Item) {
         let function = match item {
             syn::Item::Fn(item) => Some(item.sig.ident.to_string()),
@@ -1448,20 +1478,20 @@ impl<'ast> Visit<'ast> for Bound<'_> {
     }
 }
 
-/// The names a head gives: of its type parameters, and of its arguments.
-fn own_names(given: &Given<'_>) -> Result<BTreeSet<String>, String> {
+/// The names that a signature declares: its type parameters and its parameters.
+fn own_names(candidate: &Candidate<'_>) -> Result<BTreeSet<String>, String> {
     let mut own = BTreeSet::from(["result".to_string()]);
-    let header = given.header.as_deref().unwrap_or_default();
+    let header = candidate.header.as_deref().unwrap_or_default();
     if let Some(generics) = header
         .strip_prefix("impl")
         .filter(|rest| rest.trim_start().starts_with('<'))
     {
         generic_names(&tokens_of(generics)?, &mut own);
     }
-    let func = &given.placed.func;
+    let func = &candidate.placed.func;
     generic_names(&tokens_of(&func.generics)?, &mut own);
     for param in params_of(func).typed {
-        Bound(&mut own).visit_pat(&param.pat);
+        PatternNames(&mut own).visit_pat(&param.pat);
     }
     Ok(own)
 }
@@ -1474,7 +1504,7 @@ fn has_question(tokens: &TokenStream) -> bool {
     })
 }
 
-/// Where the `where` clause behind a type begins.
+/// The byte position of the `where` clause that follows a type.
 pub fn where_at(text: &str) -> Option<usize> {
     let tokens: TokenStream = text.parse().ok()?;
     let mut idents = tokens.into_iter().filter_map(|token| match token {
@@ -1484,7 +1514,7 @@ pub fn where_at(text: &str) -> Option<usize> {
     idents.next()
 }
 
-/// Whether an expression has this name in it.
+/// Whether an expression contains this identifier.
 pub fn names(expr: &str, name: &str) -> bool {
     fn within(tokens: TokenStream, name: &str) -> bool {
         tokens.into_iter().any(|token| match token {
@@ -1496,7 +1526,7 @@ pub fn names(expr: &str, name: &str) -> bool {
     expr.parse().is_ok_and(|tokens| within(tokens, name))
 }
 
-/// Whether the first name of a path that leads out of the program is a crate, and no type.
+/// Whether the first name of a path that leaves the program names a crate, not a type.
 fn is_crate(name: &str) -> bool {
     let is_primitive = matches!(
         name,
@@ -1522,8 +1552,8 @@ fn is_crate(name: &str) -> bool {
     !is_primitive && name.starts_with(|ch: char| ch.is_lowercase())
 }
 
-/// The words of Rust that may stand before a `(`.
-fn is_word(name: &str) -> bool {
+/// Whether a name is a Rust keyword that may come before a `(`.
+fn is_keyword(name: &str) -> bool {
     matches!(
         name,
         "if" | "while"
@@ -1552,7 +1582,7 @@ fn is_word(name: &str) -> bool {
     )
 }
 
-/// The derives that come with Rust.
+/// The built-in derives of Rust.
 const DERIVES: [&str; 9] = [
     "Clone",
     "Copy",
@@ -1574,8 +1604,9 @@ fn without_attrs(text: &str, attrs: &[syn::Attribute]) -> String {
     text[end..].trim().to_string()
 }
 
-/// The text of an item with no attribute but the derives of Rust. It starts at `base`.
-fn clean(text: &str, base: usize, attrs: &[&syn::Attribute]) -> String {
+/// The text of an item without its attributes, except the built-in derives and `#[default]`. The
+/// text starts at the byte position `base`.
+fn strip_attrs(text: &str, base: usize, attrs: &[&syn::Attribute]) -> String {
     let mut out = String::new();
     let mut done = 0;
     let mut attrs = attrs.to_vec();
@@ -1606,30 +1637,30 @@ fn clean(text: &str, base: usize, attrs: &[&syn::Attribute]) -> String {
     lines.collect::<Vec<_>>().join("\n")
 }
 
-/// A constant whose references say `'static`, which Verus does not add.
+/// Writes `'static` in the references of a constant's type, because Verus does not infer it.
 fn with_static(mut text: String) -> String {
-    struct Lent(Vec<usize>);
-    impl<'ast> Visit<'ast> for Lent {
-        fn visit_type_reference(&mut self, lent: &'ast syn::TypeReference) {
-            if lent.lifetime.is_none() {
-                self.0.push(lent.and_token.span().byte_range().end);
+    struct Elided(Vec<usize>);
+    impl<'ast> Visit<'ast> for Elided {
+        fn visit_type_reference(&mut self, ty: &'ast syn::TypeReference) {
+            if ty.lifetime.is_none() {
+                self.0.push(ty.and_token.span().byte_range().end);
             }
-            syn::visit::visit_type_reference(self, lent);
+            syn::visit::visit_type_reference(self, ty);
         }
     }
-    let mut lent = Lent(Vec::new());
+    let mut elided = Elided(Vec::new());
     if let Ok(item) = syn::parse_str::<syn::ItemConst>(&text) {
-        lent.visit_type(&item.ty);
+        elided.visit_type(&item.ty);
     }
-    for at in lent.0.into_iter().rev() {
+    for at in elided.0.into_iter().rev() {
         text.insert_str(at, "'static ");
     }
     text
 }
 
-/// An item and its fields for all to see: a public function may not speak of a private one in its
-/// contract, and who sees what makes no difference to a proof.
-fn opened(mut text: String) -> String {
+/// Makes an item and its fields `pub`: the contract of a public function may not refer to a private
+/// item, and visibility makes no difference to a proof.
+fn make_pub(mut text: String) -> String {
     let Ok(item) = syn::parse_str::<syn::Item>(&text) else {
         return text;
     };
@@ -1659,7 +1690,7 @@ fn opened(mut text: String) -> String {
     text
 }
 
-/// Tokens without the attributes among them.
+/// Removes the attributes from a token stream.
 fn without_attr_tokens(tokens: TokenStream) -> TokenStream {
     let mut out = Vec::new();
     let mut tokens = tokens.into_iter().peekable();
@@ -1721,7 +1752,7 @@ fn main() with { Console } {
     }
 
     #[test]
-    fn in_an_ensures_a_mut_argument_is_what_the_body_left_behind_it() {
+    fn in_an_ensures_a_mut_argument_denotes_the_value_after_the_body() {
         for (source, written) in [
             (
                 "fn f(n: &mut u32) ensures *n > 0 { *n = 1; }",
@@ -1771,37 +1802,37 @@ fn main() with { Console } {
     }
 
     #[test]
-    fn an_ensures_whose_mut_argument_cannot_be_told_is_said() {
+    fn an_ensures_whose_mut_argument_cannot_be_found_is_uncovered() {
         for (contract, reason) in [
             (
                 "(match *n { n => n > 0 })",
-                "a pattern in its contract has the name of its argument `n`, too",
+                "a pattern in its contract binds the name of its argument `n`",
             ),
             (
                 "[1].iter().all(|n: &u32| *n > 0) && *n > 0",
-                "a pattern in its contract has the name of its argument `n`, too",
+                "a pattern in its contract binds the name of its argument `n`",
             ),
             (
                 "vec![*n].len() == 1",
-                "its contract speaks of `n` in a macro",
+                "its contract uses `n` inside a macro",
             ),
-            ("*n > 0 ==> *n > 1", "its contract cannot be read"),
+            ("*n > 0 ==> *n > 1", "its contract cannot be parsed"),
         ] {
             let lowered = lowered(&format!(
                 "fn f(n: &mut u32)\n    ensures {contract}\n{{}}\n"
             ));
-            let said: Vec<&str> = lowered
+            let reasons: Vec<&str> = lowered
                 .uncovered
                 .iter()
                 .map(|one| one.reason.as_str())
                 .collect();
-            assert_eq!(said, [reason], "{contract}");
+            assert_eq!(reasons, [reason], "{contract}");
         }
     }
 
     #[test]
-    fn who_cannot_be_covered_is_said_with_the_reason() {
-        let said = |body: &str| {
+    fn an_uncovered_function_is_reported_with_the_reason() {
+        let reason_of_f = |body: &str| {
             let src = format!(
                 r#"
 use serde_json::Value;
@@ -1846,11 +1877,11 @@ fn proved(n: u64) -> u64 ensures result == n {{ n }}
             ),
             (
                 "fn f(n: u64) requires n > 0 { foreign(n); }\nfn foreign(n: u64) -> Foreign { loop {} }",
-                "it calls `foreign`: of `Foreign`, which it needs: it uses `serde_json::Value`, which is of another crate",
+                "it calls `foreign`: in `Foreign`, which it depends on: it uses `serde_json::Value`, which is from another crate",
             ),
             (
                 "fn f(n: u64) -> u64 ensures result == proved(n) { n }",
-                "its contract calls `proved`, which is no `spec` function",
+                "its contract calls `proved`, which is not a `spec` function",
             ),
             (
                 "fn f(n: u64) -> String ensures result.len() > 0 { format!(\"{n}\") }",
@@ -1858,7 +1889,7 @@ fn proved(n: u64) -> u64 ensures result == n {{ n }}
             ),
             (
                 "fn f(v: &Foreign) requires true {}",
-                "of `Foreign`, which it needs: it uses `serde_json::Value`, which is of another crate",
+                "in `Foreign`, which it depends on: it uses `serde_json::Value`, which is from another crate",
             ),
             (
                 "fn f<S: Size>(s: &S) requires true {}",
@@ -1870,7 +1901,7 @@ fn proved(n: u64) -> u64 ensures result == n {{ n }}
             ),
             ("fn f(n: u64) -> u64 ensures result == n { proved(n) }", ""),
         ] {
-            assert_eq!(said(body), reason, "{body}");
+            assert_eq!(reason_of_f(body), reason, "{body}");
         }
     }
 }

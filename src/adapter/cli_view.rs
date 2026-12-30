@@ -5,7 +5,7 @@ pub fn render_check_report(report: &CheckReport, json: bool) -> String {
         return serde_json::to_string_pretty(report).unwrap_or_else(|_| "{}".to_string());
     }
     let mut lines: Vec<String> = report.diagnostics.iter().map(|d| d.to_string()).collect();
-    lines.extend(report.looked.lines());
+    lines.extend(report.coverage.lines());
     if report.ok {
         lines.push("OK".to_string());
         return lines.join("\n");
@@ -27,33 +27,33 @@ pub fn render_verify_report(report: &VerifyReport, json: bool) -> String {
     let left_out = report.uncovered.len();
     if report.proved {
         let functions = &report.verified_functions;
-        // What was not looked at is not verified.
-        let how = match &report.looked.part {
+        // With unchecked configurations, the program is not verified as a whole.
+        let how = match &report.coverage.part {
             None => "VERIFIED".to_string(),
             Some(part) => format!(
                 "PROVED in {}, and not verified",
-                report.looked.how_many(part)
+                report.coverage.how_many(part)
             ),
         };
-        let mut said = format!(
+        let mut summary = format!(
             "{how} ({} function(s): {})",
             functions.len(),
             functions.join(", ")
         );
         if left_out > 0 {
-            said.push_str(&format!(", {left_out} NOT COVERED"));
+            summary.push_str(&format!(", {left_out} NOT COVERED"));
         }
         let errors = report.diagnostics.iter().filter(|d| d.is_error()).count();
         if errors > 0 {
-            said.push_str(&format!(", {errors} error(s) of rsfx"));
+            summary.push_str(&format!(", {errors} error(s) of rsfx"));
         }
-        if !report.unseen.is_empty() {
+        if !report.external_body.is_empty() {
             lines.push(format!(
-                "NOT LOOKED INTO, for want of a contract: {}",
-                report.unseen.join(", ")
+                "NO CONTRACT, so nothing is assumed about: {}",
+                report.external_body.join(", ")
             ));
         }
-        lines.push(said);
+        lines.push(summary);
         return lines.join("\n");
     }
     if report.verified_functions.is_empty() {

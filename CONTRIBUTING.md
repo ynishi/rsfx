@@ -100,7 +100,7 @@ Diagrams are ASCII in a ` ```text ` block so they read the same in source and
 in `cargo doc`. Write about this crate only: no in-progress task state, no
 details of other projects, and no private context.
 
-Four rules for writing documentation prose:
+Five rules for writing documentation prose:
 
 1. **State a rule once, where the thing it constrains is defined.** Everywhere
    else, link to that statement and write only what the local site adds.
@@ -110,6 +110,9 @@ Four rules for writing documentation prose:
    nowhere.** Point at the list instead of duplicating its count.
 4. **A sentence recording why a rule changed stays** if deleting it would let
    somebody repeat the mistake; otherwise it belongs in the commit message.
+5. **Use the established technical term for a concept.** This also applies to
+   diagnostics and to names in the code. If there is no such term, describe the
+   concept in a plain sentence instead of coining one.
 
 ## Commit format
 

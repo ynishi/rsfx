@@ -1,6 +1,6 @@
-// What a function changed, said by what was there before the call.
+// Checking what a function changed against the values from before the call.
 
-/// Of `n`, an `ensures` sees what the body left there, and an `old(..)` what it found.
+/// For `n`, an `ensures` sees the value after the body, and an `old(..)` the value on entry.
 pub fn bump(n: &mut u32)
     requires *n < 10
     ensures *n == old(*n) + 1
@@ -8,19 +8,19 @@ pub fn bump(n: &mut u32)
     *n += 1;
 }
 
-/// There is no `Clone`: a contract that speaks of a whole `Findings` it was given cannot be checked.
+/// There is no `Clone`: a contract referring to a whole by-value `Findings` could not be checked.
 pub struct Findings {
     pub all: Vec<u32>,
 }
 
-/// One `bool` is kept of what goes away.
+/// Only one `bool` is saved from the argument that is moved.
 pub fn finish(findings: Findings) -> Result<(), Findings>
     ensures result.is_ok() == old(findings.all.is_empty())
 {
     if findings.all.is_empty() { Ok(()) } else { Err(findings) }
 }
 
-/// `rsfx test` fails if no case that passes takes anything off.
+/// `rsfx test` fails if no passing case removes any element.
 pub fn cut(all: &mut Vec<u32>, most: usize)
     ensures all.len() == old(all.len()).min(most)
     covers all.len() < old(all.len())

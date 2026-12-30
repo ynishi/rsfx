@@ -23,13 +23,14 @@ use crate::domain::verus_lower::{names, where_at};
 pub struct LoweredRust {
     pub code: String,
     pub span_map: BTreeMap<usize, usize>,
-    /// The `.rsfx` file the generated lines come from, by the line each stretch starts on.
+    /// The `.rsfx` file of the generated lines, keyed by the first generated line of each run of
+    /// lines from one file.
     pub file_map: BTreeMap<usize, Option<String>>,
 }
 
 impl LoweredRust {
-    /// The same map for the code with some lines put before it.
-    pub fn moved_by(mut self, lines: usize) -> Self {
+    /// Returns the map for the same code with `lines` lines inserted before it.
+    pub fn shifted_by(mut self, lines: usize) -> Self {
         self.span_map = self
             .span_map
             .into_iter()
@@ -54,26 +55,27 @@ impl LoweredRust {
 }
 
 /// Lower a checked `.rsfx` program to standard Rust compilable by `rustc`,
-/// expanding `#[effect] trait` capabilities into explicit `&dyn Trait` parameters. It is what the
-/// program runs as: nothing is in it of a `covers`.
+/// expanding `#[effect] trait` capabilities into explicit `&dyn Trait` parameters. This is the code
+/// that the program runs as: it contains nothing of any `covers`.
 pub fn lower_to_rust(program: &Program, changes: &Changes) -> LoweredRust {
     lower_with(program, changes, CoversIn::LeftOut, &BTreeMap::new())
 }
 
-/// What becomes of the `covers` of a function in the Rust it is lowered to.
+/// How the `covers` clauses of a function are lowered to Rust.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoversIn {
-    /// It is as if they were not written.
+    /// They are omitted.
     LeftOut,
-    /// rustc looks at their types; they do not run.
+    /// rustc type-checks them; they do not run.
     Typed,
-    /// They run behind what the function `ensures`, and what they give is told to the runner of
-    /// `rsfx test`, which has to be there.
+    /// They are evaluated after the `ensures` checks, and each result is reported to the runner of
+    /// `rsfx test`, which must be present.
     Counted,
 }
 
-/// The clauses that are looked at when a function gives back: first what it `ensures`, then what it
-/// `covers`. One that has any is split into its body and who calls it.
+/// Returns the clauses that are checked when a function returns: its `ensures`, then its `covers`.
+/// A function that has any is lowered with its body separate from the code that calls the body and
+/// checks them.
 pub fn checked_after(func: &FnDecl, covers: CoversIn) -> Vec<&Contract> {
     let kinds: &[ContractKind] = match covers {
         CoversIn::LeftOut => &[ContractKind::Ensures],
@@ -86,8 +88,9 @@ pub fn checked_after(func: &FnDecl, covers: CoversIn) -> Vec<&Contract> {
     all
 }
 
-/// The name of a `covers` in the runner: `index` counts those of the function, from 0. The line
-/// tells apart what one module has twice (two `impl` blocks of a generic type).
+/// The identifier of a `covers` in the runner; `index` counts the `covers` of the function from 0.
+/// The line number distinguishes functions that have the same path in one module (two `impl` blocks
+/// of a generic type).
 pub fn cover_id(placed: &Placed<'_>, index: usize) -> String {
     let (func, module) = (&*placed.func, &placed.module);
     let owner = placed.owner.as_deref().unwrap_or_default();
@@ -99,18 +102,18 @@ pub fn cover_id(placed: &Placed<'_>, index: usize) -> String {
     )
 }
 
-/// The name of the function that checks what is promised of this one. A `const fn` cannot check
-/// itself: a function that is no `const` stands beside it.
+/// Returns the name of the function that checks the postconditions of `func`. A `const fn` cannot
+/// check them itself, so a separate non-`const` function does.
 pub fn checking_name(func: &FnDecl, covers: CoversIn) -> String {
     if func.qualifiers.is_const && !checked_after(func, covers).is_empty() {
-        made_name("checked", &func.name)
+        generated_name("checked", &func.name)
     } else {
         func.name.clone()
     }
 }
 
-/// The same as [`lower_to_rust`], with the `covers` as they are asked for, and with a text of the
-/// caller at the end of each module it names.
+/// Like [`lower_to_rust`], but lowers the `covers` as the argument `covers` says, and appends the
+/// caller's text at the end of each module that `at_end` names.
 pub fn lower_with(
     program: &Program,
     changes: &Changes,
@@ -218,8 +221,8 @@ fn lower_items(
             Item::EffectTrait(decl) => {
                 let mut edits = changes.at(above, Part::Whole).into_owned();
                 for method in &decl.methods {
-                    let given = symbols.capabilities(&method.effects, &Open::new());
-                    let params: Vec<String> = given
+                    let caps = symbols.capabilities(&method.effects, &Open::new());
+                    let params: Vec<String> = caps
                         .iter()
                         .map(|(effect, is_mut)| capability_param(effect, *is_mut, symbols))
                         .collect();
@@ -314,7 +317,7 @@ fn lower_items(
     }
 }
 
-/// Write the doc comments of an item or a member, each line with the line it comes from.
+/// Writes the doc comments of an item or a member and records the source line of each line.
 fn lower_docs(
     docs: &[DocComment],
     out: &mut String,
@@ -327,9 +330,9 @@ fn lower_docs(
     }
 }
 
-/// Write a text, each of its lines with the line it comes from; `first` is that of its first. A
-/// line in `blanked` is written without the blanks it starts with, or not at all if it has no
-/// more.
+/// Writes `text` and records the source line of each line; `first` is the source line of its first
+/// line. A line in `blanked` is written without its leading whitespace, and omitted if nothing
+/// remains.
 fn lower_lines(
     text: &str,
     first: usize,
@@ -362,14 +365,14 @@ fn lower_function(
 ) {
     let func = &*placed.func;
     let open = symbols.open_effects(func, &placed.module);
-    let given = symbols.capabilities(&func.effects, &open);
-    let dyn_sig = capability_dyn_sig(&given, symbols);
+    let caps = symbols.capabilities(&func.effects, &open);
+    let dyn_sig = capability_dyn_sig(&caps, symbols);
     let generics = if dyn_sig.is_empty() {
         func.generics.clone()
     } else {
         augment_fn_trait_bounds(&func.generics, &dyn_sig)
     };
-    let params = augment_params(&func.params, &given, symbols);
+    let params = augment_params(&func.params, &caps, symbols);
     let ret = match &func.return_type {
         Some(ty) => {
             let rewritten = if dyn_sig.is_empty() {
@@ -387,7 +390,7 @@ fn lower_function(
         }
         None => String::new(),
     };
-    // Docs and attributes stand on the function that has the name, which is written first.
+    // Docs and attributes go on the function that keeps the original name, which is written first.
     lower_docs(&func.docs, out, span_map, out_line);
     let is_of_rust = |attr: &&Attr| {
         !attr.is_property()
@@ -398,16 +401,16 @@ fn lower_function(
             && parse_allow_swallow(attr).is_none()
             && parse_allow_wildcard_match(attr).is_none()
     };
-    let after = After {
-        contracts: Looked::all(checked_after(func, covers)),
+    let post = Postconditions {
+        contracts: Postcondition::all(checked_after(func, covers)),
         covers,
         placed,
     };
     let qualifiers = func.qualifiers;
     let is_const = qualifiers.is_const;
     let in_closure = body_in_closure(placed, covers);
-    let is_split = !after.contracts.is_empty() && !in_closure;
-    // For a split non-const fn, the public function is a wrapper and the body stands in
+    let is_split = !post.contracts.is_empty() && !in_closure;
+    // For a split non-const fn, the public function is a wrapper and the body is in
     // `__rsfx_body_*`: omit `expect` on the wrapper so it checks the body alone without misfiring.
     // For a `const fn`, the public function holds the body and `__rsfx_checked_*` is the wrapper.
     let omit_expect_on_public = is_split && !is_const;
@@ -445,14 +448,15 @@ fn lower_function(
     let head = |visibility: &Visibility, qualifiers: Qualifiers, name: &str, params: &str| {
         format!("{visibility}{qualifiers}fn {name}{generics}{params}{ret} {{\n")
     };
-    // What can run without the check is there still when the check is not. What the program says
-    // of a lint comes last, and holds. Keep `expect` only when this generated function holds the
-    // body (non-const, or in a closure); omit it on `__rsfx_checked_*` wrappers.
-    let beside = format!(
+    // The attributes of the generated helper function, which may be unused: allow `dead_code`. The
+    // program's own lint attributes come after that `allow`, so they take precedence. Keep `expect`
+    // only when this generated function holds the body (non-const, or in a closure); omit it on
+    // `__rsfx_checked_*` wrappers.
+    let helper_attrs = format!(
         "#[allow(dead_code, clippy::all)]\n{}",
         kept_attrs(&func.attr_text(), !is_const || in_closure)
     );
-    if after.contracts.is_empty() {
+    if post.contracts.is_empty() {
         code.put(
             &head(&func.visibility, qualifiers, &func.name, &params),
             head_line,
@@ -463,15 +467,15 @@ fn lower_function(
         code.put("}\n", func.body_span.line);
         return;
     }
-    let called = Called::of(func, &params, &after.contracts);
+    let body_call = BodyCall::of(func, &params, &post.contracts);
     let outer_name = checking_name(func, covers);
-    let outer_words = Qualifiers {
+    let outer_qualifiers = Qualifiers {
         is_const: false,
         ..qualifiers
     };
-    // The function itself, where another one checks it.
-    let is_beside = is_const && !placed.of_trait;
-    if is_beside {
+    // The original function, written here when a separate function does the checks.
+    let has_checker = is_const && !placed.of_trait;
+    if has_checker {
         code.put(
             &head(&func.visibility, qualifiers, &func.name, &params),
             head_line,
@@ -479,24 +483,25 @@ fn lower_function(
         code.docs(&func.inner_docs);
         code.requires(func);
         code.body(func, edits);
-        // It is as public as the function: hide it from rustdoc and satisfy `missing_docs`.
+        // The checking function is as visible as the original: hide it from rustdoc, which also
+        // satisfies `missing_docs`.
         code.put(
-            &format!("}}\n#[doc(hidden)]\n{beside}"),
+            &format!("}}\n#[doc(hidden)]\n{helper_attrs}"),
             func.body_span.line,
         );
     }
     if in_closure {
-        let (words, name) = match is_beside {
-            true => (outer_words, &outer_name),
+        let (words, name) = match has_checker {
+            true => (outer_qualifiers, &outer_name),
             false => (qualifiers, &func.name),
         };
         code.put(&head(&func.visibility, words, name, &params), head_line);
-        if !is_beside {
+        if !has_checker {
             code.docs(&func.inner_docs);
         }
         code.requires(func);
-        code.olds(&after);
-        let again = called.keep_names(&mut code, head_line);
+        code.olds(&post);
+        let rebinds = body_call.keep_names(&mut code, head_line);
         let returns = func
             .return_type
             .as_deref()
@@ -510,43 +515,52 @@ fn lower_function(
             ("", "")
         };
         code.put(&format!("    #[allow(clippy::redundant_closure_call)]\n    let result = ({is_async}||{returns} {{\n"), head_line);
-        called.lend(&mut code, head_line);
+        body_call.reborrow(&mut code, head_line);
         code.body(func, edits);
         code.put(&format!("    }})(){wait};\n"), func.body_span.line);
-        called.check(&mut code, func, &after, &again);
+        body_call.check(&mut code, func, &post, &rebinds);
         code.put("    result\n}\n", func.body_span.line);
         return;
     }
     let body_name = if is_const {
         func.name.clone()
     } else {
-        made_name("body", &func.name)
+        generated_name("body", &func.name)
     };
     code.put(
-        &head(&func.visibility, outer_words, &outer_name, &called.params),
+        &head(
+            &func.visibility,
+            outer_qualifiers,
+            &outer_name,
+            &body_call.params,
+        ),
         head_line,
     );
     if !is_const {
         code.docs(&func.inner_docs);
     }
-    // What takes an argument apart gives the names only in the body.
-    let in_body = called.args.iter().any(|arg| arg.starts_with("__rsfx_arg"));
-    // What a `const fn` requires is looked at in it, and before an `old(..)` is found here, too.
-    let has_olds = after.contracts.iter().any(|one| !one.before.is_empty());
+    // A destructuring parameter binds its names only in the body function.
+    let in_body = body_call
+        .args
+        .iter()
+        .any(|arg| arg.starts_with("__rsfx_arg"));
+    // A `const fn` asserts its `requires` itself. With an `old(..)`, they are asserted here too,
+    // before the `old(..)` is evaluated.
+    let has_olds = post.contracts.iter().any(|one| !one.before.is_empty());
     if !in_body && (!is_const || has_olds) {
         code.requires(func);
     }
-    code.olds(&after);
-    let again = called.keep(&mut code, head_line);
-    let on = match (called.has_self, &placed.owner) {
+    code.olds(&post);
+    let rebinds = body_call.keep(&mut code, head_line);
+    let on = match (body_call.has_self, &placed.owner) {
         (true, _) => "self.",
         (false, Some(_)) => "Self::",
         (false, None) => "",
     };
     let mut call = format!(
         "{on}{body_name}{}({})",
-        called.generics,
-        called.args.join(", ")
+        body_call.generics,
+        body_call.args.join(", ")
     );
     if qualifiers.is_unsafe {
         call = format!("unsafe {{ {call} }}");
@@ -558,11 +572,11 @@ fn lower_function(
         &format!("    #[allow(clippy::let_unit_value)]\n    let result = {call};\n"),
         head_line,
     );
-    called.check(&mut code, func, &after, &again);
+    body_call.check(&mut code, func, &post, &rebinds);
     code.put("    result\n}\n", func.body_span.line);
     if !is_const {
-        code.put(&beside, head_line);
-        // It is for the function that checks alone.
+        code.put(&helper_attrs, head_line);
+        // Only the checking function calls the body function.
         let inner = &Visibility::Private;
         code.put(&head(inner, qualifiers, &body_name, &params), head_line);
         if in_body {
@@ -573,31 +587,32 @@ fn lower_function(
     }
 }
 
-/// Whether the body of a function that is held to its contracts is a closure in it, and no function
-/// beside it. Nothing may stand beside the method of a trait in its `impl`. And what takes an
-/// argument apart in the head gives the names there alone, where an `old(..)` needs them before the
-/// body runs.
+/// Whether the body of a function with postconditions is lowered to a closure inside it, not to a
+/// separate function. A trait method needs this, because its trait `impl` may not contain an extra
+/// function. So does an `old(..)` in a function with a destructuring parameter: only the original
+/// signature binds those names before the body runs.
 pub fn body_in_closure(placed: &Placed<'_>, covers: CoversIn) -> bool {
-    let after = checked_after(&placed.func, covers);
+    let checked = checked_after(&placed.func, covers);
     if placed.of_trait {
-        return !after.is_empty();
+        return !checked.is_empty();
     }
-    let takes_apart = |param: &syn::PatType| own_name(&param.pat).is_none();
-    after.iter().any(|one| !one.before().is_empty())
-        && params_of(&placed.func).typed.iter().any(takes_apart)
+    let destructures = |param: &syn::PatType| binding_name(&param.pat).is_none();
+    checked.iter().any(|one| !one.before().is_empty())
+        && params_of(&placed.func).typed.iter().any(destructures)
 }
 
-/// The name an argument has in its head, where that does not take it apart.
-fn own_name(pat: &syn::Pat) -> Option<String> {
+/// The name that a parameter binds, if its pattern is a plain identifier.
+fn binding_name(pat: &syn::Pat) -> Option<String> {
     match pat {
         syn::Pat::Ident(name) if name.subpat.is_none() => Some(name.ident.to_string()),
         _ => None,
     }
 }
 
-/// The name of what is made beside a function. The `_`s its own name starts with are counted: a
-/// name with `__` inside is no snake case, which a lint of the program may deny.
-fn made_name(kind: &str, name: &str) -> String {
+/// The name of a helper function generated for the function `name`. The leading underscores of
+/// `name` are counted in the prefix, because a name with `__` inside is not snake case, which a
+/// lint of the program may deny.
+fn generated_name(kind: &str, name: &str) -> String {
     let name = name.trim_start_matches("r#");
     let bare = name.trim_start_matches('_');
     match name.len() - bare.len() {
@@ -606,9 +621,10 @@ fn made_name(kind: &str, name: &str) -> String {
     }
 }
 
-/// The attributes that hold for what is made beside a function, too: whether it is there, and what
-/// is about the code of the body. The others are about its name and its callers, or are macros,
-/// which are expanded once. In a trait `impl` the body is a closure, which has none of them.
+/// The attributes of a function that also apply to its helper function: `cfg`, which decides
+/// whether it exists, and the attributes about the code of the body. The others are about the
+/// function's name and callers, or are attribute macros, which are expanded once. In a trait
+/// `impl` the body is a closure, which gets none of them.
 fn kept_attrs(attrs: &str, keep_expect: bool) -> String {
     let is_kept = |name: &str| {
         matches!(
@@ -616,30 +632,31 @@ fn kept_attrs(attrs: &str, keep_expect: bool) -> String {
             "cfg" | "allow" | "warn" | "deny" | "forbid" | "target_feature" | "track_caller"
         ) || (keep_expect && name == "expect")
     };
-    let read = syn::Attribute::parse_outer
+    let parsed = syn::Attribute::parse_outer
         .parse_str(attrs)
         .unwrap_or_default();
-    read.iter()
+    parsed
+        .iter()
         .filter_map(|attr| filter_attr(attr.meta.to_token_stream(), &is_kept))
-        .map(|said| format!("{}\n", quote!(#[#said])))
+        .map(|kept| format!("{}\n", quote!(#[#kept])))
         .collect()
 }
 
 /// The attribute for a generated wrapper that does not hold the body: `expect` is omitted so it
 /// stays on the body function alone. `None` if nothing remains.
 fn without_expect(attr: &str) -> Option<String> {
-    let Ok(read) = syn::Attribute::parse_outer.parse_str(attr) else {
+    let Ok(parsed) = syn::Attribute::parse_outer.parse_str(attr) else {
         return Some(attr.to_string());
     };
-    let [read] = read.as_slice() else {
+    let [parsed] = parsed.as_slice() else {
         return Some(attr.to_string());
     };
-    let own = read.meta.to_token_stream();
-    let said = filter_attr(own.clone(), &|name| name != "expect")?;
-    if said.to_string() == own.to_string() {
+    let own = parsed.meta.to_token_stream();
+    let kept = filter_attr(own.clone(), &|name| name != "expect")?;
+    if kept.to_string() == own.to_string() {
         Some(attr.to_string())
     } else {
-        Some(quote!(#[#said]).to_string())
+        Some(quote!(#[#kept]).to_string())
     }
 }
 
@@ -655,12 +672,12 @@ fn filter_attr(attr: TokenStream, is_kept: &impl Fn(&str) -> bool) -> Option<Tok
     }
     let name = name.to_string();
     if name == "cfg_attr"
-        && let [_, TokenTree::Group(said)] = tokens.as_slice()
+        && let [_, TokenTree::Group(group)] = tokens.as_slice()
     {
-        let said: Vec<TokenTree> = said.stream().into_iter().collect();
+        let inner: Vec<TokenTree> = group.stream().into_iter().collect();
         let is_comma =
             |token: &TokenTree| matches!(token, TokenTree::Punct(p) if p.as_char() == ',');
-        let mut parts = said
+        let mut parts = inner
             .split(is_comma)
             .map(|part| part.iter().cloned().collect::<TokenStream>());
         let when = parts.next()?;
@@ -673,17 +690,18 @@ fn filter_attr(attr: TokenStream, is_kept: &impl Fn(&str) -> bool) -> Option<Tok
     is_kept(&name).then(|| tokens.into_iter().collect())
 }
 
-/// Where the generated Rust is written, with the line each of its lines comes from.
+/// Writes the generated Rust and records the source line of each line.
 struct Code<'a> {
     out: &'a mut String,
     span_map: &'a mut BTreeMap<usize, usize>,
     out_line: &'a mut usize,
-    /// No line of a head is behind it.
+    /// The line of the function body: `put` maps no line to a later source line than this.
     last: usize,
 }
 
 impl Code<'_> {
-    /// Text that ends with its line, of the lines from `first` on, or at the most of the last.
+    /// Appends `text`, which ends with a newline. Its lines map to the source lines from `first`
+    /// on, capped at `last`.
     fn put(&mut self, text: &str, first: usize) {
         self.lines(text, |offset, last| (first + offset).min(last.max(first)));
     }
@@ -712,13 +730,14 @@ impl Code<'_> {
     }
 
     fn assert(&mut self, contract: &Contract, expr: &str) {
-        let said = format!("rsfx {} failed: {}", contract.kind.word(), contract.expr);
-        let check = format!("    assert!({expr}, \"{{}}\", {said:?});\n");
+        let message = format!("rsfx {} failed: {}", contract.kind.word(), contract.expr);
+        let check = format!("    assert!({expr}, \"{{}}\", {message:?});\n");
         self.lines(&check, |offset, _| contract.span.line + offset);
     }
 
-    /// What a function `covers`, by its name in the runner. Parentheses around it are the
-    /// program's own, and no lint of it is to speak of the braces that stand here.
+    /// Writes one `covers`, identified by `id` in the runner. `allow(unused_parens)`: parentheses
+    /// around the expression come from the program, and no lint may report them inside the braces
+    /// generated here.
     fn cover(&mut self, contract: &Contract, expr: &str, covers: CoversIn, id: &str) {
         let seen = format!("|| -> bool {{ {expr} }}");
         let check = match covers {
@@ -731,9 +750,9 @@ impl Code<'_> {
         self.lines(&check, |offset, _| contract.span.line + offset);
     }
 
-    /// What each `old(..)` stands for: found once, and only where it is looked at.
-    fn olds(&mut self, after: &After<'_>) {
-        for one in after.contracts.iter().flat_map(|looked| &looked.before) {
+    /// Writes the `let` of each `old(..)`: it is evaluated once, and only where it is checked.
+    fn olds(&mut self, post: &Postconditions<'_>) {
+        for one in post.contracts.iter().flat_map(|checked| &checked.before) {
             self.lines("    #[cfg(debug_assertions)]\n", |_, _| one.line);
             let kept = format!("    let {} = {};\n", one.name, one.value);
             self.lines(&kept, |offset, _| one.line + offset);
@@ -763,33 +782,34 @@ impl Code<'_> {
     }
 }
 
-/// What is looked at when a function gives back.
-struct After<'a> {
+/// The clauses that are checked when a function returns.
+struct Postconditions<'a> {
     /// See [`checked_after`].
-    contracts: Vec<Looked<'a>>,
+    contracts: Vec<Postcondition<'a>>,
     covers: CoversIn,
     placed: &'a Placed<'a>,
 }
 
-/// A contract that is looked at when a function gives back.
-struct Looked<'a> {
+/// A contract that is checked when a function returns.
+struct Postcondition<'a> {
     contract: &'a Contract,
-    /// What is looked at: the name of what was kept stands in the place of each `old(..)`.
+    /// The expression to check: each `old(..)` is replaced with the name of the variable that holds
+    /// its value.
     expr: String,
     before: Vec<Before<'a>>,
 }
 
-/// What an `old(..)` stands for.
+/// One `old(..)` expression.
 struct Before<'a> {
-    /// The name it is kept by.
+    /// The variable that holds its value.
     name: String,
     value: &'a str,
     /// The line the `old(..)` starts on.
     line: usize,
 }
 
-impl<'a> Looked<'a> {
-    /// The contracts of one function, whose `old(..)`s are counted through.
+impl<'a> Postcondition<'a> {
+    /// The postconditions of one function; its `old(..)`s are numbered across all of them.
     fn all(contracts: Vec<&'a Contract>) -> Vec<Self> {
         let mut count = 0;
         let of = |contract: &'a Contract| {
@@ -803,7 +823,7 @@ impl<'a> Looked<'a> {
                 count += 1;
                 expr.push_str(&text[done..old.whole.start]);
                 expr.push_str(&name);
-                // What stands behind it stays on its line.
+                // Keep the text after the `old(..)` on its source line.
                 expr.push_str(&"\n".repeat(lines(&text[old.whole.clone()])));
                 done = old.whole.end;
                 // `old(n)as u64`
@@ -827,50 +847,50 @@ impl<'a> Looked<'a> {
     }
 }
 
-/// How a function with an `ensures` or a `covers` calls its own body, and what it keeps for the
-/// check: its contract speaks of the arguments as they came in (or of what is behind a `&mut`, as
-/// it is then). What is in an `old(..)` is found before the call, and of an argument that only
-/// stands there no copy is made.
-struct Called {
+/// How a function with an `ensures` or a `covers` calls its own body, and what it saves for the
+/// checks: a contract refers to the arguments as they were on entry (for a `&mut`, to the referent
+/// as it is at the time of the check). An `old(..)` is evaluated before the call, and an argument
+/// that occurs only in `old(..)` is not cloned.
+struct BodyCall {
     has_self: bool,
-    /// The head of who calls: every argument has a name there.
+    /// The parameter list of the calling function, where every parameter has a plain name.
     params: String,
     args: Vec<String>,
     /// `::<T, N>`
     generics: String,
-    kept: Vec<Kept>,
-    /// The names that are a `&mut` and that a contract speaks of, with whether they are `mut`
-    /// themselves. None where there is no `old(..)`.
-    lent: Vec<(String, bool)>,
+    kept: Vec<SavedArg>,
+    /// The `&mut` parameters that a contract mentions, each with whether the binding is `mut`.
+    /// Empty when there is no `old(..)`.
+    mut_refs: Vec<(String, bool)>,
 }
 
-/// An argument that a contract speaks of.
-struct Kept {
-    /// Its name in the head of who calls.
+/// An argument that a contract mentions.
+struct SavedArg {
+    /// Its name in the signature of the calling function.
     arg: String,
-    /// What its own head binds.
+    /// Its pattern in the original signature.
     pat: String,
     names: Vec<String>,
-    /// Whether the call takes it away.
+    /// Whether the call moves it.
     is_taken: bool,
 }
 
-impl Called {
-    fn of(func: &FnDecl, params: &str, after: &[Looked<'_>]) -> Self {
-        let speaks_of = |name: &str| after.iter().any(|looked| names(&looked.expr, name));
+impl BodyCall {
+    fn of(func: &FnDecl, params: &str, post: &[Postcondition<'_>]) -> Self {
+        let mentions = |name: &str| post.iter().any(|checked| names(&checked.expr, name));
         let inner = params
             .strip_prefix('(')
             .and_then(|s| s.strip_suffix(')'))
             .unwrap_or("");
-        let mut called = Self {
+        let mut call = Self {
             has_self: false,
             params: String::new(),
             args: Vec::new(),
-            generics: generics_given(&func.generics),
+            generics: generic_args(&func.generics),
             kept: Vec::new(),
-            lent: Vec::new(),
+            mut_refs: Vec::new(),
         };
-        let has_olds = after.iter().any(|looked| !looked.before.is_empty());
+        let has_olds = post.iter().any(|checked| !checked.before.is_empty());
         let mut heads = Vec::new();
         for (at, text) in split_params_top_level(inner)
             .into_iter()
@@ -879,9 +899,9 @@ impl Called {
         {
             match syn::parse_str::<syn::FnArg>(text) {
                 Ok(syn::FnArg::Receiver(this)) => {
-                    called.has_self = true;
-                    if this.reference.is_none() && speaks_of("self") {
-                        called.kept.push(Kept {
+                    call.has_self = true;
+                    if this.reference.is_none() && mentions("self") {
+                        call.kept.push(SavedArg {
                             arg: "self".to_string(),
                             pat: "__rsfx_self".to_string(),
                             names: vec!["self".to_string()],
@@ -893,35 +913,36 @@ impl Called {
                 Ok(syn::FnArg::Typed(param)) => {
                     let ty = &text[param.ty.span().byte_range()];
                     let pat = &text[param.pat.span().byte_range()];
-                    let arg = own_name(&param.pat).unwrap_or_else(|| format!("__rsfx_arg{at}"));
+                    let arg = binding_name(&param.pat).unwrap_or_else(|| format!("__rsfx_arg{at}"));
                     let mut bound = Vec::new();
                     idents(pat.parse().unwrap_or_default(), &mut bound);
-                    bound.retain(|name| speaks_of(name));
+                    bound.retain(|name| mentions(name));
                     if has_olds {
-                        lent_names(&param.pat, &param.ty, &mut called.lent);
+                        mut_ref_names(&param.pat, &param.ty, &mut call.mut_refs);
                     }
                     if !bound.is_empty() {
-                        called.kept.push(Kept {
-                            is_taken: !stays(&param.ty),
+                        call.kept.push(SavedArg {
+                            is_taken: !usable_after_pass(&param.ty),
                             arg: arg.clone(),
                             pat: pat.to_string(),
                             names: bound,
                         });
                     }
                     heads.push(format!("{arg}: {ty}"));
-                    called.args.push(arg);
+                    call.args.push(arg);
                 }
                 Err(_) => {}
             }
         }
-        called.lent.retain(|(name, _)| speaks_of(name));
-        called.params = format!("({})", heads.join(", "));
-        called
+        call.mut_refs.retain(|(name, _)| mentions(name));
+        call.params = format!("({})", heads.join(", "));
+        call
     }
 
-    /// Before the call. Given back is how the contract gets the names its own head binds.
+    /// Saves the arguments before the call. Returns the `let` statements that bind, for the
+    /// contracts, the names of the original patterns.
     fn keep(&self, code: &mut Code<'_>, line: usize) -> Vec<String> {
-        let mut again = Vec::new();
+        let mut rebinds = Vec::new();
         for (at, kept) in self.kept.iter().enumerate() {
             let is_self = kept.arg == "self";
             let to = if is_self {
@@ -933,64 +954,74 @@ impl Called {
                 code.keep(&to, &kept.arg, line);
             }
             if !is_self && (kept.is_taken || kept.pat != kept.arg) {
-                again.push(format!(
+                rebinds.push(format!(
                     "let {} = {};",
                     kept.pat,
                     if kept.is_taken { &to } else { &kept.arg }
                 ));
             }
         }
-        again
+        rebinds
     }
 
-    /// At the start of a body that is a closure: it may give a `&mut` away, which the contract needs
-    /// behind it.
-    fn lend(&self, code: &mut Code<'_>, line: usize) {
-        for (name, is_mut) in &self.lent {
+    /// Writes, at the start of a closure body, a reborrow of each `&mut` parameter: the body may
+    /// move the reference away, and the contract needs its referent afterwards.
+    fn reborrow(&self, code: &mut Code<'_>, line: usize) {
+        for (name, is_mut) in &self.mut_refs {
             let word = if *is_mut { "mut " } else { "" };
             code.put(&format!("    let {word}{name} = &mut *{name};\n"), line);
         }
     }
 
-    /// The same where the body is in the function itself: it may change its arguments, too.
+    /// Like `keep`, for a body that is inside the function itself and may also modify its
+    /// arguments.
     fn keep_names(&self, code: &mut Code<'_>, line: usize) -> Vec<String> {
-        let mut again = Vec::new();
+        let mut rebinds = Vec::new();
         for kept in self
             .kept
             .iter()
             .filter(|kept| kept.is_taken || kept.pat.contains("mut "))
         {
-            let is_lent = |name: &&String| self.lent.iter().any(|(lent, _)| lent == *name);
-            for name in kept.names.iter().filter(|name| !is_lent(name)) {
+            let is_mut_ref = |name: &&String| self.mut_refs.iter().any(|(it, _)| it == *name);
+            for name in kept.names.iter().filter(|name| !is_mut_ref(name)) {
                 if name == "self" {
                     code.keep(&kept.pat, name, line);
                 } else {
                     code.keep(&format!("__rsfx_kept_{name}"), name, line);
-                    again.push(format!("let {name} = __rsfx_kept_{name};"));
+                    rebinds.push(format!("let {name} = __rsfx_kept_{name};"));
                 }
             }
         }
-        again
+        rebinds
     }
 
-    /// After it.
-    fn check(&self, code: &mut Code<'_>, func: &FnDecl, after: &After<'_>, again: &[String]) {
+    /// Writes the checks that follow the call.
+    fn check(
+        &self,
+        code: &mut Code<'_>,
+        func: &FnDecl,
+        post: &Postconditions<'_>,
+        rebinds: &[String],
+    ) {
         code.put(
-            &format!("    #[cfg(debug_assertions)]\n    {{ {}\n", again.join(" ")),
+            &format!(
+                "    #[cfg(debug_assertions)]\n    {{ {}\n",
+                rebinds.join(" ")
+            ),
             func.head_span.line,
         );
         let takes_self = self.kept.iter().any(|kept| kept.arg == "self");
         let mut covered = 0;
-        for Looked { contract, expr, .. } in &after.contracts {
+        for Postcondition { contract, expr, .. } in &post.contracts {
             let expr = if takes_self {
                 renamed(expr, "self", "__rsfx_self")
             } else {
                 expr.clone()
             };
             if contract.kind == ContractKind::Covers {
-                let id = cover_id(after.placed, covered);
+                let id = cover_id(post.placed, covered);
                 covered += 1;
-                code.cover(contract, &expr, after.covers, &id);
+                code.cover(contract, &expr, post.covers, &id);
             } else {
                 code.assert(contract, &expr);
             }
@@ -999,11 +1030,12 @@ impl Called {
     }
 }
 
-/// The names a pattern gives to what is a `&mut` as a whole, with whether they are `mut` themselves.
-fn lent_names(pat: &syn::Pat, ty: &syn::Type, out: &mut Vec<(String, bool)>) {
+/// Collects the names that a pattern binds to a whole `&mut` reference, each with whether the
+/// binding is `mut`.
+fn mut_ref_names(pat: &syn::Pat, ty: &syn::Type, out: &mut Vec<(String, bool)>) {
     match (pat, ty) {
-        (syn::Pat::Paren(pat), _) => lent_names(&pat.pat, ty, out),
-        (_, syn::Type::Paren(ty)) => lent_names(pat, &ty.elem, out),
+        (syn::Pat::Paren(pat), _) => mut_ref_names(&pat.pat, ty, out),
+        (_, syn::Type::Paren(ty)) => mut_ref_names(pat, &ty.elem, out),
         (syn::Pat::Ident(name), syn::Type::Reference(ty))
             if ty.mutability.is_some() && name.by_ref.is_none() && name.subpat.is_none() =>
         {
@@ -1013,29 +1045,30 @@ fn lent_names(pat: &syn::Pat, ty: &syn::Type, out: &mut Vec<(String, bool)>) {
             let is_rest = |pat: &syn::Pat| matches!(pat, syn::Pat::Rest(_));
             if !pats.elems.iter().any(is_rest) {
                 let both = pats.elems.iter().zip(&types.elems);
-                both.for_each(|(pat, ty)| lent_names(pat, ty, out));
+                both.for_each(|(pat, ty)| mut_ref_names(pat, ty, out));
             }
         }
         _ => {}
     }
 }
 
-/// Whether an argument of this type is there still when it was given on.
-fn stays(ty: &syn::Type) -> bool {
+/// Whether an argument of this type is still usable after it is passed to a call: it is a reference
+/// or `Copy`.
+fn usable_after_pass(ty: &syn::Type) -> bool {
     match ty {
         syn::Type::Reference(_) => true,
-        syn::Type::Paren(inner) => stays(&inner.elem),
-        syn::Type::Tuple(parts) => parts.elems.iter().all(stays),
+        syn::Type::Paren(inner) => usable_after_pass(&inner.elem),
+        syn::Type::Tuple(parts) => parts.elems.iter().all(usable_after_pass),
         _ => copies(ty) == Copies::Yes,
     }
 }
 
-/// The type and const parameters of a function, as a call gives them on.
-fn generics_given(generics: &str) -> String {
+/// The type and const parameters of a function, as the turbofish of a call.
+fn generic_args(generics: &str) -> String {
     let Ok(read) = syn::parse_str::<syn::ItemFn>(&format!("fn f{generics}() {{}}")) else {
         return String::new();
     };
-    let given = read
+    let args = read
         .sig
         .generics
         .params
@@ -1045,15 +1078,15 @@ fn generics_given(generics: &str) -> String {
             syn::GenericParam::Const(param) => Some(param.ident.to_string()),
             syn::GenericParam::Lifetime(_) => None,
         });
-    let given: Vec<String> = given.collect();
-    if given.is_empty() {
+    let args: Vec<String> = args.collect();
+    if args.is_empty() {
         String::new()
     } else {
-        format!("::<{}>", given.join(", "))
+        format!("::<{}>", args.join(", "))
     }
 }
 
-/// The names in some code.
+/// Collects the identifiers in a token stream.
 fn idents(tokens: TokenStream, out: &mut Vec<String>) {
     for token in tokens {
         match token {
@@ -1064,7 +1097,7 @@ fn idents(tokens: TokenStream, out: &mut Vec<String>) {
     }
 }
 
-/// An expression with another name in place of one.
+/// Returns `expr` with the identifier `from` replaced with `to`.
 pub fn renamed(expr: &str, from: &str, to: &str) -> String {
     fn places(tokens: TokenStream, name: &str, out: &mut Vec<Range<usize>>) {
         for token in tokens {
@@ -1084,7 +1117,7 @@ pub fn renamed(expr: &str, from: &str, to: &str) -> String {
     text
 }
 
-/// The text with each edited piece replaced. Edits do not overlap and add no lines.
+/// Returns `text` with each edit applied. Edits do not overlap and add no lines.
 fn apply_edits(text: &str, edits: &Edits) -> String {
     let mut out = String::with_capacity(text.len() * 2);
     let mut done = 0;

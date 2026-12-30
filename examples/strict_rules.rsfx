@@ -1,4 +1,4 @@
-// Rules that hold for all of a module, and one function that is left out of them with a reason.
+// Rules that apply to a whole module, and one function that opts out of one with a reason.
 
 #[derive(Debug)]
 pub enum Load {
@@ -14,7 +14,7 @@ mod settings {
     use super::Load;
     use std::num::ParseIntError;
 
-    /// What is no number is given back as an error, and not taken for a 1.
+    /// Text that is not a number is returned as an error, not treated as 1.
     pub fn workers(text: &str) -> Result<u32, ParseIntError>
         ensures result.as_ref().map_or(true, |n| *n >= 1)
     {
@@ -22,7 +22,7 @@ mod settings {
         Ok(n.max(1))
     }
 
-    /// With `_ => 5`, a variant that is added later would get 5 without a word.
+    /// With `_ => 5`, a variant added later would silently get 5.
     pub fn retries(load: &Load) -> u32
         ensures result <= 5
     {

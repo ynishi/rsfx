@@ -1,40 +1,40 @@
-//! `#[seal_fields(Type::field, ..)]` on a `mod`: only that module, and those inside of it, use the
-//! field of a value ([`E0412`](crate::domain::code::RsfxCode::E0412)). Rust ties the visibility of
-//! a field to the module of its struct; this leaves a field to another one, such as the text of an
-//! attribute to the module that says what it means.
+//! `#[seal_fields(Type::field, ..)]` on a `mod`: only that module, and its nested modules, may
+//! access the field of a value ([`E0412`](crate::domain::code::RsfxCode::E0412)). Rust ties the
+//! visibility of a field to the module of its struct; this attribute restricts a field to another
+//! module, for example the text of an attribute to the module that interprets it.
 //!
 //! ```text
-//! x.text                    uses it: to read, to borrow, to assign, to call a method on
-//! Attr { text, .. }         as a pattern, uses it; with `text: _` or without `text` it does not
-//! Attr { text: s }          as an expression makes a value, and is free to all
+//! x.text                    accesses it: read, borrow, assign, method call
+//! Attr { text, .. }         as a pattern, accesses it, unless `text: _` or `text` is absent
+//! Attr { text: s }          as an expression, constructs a value, and is allowed everywhere
 //! ```
 //!
-//! Looked at are the bodies of functions and methods, contracts, the values of `const` and
-//! `static`, and `macro_rules!`: what a macro is made of belongs to the module that defines it.
+//! Checked are the bodies of functions and methods, contracts, the values of `const` and `static`,
+//! and `macro_rules!`: the tokens of a macro belong to the module that defines it.
 //!
-//! ## Whose field it is
+//! ## Which struct a field belongs to
 //!
-//! A pattern says so by its path. For `x.text` the type of `x` is read as far as that goes
-//! without the compiler (`types`), and followed to the module that declares it, so a field of
-//! the same name of another struct is told apart, also where the two structs have one name.
-//! [`E0412`](crate::domain::code::RsfxCode::E0412) is said where the struct is known to be the
-//! sealed one, and nothing where it is known to be another. Between the two,
-//! [`W0405`](crate::domain::code::RsfxCode::W0405) is said.
+//! A pattern names it by its path. For `x.text`, the type of `x` is inferred as far as possible
+//! without the compiler (`types`), and resolved to the module that declares it, so a field of the
+//! same name in another struct is distinguished, also when the two structs have the same name.
+//! [`E0412`](crate::domain::code::RsfxCode::E0412) is reported where the struct is known to be the
+//! sealed one, and nothing where it is known to be another one. Where it is unknown,
+//! [`W0405`](crate::domain::code::RsfxCode::W0405) is reported.
 //!
 //! ## Diagnostics
 //!
-//! - [`E0412`](crate::domain::code::RsfxCode::E0412): fix by asking the module: call a function
-//!   of it.
+//! - [`E0412`](crate::domain::code::RsfxCode::E0412): fix by calling a function of the module that
+//!   the field is sealed to.
 //! - [`E0413`](crate::domain::code::RsfxCode::E0413): fix by naming a field of a struct of the
-//!   program (`Type::field`), on a `mod`, and in one module alone.
-//! - [`W0405`](crate::domain::code::RsfxCode::W0405): fix by writing the type
+//!   program (`Type::field`), with the attribute on a `mod`, and in only one module.
+//! - [`W0405`](crate::domain::code::RsfxCode::W0405): fix by writing a type annotation
 //!   (`let x: Type = ..`).
 //!
 //! ## Limitations
 //!
-//! What `#[derive(..)]` makes is not looked at: it copies, compares or shows the field, and does
-//! not say what it means. A type that is declared inside of a function is taken for one of the
-//! same name outside of it.
+//! The expansions of `#[derive(..)]` are not checked: they copy, compare or format the field, and
+//! do not interpret it. A type declared inside a function is treated as the type of the same name
+//! outside of it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -54,33 +54,33 @@ use crate::domain::symbols::{
     Home, Imports, Placed, Symbols, Ty, contracts_with_args, is_within, names_of, params_of,
     submodule,
 };
-use crate::domain::types::{self, RANGE, Reading, member};
+use crate::domain::types::{self, BodyTypes, RANGE, member};
 
-/// A field of a struct, known by the module that declares the struct.
+/// A field of a struct, identified by the module that declares the struct.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct FieldKey {
     module: String,
-    of: String,
+    type_name: String,
     field: String,
 }
 
-/// The sealed fields, each with the module it is left to.
+/// The sealed fields, each with the module it is restricted to.
 type Seals = BTreeMap<FieldKey, String>;
 
 /// Enforce `#[seal_fields(..)]` across the program.
 pub fn check_seal_fields(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
     let mut seals = Seals::new();
-    let mut contested = BTreeSet::new();
+    let mut conflicting = BTreeSet::new();
     read_seals(
         program,
         "",
         symbols,
         &mut seals,
-        &mut contested,
+        &mut conflicting,
         diagnostics,
     );
-    // Neither of two modules has the field to itself.
-    seals.retain(|key, _| !contested.contains(key));
+    // A field that two modules seal is sealed to neither.
+    seals.retain(|key, _| !conflicting.contains(key));
     if seals.is_empty() {
         return;
     }
@@ -102,18 +102,18 @@ fn read_seals(
     module: &str,
     symbols: &Symbols,
     seals: &mut Seals,
-    contested: &mut BTreeSet<FieldKey>,
+    conflicting: &mut BTreeSet<FieldKey>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let file = symbols.file_of(module);
-    let mut say = |about: About, message: String, line: usize| {
-        let said = Diagnostic::new(RsfxCode::E0413, message, line);
-        diagnostics.push(said.in_file(file).about(about));
+    let mut report = |about: About, message: String, line: usize| {
+        let diagnostic = Diagnostic::new(RsfxCode::E0413, message, line);
+        diagnostics.push(diagnostic.in_file(file).about(about));
     };
     for item in &program.items {
         for line in misplaced(item) {
-            let message = "`#[seal_fields(..)]` stands on a `mod` alone".to_string();
-            say(About::Code, message, line);
+            let message = "`#[seal_fields(..)]` is only allowed on a `mod`".to_string();
+            report(About::Code, message, line);
         }
         let Item::ModInline {
             name,
@@ -132,7 +132,7 @@ fn read_seals(
                     let message = format!(
                         "module `{owner}` has a malformed `#[seal_fields(..)]`: {why}; write `#[seal_fields(Type::field)]`"
                     );
-                    say(About::Code, message, span.line);
+                    report(About::Code, message, span.line);
                     continue;
                 }
             };
@@ -142,11 +142,11 @@ fn read_seals(
                         let first = seals.entry(key.clone()).or_insert_with(|| owner.clone());
                         if *first != owner {
                             let message = format!(
-                                "modules `{first}` and `{owner}` both seal `{}::{}`: a field is left to one module",
-                                key.of, key.field
+                                "modules `{first}` and `{owner}` both seal `{}::{}`: only one module can seal a field",
+                                key.type_name, key.field
                             );
-                            say(About::Code, message, span.line);
-                            contested.insert(key);
+                            report(About::Code, message, span.line);
+                            conflicting.insert(key);
                         }
                     }
                     Err(why) => {
@@ -155,7 +155,7 @@ fn read_seals(
                             sealed.of.join("::"),
                             sealed.field
                         );
-                        say(About::Name, message, span.line);
+                        report(About::Name, message, span.line);
                     }
                 }
             }
@@ -164,34 +164,34 @@ fn read_seals(
     for item in &program.items {
         if let Item::ModInline { name, program, .. } = item {
             let inner = submodule(module, name);
-            read_seals(program, &inner, symbols, seals, contested, diagnostics);
+            read_seals(program, &inner, symbols, seals, conflicting, diagnostics);
         }
     }
 }
 
-/// The field a `#[seal_fields(..)]` of `owner` names, or why it names none.
+/// Resolves the field that a `#[seal_fields(..)]` of `owner` names, or returns why it names none.
 fn key_of(sealed: &SealedField, owner: &str, symbols: &Symbols) -> Result<FieldKey, String> {
     let shown = sealed.of.join("::");
     let home = symbols.home_of(&sealed.of, owner, &Imports::default());
     let Home::Own { module, name } = home else {
         return Err(format!(
-            "`{shown}` leads to no struct of the program from inside of the module"
+            "`{shown}` does not resolve to a struct of the program from inside the module"
         ));
     };
     let Some(fields) = symbols.fields_at(&module, &name) else {
-        return Err(format!("`{shown}` is no struct"));
+        return Err(format!("`{shown}` is not a struct"));
     };
     if !fields.contains(&sealed.field) {
         return Err(format!("the struct has no field `{}`", sealed.field));
     }
     Ok(FieldKey {
         module,
-        of: name,
+        type_name: name,
         field: sealed.field.clone(),
     })
 }
 
-/// The lines of the `#[seal_fields(..)]`s on what is no module.
+/// Returns the lines of the `#[seal_fields(..)]`s on items that are not modules.
 fn misplaced(item: &Item) -> Vec<usize> {
     struct Attrs(Vec<usize>);
     impl<'ast> Visit<'ast> for Attrs {
@@ -236,11 +236,11 @@ fn check_code(
     returns: &ProgramReturns<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    if holds_all(&placed.module, seals) {
+    if can_access_all(&placed.module, seals) {
         return;
     }
     let func = &*placed.func;
-    // A body that cannot be read is said elsewhere.
+    // A body that does not parse is reported elsewhere.
     let Ok(body) = parse_body(&func.body, func.body_span.line) else {
         return;
     };
@@ -250,18 +250,18 @@ fn check_code(
         symbols,
         module: &placed.module,
         owner_home: &placed.owner_home,
-        reading: types::read_placed(placed, &uses, symbols, returns),
+        reading: types::infer_types(placed, &uses, symbols, returns),
         uses,
         line_of: Lines::Of(func.span.line),
-        what: if placed.nameless {
+        subject: if placed.nameless {
             format!("the value of `{}`", func.name)
         } else {
             format!("function `{}`", func.name)
         },
-        said: BTreeSet::new(),
+        reported: BTreeSet::new(),
     };
     if !placed.is_contract {
-        // The head is put together anew when it is read: its lines are not those of the file.
+        // The signature is reassembled before it is parsed: its lines are not those of the file.
         for param in &params_of(func).typed {
             scan.visit_pat(&param.pat);
         }
@@ -271,8 +271,8 @@ fn check_code(
     scan.finish(diagnostics);
 }
 
-/// What a `macro_rules!` is made of is the code of the module it stands in, wherever it is
-/// called. Those inside of functions are met there.
+/// Checks the tokens of each `macro_rules!` as code of the module that defines it, wherever it is
+/// called. A macro defined inside a function is checked with the function.
 fn check_macros(
     program: &Program,
     module: &str,
@@ -282,7 +282,7 @@ fn check_macros(
 ) {
     for item in &program.items {
         match item {
-            Item::RawRust { text, span, .. } if !holds_all(module, seals) => {
+            Item::RawRust { text, span, .. } if !can_access_all(module, seals) => {
                 let items = syn::parse_str::<syn::File>(text).map(|file| file.items);
                 for item in items.unwrap_or_default() {
                     let syn::Item::Macro(item) = item else {
@@ -294,11 +294,11 @@ fn check_macros(
                         symbols,
                         module,
                         owner_home: &Home::Unknown,
-                        reading: Reading::default(),
+                        reading: BodyTypes::default(),
                         uses: Imports::default(),
                         line_of: Lines::From(span.line),
-                        what: format!("macro `{name}`"),
-                        said: BTreeSet::new(),
+                        subject: format!("macro `{name}`"),
+                        reported: BTreeSet::new(),
                     };
                     scan.tokens(item.mac.tokens.clone());
                     scan.finish(diagnostics);
@@ -313,34 +313,34 @@ fn check_macros(
     }
 }
 
-fn holds_all(module: &str, seals: &Seals) -> bool {
+fn can_access_all(module: &str, seals: &Seals) -> bool {
     seals.values().all(|owner| is_within(module, owner))
 }
 
 #[derive(Clone, Copy)]
 enum Lines {
-    /// All of it counts as on this line.
+    /// All of the text is attributed to this line.
     Of(usize),
     /// Its first line is this one.
     From(usize),
 }
 
-/// Whose field is used.
-enum Whose<'a> {
-    /// The sealed one, that this module has.
+/// Whether an accessed field is sealed against this module.
+enum Sealing<'a> {
+    /// It is: the field, and the module it is sealed to.
     Sealed(&'a FieldKey, &'a str),
     Other,
     Unknown,
 }
 
-/// Where rsfx could not tell whose field it is.
+/// Why rsfx does not know which struct a field belongs to.
 #[derive(Clone, Copy)]
 enum Unsure {
-    /// `x.field`, by the type of `x`.
+    /// `x.field`: the type of `x` is unknown.
     Value,
-    /// `Name { field, .. }`, by the name.
+    /// `Name { field, .. }`: the name is unresolved.
     Pattern,
-    /// In what a macro is given, or made of.
+    /// The access is in the input or the definition of a macro.
     Macro,
 }
 
@@ -350,24 +350,24 @@ struct Scan<'a> {
     module: &'a str,
     owner_home: &'a Home,
     uses: Imports,
-    reading: Reading,
+    reading: BodyTypes,
     line_of: Lines,
-    /// What the code is, as a diagnostic says it.
-    what: String,
-    /// Once for each line: by line, code and message.
-    said: BTreeSet<(usize, bool, String)>,
+    /// The name of the code, as the diagnostics show it.
+    subject: String,
+    /// The diagnostics to report, once per line: line, whether it is an error, and message.
+    reported: BTreeSet<(usize, bool, String)>,
 }
 
 impl<'a> Scan<'a> {
     fn finish(self, diagnostics: &mut Vec<Diagnostic>) {
         let file = self.symbols.file_of(self.module);
-        for (line, is_sure, message) in self.said {
-            let said = if is_sure {
+        for (line, is_sure, message) in self.reported {
+            let diagnostic = if is_sure {
                 Diagnostic::new(RsfxCode::E0412, message, line)
             } else {
                 Diagnostic::new(RsfxCode::W0405, message, line)
             };
-            diagnostics.push(said.in_file(file));
+            diagnostics.push(diagnostic.in_file(file));
         }
     }
 
@@ -378,7 +378,7 @@ impl<'a> Scan<'a> {
         }
     }
 
-    /// The module the code stands in, as a diagnostic says it.
+    /// The module of the code, as the diagnostics show it.
     fn place(&self) -> String {
         if self.module.is_empty() {
             "the crate root".to_string()
@@ -387,8 +387,8 @@ impl<'a> Scan<'a> {
         }
     }
 
-    /// The seals that this code is outside of.
-    fn closed(&self) -> impl Iterator<Item = (&'a FieldKey, &'a str)> {
+    /// The seals that forbid access from this code.
+    fn inaccessible(&self) -> impl Iterator<Item = (&'a FieldKey, &'a str)> {
         let module = self.module;
         self.seals
             .iter()
@@ -396,117 +396,120 @@ impl<'a> Scan<'a> {
             .filter(move |(_, owner)| !is_within(module, owner))
     }
 
-    fn sealed(&mut self, key: &FieldKey, owner: &str, span: ProcSpan) {
+    fn report_sealed(&mut self, key: &FieldKey, owner: &str, span: ProcSpan) {
         let message = format!(
-            "{} in {} uses the field `{}::{}`, which `#[seal_fields(..)]` leaves to module `{owner}`",
-            self.what,
+            "{} in {} uses the field `{}::{}`, which `#[seal_fields(..)]` restricts to module `{owner}`",
+            self.subject,
             self.place(),
-            key.of,
+            key.type_name,
             key.field
         );
-        self.said.insert((self.line(span), true, message));
+        self.reported.insert((self.line(span), true, message));
     }
 
-    /// A field of the name of a sealed one, of what is not known.
+    /// Records a warning for a field that has the name of a sealed one, of a struct that is
+    /// unknown.
     fn unsure(&mut self, field: &str, why: Unsure, span: ProcSpan) {
         let all: Vec<_> = self
-            .closed()
+            .inaccessible()
             .filter(|(key, _)| key.field == field)
             .collect();
         for (key, owner) in all {
             let hint = match why {
                 Unsure::Value => {
-                    "rsfx cannot tell the type of the value; write it (`let x: Type = ..`)"
+                    "rsfx cannot infer the type of the value; add a type annotation (`let x: Type = ..`)"
                 }
-                Unsure::Pattern => "rsfx cannot tell the type of the pattern; bring it in by `use`",
+                Unsure::Pattern => {
+                    "rsfx cannot resolve the type of the pattern; import it with `use`"
+                }
                 Unsure::Macro => {
-                    "rsfx cannot tell what the macro does with it; take the value out of the macro"
+                    "rsfx cannot determine how the macro uses it; move the field access out of the macro"
                 }
             };
             let message = format!(
-                "{} in {} may use the field `{}::{field}`, which `#[seal_fields(..)]` leaves to module `{owner}`: {hint}",
-                self.what,
+                "{} in {} may use the field `{}::{field}`, which `#[seal_fields(..)]` restricts to module `{owner}`: {hint}",
+                self.subject,
                 self.place(),
-                key.of
+                key.type_name
             );
-            self.said.insert((self.line(span), false, message));
+            self.reported.insert((self.line(span), false, message));
         }
     }
 
-    fn of_home(&self, home: &Home, field: &str) -> Whose<'a> {
+    fn sealing_in(&self, home: &Home, field: &str) -> Sealing<'a> {
         match home {
             Home::Own { module, name } => {
-                let mut closed = self.closed();
-                if let Some((key, owner)) = closed
-                    .find(|(key, _)| key.module == *module && key.of == *name && key.field == field)
-                {
-                    return Whose::Sealed(key, owner);
+                let mut inaccessible = self.inaccessible();
+                if let Some((key, owner)) = inaccessible.find(|(key, _)| {
+                    key.module == *module && key.type_name == *name && key.field == field
+                }) {
+                    return Sealing::Sealed(key, owner);
                 }
                 match self.symbols.fields_at(module, name) {
-                    Some(fields) if fields.iter().any(|one| one == field) => Whose::Other,
-                    // Through a `Deref`, to what is not known.
-                    _ => Whose::Unknown,
+                    Some(fields) if fields.iter().any(|one| one == field) => Sealing::Other,
+                    // The field is reached through a `Deref`, to an unknown type.
+                    _ => Sealing::Unknown,
                 }
             }
-            Home::Outside => Whose::Other,
-            Home::Unknown | Home::Written(_) | Home::Bound(_) => Whose::Unknown,
+            Home::Outside => Sealing::Other,
+            Home::Unknown | Home::Written(_) | Home::Bound(_) => Sealing::Unknown,
         }
     }
 
-    /// Whose field `field` of a value of this type is.
-    fn whose(&self, ty: Option<&Ty>, field: &str) -> Whose<'a> {
+    /// Whether `field` of a value of this type is sealed against this module.
+    fn sealing_of(&self, ty: Option<&Ty>, field: &str) -> Sealing<'a> {
         let Some(ty) = ty.map(Ty::pointee) else {
-            return Whose::Unknown;
+            return Sealing::Unknown;
         };
         if ty.is_tuple() || ty.name == RANGE {
-            return Whose::Other;
+            return Sealing::Other;
         }
-        // What is of another crate may give what it holds, as a guard does.
+        // A type of another crate may dereference to its type argument, as a lock guard does.
         if ty.home == Home::Outside && ty.args.iter().any(|arg| self.holds_sealed(arg, field)) {
-            return Whose::Unknown;
+            return Sealing::Unknown;
         }
-        self.of_home(&ty.home, field)
+        self.sealing_in(&ty.home, field)
     }
 
     fn holds_sealed(&self, ty: &Ty, field: &str) -> bool {
-        matches!(self.of_home(&ty.home, field), Whose::Sealed(..))
+        matches!(self.sealing_in(&ty.home, field), Sealing::Sealed(..))
             || ty.args.iter().any(|arg| self.holds_sealed(arg, field))
     }
 
-    /// A value of what `path` names is taken apart, and these of its fields are looked at.
-    fn taken_apart(&mut self, path: &syn::Path, fields: Vec<(String, ProcSpan)>) {
+    /// Checks the fields that a pattern of `path` destructures.
+    fn check_destructured(&mut self, path: &syn::Path, fields: Vec<(String, ProcSpan)>) {
         let names = names_of(path);
         let home = match names.as_slice() {
             [this] if this == "Self" => self.owner_home.clone(),
             names => self.symbols.home_of(names, self.module, &self.uses),
         };
         for (field, span) in fields {
-            match self.of_home(&home, &field) {
-                Whose::Sealed(key, owner) => self.sealed(key, owner, span),
-                Whose::Unknown if home == Home::Unknown && self.may_be_sealed(&names, &field) => {
+            match self.sealing_in(&home, &field) {
+                Sealing::Sealed(key, owner) => self.report_sealed(key, owner, span),
+                Sealing::Unknown if home == Home::Unknown && self.may_be_sealed(&names, &field) => {
                     self.unsure(&field, Unsure::Pattern, span);
                 }
-                Whose::Unknown | Whose::Other => {}
+                Sealing::Unknown | Sealing::Other => {}
             }
         }
     }
 
-    /// Whether a path that leads nowhere has the name of the struct of a sealed field, and is no
+    /// Whether an unresolved path has the name of the struct of a sealed field, and is not a
     /// variant.
     fn may_be_sealed(&self, names: &[String], field: &str) -> bool {
         let found = self.symbols.expand_with(names, self.module, &self.uses);
         self.symbols.variant_among(&found, None).is_none()
-            && self.closed().any(|(key, _)| {
+            && self.inaccessible().any(|(key, _)| {
                 key.field == field
                     && names
                         .last()
-                        .is_some_and(|last| *last == key.of || last == "Self")
+                        .is_some_and(|last| *last == key.type_name || last == "Self")
             })
     }
 
-    /// The fields of a tuple struct by the place of the parts of a pattern of it; what stands
-    /// behind `..` is counted from the end.
-    fn by_place<'p, T: Spanned + 'p>(
+    /// Returns the fields of a tuple struct that a pattern of it uses, by position; a position
+    /// after `..` is counted from the end.
+    fn positional_fields<'p, T: Spanned + 'p>(
         &self,
         path: &syn::Path,
         parts: impl Iterator<Item = &'p T>,
@@ -526,56 +529,67 @@ impl<'a> Scan<'a> {
         };
         let parts: Vec<_> = parts.map(|part| (kind(part), part.span())).collect();
         let rest = parts.iter().position(|(kind, _)| *kind == Part::Rest);
-        let given = parts.len() - usize::from(rest.is_some());
-        // One of another length is of another type, that the function declares itself.
-        if count.is_some_and(|count| given > count || (rest.is_none() && given < count)) {
+        let explicit = parts.len() - usize::from(rest.is_some());
+        // If the field count differs, it is another type, declared inside the function.
+        if count.is_some_and(|count| explicit > count || (rest.is_none() && explicit < count)) {
             return Vec::new();
         }
-        let count = count.unwrap_or(given);
-        let place = |at: usize| match rest {
+        let count = count.unwrap_or(explicit);
+        let position = |at: usize| match rest {
             Some(rest) if at > rest => count - (parts.len() - at),
             _ => at,
         };
         let named = parts.iter().enumerate();
         named
-            .filter(|(_, (kind, _))| *kind == Part::Looked)
-            .map(|(at, (_, span))| (place(at).to_string(), *span))
+            .filter(|(_, (kind, _))| *kind == Part::Used)
+            .map(|(at, (_, span))| (position(at).to_string(), *span))
             .collect()
     }
 
-    /// The left side of `Attr { text, .. } = a`, or the same where a macro takes a pattern.
-    fn assigned(&mut self, expr: &Expr) {
+    /// Checks a destructuring assignee (the left side of `Attr { text, .. } = a`), or the same
+    /// syntax where a macro takes a pattern.
+    fn check_assignee(&mut self, expr: &Expr) {
         match expr {
-            Expr::Struct(of) => {
-                let looked = of
+            Expr::Struct(literal) => {
+                let used = literal
                     .fields
                     .iter()
                     .filter(|f| !matches!(f.expr, Expr::Infer(_)));
-                let looked = looked.map(|f| (member(&f.member), f.member.span()));
-                self.taken_apart(&of.path, looked.collect());
-                of.fields.iter().for_each(|f| self.assigned(&f.expr));
+                let used = used.map(|f| (member(&f.member), f.member.span()));
+                self.check_destructured(&literal.path, used.collect());
+                literal
+                    .fields
+                    .iter()
+                    .for_each(|f| self.check_assignee(&f.expr));
             }
             Expr::Call(call) => {
                 if let Expr::Path(path) = &*call.func {
-                    let looked = self.by_place(&path.path, call.args.iter(), |arg| match arg {
-                        Expr::Infer(_) => Part::Skipped,
-                        Expr::Range(range) if range.start.is_none() && range.end.is_none() => {
-                            Part::Rest
-                        }
-                        _ => Part::Looked,
-                    });
-                    self.taken_apart(&path.path, looked);
+                    let used =
+                        self.positional_fields(&path.path, call.args.iter(), |arg| match arg {
+                            Expr::Infer(_) => Part::Wild,
+                            Expr::Range(range) if range.start.is_none() && range.end.is_none() => {
+                                Part::Rest
+                            }
+                            _ => Part::Used,
+                        });
+                    self.check_destructured(&path.path, used);
                 }
-                call.args.iter().for_each(|arg| self.assigned(arg));
+                call.args.iter().for_each(|arg| self.check_assignee(arg));
             }
-            Expr::Tuple(parts) => parts.elems.iter().for_each(|part| self.assigned(part)),
-            Expr::Array(parts) => parts.elems.iter().for_each(|part| self.assigned(part)),
-            Expr::Paren(inner) => self.assigned(&inner.expr),
+            Expr::Tuple(parts) => parts
+                .elems
+                .iter()
+                .for_each(|part| self.check_assignee(part)),
+            Expr::Array(parts) => parts
+                .elems
+                .iter()
+                .for_each(|part| self.check_assignee(part)),
+            Expr::Paren(inner) => self.check_assignee(&inner.expr),
             _ => self.visit_expr(expr),
         }
     }
 
-    /// Tokens that are read as no code: `.field`, and `Type { .. field .. }`.
+    /// Checks tokens that are not parsed as code, for `.field` and `Type { .. field .. }`.
     fn tokens(&mut self, tokens: TokenStream) {
         let tokens: Vec<TokenTree> = tokens.into_iter().collect();
         for (at, token) in tokens.iter().enumerate() {
@@ -593,7 +607,7 @@ impl<'a> Scan<'a> {
                         Some(TokenTree::Ident(field)) if !is_call => {
                             self.unsure(&field.to_string(), Unsure::Macro, field.span());
                         }
-                        // `x.0.1` has the number `0.1`.
+                        // The lexer reads the `0.1` of `x.0.1` as one literal.
                         Some(TokenTree::Literal(number)) => {
                             for field in number.to_string().split('.') {
                                 self.unsure(field, Unsure::Macro, number.span());
@@ -610,8 +624,8 @@ impl<'a> Scan<'a> {
                         for token in group.stream() {
                             if let TokenTree::Ident(field) = token
                                 && self
-                                    .closed()
-                                    .any(|(key, _)| field == key.field && name == &key.of)
+                                    .inaccessible()
+                                    .any(|(key, _)| field == key.field && name == &key.type_name)
                             {
                                 self.unsure(&field.to_string(), Unsure::Macro, field.span());
                             }
@@ -627,14 +641,14 @@ impl<'a> Scan<'a> {
 /// A part of the pattern of a tuple struct.
 #[derive(PartialEq, Eq)]
 enum Part {
-    Looked,
+    Used,
     /// `_`
-    Skipped,
+    Wild,
     /// `..`
     Rest,
 }
 
-/// The macros of the standard library that take expressions, and no pattern.
+/// Whether this macro of the standard library takes only expressions, no patterns.
 fn takes_values(name: &str) -> bool {
     matches!(
         name,
@@ -665,41 +679,41 @@ impl<'ast> Visit<'ast> for Scan<'_> {
     fn visit_expr_field(&mut self, expr: &'ast syn::ExprField) {
         let field = member(&expr.member);
         let span = expr.member.span();
-        match self.whose(self.reading.expr(expr.base.span()), &field) {
-            Whose::Sealed(key, owner) => self.sealed(key, owner, span),
-            Whose::Unknown => self.unsure(&field, Unsure::Value, span),
-            Whose::Other => {}
+        match self.sealing_of(self.reading.expr(expr.base.span()), &field) {
+            Sealing::Sealed(key, owner) => self.report_sealed(key, owner, span),
+            Sealing::Unknown => self.unsure(&field, Unsure::Value, span),
+            Sealing::Other => {}
         }
         syn::visit::visit_expr_field(self, expr);
     }
 
     fn visit_pat_struct(&mut self, pat: &'ast syn::PatStruct) {
-        let looked = pat.fields.iter();
-        let looked = looked.filter(|field| !matches!(*field.pat, Pat::Wild(_)));
-        let looked = looked.map(|field| (member(&field.member), field.member.span()));
-        self.taken_apart(&pat.path, looked.collect());
+        let used = pat.fields.iter();
+        let used = used.filter(|field| !matches!(*field.pat, Pat::Wild(_)));
+        let used = used.map(|field| (member(&field.member), field.member.span()));
+        self.check_destructured(&pat.path, used.collect());
         syn::visit::visit_pat_struct(self, pat);
     }
 
     fn visit_pat_tuple_struct(&mut self, pat: &'ast syn::PatTupleStruct) {
-        let looked = self.by_place(&pat.path, pat.elems.iter(), |part| match part {
-            Pat::Wild(_) => Part::Skipped,
+        let used = self.positional_fields(&pat.path, pat.elems.iter(), |part| match part {
+            Pat::Wild(_) => Part::Wild,
             Pat::Rest(_) => Part::Rest,
-            _ => Part::Looked,
+            _ => Part::Used,
         });
-        self.taken_apart(&pat.path, looked);
+        self.check_destructured(&pat.path, used);
         syn::visit::visit_pat_tuple_struct(self, pat);
     }
 
     fn visit_expr_assign(&mut self, expr: &'ast syn::ExprAssign) {
-        self.assigned(&expr.left);
+        self.check_assignee(&expr.left);
         self.visit_expr(&expr.right);
     }
 
     fn visit_expr_struct(&mut self, expr: &'ast syn::ExprStruct) {
-        // `Attr { text, .. }` with nothing behind the `..` makes no value.
+        // `Attr { text, .. }` with nothing after the `..` is an assignee, not a constructor.
         if expr.dot2_token.is_some() && expr.rest.is_none() {
-            self.assigned(&Expr::Struct(expr.clone()));
+            self.check_assignee(&Expr::Struct(expr.clone()));
         } else {
             syn::visit::visit_expr_struct(self, expr);
         }
@@ -724,11 +738,11 @@ impl<'ast> Visit<'ast> for Scan<'_> {
             Some(args) => {
                 for arg in &args {
                     self.visit_expr(arg);
-                    // It may take the argument for a pattern, or for a value to make.
-                    if let Expr::Struct(of) = arg
-                        && of.dot2_token.is_none()
+                    // The macro may use the argument as a pattern, or as a value to construct.
+                    if let Expr::Struct(literal) = arg
+                        && literal.dot2_token.is_none()
                     {
-                        self.tokens(quote::ToTokens::to_token_stream(of));
+                        self.tokens(quote::ToTokens::to_token_stream(literal));
                     }
                 }
             }

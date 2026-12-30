@@ -8,16 +8,16 @@
 //!
 //! `#[no_wildcard_match]` may be placed on a `mod` (inheriting to all functions, methods, and
 //! nested submodules, including external `mod sub;` files) or on an individual function / `impl`
-//! method. The `match`es in the closures and blocks of a body are looked at too.
+//! method. The `match`es in the closures and blocks of a body are checked too.
 //!
 //! ## What is reported
 //!
-//! A `match` of two arms or more that tells an enum of the program apart, by the type of what is
-//! matched or by a variant in one of its patterns, and has an arm without a guard whose whole
-//! pattern takes any value (`_`, `other`, `x @ _`, `&_`, `(_, _)`, `A | _`). A guarded arm is
+//! A `match` with two or more arms that matches on an enum of the program, as shown by the type of
+//! the scrutinee or by a variant in one of its patterns, and has an arm without a guard whose whole
+//! pattern matches any value (`_`, `other`, `x @ _`, `&_`, `(_, _)`, `A | _`). A guarded arm is
 //! never reported: `rustc` does not count it towards exhaustiveness.
 //!
-//! A variant in a pattern is looked for at its head, behind references, parentheses, or-patterns
+//! A variant is searched for at the top of a pattern, through references, parentheses, or-patterns
 //! and `x @`, in tuples, in `Some` / `Ok` / `Err`, and in the fields of the structs and variants
 //! of the program.
 //!
@@ -34,7 +34,7 @@
 //!
 //! ## Limitations
 //!
-//! These are not looked at:
+//! These are not checked:
 //!
 //! - enums from outside the program: their variants are not known, and a `#[non_exhaustive]` one
 //!   requires `_`;
@@ -42,13 +42,13 @@
 //!   cannot fail (`S { .. }`, `Wrapper(_)`);
 //! - `if let`, `let else`, `matches!`, and a `match` in the arguments of a macro;
 //! - attributes of a function inside a raw Rust item (those of a module still reach it);
-//! - a variant that stands only inside a slice pattern (`[Token::Ident, ..]`);
-//! - a `match` on a value of an unread type with no variant in its arms;
+//! - a variant that appears only inside a slice pattern (`[Token::Ident, ..]`);
+//! - a `match` on a value of unknown type with no variant in its arms;
 //! - enums defined inside a function body;
 //! - the initializers of `const` and `static`, and the expressions of contracts.
 //!
-//! An enum is known by its name alone: two of one name in different modules, or one of the
-//! program and one from outside, are not told apart.
+//! An enum is identified by its name alone: two enums of the same name in different modules, or one
+//! of the program and one from outside, are not distinguished.
 
 use std::collections::BTreeSet;
 
@@ -63,10 +63,10 @@ use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::{ReasonAttr, parse_reason_attr};
 use crate::domain::no_alloc::ProgramReturns;
 use crate::domain::opt_out::{self, OptOut, OptOutRule};
-use crate::domain::pattern::takes_any;
+use crate::domain::pattern::is_irrefutable;
 use crate::domain::rule_scope::{RuleScope, any_function};
 use crate::domain::symbols::{Imports, Placed, Symbols, Variant, names_of, names_of_expr};
-use crate::domain::types::{self, Reading, Returns};
+use crate::domain::types::{self, BodyTypes, ReturnTypes};
 
 /// `#[allow_wildcard_match = "..."]`, the opt-out of `#[no_wildcard_match]`.
 const ALLOW_WILDCARD_MATCH: OptOutRule = OptOutRule {
@@ -79,7 +79,7 @@ const ALLOW_WILDCARD_MATCH: OptOutRule = OptOutRule {
 struct Hit {
     /// The line of the catch-all arm.
     line: usize,
-    /// What is hidden, as the diagnostic says it.
+    /// The hidden variants, formatted for the diagnostic.
     hidden: String,
 }
 
@@ -126,7 +126,7 @@ fn check_fn(
     placed: &Placed<'_>,
     in_scope: bool,
     symbols: &Symbols,
-    returns: &dyn Returns,
+    returns: &dyn ReturnTypes,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let func = &*placed.func;
@@ -161,13 +161,13 @@ fn check_fn(
 }
 
 /// The `match`es of a function or method body that hide variants behind a catch-all arm.
-fn scan_matches(placed: &Placed<'_>, symbols: &Symbols, returns: &dyn Returns) -> Vec<Hit> {
+fn scan_matches(placed: &Placed<'_>, symbols: &Symbols, returns: &dyn ReturnTypes) -> Vec<Hit> {
     let func = &*placed.func;
     let Ok(body) = parse_body(&func.body, func.body_span.line) else {
         return Vec::new();
     };
     let uses = types::uses_in(func);
-    let reading = types::read_placed(placed, &uses, symbols, returns);
+    let reading = types::infer_types(placed, &uses, symbols, returns);
     let mut scanner = MatchScanner {
         first_line: func.body_span.line,
         symbols,
@@ -187,7 +187,7 @@ struct MatchScanner<'a> {
     module: &'a str,
     owner: Option<&'a str>,
     uses: &'a Imports,
-    reading: Reading,
+    reading: BodyTypes,
     hits: Vec<Hit>,
 }
 
@@ -196,13 +196,13 @@ impl MatchScanner<'_> {
         self.first_line + span.start().line.saturating_sub(1)
     }
 
-    /// The enum of the program that what is matched is a value of, if its type says so.
-    fn scrutinee_enum(&self, choice: &syn::ExprMatch) -> Option<&str> {
-        let name = &self.reading.expr(choice.expr.span())?.name;
+    /// The enum of the program that the type of the scrutinee names, if it is known.
+    fn scrutinee_enum(&self, expr_match: &syn::ExprMatch) -> Option<&str> {
+        let name = &self.reading.expr(expr_match.expr.span())?.name;
         self.symbols.variants_of(name).map(|_| name.as_str())
     }
 
-    /// The variant the head of `pat` names.
+    /// The variant that `pat` names at its top level.
     fn variant_of(&self, pat: &Pat, scrutinee: Option<&str>) -> Option<Variant> {
         let names = match pat {
             Pat::Path(path) => names_of_expr(path),
@@ -214,7 +214,7 @@ impl MatchScanner<'_> {
                     && ident.mutability.is_none() =>
             {
                 let name = ident.ident.to_string();
-                // A name alone is a variant of what is matched, or one that is imported.
+                // A bare name is a variant of the scrutinee's enum, or an imported variant.
                 if let Some(of) = scrutinee.filter(|of| self.symbols.has_variant(of, &name)) {
                     return Some(Variant {
                         of: of.to_string(),
@@ -229,9 +229,9 @@ impl MatchScanner<'_> {
         self.symbols.variant_among(&found, self.owner)
     }
 
-    /// Whether the fields of what `path` names are looked into: a variant or a struct of the
-    /// program, or `Some` / `Ok` / `Err`.
-    fn looks_into(&self, path: &syn::Path) -> bool {
+    /// Whether the check descends into the fields of `path`: a variant or a struct of the program,
+    /// or `Some` / `Ok` / `Err`.
+    fn descends_into(&self, path: &syn::Path) -> bool {
         let names = names_of(path);
         if matches!(
             names.last().map(String::as_str),
@@ -251,7 +251,8 @@ impl MatchScanner<'_> {
         })
     }
 
-    /// The enums of the program that stand anywhere a variant is looked for in `pat`.
+    /// Collects the enums of the program whose variants `pat` names, wherever a variant is searched
+    /// for.
     fn enums_in(&self, pat: &Pat, scrutinee: Option<&str>, out: &mut BTreeSet<String>) {
         if let Some(variant) = self.variant_of(pat, scrutinee) {
             out.insert(variant.of);
@@ -262,8 +263,10 @@ impl MatchScanner<'_> {
             Pat::Paren(inner) => vec![&inner.pat],
             Pat::Or(cases) => cases.cases.iter().collect(),
             Pat::Tuple(tuple) => tuple.elems.iter().collect(),
-            Pat::TupleStruct(parts) if self.looks_into(&parts.path) => parts.elems.iter().collect(),
-            Pat::Struct(parts) if self.looks_into(&parts.path) => {
+            Pat::TupleStruct(parts) if self.descends_into(&parts.path) => {
+                parts.elems.iter().collect()
+            }
+            Pat::Struct(parts) if self.descends_into(&parts.path) => {
                 parts.fields.iter().map(|field| &*field.pat).collect()
             }
             _ => Vec::new(),
@@ -273,41 +276,45 @@ impl MatchScanner<'_> {
         }
     }
 
-    /// The enums of the program a `match` tells apart (none: it is not looked at).
-    fn enums_told_apart(&self, choice: &syn::ExprMatch) -> BTreeSet<String> {
-        let scrutinee = self.scrutinee_enum(choice);
+    /// The enums of the program that a `match` matches on (none: it is not checked).
+    fn matched_enums(&self, expr_match: &syn::ExprMatch) -> BTreeSet<String> {
+        let scrutinee = self.scrutinee_enum(expr_match);
         let mut enums: BTreeSet<String> = scrutinee.map(str::to_string).into_iter().collect();
-        for arm in &choice.arms {
+        for arm in &expr_match.arms {
             self.enums_in(&arm.pat, scrutinee, &mut enums);
         }
         enums
     }
 
-    /// What the catch-all arm of `choice` hides, of the `enums` it tells apart. The variants left
-    /// out are named where one enum is what the whole patterns are matched against; a
-    /// combination hides what cannot be named that way.
-    fn hidden(&self, choice: &syn::ExprMatch, enums: &BTreeSet<String>) -> String {
-        let scrutinee = self.scrutinee_enum(choice);
-        let mut arm_heads = Vec::new();
-        for arm in &choice.arms {
+    /// What the catch-all arm of `expr_match` hides, among the matched `enums`. The missing
+    /// variants are listed when the top-level patterns match one enum; otherwise, as for a tuple of
+    /// enums, only the enums are named.
+    fn hidden(&self, expr_match: &syn::ExprMatch, enums: &BTreeSet<String>) -> String {
+        let scrutinee = self.scrutinee_enum(expr_match);
+        let mut arm_alternatives = Vec::new();
+        for arm in &expr_match.arms {
             let mut of_arm = Vec::new();
-            heads(&arm.pat, &mut of_arm);
-            arm_heads.extend(of_arm.into_iter().map(|head| (arm.guard.is_none(), head)));
+            alternatives(&arm.pat, &mut of_arm);
+            arm_alternatives.extend(
+                of_arm
+                    .into_iter()
+                    .map(|alternative| (arm.guard.is_none(), alternative)),
+            );
         }
-        let whole = scrutinee.map(str::to_string).or_else(|| {
-            arm_heads
+        let matched = scrutinee.map(str::to_string).or_else(|| {
+            arm_alternatives
                 .iter()
-                .find_map(|(_, head)| self.variant_of(head, scrutinee))
+                .find_map(|(_, alternative)| self.variant_of(alternative, scrutinee))
                 .map(|variant| variant.of)
         });
-        let Some(of) = whole else {
-            let said: Vec<String> = enums.iter().map(|of| format!("`{of}`")).collect();
-            return format!("variants of {}", said.join(", "));
+        let Some(of) = matched else {
+            let names: Vec<String> = enums.iter().map(|of| format!("`{of}`")).collect();
+            return format!("variants of {}", names.join(", "));
         };
-        let covered: BTreeSet<String> = arm_heads
+        let covered: BTreeSet<String> = arm_alternatives
             .iter()
-            .filter(|(unguarded, head)| *unguarded && takes_whole_payload(head))
-            .filter_map(|(_, head)| self.variant_of(head, scrutinee))
+            .filter(|(unguarded, alternative)| *unguarded && is_irrefutable_payload(alternative))
+            .filter_map(|(_, alternative)| self.variant_of(alternative, scrutinee))
             .filter(|variant| variant.of == of)
             .map(|variant| variant.name)
             .collect();
@@ -326,70 +333,70 @@ impl MatchScanner<'_> {
         }
     }
 
-    /// Whether `pat` takes any value. By its syntax alone a variant with a small letter that is
-    /// written without its enum looks like a name that does.
+    /// Whether `pat` matches any value. Syntactically, a lowercase variant written without its enum
+    /// looks like a binding that does.
     fn is_catch_all(&self, pat: &Pat, scrutinee: Option<&str>) -> bool {
         let mut all = Vec::new();
-        heads(pat, &mut all);
-        all.into_iter().any(|head| {
+        alternatives(pat, &mut all);
+        all.into_iter().any(|alternative| {
             let mut enums = BTreeSet::new();
-            self.enums_in(head, scrutinee, &mut enums);
-            takes_any(head) && enums.is_empty()
+            self.enums_in(alternative, scrutinee, &mut enums);
+            is_irrefutable(alternative) && enums.is_empty()
         })
     }
 
-    fn check_match(&mut self, choice: &syn::ExprMatch) {
-        // A `match` of a catch-all alone sorts nothing.
-        if choice.arms.len() < 2 {
+    fn check_match(&mut self, expr_match: &syn::ExprMatch) {
+        // A `match` whose only arm is a catch-all distinguishes no cases.
+        if expr_match.arms.len() < 2 {
             return;
         }
-        let scrutinee = self.scrutinee_enum(choice);
-        let Some(catch_all) = choice
+        let scrutinee = self.scrutinee_enum(expr_match);
+        let Some(catch_all) = expr_match
             .arms
             .iter()
             .find(|arm| arm.guard.is_none() && self.is_catch_all(&arm.pat, scrutinee))
         else {
             return;
         };
-        let enums = self.enums_told_apart(choice);
+        let enums = self.matched_enums(expr_match);
         if enums.is_empty() {
             return;
         }
         let hit = Hit {
             line: self.line(catch_all.pat.span()),
-            hidden: self.hidden(choice, &enums),
+            hidden: self.hidden(expr_match, &enums),
         };
         self.hits.push(hit);
     }
 }
 
 impl<'ast> Visit<'ast> for MatchScanner<'_> {
-    fn visit_expr_match(&mut self, choice: &'ast syn::ExprMatch) {
-        self.check_match(choice);
-        syn::visit::visit_expr_match(self, choice);
+    fn visit_expr_match(&mut self, expr_match: &'ast syn::ExprMatch) {
+        self.check_match(expr_match);
+        syn::visit::visit_expr_match(self, expr_match);
     }
 }
 
-/// The patterns `pat` is made of once references, parentheses, or-patterns and `x @` are taken
-/// off: each is matched against the whole value.
-fn heads<'p>(pat: &'p Pat, out: &mut Vec<&'p Pat>) {
+/// Collects the alternatives of `pat` after removing references, parentheses, or-patterns and
+/// `x @`: each is matched against the whole value.
+fn alternatives<'p>(pat: &'p Pat, out: &mut Vec<&'p Pat>) {
     match pat {
-        Pat::Reference(inner) => heads(&inner.pat, out),
-        Pat::Paren(inner) => heads(&inner.pat, out),
-        Pat::Or(cases) => cases.cases.iter().for_each(|case| heads(case, out)),
+        Pat::Reference(inner) => alternatives(&inner.pat, out),
+        Pat::Paren(inner) => alternatives(&inner.pat, out),
+        Pat::Or(cases) => cases.cases.iter().for_each(|case| alternatives(case, out)),
         Pat::Ident(ident) => match &ident.subpat {
-            Some((_, sub)) => heads(sub, out),
+            Some((_, sub)) => alternatives(sub, out),
             None => out.push(pat),
         },
         _ => out.push(pat),
     }
 }
 
-/// Whether a pattern that names a variant takes every value of that variant.
-fn takes_whole_payload(pat: &Pat) -> bool {
+/// Whether a pattern that names a variant matches every value of that variant.
+fn is_irrefutable_payload(pat: &Pat) -> bool {
     match pat {
-        Pat::TupleStruct(parts) => parts.elems.iter().all(takes_any),
-        Pat::Struct(parts) => parts.fields.iter().all(|field| takes_any(&field.pat)),
+        Pat::TupleStruct(parts) => parts.elems.iter().all(is_irrefutable),
+        Pat::Struct(parts) => parts.fields.iter().all(|field| is_irrefutable(&field.pat)),
         _ => true,
     }
 }

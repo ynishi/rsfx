@@ -1,5 +1,5 @@
-//! `ensures` is Rust like any other: `check` reads it, a debug build holds the function to it, and
-//! `rsfx test` tries it.
+//! `ensures` is ordinary Rust: `check` type-checks it, a debug build asserts it, and `rsfx test`
+//! property-tests it.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -26,7 +26,7 @@ fn rsfx(dir: &Path, command: &str) -> (bool, String) {
     )
 }
 
-/// Functions of every shape, all of which keep their word.
+/// Functions of every shape, all of which satisfy their contracts.
 const SHAPES: &str = r##"
 use std::fmt::Debug;
 #[effect]
@@ -110,7 +110,7 @@ fn main() with { Console } {
 "##;
 
 #[test]
-fn functions_of_every_shape_keep_their_word() {
+fn functions_of_every_shape_satisfy_their_ensures() {
     let dir = write("shapes", SHAPES);
     assert_eq!(
         rsfx(&dir, "check"),
@@ -128,7 +128,8 @@ fn functions_of_every_shape_keep_their_word() {
                 .to_string()
         )
     );
-    // Without debug assertions nothing of the check is left, and nothing is asked of the types.
+    // Without debug assertions the check is compiled out, and it requires no trait bounds of the
+    // types.
     let emitted = Command::new(env!("CARGO_BIN_EXE_rsfx"))
         .current_dir(&dir)
         .args(["--work-dir", "work", "emit-rust", "main.rsfx"])
@@ -167,8 +168,8 @@ fn functions_of_every_shape_keep_their_word() {
 }
 
 #[test]
-fn a_broken_word_is_said_when_it_is_run() {
-    for (name, function, call, said) in [
+fn a_violated_ensures_fails_at_run_time() {
+    for (name, function, call, condition) in [
         (
             "fn",
             "fn f(n: u64) -> u64 ensures result > n { n }",
@@ -206,37 +207,37 @@ fn a_broken_word_is_said_when_it_is_run() {
         );
         let (ok, text) = rsfx(&dir, "run");
         assert!(
-            !ok && text.contains(&format!("rsfx ensures failed: {said}")),
+            !ok && text.contains(&format!("rsfx ensures failed: {condition}")),
             "{name}: {text}"
         );
     }
 }
 
 #[test]
-fn check_reads_an_ensures_as_rust() {
+fn check_type_checks_ensures_as_rust() {
     let wrong = "fn a(n: u64) -> u64\n    ensures resutl == n\n{ n }\nfn b(n: u64) -> u64\n    ensures result == \"x\"\n{ n }\nfn c(n: u64) -> u64\n    ensures result\n{ n }\nfn main() {}\n";
     let (ok, text) = rsfx(&write("wrong", wrong), "check");
-    for said in [
+    for diagnostic in [
         "error[E0425] main.rsfx:2: ",
         "error[E0308] main.rsfx:5: ",
         "error[E0308] main.rsfx:8: ",
     ] {
-        assert!(!ok && text.contains(said), "{text}");
+        assert!(!ok && text.contains(diagnostic), "{text}");
     }
-    // It has no effect, as a `requires` has none.
-    let loud =
+    // An `ensures` may not use an effect, and neither may a `requires`.
+    let effectful =
         "fn a(n: u64) -> u64\n    ensures std::fs::exists(\"x\").is_ok()\n{ n }\nfn main() {}\n";
-    let (ok, text) = rsfx(&write("loud", loud), "check");
+    let (ok, text) = rsfx(&write("loud", effectful), "check");
     assert!(!ok && text.contains("error[E0101] main.rsfx:2: "), "{text}");
-    let lends = "struct A(u64);\ntrait T { fn f(&mut self) -> &mut u64; }\nimpl T for A {\n    fn f(&mut self) -> &mut u64\n        ensures *result < 9\n    { &mut self.0 }\n}\nimpl A { fn f(&mut self) -> &mut u64 ensures *result < 9 { &mut self.0 } }\nfn main() {}\n";
-    let (ok, text) = rsfx(&write("lends", lends), "check");
+    let mut_borrow = "struct A(u64);\ntrait T { fn f(&mut self) -> &mut u64; }\nimpl T for A {\n    fn f(&mut self) -> &mut u64\n        ensures *result < 9\n    { &mut self.0 }\n}\nimpl A { fn f(&mut self) -> &mut u64 ensures *result < 9 { &mut self.0 } }\nfn main() {}\n";
+    let (ok, text) = rsfx(&write("lends", mut_borrow), "check");
     assert!(
         !ok && text.contains("error[E0113] main.rsfx:5: ") && text.lines().count() == 1,
         "{text}"
     );
-    // A type that is missing is missing once.
-    let twice = "fn a() -> Missing ensures true { loop {} }\nfn main() {}\n";
-    let (_, text) = rsfx(&write("twice", twice), "check");
+    // An unresolved type is reported once.
+    let missing_type = "fn a() -> Missing ensures true { loop {} }\nfn main() {}\n";
+    let (_, text) = rsfx(&write("twice", missing_type), "check");
     assert_eq!(
         text.lines().filter(|l| l.starts_with("error[")).count(),
         1,
@@ -246,7 +247,7 @@ fn check_reads_an_ensures_as_rust() {
 }
 
 #[test]
-fn what_a_function_ensures_is_tried_unasked() {
+fn rsfx_test_property_tests_ensures_without_a_property_attribute() {
     let program = r#"
 pub struct Own(u64);
 fn holds(all: &[u64], name: &str, n: &u64) -> usize ensures result >= all.len() { let _ = n; all.len() + name.len() }
@@ -260,16 +261,16 @@ fn main() {}
 "#;
     let dir = write("unasked", program);
     let (ok, text) = rsfx(&dir, "test");
-    for said in [
+    for line in [
         "PASS holds (1000 cases",
         "PASS kept (1000 cases",
         "PASS half (1000 cases",
-        "SKIPPED own: there is no way to make a `Own`: its fields are private, and it has no constructor",
+        "SKIPPED own: cannot generate a value of type `Own`: its fields are private, and it has no constructor",
         "SKIPPED writes: it has the effect `FS`, for which there is no mock",
-        "SKIPPED narrow: none of the inputs generated meets its `requires`",
+        "SKIPPED narrow: no generated input satisfies its `requires`",
         "3 PROPERTY TEST(S) PASSED, 3 SKIPPED",
     ] {
-        assert!(text.contains(said), "{said}: {text}");
+        assert!(text.contains(line), "{line}: {text}");
     }
     assert!(ok && !text.contains("silent"), "{text}");
     assert!(!dir.join("must-not-be-there").exists());
@@ -290,7 +291,7 @@ fn main() {}
 }
 
 #[test]
-fn a_name_that_ends_in_the_word_of_a_clause_stays_whole() {
+fn an_identifier_ending_in_a_clause_keyword_is_not_split() {
     let src = r#"
 fn it_ensures(n: usize) -> bool { n < 100 }
 
@@ -304,8 +305,8 @@ pub fn after_a(x: &str) -> usize
 fn main() {}
 "#;
     let dir = write("words_of_clauses", src);
-    let (ok, said) = rsfx(&dir, "check");
-    assert!(ok && said == "OK\n", "{said}");
-    let (ok, said) = rsfx(&dir, "test");
-    assert!(ok && said.contains("PASS after_a"), "{said}");
+    let (ok, output) = rsfx(&dir, "check");
+    assert!(ok && output == "OK\n", "{output}");
+    let (ok, output) = rsfx(&dir, "test");
+    assert!(ok && output.contains("PASS after_a"), "{output}");
 }

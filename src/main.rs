@@ -17,8 +17,8 @@ use adapter::rustc::SystemRustc;
 use adapter::verus::SystemVerus;
 use app::port::RustCompiler;
 use domain::ast::Diagnostic;
-use domain::judged::Looked;
-use domain::pbt_lower::Asked;
+use domain::judged::Coverage;
+use domain::pbt_lower::TestOptions;
 
 #[derive(Parser)]
 #[command(
@@ -31,7 +31,7 @@ struct Cli {
     #[arg(long, global = true, default_value = "target/rsfx-work")]
     work_dir: PathBuf,
     /// Optional Cargo.toml whose `[dependencies]` are linked via `cargo` during check/build/run/test,
-    /// also those inherited from its workspace; `test` links its `[dev-dependencies]`, too.
+    /// including the ones inherited from its workspace; `test` also links its `[dev-dependencies]`.
     #[arg(long, global = true)]
     manifest_path: Option<PathBuf>,
     #[command(subcommand)]
@@ -75,19 +75,19 @@ enum Command {
         cases: Option<usize>,
         #[arg(long)]
         seed: Option<u64>,
-        /// Try only what has this in its name (`domain::page::Window::cut`).
+        /// Include only the functions whose name contains this (`domain::page::Window::cut`).
         #[arg(long)]
         only: Option<String>,
     },
-    /// Try what has a `#[property]`, an `ensures` or a `covers` with inputs that are made, the same
-    /// each time; what it `covers` has to be met by at least one of them.
+    /// Test each function that has a `#[property]`, an `ensures` or a `covers` with generated
+    /// inputs, the same on every run; each `covers` must hold for at least one of them.
     Test {
         file: PathBuf,
         #[arg(long)]
         cases: Option<usize>,
         #[arg(long)]
         seed: Option<u64>,
-        /// Try only what has this in its name (`domain::page::Window::cut`).
+        /// Test only the functions whose name contains this (`domain::page::Window::cut`).
         #[arg(long)]
         only: Option<String>,
         #[arg(long)]
@@ -95,12 +95,12 @@ enum Command {
     },
 }
 
-/// What is said of a program beside what it does.
-fn say(diagnostics: &[Diagnostic], looked: &Looked) {
+/// Prints the diagnostics and the configuration coverage to stderr.
+fn print_diagnostics(diagnostics: &[Diagnostic], coverage: &Coverage) {
     for d in diagnostics {
         eprintln!("{d}");
     }
-    for line in looked.lines() {
+    for line in coverage.lines() {
         eprintln!("{line}");
     }
 }
@@ -131,7 +131,7 @@ fn main() -> Result<ExitCode> {
                 eprintln!("{}", render_check_report(&report.check, false));
                 return Ok(ExitCode::FAILURE);
             }
-            say(&report.check.diagnostics, &report.check.looked);
+            print_diagnostics(&report.check.diagnostics, &report.check.coverage);
             if let Some(bin) = report.output_bin {
                 println!("Built {}", bin.display());
             }
@@ -143,7 +143,7 @@ fn main() -> Result<ExitCode> {
                 eprintln!("{}", render_check_report(&report.check, false));
                 return Ok(ExitCode::FAILURE);
             }
-            say(&report.check.diagnostics, &report.check.looked);
+            print_diagnostics(&report.check.diagnostics, &report.check.coverage);
             if let Some(exec) = report.exec {
                 print!("{}", exec.stdout);
                 eprint!("{}", exec.stderr);
@@ -156,18 +156,18 @@ fn main() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::EmitRust { file, force } => {
-            let made = app::emit_rust(&store, compiler.as_ref(), &file)?;
-            say(&made.diagnostics, &made.looked);
-            if made.diagnostics.iter().any(Diagnostic::is_error) && !force {
+            let emitted = app::emit_rust(&store, compiler.as_ref(), &file)?;
+            print_diagnostics(&emitted.diagnostics, &emitted.coverage);
+            if emitted.diagnostics.iter().any(Diagnostic::is_error) && !force {
                 return Ok(ExitCode::FAILURE);
             }
-            print!("{}", made.code);
+            print!("{}", emitted.code);
             Ok(ExitCode::SUCCESS)
         }
         Command::EmitVerus { file } => {
-            let made = app::emit_verus(&store, compiler.as_ref(), &file)?;
-            say(&made.diagnostics, &made.looked);
-            for (place, lowered) in &made.texts {
+            let emitted = app::emit_verus(&store, compiler.as_ref(), &file)?;
+            print_diagnostics(&emitted.diagnostics, &emitted.coverage);
+            for (place, lowered) in &emitted.texts {
                 for one in &lowered.uncovered {
                     match place {
                         Some(place) => eprintln!("{one} ({place})"),
@@ -197,7 +197,7 @@ fn main() -> Result<ExitCode> {
             seed,
             only,
         } => {
-            let asked = Asked { cases, seed, only };
+            let asked = TestOptions { cases, seed, only };
             let (lowered, diagnostics) =
                 app::emit_test(&store, compiler.as_ref(), &file, &cli.work_dir, &asked)?;
             for d in diagnostics {
@@ -213,7 +213,7 @@ fn main() -> Result<ExitCode> {
             only,
             json,
         } => {
-            let asked = Asked { cases, seed, only };
+            let asked = TestOptions { cases, seed, only };
             let report = app::test_source(&store, compiler.as_ref(), &file, &cli.work_dir, &asked)?;
             println!("{}", render_test_report(&report, json));
             Ok(if report.ok {

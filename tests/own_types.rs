@@ -1,10 +1,10 @@
-//! `rsfx test` makes values of the program's own types as the program itself would: through their
-//! constructors, or from their fields where anyone may set those.
+//! `rsfx test` generates values of the program's own types as the program constructs them: through
+//! their constructors, or from their fields where the fields are public.
 
 use std::path::Path;
 use std::process::Command;
 
-fn tested(name: &str, program: &str) -> (bool, String) {
+fn run_test(name: &str, program: &str) -> (bool, String) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("own-types")
         .join(name);
@@ -87,8 +87,8 @@ mod tasks {
 "##;
 
 #[test]
-fn values_of_own_types_are_made_as_the_program_makes_them() {
-    let (ok, text) = tested("made", TYPES);
+fn generates_own_types_through_their_constructors() {
+    let (ok, text) = run_test("made", TYPES);
     for name in [
         "ids::Percent::get",
         "ids::Percent::add",
@@ -113,8 +113,8 @@ fn values_of_own_types_are_made_as_the_program_makes_them() {
 }
 
 #[test]
-fn a_counterexample_says_how_its_values_are_made() {
-    for (name, function, shown) in [
+fn counterexample_shows_how_values_were_constructed() {
+    for (name, function, expected) in [
         (
             "ctor",
             "fn f(p: &ids::Percent) -> u8 ensures result < 40 { p.get() }",
@@ -146,16 +146,16 @@ fn a_counterexample_says_how_its_values_are_made() {
             "all=[A(0, true), A(0, true)]",
         ),
     ] {
-        let (ok, text) = tested(name, &format!("{TYPES}\n{function}"));
+        let (ok, text) = run_test(name, &format!("{TYPES}\n{function}"));
         assert!(
-            !ok && text.contains("minimal counterexample") && text.contains(shown),
+            !ok && text.contains("minimal counterexample") && text.contains(expected),
             "{name}: {text}"
         );
     }
 }
 
 #[test]
-fn what_only_a_method_gives_is_made_too() {
+fn generates_states_reachable_only_through_methods() {
     let bag = r#"
 pub struct Bag { all: Vec<u64>, name: Option<String> }
 impl Bag {
@@ -165,9 +165,9 @@ impl Bag {
     fn spoil(&mut self) { self.all = vec![5000]; }
     pub fn most(&self) -> u64 ensures result < 1000 { self.all.iter().copied().max().unwrap_or(0) }
 "#;
-    let (ok, text) = tested("steps", &format!("{bag}}}"));
+    let (ok, text) = run_test("steps", &format!("{bag}}}"));
     assert!(ok && text.contains("PASS Bag::most (1000 cases"), "{text}");
-    for (name, method, shown) in [
+    for (name, method, expected) in [
         (
             "put",
             "fn few(&self) -> usize ensures result < 2 { self.all.len() }",
@@ -184,16 +184,16 @@ impl Bag {
             "text=\"\\na\")",
         ),
     ] {
-        let (ok, text) = tested(name, &format!("{bag}{method} }}"));
+        let (ok, text) = run_test(name, &format!("{bag}{method} }}"));
         assert!(
-            !ok && text.contains(&format!("minimal counterexample: {shown}")),
+            !ok && text.contains(&format!("minimal counterexample: {expected}")),
             "{name}: {text}"
         );
     }
 }
 
 #[test]
-fn a_function_is_given_where_one_is_asked_for() {
+fn generates_function_arguments() {
     let program = r#"
 pub struct Opaque(pub u64);
 pub struct Page { id: u64, text: String }
@@ -208,7 +208,7 @@ fn hidden(one: Opaque, once: impl FnOnce(&Opaque, &mut Vec<u8>)) -> u8 ensures r
 fn lends(f: impl Fn(&str) -> &str) ensures true { f("a"); }
 fn lends_mut(f: impl Fn(&mut u64) -> &mut u64) ensures true { let mut x = 1; f(&mut x); }
 "#;
-    let (ok, text) = tested("functions", program);
+    let (ok, text) = run_test("functions", program);
     for name in ["Page::same", "twice", "bounded", "kept", "hidden"] {
         assert!(
             text.contains(&format!("PASS {name} (1000 cases")),
@@ -220,15 +220,16 @@ fn lends_mut(f: impl Fn(&mut u64) -> &mut u64) ensures true { let mut x = 1; f(&
         "lends: {text}"
     );
     assert!(
-        ok && text.contains("SKIPPED lends_mut: there is no way to make a `&mut u64`"),
+        ok && text.contains("SKIPPED lends_mut: cannot generate a value of type `&mut u64`"),
         "{text}"
     );
-    // It does not always give the same, and is said as simply as it can be.
-    for (name, function, shown) in [
+    // A generated function may return different values for different arguments, and is shown in its
+    // simplest form.
+    for (name, function, expected) in [
         (
             "differs",
             "fn differs(f: impl Fn(u8) -> u8) -> bool ensures result { f(1) == f(2) }",
-            "f=|..| /* another for other arguments */",
+            "f=|..| /* a different value for other arguments */",
         ),
         (
             "small",
@@ -241,16 +242,16 @@ fn lends_mut(f: impl Fn(&mut u64) -> &mut u64) ensures true { let mut x = 1; f(&
             "p=Page::new(\"\", |..| 1)",
         ),
     ] {
-        let (ok, text) = tested(name, &format!("{program}{function}"));
+        let (ok, text) = run_test(name, &format!("{program}{function}"));
         assert!(
-            !ok && text.contains(&format!("minimal counterexample: {shown}")),
+            !ok && text.contains(&format!("minimal counterexample: {expected}")),
             "{name}: {text}"
         );
     }
 }
 
 #[test]
-fn a_type_is_put_for_each_parameter() {
+fn substitutes_concrete_types_for_type_parameters() {
     let program = r#"
 use std::collections::BTreeMap;
 use std::fmt::{Debug, Display};
@@ -287,7 +288,7 @@ fn long<'a>(a: Option<&'a str>, b: Option<&Name>) -> usize ensures result <= 100
 fn grid<const N: usize>(all: Grid<N>, some: [u8; N]) -> usize requires N > 2 ensures result == N { let _ = some; all.0.len() }
 fn said(a: impl Display + Clone, b: &impl Into<String>) -> String ensures !result.is_empty() { let _ = b; format!("{a}!") }
 "#;
-    let (ok, text) = tested("generic", program);
+    let (ok, text) = run_test("generic", program);
     for name in [
         "Page::first",
         "Reader::name",
@@ -307,17 +308,17 @@ fn said(a: impl Display + Clone, b: &impl Into<String>) -> String ensures !resul
     }
     assert!(ok, "{text}");
     let last = "fn last(r: &Reader<'_, u8>, p: Page<char>) -> bool ensures result { r.line.marks.len() + p.total < 2 }";
-    let (ok, text) = tested("generic-fails", &format!("{program}{last}"));
-    let shown =
+    let (ok, text) = run_test("generic-fails", &format!("{program}{last}"));
+    let expected =
         "r=Reader::new(Line { text: \"\", marks: [0], of: None }, 0), p=Page::whole(['a']))";
     assert!(
-        !ok && text.contains(&format!("minimal counterexample: {shown}")),
+        !ok && text.contains(&format!("minimal counterexample: {expected}")),
         "{text}"
     );
 }
 
 #[test]
-fn a_type_there_is_no_way_to_is_said() {
+fn type_that_cannot_be_constructed_is_reported() {
     let program = r#"
 pub struct Closed(u64);
 pub struct Holds { pub closed: Closed }
@@ -335,19 +336,19 @@ fn f(_: Any) ensures true {}
 unsafe fn g(_: u64) ensures true {}
 fn h(n: u64) -> bool ensures result == (n > 5) { n > 5 }
 "#;
-    let (ok, text) = tested("none", program);
-    for said in [
-        "SKIPPED a: there is no way to make a `Holds`: it needs a `Closed`",
-        "SKIPPED b: there is no way to make a `Endless`: to make one takes another",
-        "SKIPPED c: there is no way to make a `Lent`: `Lent` takes a `&'static mut u64`",
-        "SKIPPED d: the constructors of `Never` refused all they were given",
-        "SKIPPED e: there is no way to make a `dyn Send`",
+    let (ok, text) = run_test("none", program);
+    for expected in [
+        "SKIPPED a: cannot generate a value of type `Holds`: it requires a `Closed`",
+        "SKIPPED b: cannot generate a value of type `Endless`: it is recursive and has no base case",
+        "SKIPPED c: cannot generate a value of type `Lent`: constructor `Lent` takes a `&'static mut u64`",
+        "SKIPPED d: every constructor call of `Never` failed on the generated inputs",
+        "SKIPPED e: cannot generate a value of type `dyn Send`",
         "SMOKE f (1000 cases",
         "SKIPPED g: it is `unsafe`",
-        // What a function gives is no verdict, where nobody called it a property.
+        // A `bool` return value is not a verdict unless the function is a `#[property]`.
         "PASS h (1000 cases",
     ] {
-        assert!(text.contains(said), "{said}: {text}");
+        assert!(text.contains(expected), "{expected}: {text}");
     }
     assert!(ok, "{text}");
 }
@@ -391,7 +392,7 @@ fn with_val_ref_fn<'a>(x: u64, f: &impl Fn(u64) -> &'a u64) -> u64
     *f(x)
 }
 "#;
-    let (ok, text) = tested("result-and-ref-fn", program);
+    let (ok, text) = run_test("result-and-ref-fn", program);
     for name in [
         "Tag::len",
         "with_io_result",

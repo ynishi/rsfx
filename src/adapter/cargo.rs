@@ -7,7 +7,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::adapter::cargo_manifest::{self, UNIT, Unit, UnitManifest};
 use crate::adapter::rustc::{TEST, read_cfg};
 use crate::app::port::{ExecOutput, RustCompiler};
-use crate::domain::cfg::On;
+use crate::domain::cfg::CfgSet;
 use crate::domain::cfg_ways::Package;
 
 /// `RustCompiler` adapter that delegates compilation to `cargo` using dependencies
@@ -38,15 +38,15 @@ impl CargoRustc {
         let pkg_dir = work_dir.join("rsfx_cargo_pkg");
         fs::create_dir_all(&pkg_dir)?;
 
-        let made = UnitManifest::new(&manifest_abs, &rust_abs, unit)?;
+        let unit_manifest = UnitManifest::new(&manifest_abs, &rust_abs, unit)?;
         let gen_manifest = pkg_dir.join("Cargo.toml");
-        fs::write(&gen_manifest, made.text)?;
+        fs::write(&gen_manifest, unit_manifest.text)?;
 
         // Reuse the project's Cargo.lock if present so dependency resolution stays offline/pinned.
         let lock_dst = pkg_dir.join("Cargo.lock");
-        if made.lock_file.is_file() && !lock_dst.exists() {
-            fs::copy(&made.lock_file, &lock_dst)
-                .with_context(|| format!("failed to copy {}", made.lock_file.display()))?;
+        if unit_manifest.lock_file.is_file() && !lock_dst.exists() {
+            fs::copy(&unit_manifest.lock_file, &lock_dst)
+                .with_context(|| format!("failed to copy {}", unit_manifest.lock_file.display()))?;
         }
 
         let target_dir = work_dir.join("cargo-target");
@@ -141,13 +141,13 @@ impl RustCompiler for CargoRustc {
         self.build_internal("rustc", rust_file, output_bin, Unit::Test, &TEST)
     }
 
-    fn test_cfg(&self, work_dir: &Path) -> Result<On> {
+    fn test_cfg(&self, work_dir: &Path) -> Result<CfgSet> {
         let rust_file = work_dir.join("rsfx_cfg.rs");
         fs::create_dir_all(work_dir)?;
         fs::write(&rust_file, "fn main() {}\n")
             .with_context(|| format!("failed to write {}", rust_file.display()))?;
         let (gen_manifest, target_dir) = self.prepare_package(&rust_file, work_dir, Unit::Test)?;
-        // What `cargo` is told by its configuration counts, too.
+        // Ask through `cargo`, so that the flags from its configuration count, too.
         let out = Command::new("cargo")
             .args(["rustc", "--example", UNIT, "--manifest-path"])
             .arg(&gen_manifest)
