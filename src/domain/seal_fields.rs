@@ -46,7 +46,7 @@ use syn::{Expr, Pat};
 use crate::domain::ast::{About, Diagnostic, FnDecl, Item, Program, SealedField, Span};
 use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
-use crate::domain::flow::{Matches, macro_args, matches_args};
+use crate::domain::macro_args::{MacroArgs, Matches, macro_args, matches_args, std_macro};
 use crate::domain::macros::is_quote;
 use crate::domain::no_alloc::ProgramReturns;
 use crate::domain::parser::{is_seal_fields, seal_fields};
@@ -651,30 +651,8 @@ enum Part {
 }
 
 /// Whether this macro of the standard library takes only expressions, no patterns.
-fn takes_values(name: &str) -> bool {
-    matches!(
-        name,
-        "vec"
-            | "format"
-            | "print"
-            | "println"
-            | "eprint"
-            | "eprintln"
-            | "write"
-            | "writeln"
-            | "format_args"
-            | "dbg"
-            | "panic"
-            | "todo"
-            | "unimplemented"
-            | "unreachable"
-            | "assert"
-            | "assert_eq"
-            | "assert_ne"
-            | "debug_assert"
-            | "debug_assert_eq"
-            | "debug_assert_ne"
-    )
+pub(crate) fn takes_values(name: &str) -> bool {
+    std_macro(name).is_some_and(|known| known.args == MacroArgs::Values)
 }
 
 impl<'ast> Visit<'ast> for Scan<'_> {
