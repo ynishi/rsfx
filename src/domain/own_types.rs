@@ -558,7 +558,6 @@ impl<'a> OwnTypes<'a> {
                     ("Box" | "Rc" | "Arc", 1) | ("Result", 2) => optional,
                     ("Result", 1) if is_io_result => optional,
                     ("Duration" | "PathBuf", 0) => return Ok(()),
-                    ("u128" | "i128", _) => return none(),
                     (name, 0) if PRELUDE.contains(&name) => return Ok(()),
                     _ => return none(),
                 };

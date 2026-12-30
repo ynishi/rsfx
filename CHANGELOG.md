@@ -8,6 +8,10 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- `rsfx test` generates `u128` and `i128` values over their full range, so a function that takes one, or a type that contains one, is no longer `SKIPPED` and may now fail (#82).
+
 ### Changed
 
 - Messages, the guide, and `--help` use established technical terms. Scripts that match message texts need an update; codes and `--json` fields are unchanged (#81).

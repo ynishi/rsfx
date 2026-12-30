@@ -91,9 +91,13 @@ struct __RsfxInputs<'n> {
     rng: __RsfxRng,
     /// The numeric literals of the property.
     ints: &'n [i128],
+    /// The integer literals above `u64::MAX`.
+    wide_ints: &'n [u128],
     floats: &'n [f64],
     /// The values generated so far in this case: a later one may repeat one or be next to it.
     previous_ints: Vec<i128>,
+    /// Those of them above `i128::MAX`.
+    previous_wide_ints: Vec<u128>,
     previous_floats: Vec<f64>,
     previous_texts: Vec<String>,
     /// The same for the values of the program's own types, by the type.
@@ -112,8 +116,8 @@ struct __RsfxInputs<'n> {
 }
 
 impl<'n> __RsfxInputs<'n> {
-    fn new(seed: u64, ints: &'n [i128], floats: &'n [f64]) -> Self {
-        Self { rng: __RsfxRng::new(seed), ints, floats, previous_ints: Vec::new(), previous_floats: Vec::new(), previous_texts: Vec::new(), previous_values: Vec::new(), depth: 0, formatted: false, format: None, last_format: None, budget: 2000, failed_type: "" }
+    fn new(seed: u64, ints: &'n [i128], wide_ints: &'n [u128], floats: &'n [f64]) -> Self {
+        Self { rng: __RsfxRng::new(seed), ints, wide_ints, floats, previous_ints: Vec::new(), previous_wide_ints: Vec::new(), previous_floats: Vec::new(), previous_texts: Vec::new(), previous_values: Vec::new(), depth: 0, formatted: false, format: None, last_format: None, budget: 2000, failed_type: "" }
     }
 
     fn below(&mut self, n: u64) -> u64 {
@@ -160,7 +164,7 @@ impl<'n> __RsfxInputs<'n> {
             13 => [most, most - 1, most / 2, most / 2 + 1, least, least + 1][self.below(6) as usize],
             14..=15 if !self.previous_ints.is_empty() => {
                 let at = self.below(self.previous_ints.len() as u64) as usize;
-                self.previous_ints[at] + self.between(-1, 1)
+                self.previous_ints[at].saturating_add(self.between(-1, 1))
             }
             _ if self.ints.is_empty() => sign * self.any_length(),
             16..=17 => {
@@ -172,6 +176,93 @@ impl<'n> __RsfxInputs<'n> {
                 sign * self.ints[at].saturating_add(self.between(-1, 1))
             }
         }
+    }
+
+    /// Returns a 128-bit integer as whether it is negative and its magnitude. `least` is the
+    /// magnitude of the `MIN` of the type, `most` its `MAX`.
+    fn wide_int(&mut self, attempt: usize, least: u128, most: u128) -> (bool, u128) {
+        let first = [(false, 0), (false, 1), (false, most), (least > 0, least)];
+        let (negative, size) = match first.get(attempt) {
+            Some(edge) => *edge,
+            None => {
+                let (negative, size) = self.any_wide_int(least, most);
+                (negative, size.min(if negative { least } else { most }))
+            }
+        };
+        // `MIN` of `i128` is the only negative value whose magnitude is not an `i128`.
+        match i128::try_from(size) {
+            _ if negative => self.previous_ints.push((size as i128).wrapping_neg()),
+            Ok(value) => self.previous_ints.push(value),
+            Err(_) => self.previous_wide_ints.push(size),
+        }
+        (negative, size)
+    }
+
+    fn any_wide_int(&mut self, least: u128, most: u128) -> (bool, u128) {
+        let negative = least > 0 && self.below(2) == 0;
+        let previous = self.previous_ints.len() + self.previous_wide_ints.len();
+        let literals = self.ints.len() + self.wide_ints.len();
+        let size = match self.below(20) {
+            0..=3 => u128::from(self.below(11)),
+            4..=9 => u128::from(self.below(1000)),
+            10..=12 => self.any_wide_length(),
+            13 => {
+                let lowest = if least > 0 { [(true, least), (true, least - 1)] } else { [(false, 0), (false, 1)] };
+                let edges = [(false, most), (false, most - 1), (false, most / 2), (false, most / 2 + 1), lowest[0], lowest[1]];
+                return edges[self.below(6) as usize];
+            }
+            14..=15 if previous > 0 => {
+                let at = self.below(previous as u64) as usize;
+                let (negative, size) = match self.previous_ints.get(at) {
+                    Some(value) => (*value < 0, value.unsigned_abs()),
+                    None => (false, self.previous_wide_ints[at - self.previous_ints.len()]),
+                };
+                return (negative, self.next_to(size));
+            }
+            _ if literals == 0 => self.any_wide_length(),
+            16..=17 => {
+                let (a, b) = (self.below(literals as u64), self.below(literals as u64));
+                let (a, b) = (self.literal(a as usize), self.literal(b as usize));
+                let (low, high) = (a.min(b), a.max(b));
+                let any = self.next_u128();
+                // The width does not fit a `u128` if the two are its whole range.
+                (high - low).checked_add(1).map_or(any, |width| low + any % width)
+            }
+            _ => {
+                let at = self.below(literals as u64) as usize;
+                let literal = self.literal(at);
+                self.next_to(literal)
+            }
+        };
+        (negative, size)
+    }
+
+    /// Returns the integer literal at `at`, counting those above `u64::MAX` last.
+    fn literal(&self, at: usize) -> u128 {
+        match self.ints.get(at) {
+            Some(int) => int.unsigned_abs(),
+            None => self.wide_ints[at - self.ints.len()],
+        }
+    }
+
+    /// Returns `size` or a number next to it.
+    fn next_to(&mut self, size: u128) -> u128 {
+        match self.between(-1, 1) {
+            -1 => size.saturating_sub(1),
+            1 => size.saturating_add(1),
+            _ => size,
+        }
+    }
+
+    fn next_u128(&mut self) -> u128 {
+        let high = u128::from(self.rng.next_u64());
+        high << 64 | u128::from(self.rng.next_u64())
+    }
+
+    /// Returns a number with a random bit length of up to 128.
+    fn any_wide_length(&mut self) -> u128 {
+        let bits = self.below(129);
+        if bits == 0 { 0 } else { self.next_u128() >> (128 - bits) }
     }
 
     /// Returns a float of up to about a thousand, or near the literals of the property: large floats
@@ -209,27 +300,13 @@ impl<'n> __RsfxInputs<'n> {
     }
 }
 
-/// Returns the shrink candidates of a number, the smallest first: shrinking then halves the
-/// distance to the smallest failing value.
-fn __rsfx_shrink_int(n: i128) -> Vec<i128> {
-    let mut all = Vec::new();
-    if n < 0 {
-        all.extend(n.checked_neg());
-    }
-    let mut less = n;
-    while less != 0 {
-        all.push(n - less);
-        less /= 2;
-    }
-    all
-}
-
-
 /// How a value is constructed. The runner keeps, shrinks, and shows this tree, because the value
 /// itself may implement neither `Clone` nor `Debug`.
 #[derive(Clone, Debug, PartialEq)]
 enum __RsfxTree {
     Int(i128),
+    /// A `u128`, which an `i128` cannot hold.
+    Uint(u128),
     Float(f64),
     Text(String),
     /// The elements of a tuple, a list or an `Option`.
@@ -311,7 +388,7 @@ fn __rsfx_simplest<T: __RsfxGen>(first_method: usize) -> Vec<__RsfxTree> {
     }
     // An empty entry for recursive calls while the values are generated.
     __RSFX_SIMPLEST.with(|all| all.borrow_mut().insert(of, Vec::new()));
-    let values = (0..first_method.min(8)).filter_map(|attempt| T::sample(&mut __RsfxInputs::new(1, &[], &[]), attempt));
+    let values = (0..first_method.min(8)).filter_map(|attempt| T::sample(&mut __RsfxInputs::new(1, &[], &[], &[]), attempt));
     let mut values: Vec<__RsfxTree> = values.collect();
     values.sort_by_key(__RsfxTree::size);
     __RSFX_SIMPLEST.with(|all| all.borrow_mut().insert(of, values.clone()));
@@ -497,25 +574,61 @@ trait __RsfxGen: Sized {
     fn show(tree: &__RsfxTree) -> String;
 }
 
+/// A value of an integer type of up to 64 bits.
+macro_rules! __rsfx_narrow_int {
+    ($inputs:ident, $attempt:ident, $ty:ty) => {
+        $inputs.int($attempt, <$ty>::MIN as i128, <$ty>::MAX as i128)
+    };
+}
+
+macro_rules! __rsfx_i128 {
+    ($inputs:ident, $attempt:ident, $ty:ty) => {{
+        let (negative, size) = $inputs.wide_int($attempt, <$ty>::MIN.unsigned_abs(), <$ty>::MAX as u128);
+        let value = size as $ty;
+        if negative { value.wrapping_neg() } else { value }
+    }};
+}
+
+macro_rules! __rsfx_u128 {
+    ($inputs:ident, $attempt:ident, $ty:ty) => {
+        $inputs.wide_int($attempt, 0, <$ty>::MAX).1
+    };
+}
+
+/// Implements `__RsfxGen` for integer types: `$sample` generates a value, and the tree holds it in
+/// `$variant`.
 macro_rules! __rsfx_ints {
-    ($($ty:ty)*) => { $(
+    ($variant:ident, $sample:ident, $($ty:ty)*) => { $(
         impl __RsfxGen for $ty {
             fn sample(inputs: &mut __RsfxInputs<'_>, attempt: usize) -> Option<__RsfxTree> {
-                Some(__RsfxTree::Int(inputs.int(attempt, <$ty>::MIN as i128, <$ty>::MAX as i128)))
+                Some(__RsfxTree::$variant($sample!(inputs, attempt, $ty)))
             }
+            /// The smallest candidate comes first: shrinking then halves the distance to the
+            /// smallest failing value.
+            #[allow(unused_comparisons)]
             fn shrink(tree: &__RsfxTree) -> Vec<__RsfxTree> {
-                let __RsfxTree::Int(n) = tree else { return Vec::new() };
-                let fits = |n: &i128| <$ty>::try_from(*n).is_ok();
-                __rsfx_shrink_int(*n).into_iter().filter(fits).map(__RsfxTree::Int).collect()
+                let Some(n) = Self::build(tree) else { return Vec::new() };
+                let mut all = Vec::new();
+                if n < 0 {
+                    all.extend(n.checked_neg());
+                }
+                let mut less = n;
+                while less != 0 {
+                    all.push(n - less);
+                    less /= 2;
+                }
+                all.into_iter().map(|n| __RsfxTree::$variant(n as _)).collect()
             }
             fn build(tree: &__RsfxTree) -> Option<Self> {
-                match tree { __RsfxTree::Int(n) => <$ty>::try_from(*n).ok(), _ => None }
+                match tree { __RsfxTree::$variant(n) => <$ty>::try_from(*n).ok(), _ => None }
             }
             fn show(tree: &__RsfxTree) -> String { __rsfx_debug::<Self>(tree) }
         }
     )* };
 }
-__rsfx_ints!(u8 u16 u32 u64 usize i8 i16 i32 i64 isize);
+__rsfx_ints!(Int, __rsfx_narrow_int, u8 u16 u32 u64 usize i8 i16 i32 i64 isize);
+__rsfx_ints!(Int, __rsfx_i128, i128);
+__rsfx_ints!(Uint, __rsfx_u128, u128);
 
 fn __rsfx_debug<T: __RsfxGen + std::fmt::Debug>(tree: &__RsfxTree) -> String {
     T::build(tree).map(|value| format!("{value:?}")).unwrap_or_default()
@@ -786,7 +899,7 @@ impl<R: __RsfxGen> __RsfxFn<R> {
             for byte in keys.iter().flat_map(|key| key.bytes().chain([0xff])) {
                 hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01B3);
             }
-            let mut inputs = __RsfxInputs::new(hash, &[], &[]);
+            let mut inputs = __RsfxInputs::new(hash, &[], &[], &[]);
             // A large depth keeps the return value small.
             inputs.depth = 2;
             R::build(&R::sample(&mut inputs, 9)?)
@@ -881,6 +994,7 @@ struct __RsfxProperty<'a> {
     cases: usize,
     seed: u64,
     ints: &'a [i128],
+    wide_ints: &'a [u128],
     floats: &'a [f64],
     /// Its `requires` clauses, as written.
     requires: &'a str,
@@ -1003,7 +1117,7 @@ fn __rsfx_test(property: &__RsfxProperty<'_>) -> Result<bool, String> {
     for attempt in 0..cases.saturating_mul(50) {
         if passed >= cases || (generated == 0 && attempt >= 100) { break; }
         let case = rng.next_u64();
-        let mut inputs = __RsfxInputs::new(case, property.ints, property.floats);
+        let mut inputs = __RsfxInputs::new(case, property.ints, property.wide_ints, property.floats);
         let trees: Option<Vec<__RsfxTree>> = property.args.iter().map(|arg| (arg.sample)(&mut inputs, attempt)).collect();
         let Some(mut trees) = trees else {
             failed_type = inputs.failed_type;
