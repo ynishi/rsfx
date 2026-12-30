@@ -163,6 +163,14 @@ fn excluded_code_in_the_arguments_of_a_standard_macro_is_not_checked() {
             "",
         ),
         (
+            // The pattern cannot be parsed as an expression.
+            "matches_binding",
+            "mod other { pub const K: u32 = 1; }\n#[deps()]\nmod app {\n\
+             pub struct P { pub a: u32, #[cfg(any())] pub b: u32 }\n\
+             pub fn f(p: &P) -> bool { matches!(p, q @ P { a: 1, #[cfg(any())] b: crate::other::K } if q.a == 1) }\n}",
+            "",
+        ),
+        (
             "match_pattern",
             "mod other { pub const K: u32 = 1; }\n#[deps()]\nmod app {\n\
              pub struct P { pub a: u32, #[cfg(any())] pub b: u32 }\n\
@@ -539,6 +547,21 @@ fn a_macro_that_may_not_be_the_standard_one_is_not_treated_as_it() {
             "E0101",
         ),
         (
+            "own_renamed_to_a_raw_name",
+            "mod m { macro_rules! drop_attr { ({ #[$m:meta] $b:block $e:expr }) => {{ $b $e }}; } pub(crate) use drop_attr; }\n\
+             use m::drop_attr as r#dbg;\n\
+             fn f(n: u32) -> u32 with { Console } { dbg!({ #[cfg(any())] { now(); } n }) }",
+            "E0101",
+        ),
+        (
+            "own_name_imported_by_a_use_that_cannot_be_read",
+            "mod m { macro_rules! drop_attr { ({ #[$m:meta] $b:block $e:expr }) => {{ $b $e }}; } pub(crate) use drop_attr; }\n\
+             mod a { macro_rules! id { ($e:expr) => { $e }; } pub(crate) use id; }\n\
+             macro_rules! bring { ($p:path, $n:ident, $e:expr) => {{ use $p as $n; $e }}; }\n\
+             fn f(n: u32) -> u32 with {} { bring!(crate::m::drop_attr, id, id!({ #[cfg(any())] { now(); } n })) }",
+            "E0101",
+        ),
+        (
             "own_renamed",
             "mod m { macro_rules! drop_attr { ({ #[$m:meta] $b:block $e:expr }) => {{ $b $e }}; } pub(crate) use drop_attr; }\n\
              use m::drop_attr as dbg;\n\
@@ -563,7 +586,102 @@ fn a_macro_that_may_not_be_the_standard_one_is_not_treated_as_it() {
              fn f(n: u32) -> u32 with {} { def!(); vec!({ #[cfg(any())] { now(); } n }) }",
             "E0101",
         ),
+        (
+            "use_in_std_args",
+            "mod m { macro_rules! drop_attr { ({ #[$m:meta] $b:block $e:expr }) => {{ $b $e }}; } pub(crate) use drop_attr as dbg; }\n\
+             fn f() -> u32 with { Console } { std::convert::identity(vec![{ use crate::m::dbg; dbg!({ #[cfg(any())] { crate::now(); } 1u32 }) }][0]) }",
+            "E0101",
+        ),
+        (
+            "use_in_own_args",
+            "ID\nmod m { macro_rules! drop_attr { ({ #[$m:meta] $b:block $e:expr }) => {{ $b $e }}; } pub(crate) use drop_attr as dbg; }\n\
+             fn f() -> u32 with { Console } { id!({ use crate::m::dbg; dbg!({ #[cfg(any())] { crate::now(); } 1u32 }) }) }",
+            "E0101",
+        ),
+        (
+            "use_in_expansion",
+            "mod m { macro_rules! drop_attr { ({ #[$m:meta] $b:block $e:expr }) => {{ $b $e }}; } pub(crate) use drop_attr as dbg; }\n\
+             macro_rules! imp { () => {{ use crate::m::dbg; dbg!({ #[cfg(any())] { crate::now(); } 1u32 }) }}; }\n\
+             fn f() -> u32 with { Console } { imp!() }",
+            "E0101",
+        ),
     ]);
+}
+
+#[test]
+fn a_use_in_a_macro_counts_only_as_far_as_it_may_apply() {
+    const M: &str = "mod m { macro_rules! drop_attr { ({ #[$m:meta] $b:block $e:expr }) => {{ $b $e }}; } \
+                     pub(crate) use drop_attr; }\n";
+    const CALL: &str = "dbg!({ #[cfg(any())] { crate::now(); } 1u32 })";
+    const FORMAT: &str = "format!(\"{}\", { #[cfg(any())] { now(); } n })";
+    let cases = [
+        (
+            "use_of_a_fragment",
+            format!(
+                "{M}macro_rules! imp {{ ($p:path, $n:ident) => {{ use $p as $n; }}; }}\n\
+                 fn f() -> u32 with {{ Console }} {{ imp!(crate::m::drop_attr, dbg); {CALL} }}"
+            ),
+            "E0101",
+        ),
+        (
+            // The `use` is one of `g`, and `f` calls the macro that drops the attribute.
+            "use_in_another_function",
+            format!(
+                "ID\nmacro_rules! dbg {{ ({{ #[$m:meta] $b:block $e:expr }}) => {{{{ $b $e }}}}; }}\n\
+                 fn g() -> u32 with {{ Console }} {{ id!({{ use std::dbg; 1u32 }}) }}\n\
+                 fn f() -> u32 with {{ Console }} {{ {CALL} }}"
+            ),
+            "E0101",
+        ),
+        (
+            "use_of_std_in_args",
+            format!(
+                "ID\nfn f(n: u32) -> String with {{}} {{ id!({{ use std::format; {FORMAT} }}) }}"
+            ),
+            "",
+        ),
+        (
+            "use_bound_in_args",
+            format!(
+                "ID\nfn f(n: u32) -> String with {{}} {{ \
+                 id!({{ fn g<'a>(x: &'a u32) -> impl Sized + use<'a> {{ x }} let _ = g(&n); {FORMAT} }}) }}"
+            ),
+            "",
+        ),
+    ];
+    let cases = cases.each_ref();
+    assert_all(&cases.map(|(name, items, expected)| (*name, items.as_str(), *expected)));
+}
+
+#[test]
+fn a_macro_that_is_defined_in_excluded_code_does_not_shadow_another() {
+    const RULES: &str = "({ #[$m:meta] $b:block $e:expr }) => {{ $b $e }}";
+    const CALL: &str = "vec![{ #[cfg(any())] { now(); } n }].len()";
+    let mut cases = Vec::new();
+    for (name, pred, expected) in [("excluded", "any()", ""), ("kept", "all()", "E0101")] {
+        cases.push((
+            format!("definition_{name}"),
+            format!(
+                "fn f(n: u32) -> usize with {{}} {{ \
+                 std::assert!({{ #[cfg({pred})] macro_rules! vec {{ {RULES}; }} {CALL} == 1 }}); 1 }}"
+            ),
+            expected,
+        ));
+        cases.push((
+            format!("definition_by_call_{name}"),
+            format!(
+                "macro_rules! def {{ () => {{ macro_rules! vec {{ {RULES}; }} }}; }}\n\
+                 fn f(n: u32) -> usize with {{}} {{ \
+                 std::assert!({{ #[cfg({pred})] def!(); {CALL} == 1 }}); 1 }}"
+            ),
+            expected,
+        ));
+    }
+    let cases: Vec<_> = cases
+        .iter()
+        .map(|(name, items, expected)| (name.as_str(), items.as_str(), *expected))
+        .collect();
+    assert_all(&cases);
 }
 
 #[test]

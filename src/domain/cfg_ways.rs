@@ -26,6 +26,7 @@
 //! A `compile_error!` in arguments counts only if the macro is certain to compile it, one of the
 //! standard library: a configuration too many is only checked in vain, and one too few hides errors.
 
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::rc::Rc;
@@ -434,16 +435,15 @@ impl<'a> ConflictVisitor<'a> {
         let enclosing = self.text.pred(mac);
         let preds = cfg_strip::nested(&in_args).map(|(_, _, pred)| enclosing.and(&pred));
         self.collected.preds.extend(preds);
+        let defined = LazyCell::new(|| macro_names(mac.tokens.clone()));
         let is_standard = |inner: &syn::Macro| {
-            let path = names_of(&inner.path);
-            let kind = self.macros.kind_of(&BodyCall {
-                path: &path,
+            let call = BodyCall {
+                path: &names_of(&inner.path),
                 args: &inner.tokens,
                 module: self.text.module,
                 local: &self.local,
-            });
-            let is_shadowed = || matches!(path.as_slice(), [name] if macro_names(mac.tokens.clone()).contains(name));
-            matches!(kind, MacroKind::Standard) && !is_shadowed()
+            };
+            matches!(self.macros.kind_of(&call, &defined), MacroKind::Standard)
         };
         for error in cfg_args::compile_errors(mac, &is_standard) {
             let pred = self.text.pred_with(&error, &in_args);

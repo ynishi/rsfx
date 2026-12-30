@@ -74,6 +74,16 @@ pub fn std_macro(name: &str) -> Option<&'static StdMacro> {
     STD_MACROS.iter().find(|known| known.name == name)
 }
 
+/// Whether the macro of the standard library with this name takes a value and a pattern.
+pub fn takes_pattern(name: &str) -> bool {
+    std_macro(name).is_some_and(|known| known.args == MacroArgs::Pattern)
+}
+
+/// Whether the macro of the standard library with this name does not take its arguments as code.
+pub fn takes_no_code(name: &str) -> bool {
+    name == "stringify"
+}
+
 /// `matches!(value, pattern if guard)`
 pub struct Matches {
     pub value: Expr,
@@ -98,7 +108,7 @@ pub fn matches_args(mac: &syn::Macro) -> Option<Matches> {
 
 /// The expressions among a macro's arguments (`None`: they cannot be parsed as expressions).
 pub fn macro_args(name: &str, mac: &syn::Macro) -> Option<Vec<Expr>> {
-    if name == "matches" {
+    if takes_pattern(name) {
         let Matches { value, guard, .. } = matches_args(mac)?;
         return Some(std::iter::once(value).chain(guard).collect());
     }

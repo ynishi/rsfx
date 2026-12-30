@@ -19,6 +19,7 @@
 //! ([`KnownCfg::excludes`]). Processed are the calls in the position of an expression, a statement
 //! or a pattern, and not those in a contract.
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -32,7 +33,7 @@ use crate::domain::body::{parse_body, take_blocks};
 use crate::domain::cfg::KnownCfg;
 use crate::domain::cfg_strip::{CfgCollector, CfgRanges, CfgSpans, blank_ranges, without_ranges};
 use crate::domain::changes::{IN_IMPL, in_impl};
-use crate::domain::macro_args::{Matches, macro_args, matches_args};
+use crate::domain::macro_args::{Matches, macro_args, matches_args, takes_pattern};
 use crate::domain::macros::{BodyCall, Definition, MacroKind, Macros};
 use crate::domain::symbols::{names_of, submodule};
 
@@ -48,7 +49,7 @@ enum ReadArgs {
 impl ReadArgs {
     fn of(mac: &syn::Macro) -> Self {
         let name = names_of(&mac.path).pop().unwrap_or_default();
-        if name == "matches"
+        if takes_pattern(&name)
             && let Some(matches) = matches_args(mac)
         {
             return Self::Matches(Box::new(matches));
@@ -237,12 +238,14 @@ impl<'a> Calls<'a> {
         if self.is_excluded(mac) {
             return;
         }
-        let kind = self.macros.kind_of(&BodyCall {
+        let call = BodyCall {
             path: &names_of(&mac.path),
             args: &mac.tokens,
             module: self.module,
             local: &self.local,
-        });
+        };
+        // The macros of the text are in `local` as far as they are in scope.
+        let kind = self.macros.kind_of(&call, &BTreeSet::new());
         match kind {
             MacroKind::Standard => {
                 let args = ReadArgs::of(mac);
