@@ -31,7 +31,10 @@ const NO_CONTRACT: OptOutRule = OptOutRule {
 ///   redundant with a substantive contract, or duplicated
 ///
 /// The program is given expanded. Checked are the functions and the methods that rsfx parses, and
-/// those that a macro of the program expands to, except the default methods of a trait.
+/// those among the expansions of macros that it would parse if they were written there
+/// ([`Placed::is_parsed_function`]). Not checked, whether written or generated: a function with an
+/// ABI (`extern "C" fn`), a default method of a trait, a method in the `impl` of a trait (unless
+/// the `impl` is written with the syntax of rsfx), and the value of a `const` or a `static`.
 ///
 /// [`deps`](crate::domain::deps) checks `#[deps(..)]`.
 pub fn check_module_contracts(
@@ -69,13 +72,10 @@ pub fn check_module_contracts(
     );
 }
 
-/// Whether it is a function or a method that a macro of the program expands to. As in written code,
-/// a default method of a trait and the value of a `const` or a `static` are not checked.
+/// Whether a macro of the program expands to it, and it is a function that is checked in written
+/// code.
 fn is_expanded_function(placed: &Placed<'_>) -> bool {
-    placed.expanded_from.is_some()
-        && !placed.nameless
-        && !placed.is_contract
-        && !placed.in_trait_decl
+    placed.expanded_from.is_some() && placed.is_parsed_function
 }
 
 /// Validate `#[owns(...)]` ownership graphs (DAG + unique root) and register non-root child types.

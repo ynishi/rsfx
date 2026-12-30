@@ -125,12 +125,20 @@ pub fn in_part(before: &str, text: &str, behind: &str) -> CfgRanges {
     if !text.contains("cfg") {
         return Vec::new();
     }
+    // Parse errors are reported elsewhere.
+    read_part(before, text, behind).unwrap_or_default()
+}
+
+/// The same as [`in_part`], with the parse error.
+fn read_part(before: &str, text: &str, behind: &str) -> syn::Result<CfgRanges> {
     let (start, end) = (before.len(), before.len() + text.len());
-    in_items(&format!("{before}{text}{behind}"))
-        .into_iter()
-        .filter(|(range, _)| range.start >= start && range.end <= end)
+    let whole = format!("{before}{text}{behind}");
+    let file = syn::parse_file(&whole)?;
+    let all = cfg_ranges(&whole, |collector| collector.visit_file(&file)).into_iter();
+    let within = all.filter(|(range, _)| range.start >= start && range.end <= end);
+    Ok(within
         .map(|(range, pred)| (range.start - start..range.end - start, pred))
-        .collect()
+        .collect())
 }
 
 /// Each range with its own predicate, and with that predicate combined with those of the ranges that
@@ -161,39 +169,54 @@ fn without_excluded(text: &str, cfg_ranges: &CfgRanges, cfg: &KnownCfg) -> Optio
 }
 
 /// Removes from the expansion of a macro the code that `cfg` excludes. `before` and `behind`
-/// complete the expansion into items.
+/// complete the expansion into items. An expansion that does not parse is an error: which of its
+/// code `cfg` excludes is unknown.
 pub fn strip_tokens(
     tokens: TokenStream,
     (before, behind): (&str, &str),
     cfg: &KnownCfg,
-) -> TokenStream {
+) -> syn::Result<TokenStream> {
     let text = tokens.to_string();
-    let stripped = without_excluded(&text, &in_part(before, &text, behind), cfg);
-    let stripped = stripped.and_then(|text| text.parse().ok());
-    stripped.unwrap_or(tokens)
-}
-
-/// The same as [`strip_tokens`], for the expansion of a call in a function body, as a block.
-/// `None`: it has no `#[cfg(..)]`, or does not parse as statements.
-pub fn strip_statements(tokens: &TokenStream, cfg: &KnownCfg) -> Option<TokenStream> {
-    let text = block_text(tokens);
-    let cfg_ranges = in_body(&text);
-    if cfg_ranges.is_empty() {
-        return None;
+    if !text.contains("cfg") {
+        return Ok(tokens);
     }
-    let stripped = without_excluded(&text, &cfg_ranges, cfg);
-    stripped.unwrap_or(text).parse().ok()
+    let cfg_ranges = read_part(before, &text, behind)?;
+    match without_excluded(&text, &cfg_ranges, cfg) {
+        Some(stripped) => Ok(stripped.parse::<TokenStream>()?),
+        None => Ok(tokens),
+    }
 }
 
-/// The predicates in the expansion of a call in a function body, each combined with the enclosing
-/// ones: those that [`strip_statements`] evaluates.
-pub fn preds_in_statements(tokens: &TokenStream) -> Vec<Pred> {
-    let cfg_ranges = in_body(&block_text(tokens));
-    nested(&cfg_ranges).map(|(_, _, pred)| pred).collect()
+/// The expansion of a macro call in a function body.
+pub struct Statements {
+    /// Without the code that the configuration excludes, if one was given.
+    pub code: TokenStream,
+    /// The predicates of its `#[cfg(..)]`s, each combined with the enclosing ones.
+    pub preds: Vec<Pred>,
 }
 
-fn block_text(tokens: &TokenStream) -> String {
-    format!("{{ {tokens} }}")
+/// Evaluates the `#[cfg(..)]`s in the expansion of a macro call in a function body. An expansion
+/// that has a `cfg` and does not parse as statements is an error: which of its code `cfg` excludes
+/// is unknown.
+pub fn strip_statements(
+    tokens: &TokenStream,
+    cfg: Option<&KnownCfg>,
+) -> anyhow::Result<Statements> {
+    let text = format!("{{ {tokens} }}");
+    let mut cfg_ranges = Vec::new();
+    if text.contains("cfg") {
+        let body = parse_body(&text, 1)?;
+        cfg_ranges = self::cfg_ranges(&text, |collector| collector.visit_block(&body.block));
+    }
+    let preds = nested(&cfg_ranges).map(|(_, _, pred)| pred).collect();
+    let stripped = cfg.and_then(|cfg| without_excluded(&text, &cfg_ranges, cfg));
+    let code = match stripped {
+        Some(stripped) => stripped
+            .parse::<TokenStream>()
+            .map_err(|error| anyhow::anyhow!("{error}"))?,
+        None => tokens.clone(),
+    };
+    Ok(Statements { code, preds })
 }
 
 /// The ranges in a member of an `impl` that is not a method.

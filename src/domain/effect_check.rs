@@ -170,7 +170,9 @@ fn not_expanded(call: &Unexpanded) -> Diagnostic {
     );
     let diagnostic = Diagnostic::new(RsfxCode::W0408, message, call.span.line);
     let mut diagnostic = diagnostic.in_file(call.file.as_deref());
-    diagnostic.name_macro(call.expanded_from.as_deref());
+    // The message already names a macro that calls itself.
+    let expanded_from = call.expanded_from.as_deref();
+    diagnostic.name_macro(expanded_from.filter(|name| *name != call.name));
     diagnostic
 }
 

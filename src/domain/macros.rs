@@ -14,8 +14,12 @@
 //! ```
 //!
 //! A call is expanded in item position in a module, and in member position in an `impl`, a `trait`
-//! or an `extern` block. The expansion of a call in a function body is only read for effects and
-//! allocations ([`Macros::configured_call`]).
+//! or an `extern` block.
+//!
+//! A call in a function body or in a contract is only read for effects and allocations. The rules
+//! of its macro are read, all of them, unless a `cfg` is in the call or in a macro that the call may
+//! lead to. Then the code that the call generates is read ([`Macros::code_of_call`]), and
+//! [`Macros::cfgs_in_call`] finds its predicates in the same way.
 //!
 //! ## `#[cfg(..)]`
 //!
@@ -77,7 +81,7 @@
 //!   correct program may be rejected for it. Rename the local in the rule.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::ops::Range;
 
@@ -91,7 +95,7 @@ use crate::domain::ast::{
 };
 use crate::domain::cfg::{KnownCfg, Pred, attrs_of, text_of};
 use crate::domain::cfg_strip::{
-    in_part, nested, of_item, of_module, preds_in_statements, strip_statements, strip_tokens,
+    in_part, nested, of_item, of_module, strip_statements, strip_tokens,
 };
 use crate::domain::symbols::{module_at, names_of, submodule};
 
@@ -104,6 +108,14 @@ const MAX_CALLS: usize = 10_000;
 
 /// The maximum number of times a program is expanded to find the macros that macros define.
 const MAX_ROUNDS: usize = 8;
+
+/// The maximum depth of the calls that a call in a function body leads to: the default
+/// `recursion_limit` of rustc.
+const MAX_BODY_DEPTH: usize = 128;
+
+/// The maximum number of different calls expanded for one call in a function body. Equal calls are
+/// expanded once.
+const MAX_BODY_CALLS: usize = 1_000;
 
 /// Whether the macro quotes its input tokens: they are not code of this program.
 pub fn is_quote(name: &str) -> bool {
@@ -284,62 +296,345 @@ impl Macros {
         all.filter(|one| accepts(&one.module)).collect()
     }
 
-    /// The code that a call in a function body of a macro with these `rules` expands to, without
-    /// what its `#[cfg(..)]`s remove. `None`: no configuration was given, or the expansion has no
-    /// `#[cfg(..)]` or does not parse as statements. The rules themselves are analyzed then.
-    pub fn configured_call(&self, rules: &TokenStream, args: &TokenStream) -> Option<TokenStream> {
-        let cfg = self.cfg.as_ref()?;
-        if !mentions_cfg(rules) && !mentions_cfg(args) {
-            return None;
-        }
-        let tokens = expand(rules.clone(), args.clone()).ok()?;
-        strip_statements(&tokens, cfg)
+    /// Returns the rules of the macro of a call in a function body (`None`: neither the body nor the
+    /// program defines one of its name).
+    pub fn rules_of_call<'a>(&'a self, call: &BodyCall<'a>) -> Option<&'a TokenStream> {
+        let walk = BodyWalk::new(self, call.module, call.local, false);
+        walk.definitions(call.path).into_iter().next()
     }
 
-    /// The predicates that [`Self::configured_call`] may evaluate for a call in a function body and
-    /// for the calls in its expansion. `local` are the macros defined in the body. Every macro of
+    /// Whether a `cfg` is in a call in a function body, or in the rules of a macro that it may lead
+    /// to.
+    pub fn may_reach_cfg(&self, call: &BodyCall<'_>) -> bool {
+        BodyWalk::new(self, call.module, call.local, false).may_reach_cfg(call.path, call.args)
+    }
+
+    /// The code that a call in a function body generates, without what its `#[cfg(..)]`s remove.
+    /// `None`: all the rules of its macro are to be read instead, because
+    ///
+    /// - the call leads to no `cfg`,
+    /// - no configuration was given, and the code depends on it,
+    /// - no rule of the macro matches the call, or
+    /// - the call leads to more than `MAX_BODY_CALLS` calls, or deeper than `MAX_BODY_DEPTH`.
+    pub fn code_of_call(&self, call: &BodyCall<'_>) -> Option<Vec<Generated>> {
+        let mut walk = BodyWalk::new(self, call.module, call.local, false);
+        if walk.definitions(call.path).is_empty() || !walk.may_reach_cfg(call.path, call.args) {
+            return None;
+        }
+        walk.expand(call.path, call.args, 0);
+        walk.expand_nested();
+        let is_every_configuration = self.cfg.is_none() && !walk.preds.iter().all(Pred::is_none);
+        (walk.is_complete && !is_every_configuration).then_some(walk.generated)
+    }
+
+    /// The predicates that [`Self::code_of_call`] may evaluate for a call in a function body and
+    /// for the calls in its arguments. `local` are the macros defined in the body. Every macro of
     /// the name counts: a predicate too many only adds a configuration.
     pub fn cfgs_in_call(&self, call: &syn::Macro, local: &[(String, TokenStream)]) -> Vec<Pred> {
-        let mut preds = Vec::new();
         if self.all.is_empty() && local.is_empty() {
-            return preds;
+            return Vec::new();
         }
-        let mut seen = BTreeSet::new();
-        let mut left = vec![(name_of(call), call.tokens.clone(), 0)];
-        while let Some((name, args, depth)) = left.pop() {
-            let is_new = seen.insert((name.clone(), args.to_string()));
-            if !is_new || depth >= MAX_DEPTH || seen.len() > MAX_CALLS {
-                continue;
+        let path = names_of(&call.path);
+        let local = local.iter().map(|(name, rules)| (name.as_str(), rules));
+        let local: Vec<(&str, &TokenStream)> = local.collect();
+        let mut walk = BodyWalk::new(self, "", &local, true);
+        if walk.may_reach_cfg(&path, &call.tokens) {
+            walk.expand(&path, &call.tokens, 0);
+            walk.without_calls(call.tokens.clone(), 0);
+            walk.expand_nested();
+        }
+        walk.preds
+    }
+}
+
+/// The macros that a function body defines, in order: the name and the rules of each.
+pub type LocalMacros<'a> = &'a [(&'a str, &'a TokenStream)];
+
+/// A macro call in a function body, or in a contract.
+#[derive(Clone, Copy)]
+pub struct BodyCall<'a> {
+    pub path: &'a [String],
+    pub args: &'a TokenStream,
+    pub module: &'a str,
+    pub local: LocalMacros<'a>,
+}
+
+/// A piece of the code that a call in a function body generates.
+pub struct Generated {
+    /// The arguments of the call that expands to this piece: the call itself, or one that it leads
+    /// to.
+    pub args: TokenStream,
+    /// The code, in which `{}` replaces each call that has a piece of its own.
+    pub code: TokenStream,
+}
+
+/// Expands a call in a function body, and the calls in its expansion.
+struct BodyWalk<'a> {
+    macros: &'a Macros,
+    module: &'a str,
+    local: LocalMacros<'a>,
+    /// Whether a call is expanded by every macro of its name, and not only by the one that it
+    /// resolves to.
+    by_every_definition: bool,
+    /// The calls expanded so far: the path and the arguments of each.
+    seen: BTreeSet<(Vec<String>, String)>,
+    /// The expansions whose own calls are not expanded yet, with the depth of their call.
+    left: VecDeque<(Generated, usize)>,
+    generated: Vec<Generated>,
+    /// The predicates in the expansions.
+    preds: Vec<Pred>,
+    /// Whether `generated` has all the code.
+    is_complete: bool,
+}
+
+impl<'a> BodyWalk<'a> {
+    fn new(
+        macros: &'a Macros,
+        module: &'a str,
+        local: LocalMacros<'a>,
+        by_every_definition: bool,
+    ) -> Self {
+        Self {
+            macros,
+            module,
+            local,
+            by_every_definition,
+            seen: BTreeSet::new(),
+            left: VecDeque::new(),
+            generated: Vec::new(),
+            preds: Vec::new(),
+            is_complete: true,
+        }
+    }
+
+    /// The rules of the macros that expand a call. A macro of the body shadows one of the program.
+    fn definitions(&self, path: &[String]) -> Vec<&'a TokenStream> {
+        let macros = self.macros;
+        let local = self.local.iter().rev();
+        let local = local.filter(|(name, _)| matches!(path, [only] if only == name));
+        let local = local.map(|(_, rules)| *rules);
+        if self.by_every_definition {
+            let program = path.last().and_then(|name| macros.all.get(name));
+            let program = program.into_iter().flatten().map(|one| &one.rules);
+            local.chain(program).collect()
+        } else {
+            let mut all = local.chain(macros.rules(path, self.module));
+            all.next().into_iter().collect()
+        }
+    }
+
+    /// [`Macros::may_reach_cfg`]
+    fn may_reach_cfg(&self, path: &[String], args: &TokenStream) -> bool {
+        let mut named = NamedPaths::default();
+        let mut followed = BTreeSet::from([path.to_vec()]);
+        let mut left: Vec<&TokenStream> = self.definitions(path);
+        left.push(args);
+        while !left.is_empty() {
+            if left.iter().any(|tokens| mentions_cfg(tokens)) {
+                return true;
             }
-            let mut add_calls = |code: TokenStream| {
-                let mut calls = Vec::new();
-                calls_in(code, &mut calls);
-                left.extend(
-                    calls
-                        .into_iter()
-                        .map(|(name, args)| (name, args, depth + 1)),
-                );
+            for tokens in left.drain(..) {
+                named.collect(tokens.clone());
+            }
+            let next: Vec<Vec<String>> = named
+                .may_be_called()
+                .filter(|path| !followed.contains(*path))
+                .cloned()
+                .collect();
+            for path in next {
+                left.extend(self.definitions(&path));
+                followed.insert(path);
+            }
+        }
+        false
+    }
+
+    /// Expands one call, unless an equal one was expanded before. Returns whether it is a call of a
+    /// macro of the body or of the program.
+    fn expand(&mut self, path: &[String], args: &TokenStream, depth: usize) -> bool {
+        let definitions = self.definitions(path);
+        if definitions.is_empty() {
+            return false;
+        }
+        let call = (path.to_vec(), args.to_string());
+        if self.seen.contains(&call) {
+            return true;
+        }
+        if depth > MAX_BODY_DEPTH || self.seen.len() >= MAX_BODY_CALLS {
+            self.is_complete = false;
+            return true;
+        }
+        self.seen.insert(call);
+        for rules in definitions {
+            match expand(rules.clone(), args.clone()) {
+                Ok(tokens) => {
+                    let code = self.configured(tokens);
+                    let args = args.clone();
+                    self.left.push_back((Generated { args, code }, depth));
+                }
+                Err(_) if depth == 0 => self.is_complete = false,
+                // What it generates is unknown: all of its rules and its arguments are read.
+                Err(_) => {
+                    self.generated.push(Generated {
+                        args: TokenStream::new(),
+                        code: rules.clone(),
+                    });
+                    let (args, code) = (args.clone(), args.clone());
+                    self.left.push_back((Generated { args, code }, depth));
+                }
+            }
+        }
+        true
+    }
+
+    /// Returns the expansion of a call without the code that the configuration excludes, and
+    /// records its predicates.
+    fn configured(&mut self, tokens: TokenStream) -> TokenStream {
+        match strip_statements(&tokens, self.macros.cfg.as_ref()) {
+            Ok(mut statements) => {
+                self.preds.append(&mut statements.preds);
+                statements.code
+            }
+            // Which of the code is excluded is unknown, so all of it is kept.
+            Err(_) => tokens,
+        }
+    }
+
+    /// Expands the calls in the expansions, and those in their expansions in turn.
+    fn expand_nested(&mut self) {
+        while let Some((one, depth)) = self.left.pop_front() {
+            let code = self.without_calls(one.code, depth);
+            let args = one.args;
+            self.generated.push(Generated { args, code });
+        }
+    }
+
+    /// Expands the calls in the expansion of a call of this depth, and returns the expansion
+    /// without them.
+    fn without_calls(&mut self, tokens: TokenStream, depth: usize) -> TokenStream {
+        let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+        let mut out = TokenStream::new();
+        let mut at = 0;
+        while let Some(token) = tokens.get(at) {
+            let end = match token {
+                TokenTree::Group(group) => {
+                    let inside = self.without_calls(group.stream(), depth);
+                    out.extend([TokenTree::Group(Group::new(group.delimiter(), inside))]);
+                    at += 1;
+                    continue;
+                }
+                // The calls in the rules of a macro are not calls of this code.
+                TokenTree::Ident(_) if local_definition(&tokens[at..]).is_some() => {
+                    at + DEFINITION_LEN
+                }
+                TokenTree::Ident(_) => {
+                    let (path, end) = path_at(&tokens, at);
+                    if let Some(args) = args_at(&tokens, end)
+                        && self.expand(&path, &args, depth + 1)
+                    {
+                        out.extend([TokenTree::Group(Group::new(
+                            Delimiter::Brace,
+                            TokenStream::new(),
+                        ))]);
+                        at = end + 2;
+                        continue;
+                    }
+                    end
+                }
+                _ => at + 1,
             };
-            add_calls(args.clone());
-            let of_body = local.iter().filter(|(of, _)| *of == name);
-            let of_body = of_body.map(|(_, rules)| rules);
-            let of_program = self.all.get(&name).into_iter().flatten();
-            for rules in of_body.chain(of_program.map(|one| &one.rules)) {
-                let may_have_cfg = mentions_cfg(rules) || mentions_cfg(&args);
-                let expansion = may_have_cfg
-                    .then(|| expand(rules.clone(), args.clone()).ok())
-                    .flatten();
-                let mut found = expansion
-                    .as_ref()
-                    .map_or_else(Vec::new, preds_in_statements);
-                add_calls(match expansion {
-                    Some(tokens) if !found.is_empty() => tokens,
-                    _ => rules.clone(),
-                });
-                preds.append(&mut found);
+            out.extend(tokens[at..end].iter().cloned());
+            at = end;
+        }
+        out
+    }
+}
+
+/// The paths among some tokens, by whether they are those of macro calls.
+#[derive(Default)]
+struct NamedPaths {
+    called: BTreeSet<Vec<String>>,
+    others: BTreeSet<Vec<String>>,
+    /// Whether a metavariable is called (`$m!(..)`): any of the other paths may be its value.
+    calls_variable: bool,
+}
+
+impl NamedPaths {
+    fn collect(&mut self, tokens: TokenStream) {
+        let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+        let mut at = 0;
+        while let Some(token) = tokens.get(at) {
+            match token {
+                TokenTree::Group(group) => {
+                    self.collect(group.stream());
+                    at += 1;
+                }
+                TokenTree::Ident(_) => {
+                    let (path, end) = path_at(&tokens, at);
+                    if args_at(&tokens, end).is_some() {
+                        let before = at.checked_sub(1).and_then(|before| tokens.get(before));
+                        let is_crate = path.first().is_some_and(|first| first == "crate");
+                        self.calls_variable |= is_punct(before, '$') && !is_crate;
+                        self.called.insert(path);
+                    } else {
+                        self.others.insert(path);
+                    }
+                    at = end;
+                }
+                _ => at += 1,
             }
         }
-        preds
+    }
+
+    fn may_be_called(&self) -> impl Iterator<Item = &Vec<String>> {
+        let others = self.others.iter().filter(|_| self.calls_variable);
+        self.called.iter().chain(others)
+    }
+}
+
+/// The path of names that starts at the identifier `at`, and the index after it.
+fn path_at(tokens: &[TokenTree], at: usize) -> (Vec<String>, usize) {
+    let mut path = Vec::new();
+    let mut end = at;
+    while let Some(TokenTree::Ident(name)) = tokens.get(end) {
+        path.push(name.to_string());
+        end += 1;
+        let is_longer = is_punct(tokens.get(end), ':')
+            && is_punct(tokens.get(end + 1), ':')
+            && matches!(tokens.get(end + 2), Some(TokenTree::Ident(_)));
+        if !is_longer {
+            break;
+        }
+        end += 2;
+    }
+    (path, end)
+}
+
+/// The arguments of the macro call whose path ends before the index `end` (`None`: it is not the
+/// path of a call).
+fn args_at(tokens: &[TokenTree], end: usize) -> Option<TokenStream> {
+    match (is_punct(tokens.get(end), '!'), tokens.get(end + 1)) {
+        (true, Some(TokenTree::Group(args))) => Some(args.stream()),
+        _ => None,
+    }
+}
+
+/// The number of tokens of a `macro_rules! name { .. }`.
+pub const DEFINITION_LEN: usize = 4;
+
+/// The name and the rules of the `macro_rules!` that these tokens start with.
+pub fn local_definition(tokens: &[TokenTree]) -> Option<(String, TokenStream)> {
+    match tokens {
+        [
+            TokenTree::Ident(word),
+            TokenTree::Punct(mark),
+            TokenTree::Ident(name),
+            TokenTree::Group(rules),
+            ..,
+        ] if word == "macro_rules" && mark.as_char() == '!' => {
+            Some((name.to_string(), rules.stream()))
+        }
+        _ => None,
     }
 }
 
@@ -350,23 +645,6 @@ fn mentions_cfg(tokens: &TokenStream) -> bool {
         TokenTree::Ident(name) => name == "cfg",
         _ => false,
     })
-}
-
-/// Collects the macro calls among some tokens: the last segment of the path and the arguments of
-/// each.
-fn calls_in(tokens: TokenStream, calls: &mut Vec<(String, TokenStream)>) {
-    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
-    for (at, token) in tokens.iter().enumerate() {
-        match token {
-            TokenTree::Group(group) => calls_in(group.stream(), calls),
-            TokenTree::Ident(name) if is_punct(tokens.get(at + 1), '!') => {
-                if let Some(TokenTree::Group(args)) = tokens.get(at + 2) {
-                    calls.push((name.to_string(), args.stream()));
-                }
-            }
-            _ => {}
-        }
-    }
 }
 
 /// Collects the macros defined in the source, before any call is expanded. `enclosing` is the
@@ -884,18 +1162,16 @@ impl Walk<'_> {
         let (is_certain, expansions) = self.expansions(call.mac, module, depth)?;
         let mut result = None;
         for (pred, tokens) in expansions {
-            let (tokens, cfgs) = match self.cfg {
-                Some(cfg) => (strip_tokens(tokens, around, cfg), String::new()),
+            let parsed = match self.cfg {
+                Some(cfg) => strip_tokens(tokens, around, cfg)
+                    .and_then(|tokens| parse_all::<T>.parse2(tokens)),
                 None => {
                     self.collect_gated(&tokens, around, &pred);
-                    (tokens, text_of(call.attrs) + &pred.attr_text())
+                    parse_with_cfgs(tokens, &(text_of(call.attrs) + &pred.attr_text()))
                 }
             };
-            match parse_all::<T>.parse2(tokens) {
-                Ok(parsed) => {
-                    let parsed = parsed.into_iter().map(|one| with_cfgs(one, &cfgs));
-                    result.get_or_insert_with(Vec::new).extend(parsed);
-                }
+            match parsed {
+                Ok(parsed) => result.get_or_insert_with(Vec::new).extend(parsed),
                 Err(_) => self.fail(call.mac, depth, is_certain, NotExpanded::Syntax),
             }
         }
@@ -1224,13 +1500,15 @@ fn parse_all<T: Parse>(input: ParseStream<'_>) -> syn::Result<Vec<T>> {
     Ok(all)
 }
 
-/// Adds these `#[cfg(..)]`s to an item or a member.
-fn with_cfgs<T: Parse + ToTokens>(one: T, cfgs: &str) -> T {
-    // They were written from parsed predicates.
-    match cfgs.parse::<TokenStream>() {
-        Ok(cfgs) if !cfgs.is_empty() => syn::parse2(quote!(#cfgs #one)).unwrap_or(one),
-        _ => one,
+/// Parses items or members, and adds these `#[cfg(..)]`s to each.
+fn parse_with_cfgs<T: Parse + ToTokens>(tokens: TokenStream, cfgs: &str) -> syn::Result<Vec<T>> {
+    let parsed = parse_all::<T>.parse2(tokens)?;
+    let cfgs: TokenStream = cfgs.parse()?;
+    if cfgs.is_empty() {
+        return Ok(parsed);
     }
+    let parsed = parsed.into_iter();
+    parsed.map(|one| syn::parse2(quote!(#cfgs #one))).collect()
 }
 
 /// The last segment of the path of a call.
@@ -1992,26 +2270,103 @@ mod tests {
         .unwrap();
         let cfg = known(&[], &["a"]);
         let macros = Configured::of(&program, Some(&cfg)).macros;
-        let call = |name: &str, args: &str| {
-            let rules = macros.rules(&[name.to_string()], "")?;
-            macros.configured_call(rules, &args.parse().unwrap())
-        };
-        let text = call("m", "cfg(a)").unwrap().to_string();
+        let text = generated(&macros, "m", "cfg(a)").unwrap();
         assert!(text.contains("on") && !text.contains("off"), "{text}");
-        let text = call("m", "cfg(not(a))").unwrap().to_string();
+        let text = generated(&macros, "m", "cfg(not(a))").unwrap();
         assert!(text.contains("on") && text.contains("off"), "{text}");
-        assert!(call("plain", "").is_none());
+        assert!(generated(&macros, "plain", "").is_none());
         // Every configuration at once.
         let macros = Configured::of(&program, None).macros;
-        let rules = macros.rules(&["m".to_string()], "").unwrap();
-        let args = "cfg(a)".parse().unwrap();
-        assert!(macros.configured_call(rules, &args).is_none());
-        let call: syn::Macro = syn::parse_str("m!(cfg(a))").unwrap();
+        assert!(generated(&macros, "m", "cfg(a)").is_none());
+        assert_eq!(
+            atoms_in(&macros, "m!(cfg(a))"),
+            BTreeSet::from([Atom::new("a", None)])
+        );
+    }
+
+    /// The code that a call in a body at the root generates, as text ([`Macros::code_of_call`]).
+    fn generated(macros: &Macros, name: &str, args: &str) -> Option<String> {
+        let (path, args) = ([name.to_string()], args.parse().unwrap());
+        let code = macros.code_of_call(&BodyCall {
+            path: &path,
+            args: &args,
+            module: "",
+            local: &[],
+        })?;
+        let code = code.iter().map(|one| one.code.to_string());
+        Some(code.collect::<Vec<_>>().join(" "))
+    }
+
+    /// The options that [`Macros::cfgs_in_call`] finds.
+    fn atoms_in(macros: &Macros, call: &str) -> BTreeSet<Atom> {
+        let call: syn::Macro = syn::parse_str(call).unwrap();
         let mut atoms = BTreeSet::new();
         for pred in macros.cfgs_in_call(&call, &[]) {
             pred.atoms(&mut atoms);
         }
-        assert_eq!(atoms, BTreeSet::from([Atom::new("a", None)]));
+        atoms
+    }
+
+    #[test]
+    fn the_calls_in_the_expansion_of_a_body_call_are_expanded_with_their_arguments() {
+        let program = parse_program(
+            "macro_rules! inner { ($m:meta) => { #[cfg($m)] { gated(); } always(); }; }\n\
+             macro_rules! outer { ($m:meta) => { inner!($m); }; }\n\
+             macro_rules! each { () => {}; ($m:meta; $($r:tt)*) => { inner!($m); each!($($r)*); }; }\n\
+             macro_rules! by { ($cb:ident, $m:meta) => { $cb!($m); }; }\n\
+             macro_rules! strict { (one) => { #[cfg(a)] { gated(); } }; }\n\
+             macro_rules! wrong { () => { strict!(two()); }; }\n",
+        )
+        .unwrap();
+        let cfg = known(&["a"], &["a", "b"]);
+        let macros = Configured::of(&program, Some(&cfg)).macros;
+        for (name, args, is_there) in [
+            ("outer", "a", true),
+            ("outer", "b", false),
+            ("each", "b; b;", false),
+            ("each", "b; a;", true),
+            ("by", "inner, b", false),
+            // No rule matches the nested call: its rules and its arguments are read.
+            ("wrong", "", true),
+        ] {
+            let text = generated(&macros, name, args).unwrap();
+            assert_eq!(text.contains("gated"), is_there, "{name}: {text}");
+            assert!(name == "wrong" || text.contains("always"), "{name}: {text}");
+            assert_eq!(text.contains("two"), name == "wrong", "{name}: {text}");
+        }
+        let macros = Configured::of(&program, None).macros;
+        let atoms = |all: &[&str]| -> BTreeSet<Atom> {
+            all.iter().map(|name| Atom::new(name, None)).collect()
+        };
+        assert_eq!(atoms_in(&macros, "each!(b; a;)"), atoms(&["a", "b"]));
+        assert_eq!(atoms_in(&macros, "by!(inner, b)"), atoms(&["b"]));
+        // The arguments of a macro of another crate.
+        assert_eq!(atoms_in(&macros, "other!(1, outer!(b))"), atoms(&["b"]));
+    }
+
+    #[test]
+    fn the_expansion_of_a_body_call_is_limited() {
+        // Each macro of the chain calls the next one twice, with the same arguments.
+        let chain = (0..60).map(|at| {
+            let next = at + 1;
+            format!("macro_rules! m{at} {{ () => {{ m{next}!(); m{next}!(); }}; }}\n")
+        });
+        let chain: String = chain.collect();
+        let program = parse_program(&format!(
+            "{chain}\
+             macro_rules! m60 {{ () => {{ #[cfg(a)] {{ gated(); }} always(); }}; }}\n\
+             macro_rules! deep {{ ($($t:tt)*) => {{ #[cfg(a)] {{ gated(); }} deep!($($t)* a); }}; }}\n\
+             macro_rules! wide {{ ($($t:tt)*) => {{ #[cfg(a)] {{ gated(); }} wide!($($t)* a); wide!($($t)* b); }}; }}\n",
+        ))
+        .unwrap();
+        let cfg = known(&[], &["a"]);
+        let macros = Configured::of(&program, Some(&cfg)).macros;
+        // Equal calls are expanded once, so the chain is within the limit.
+        let text = generated(&macros, "m0", "").unwrap();
+        assert!(text.contains("always") && !text.contains("gated"), "{text}");
+        // The rules are read instead.
+        assert!(generated(&macros, "deep", "").is_none());
+        assert!(generated(&macros, "wide", "").is_none());
     }
 
     #[test]

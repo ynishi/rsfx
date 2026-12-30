@@ -4601,19 +4601,14 @@ impl Walk<'_> {
         let path = names_of(&mac.path);
         let name = path.last().cloned().unwrap_or_default();
         let line = self.line(mac.path.span());
-        // A longer path names a macro in a module, not a macro of the body.
-        let local = self.local_macros.get(&name).filter(|_| path.len() == 1);
+        let local = self.local_macros.iter();
+        let local: Vec<(&str, &TokenStream)> =
+            local.map(|(name, rules)| (name.as_str(), rules)).collect();
         let (args, scopes) = (&mac.tokens, &self.scopes);
         let is_variable = |name: &str| self.root(name).is_some();
-        let own = match local {
-            Some(rules) => Some(
-                self.symbols
-                    .hidden_in_rules(rules, args, scopes, &is_variable),
-            ),
-            None => self
-                .symbols
-                .hidden_in_macro(&path, args, scopes, &is_variable),
-        };
+        let own = self
+            .symbols
+            .hidden_in_macro(&path, args, &local, scopes, &is_variable);
         if let Some(hidden) = own {
             self.hidden(&name, hidden, line);
         } else if name == "include" {

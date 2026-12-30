@@ -21,8 +21,8 @@
 //!
 //! The predicates, the `compile_error!`s and the definitions are those of the expanded program
 //! ([`Configured::expanded`]), so a `#[cfg(..)]` that a macro of the program generates counts like a
-//! written one. For a macro call in a function body, only the predicates in its expansion are
-//! collected.
+//! written one. For a macro call in a function body or in a contract, only the predicates in its
+//! expansion are collected.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -362,6 +362,14 @@ fn collect_fn(
     };
     for cfg_ranges in cfg_strip::in_head(func) {
         text(cfg_ranges, func.head_span.line).collect_cfgs(collected);
+    }
+    // Of a contract, only the expansions of its macro calls are stripped (`cfg_strip::strip`).
+    for contract in func.contracts.iter().filter(|one| one.expr.contains('!')) {
+        let text = text(Vec::new(), contract.span.line);
+        let expr = format!("{{ {} }}", contract.expr_without_old());
+        if let Ok(body) = parse_body(&expr, 1) {
+            ConflictVisitor::new(&text, macros, collected).visit_block(&body.block);
+        }
     }
     let text = text(cfg_strip::in_body(&func.body), func.body_span.line);
     text.collect_cfgs(collected);

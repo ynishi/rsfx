@@ -21,7 +21,8 @@ use crate::domain::ast::{
 use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
 use crate::domain::effect_names::declared_as;
-use crate::domain::macros::{Configured, Macros, visibility_of};
+use crate::domain::macros::{BodyCall, Configured, Generated, LocalMacros, Macros, visibility_of};
+use crate::domain::parser::parses_function;
 use crate::domain::scopes::{Namespace, Presence, Scopes};
 use crate::domain::std_effects::{
     is_cell, outside_effect, static_effect, std_effect, std_method_effect, std_namespace,
@@ -678,8 +679,9 @@ pub struct Hidden {
 struct Followed {
     /// Those whose rules were scanned.
     rules: BTreeSet<Vec<String>>,
-    /// Those whose expansion is being scanned.
-    open: Vec<Vec<String>>,
+    /// Whether the scan is in the code of a macro: a call there is not expanded, and all the rules
+    /// of its macro are scanned.
+    in_macro: bool,
 }
 
 /// A piece of code of the program, with its location.
@@ -705,8 +707,9 @@ pub struct Placed<'a> {
     pub nameless: bool,
     /// A contract of a function: its name is that of the function.
     pub is_contract: bool,
-    /// Whether it is a member of a trait declaration: a default method or the value of a `const`.
-    pub in_trait_decl: bool,
+    /// Whether rsfx parses it as a function, or would if it were written in place of the macro call
+    /// that generates it ([`parses_function`]). The module rules apply to these functions only.
+    pub is_parsed_function: bool,
     /// The position of its body in the raw Rust it was found in, which rsfx emits unchanged.
     pub raw_at: Option<usize>,
     /// The macro of the program that it was expanded from, as [`Item::RawRust`],
@@ -776,7 +779,7 @@ impl<'a> Placed<'a> {
             lowered: true,
             nameless: false,
             is_contract: false,
-            in_trait_decl: false,
+            is_parsed_function: true,
             raw_at: None,
             expanded_from: None,
         }
@@ -2425,7 +2428,11 @@ impl Symbols {
         };
         for item in &items {
             match item {
-                syn::Item::Fn(item) => code.push(raw.method(&item.vis, &item.sig, &item.block)),
+                syn::Item::Fn(item) => {
+                    let mut placed = raw.method(&item.vis, &item.sig, &item.block);
+                    placed.is_parsed_function = parses_function(&item.sig, None);
+                    code.push(placed);
+                }
                 syn::Item::Const(item) => code.push(raw.value(&item.ident, &item.expr)),
                 syn::Item::Static(item) => code.push(raw.value(&item.ident, &item.expr)),
                 syn::Item::Macro(item) if item.ident.is_none() => {
@@ -2442,7 +2449,9 @@ impl Symbols {
                     for item in &block.items {
                         let mut placed = match item {
                             syn::ImplItem::Fn(item) => {
-                                raw.method(&item.vis, &item.sig, &item.block)
+                                let mut placed = raw.method(&item.vis, &item.sig, &item.block);
+                                placed.is_parsed_function = parses_function(&item.sig, Some(block));
+                                placed
                             }
                             syn::ImplItem::Const(item) => raw.value(&item.ident, &item.expr),
                             syn::ImplItem::Macro(item) if self.is_own_macro(&item.mac, module) => {
@@ -2486,7 +2495,6 @@ impl Symbols {
                             name: name.clone(),
                         };
                         placed.handles = handles.cloned();
-                        placed.in_trait_decl = true;
                         code.push(placed);
                     }
                 }
@@ -2909,30 +2917,33 @@ impl Symbols {
         hidden
     }
 
-    /// The same as [`Self::hidden_in`], for a call with the arguments `args` of a `macro_rules!`
-    /// with these `rules`. An item that the rules name is resolved at the call, as in rustc, and
+    /// The same as [`Self::hidden_in`], for a call with the arguments `args` of the `macro_rules!`
+    /// that `path` names there: one of the body (`local`) or of the program (`None`: there is none
+    /// of that name). An item that the macro names is resolved at the call, as in rustc, and
     /// `$crate::` refers to the modules; a variable of the call is in scope only in the arguments.
-    pub fn hidden_in_rules(
+    pub fn hidden_in_macro(
         &self,
-        rules: &TokenStream,
+        path: &[String],
         args: &TokenStream,
+        local: LocalMacros<'_>,
         scopes: &Scopes<'_>,
         is_variable: &dyn Fn(&str) -> bool,
-    ) -> Hidden {
+    ) -> Option<Hidden> {
+        let call = BodyCall {
+            path,
+            args,
+            module: scopes.module(),
+            local,
+        };
+        let rules = self.macros.rules_of_call(&call)?;
         let mut hidden = Hidden::default();
-        match self.macros.configured_call(rules, args) {
-            Some(code) => {
-                self.scan_expansion(
-                    code,
-                    args,
-                    scopes,
-                    is_variable,
-                    &mut Followed::default(),
-                    &mut hidden,
-                );
-            }
+        match self.macros.code_of_call(&call) {
+            Some(code) => self.scan_generated(code, args, scopes, is_variable, &mut hidden),
             None => {
-                let mut followed = Followed::default();
+                let mut followed = Followed {
+                    in_macro: true,
+                    ..Followed::default()
+                };
                 self.scan(
                     rules.clone(),
                     scopes,
@@ -2942,27 +2953,11 @@ impl Symbols {
                 );
             }
         }
-        hidden
-    }
-
-    /// The same as [`Self::hidden_in_rules`], for a `macro_rules!` of the program that `path` names
-    /// there (`None`: there is none of that name).
-    pub fn hidden_in_macro(
-        &self,
-        path: &[String],
-        args: &TokenStream,
-        scopes: &Scopes<'_>,
-        is_variable: &dyn Fn(&str) -> bool,
-    ) -> Option<Hidden> {
-        self.macro_rules(path, scopes.module())?;
-        let mut hidden = Hidden::default();
-        let mut followed = Followed::default();
-        self.scan_macro(path, args, scopes, is_variable, &mut followed, &mut hidden);
         Some(hidden)
     }
 
-    /// Scans the code of a call of a macro of the program: its expansion, if that depends on the
-    /// configuration ([`Macros::configured_call`]), or else all its rules, once.
+    /// Scans the code of a call of a macro of the program: what it generates, if that may depend on
+    /// a `#[cfg(..)]` ([`Macros::code_of_call`]), or else all the rules of the macro, once.
     fn scan_macro(
         &self,
         path: &[String],
@@ -2975,37 +2970,44 @@ impl Symbols {
         let Some(rules) = self.macro_rules(path, scopes.module()) else {
             return;
         };
-        // A recursive call is not expanded again: the rules cover it.
-        let is_open = followed.open.iter().any(|open| open == path);
-        let code = match is_open {
+        let call = BodyCall {
+            path,
+            args,
+            module: scopes.module(),
+            local: &[],
+        };
+        let code = match followed.in_macro {
             true => None,
-            false => self.macros.configured_call(rules, args),
+            false => self.macros.code_of_call(&call),
         };
         if let Some(code) = code {
-            followed.open.push(path.to_vec());
-            self.scan_expansion(code, args, scopes, is_variable, followed, hidden);
-            followed.open.pop();
+            self.scan_generated(code, args, scopes, is_variable, hidden);
         } else if followed.rules.insert(path.to_vec()) {
+            let was_in_macro = std::mem::replace(&mut followed.in_macro, true);
             self.scan(rules.clone(), scopes, &|_| false, followed, hidden);
+            followed.in_macro = was_in_macro;
         }
     }
 
-    /// Scans the expansion of a call. A name in it is a variable of the call only if it comes from
-    /// the arguments.
-    fn scan_expansion(
+    /// Scans the code that a call with the arguments `args` generates. A name in it is a variable
+    /// of the call only if it comes from these arguments.
+    fn scan_generated(
         &self,
-        code: TokenStream,
+        code: Vec<Generated>,
         args: &TokenStream,
         scopes: &Scopes<'_>,
         is_variable: &dyn Fn(&str) -> bool,
-        followed: &mut Followed,
         hidden: &mut Hidden,
     ) {
-        let mut given = Vec::new();
-        idents_of(args.clone(), &mut given);
-        let is_given_variable =
-            |name: &str| given.iter().any(|given| given == name) && is_variable(name);
-        self.scan(code, scopes, &is_given_variable, followed, hidden);
+        let mut followed = Followed {
+            in_macro: true,
+            ..Followed::default()
+        };
+        for one in code {
+            let given = names_passed(args, &one);
+            let is_given_variable = |name: &str| given.contains(name) && is_variable(name);
+            self.scan(one.code, scopes, &is_given_variable, &mut followed, hidden);
+        }
     }
 
     /// The rules of the macro that `path` names in `module` ([`Macros::rules`]).
@@ -3018,10 +3020,15 @@ impl Symbols {
         self.macro_rules(&names_of(&call.path), module).is_some()
     }
 
-    /// The expansion of a call in a body, if it is to be analyzed in place of the rules
-    /// ([`Macros::configured_call`]).
-    pub fn configured_call(&self, rules: &TokenStream, args: &TokenStream) -> Option<TokenStream> {
-        self.macros.configured_call(rules, args)
+    /// The code that a call in a body generates, if it is to be analyzed in place of the rules
+    /// ([`Macros::code_of_call`]).
+    pub fn code_of_call(&self, call: &BodyCall<'_>) -> Option<Vec<Generated>> {
+        self.macros.code_of_call(call)
+    }
+
+    /// Whether a call in a body may lead to a `cfg` ([`Macros::may_reach_cfg`]).
+    pub fn may_reach_cfg(&self, call: &BodyCall<'_>) -> bool {
+        self.macros.may_reach_cfg(call)
     }
 
     fn scan(
@@ -3468,7 +3475,7 @@ impl<'t> RawCode<'t> {
             lowered: false,
             nameless: true,
             is_contract: false,
-            in_trait_decl: false,
+            is_parsed_function: false,
             raw_at: None,
             expanded_from: expanded_from.map(str::to_string),
         }
@@ -3590,6 +3597,17 @@ pub fn idents_of(tokens: TokenStream, names: &mut Vec<String>) {
             _ => {}
         }
     }
+}
+
+/// The identifiers among the arguments of a macro call that may be in a piece of the code that it
+/// generates: those passed on to the call that expands to the piece.
+pub fn names_passed(args: &TokenStream, piece: &Generated) -> BTreeSet<String> {
+    let names = |args: &TokenStream| -> BTreeSet<String> {
+        let mut names = Vec::new();
+        idents_of(args.clone(), &mut names);
+        names.into_iter().collect()
+    };
+    &names(args) & &names(&piece.args)
 }
 
 /// The type of a `static` (`None`: it is `static mut`).
