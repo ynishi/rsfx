@@ -1,9 +1,10 @@
-//! What methods in a body are called on, as far as it can be told without the compiler: through
-//! patterns, closures, iterators and the containers of the standard library.
+//! Local type inference for function bodies: the types of method receivers, as far as they can be
+//! inferred without the compiler, through patterns, closures, iterators and the containers of the
+//! standard library.
 //!
-//! The checks of effects and linear values have a reading of their own (`flow`), which stops
-//! where a container begins, and asks this one where linear values may be. This one only answers
-//! what a type is, and `None` is an answer.
+//! The checks of effects and linear values have their own analysis (`flow`), which does not look
+//! inside containers and asks this module where linear values may be. This module only infers
+//! types, and `None` (unknown) is a valid result.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -21,8 +22,8 @@ use crate::domain::symbols::{
     params_of,
 };
 
-/// What the functions of the program give back.
-pub trait Returns {
+/// The return types of the functions of the program.
+pub trait ReturnTypes {
     fn of_path(
         &self,
         found: &[Found],
@@ -32,32 +33,32 @@ pub trait Returns {
     fn of_method(&self, on: &Ty, name: &str) -> Option<Ty>;
 }
 
-/// Where a body stands.
-struct Place<'a> {
+/// The context of a function body.
+struct BodyContext<'a> {
     func: &'a FnDecl,
     module: &'a str,
     owner: Option<&'a str>,
     owner_home: &'a Home,
     uses: &'a Imports,
-    /// The trait each type parameter is bound by.
+    /// The trait bounding each type parameter.
     bounds: &'a HashMap<String, Ty>,
 }
 
-/// The types in a body, as far as they can be told.
+/// The inferred types of a body.
 #[derive(Default)]
-pub struct Reading {
-    /// Of what each method is called on, by the place of the method's name.
+pub struct BodyTypes {
+    /// The receiver type of each method call, keyed by the position of the method name.
     pub receivers: BTreeMap<usize, Ty>,
     exprs: HashMap<(usize, usize), Ty>,
     pats: HashMap<(usize, usize), Ty>,
 }
 
-impl Reading {
+impl BodyTypes {
     pub fn expr(&self, span: Span) -> Option<&Ty> {
         self.exprs.get(&at(span))
     }
 
-    /// Of the value a pattern is held against.
+    /// The type of the value that a pattern matches.
     pub fn pat(&self, span: Span) -> Option<&Ty> {
         self.pats.get(&at(span))
     }
@@ -68,26 +69,26 @@ fn at(span: Span) -> (usize, usize) {
     (range.start, range.end)
 }
 
-/// What the `use`s in a body bring in.
+/// The names that the `use`s in a body import.
 pub fn uses_in(func: &FnDecl) -> Imports {
     let mut uses = Imports::default();
-    // A body that cannot be read is said elsewhere.
+    // A body that cannot be parsed is reported elsewhere.
     if let Ok(tokens) = func.body.parse() {
         uses_and_names(tokens, &mut uses, &mut BTreeSet::new());
     }
     uses
 }
 
-/// The types in a piece of code of the program, which has these `use`s of its own.
-pub fn read_placed(
+/// Infers the types in a piece of code of the program, which has these `use`s of its own.
+pub fn infer_types(
     placed: &Placed<'_>,
     uses: &Imports,
     symbols: &Symbols,
-    returns: &dyn Returns,
-) -> Reading {
+    returns: &dyn ReturnTypes,
+) -> BodyTypes {
     let mut bounds = placed.bounds.clone();
     bounds.extend(params_of(&placed.func).bounds);
-    let place = Place {
+    let context = BodyContext {
         func: &placed.func,
         module: &placed.module,
         owner: placed.owner.as_deref(),
@@ -95,47 +96,47 @@ pub fn read_placed(
         uses,
         bounds: &bounds,
     };
-    read(place, symbols, returns)
+    read(context, symbols, returns)
 }
 
-fn read(place: Place<'_>, symbols: &Symbols, returns: &dyn Returns) -> Reading {
-    // A body that cannot be read is said elsewhere.
-    let Ok(body) = parse_body(&place.func.body, place.func.body_span.line) else {
-        return Reading::default();
+fn read(context: BodyContext<'_>, symbols: &Symbols, returns: &dyn ReturnTypes) -> BodyTypes {
+    // A body that cannot be parsed is reported elsewhere.
+    let Ok(body) = parse_body(&context.func.body, context.func.body_span.line) else {
+        return BodyTypes::default();
     };
-    let params = params_of(place.func);
-    let mut reader = Reader {
-        place,
+    let params = params_of(context.func);
+    let mut inferrer = Inferrer {
+        context,
         symbols,
         returns,
         vars: Vec::new(),
-        reading: Reading::default(),
+        reading: BodyTypes::default(),
     };
-    if let (Some(owner), true) = (reader.place.owner, params.receiver != Receiver::None) {
-        let ty = Ty::named(owner).at(reader.place.owner_home.clone());
+    if let (Some(owner), true) = (inferrer.context.owner, params.receiver != Receiver::None) {
+        let ty = Ty::named(owner).at(inferrer.context.owner_home.clone());
         let ty = if params.receiver == Receiver::Ref {
             ty.referenced()
         } else {
             ty
         };
-        reader.vars.push(("self".to_string(), Some(ty)));
+        inferrer.vars.push(("self".to_string(), Some(ty)));
     }
     for param in &params.typed {
-        let ty = reader.written(&param.ty);
-        reader.bind(&param.pat, ty);
+        let ty = inferrer.annotated(&param.ty);
+        inferrer.bind(&param.pat, ty);
     }
-    reader.block(&body.block);
-    reader.reading
+    inferrer.block(&body.block);
+    inferrer.reading
 }
 
-/// An iterator over what stands in its one argument.
+/// The type name of an iterator whose item type is its only type argument.
 pub const ITERATOR: &str = "{iterator}";
-/// `a..b`, which the program may have a type of the name of.
+/// The type name of `a..b`. It cannot collide with a type of the program named `Range`.
 pub const RANGE: &str = "{range}";
-/// What `collect` gives where nothing says what it is.
+/// The result type of `collect` when no annotation names it.
 pub const COLLECTED: &str = "{collected}";
 
-/// Whether the values of a type are `Copy`, as far as the type shows by itself.
+/// Whether the values of a type are `Copy`, as far as the type alone shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Copies {
     Yes,
@@ -143,12 +144,12 @@ pub enum Copies {
     Unknown,
 }
 
-/// Whether it is the name of a number, of `bool` or of `char`.
+/// Whether it is the name of a numeric type, `bool` or `char`.
 pub fn is_primitive(name: &str) -> bool {
     is_number(name) || matches!(name, "bool" | "char")
 }
 
-/// The types that are surely `Copy`: the plain ones, `&T`, `PhantomData<..>` and tuples of these.
+/// The types that are certainly `Copy`: primitives, `&T`, `PhantomData<..>` and tuples of these.
 pub fn copies(ty: &syn::Type) -> Copies {
     match ty {
         syn::Type::Reference(inner) if inner.mutability.is_some() => Copies::No,
@@ -178,23 +179,23 @@ pub fn copies(ty: &syn::Type) -> Copies {
     }
 }
 
-struct Reader<'a> {
-    place: Place<'a>,
+struct Inferrer<'a> {
+    context: BodyContext<'a>,
     symbols: &'a Symbols,
-    returns: &'a dyn Returns,
+    returns: &'a dyn ReturnTypes,
     vars: Vec<(String, Option<Ty>)>,
-    reading: Reading,
+    reading: BodyTypes,
 }
 
 fn known(ty: Option<Ty>) -> Option<Ty> {
     ty.filter(|ty| ty.is_known() && ty.name != COLLECTED)
 }
 
-fn some(ty: Option<Ty>) -> Option<Ty> {
+fn option_of(ty: Option<Ty>) -> Option<Ty> {
     Some(Ty::with("Option", vec![ty.unwrap_or_else(Ty::unknown)]))
 }
 
-fn each(ty: Option<Ty>) -> Option<Ty> {
+fn iterator_of(ty: Option<Ty>) -> Option<Ty> {
     Some(Ty::with(ITERATOR, vec![ty.unwrap_or_else(Ty::unknown)]))
 }
 
@@ -202,9 +203,9 @@ fn arg(ty: &Ty, at: usize) -> Option<Ty> {
     known(ty.args.get(at).cloned())
 }
 
-/// Whether it holds any number of values of its arguments.
+/// Whether it is a collection: it holds any number of values of its type arguments.
 pub fn is_container(name: &str) -> bool {
-    is_row(name) || is_set(name) || is_map(name) || is_iterator(name) || name == COLLECTED
+    is_sequence(name) || is_set(name) || is_map(name) || is_iterator(name) || name == COLLECTED
 }
 
 pub fn is_iterator(name: &str) -> bool {
@@ -215,7 +216,7 @@ pub fn is_map(name: &str) -> bool {
     matches!(name, "HashMap" | "BTreeMap")
 }
 
-fn is_row(name: &str) -> bool {
+fn is_sequence(name: &str) -> bool {
     matches!(name, "Vec" | "VecDeque" | "BinaryHeap" | "LinkedList")
         || name == SLICE
         || name == ARRAY
@@ -225,39 +226,39 @@ fn is_set(name: &str) -> bool {
     matches!(name, "HashSet" | "BTreeSet")
 }
 
-/// What stands in a container, where it stands there: a map holds pairs.
-fn held(ty: &Ty, by_ref: bool) -> Option<Ty> {
-    let lend = |ty: Ty| if by_ref { ty.referenced() } else { ty };
+/// The element type of a container, borrowed if `by_ref`: the element of a map is a pair.
+fn element_type(ty: &Ty, by_ref: bool) -> Option<Ty> {
+    let borrow_if = |ty: Ty| if by_ref { ty.referenced() } else { ty };
     if is_map(&ty.name) {
-        let parts = [0, 1].map(|at| arg(ty, at).map(lend));
+        let parts = [0, 1].map(|at| arg(ty, at).map(borrow_if));
         return Some(Ty::tuple(parts.into()));
     }
-    let has = is_row(&ty.name)
+    let has = is_sequence(&ty.name)
         || ty.name == COLLECTED
         || is_set(&ty.name)
         || matches!(ty.name.as_str(), "Option" | "Result");
-    if has { arg(ty, 0).map(lend) } else { None }
+    if has { arg(ty, 0).map(borrow_if) } else { None }
 }
 
-/// What `for` takes out of a value, and `into_iter`.
-pub fn round(ty: &Ty) -> Option<Ty> {
+/// The item type that `for` and `into_iter` yield from a value.
+pub fn iteration_item(ty: &Ty) -> Option<Ty> {
     let ty = ty.pointee();
     match ty.name.as_str() {
         ITERATOR | RANGE | "Iterator" | "IntoIterator" => arg(ty, 0),
-        _ => held(ty, ty.by_ref),
+        _ => element_type(ty, ty.by_ref),
     }
 }
 
-/// With `*` before it.
-fn behind(ty: Ty) -> Ty {
+/// The type of `*value`.
+fn deref_type(ty: Ty) -> Ty {
     if !ty.by_ref && matches!(ty.name.as_str(), "Box" | "Rc" | "Arc") {
         return arg(&ty, 0).unwrap_or_else(Ty::unknown);
     }
     ty.owned()
 }
 
-/// What `as_deref` reaches.
-fn deref(ty: Ty) -> Ty {
+/// The type that `as_deref` returns.
+fn as_deref_type(ty: Ty) -> Ty {
     match ty.name.as_str() {
         "String" => Ty::named("str"),
         "Vec" => Ty::with(SLICE, ty.args),
@@ -267,8 +268,8 @@ fn deref(ty: Ty) -> Ty {
     .referenced()
 }
 
-/// What a clone, or `to_owned`, of it is.
-fn made_own(ty: Ty) -> Ty {
+/// The type of its clone, or of `to_owned` on it.
+fn owned_clone(ty: Ty) -> Ty {
     match ty.name.as_str() {
         "str" => Ty::named("String"),
         SLICE => Ty::with("Vec", ty.args),
@@ -276,106 +277,110 @@ fn made_own(ty: Ty) -> Ty {
     }
 }
 
-/// `said`, with what it leaves open (`Vec<_>`) taken from what is there.
-fn filled(said: Ty, got: Option<Ty>) -> Ty {
-    let Some(got) = got else { return said };
-    if got.name == COLLECTED {
-        let Some(item) = arg(&got, 0) else {
-            return said;
+/// The annotated type, with its unknown parts (`Vec<_>`) filled in from the inferred type.
+fn fill_unknown(annotated: Ty, inferred: Option<Ty>) -> Ty {
+    let Some(inferred) = inferred else {
+        return annotated;
+    };
+    if inferred.name == COLLECTED {
+        let Some(item) = arg(&inferred, 0) else {
+            return annotated;
         };
         // `collect::<Result<Vec<_>, _>>()`
-        if said.is_wrapper() && item.name == said.name {
+        if annotated.is_wrapper() && item.name == annotated.name {
             let mut parts = item.args.into_iter();
             let all = Ty::with(COLLECTED, vec![parts.next().unwrap_or_else(Ty::unknown)]);
-            let got = Ty::with(&said.name, std::iter::once(all).chain(parts).collect());
-            return filled(said, Some(got));
+            let inferred = Ty::with(&annotated.name, std::iter::once(all).chain(parts).collect());
+            return fill_unknown(annotated, Some(inferred));
         }
-        let parts = if is_map(&said.name) && item.is_tuple() {
+        let parts = if is_map(&annotated.name) && item.is_tuple() {
             item.args
-        } else if is_row(&said.name) || is_set(&said.name) {
+        } else if is_sequence(&annotated.name) || is_set(&annotated.name) {
             vec![item]
         } else {
-            return said;
+            return annotated;
         };
-        let args = said.args.iter().enumerate();
+        let args = annotated.args.iter().enumerate();
         let args = args.map(|(at, arg)| match parts.get(at) {
             Some(part) if !arg.is_known() => part.clone(),
             _ => arg.clone(),
         });
         return Ty {
             args: args.collect(),
-            ..said
+            ..annotated
         };
     }
-    if !said.is_known() {
-        return got;
+    if !annotated.is_known() {
+        return inferred;
     }
-    if said.name == got.name && said.args.is_empty() {
+    if annotated.name == inferred.name && annotated.args.is_empty() {
         return Ty {
-            by_ref: said.by_ref,
-            home: match said.home {
-                Home::Unknown => got.home,
+            by_ref: annotated.by_ref,
+            home: match annotated.home {
+                Home::Unknown => inferred.home,
                 home => home,
             },
-            ..got
+            ..inferred
         };
     }
-    if said.name != got.name || said.args.len() != got.args.len() {
-        return said;
+    if annotated.name != inferred.name || annotated.args.len() != inferred.args.len() {
+        return annotated;
     }
-    let args = said.args.iter().cloned().zip(got.args);
+    let args = annotated.args.iter().cloned().zip(inferred.args);
     Ty {
-        args: args.map(|(said, got)| filled(said, Some(got))).collect(),
-        ..said
+        args: args
+            .map(|(annotated, inferred)| fill_unknown(annotated, Some(inferred)))
+            .collect(),
+        ..annotated
     }
 }
 
-/// What two ways that meet give.
-fn either(one: Option<Ty>, other: Option<Ty>) -> Option<Ty> {
+/// Joins the types of two control-flow paths.
+fn join(one: Option<Ty>, other: Option<Ty>) -> Option<Ty> {
     match known(one) {
-        Some(one) => Some(filled(one, other)),
+        Some(one) => Some(fill_unknown(one, other)),
         None => other,
     }
 }
 
-impl Reader<'_> {
+impl Inferrer<'_> {
     // ---- names ----
 
     fn expand(&self, names: &[String]) -> Vec<Found> {
         self.symbols
-            .expand_with(names, self.place.module, self.place.uses)
+            .expand_with(names, self.context.module, self.context.uses)
     }
 
-    /// A type as it is written here.
-    fn written(&self, ty: &syn::Type) -> Option<Ty> {
+    /// Resolves a type annotation written in this body.
+    fn annotated(&self, ty: &syn::Type) -> Option<Ty> {
         let mut ty = Ty::full(ty);
         self.find_homes(&mut ty);
-        let ty = match self.place.owner {
+        let ty = match self.context.owner {
             Some(owner) => ty.replace_self(owner),
             None => ty,
         };
-        let ty = self.symbols.settle(ty, self.place.module);
+        let ty = self.symbols.resolve_type(ty, self.context.module);
         Some(self.bounded(ty))
     }
 
-    /// The `use`s of the body, and `Self`, are known here alone.
+    /// Resolves the homes that need the `use`s of the body or `Self`.
     fn find_homes(&self, ty: &mut Ty) {
         let home = std::mem::take(&mut ty.home);
         ty.home = match &home {
-            Home::Written(path) if path.as_slice() == ["Self"] => self.place.owner_home.clone(),
+            Home::Written(path) if path.as_slice() == ["Self"] => self.context.owner_home.clone(),
             _ => self
                 .symbols
-                .followed(home, self.place.module, self.place.uses),
+                .resolve_home(home, self.context.module, self.context.uses),
         };
         ty.args.iter_mut().for_each(|arg| self.find_homes(arg));
     }
 
-    /// Where the struct, or the enum of the variant, was declared that `names` led to (`shape`).
+    /// The module of the struct, or of the enum of the variant (`shape`), that `names` refers to.
     fn home_of(&self, names: &[String], shape: &str, whole: Option<&Ty>) -> Home {
-        let Place { module, uses, .. } = self.place;
+        let BodyContext { module, uses, .. } = self.context;
         let own = |path: &[String], module: &str, uses: &Imports| {
             if path == ["Self"] {
-                self.place.owner_home.clone()
+                self.context.owner_home.clone()
             } else {
                 self.symbols.home_of(path, module, uses)
             }
@@ -394,15 +399,15 @@ impl Reader<'_> {
         })
     }
 
-    /// A value of the struct, or of the enum of the variant, that a path names.
-    fn made(&self, names: &[String]) -> Option<Ty> {
+    /// The type of a value of the struct or variant that a path names.
+    fn constructed(&self, names: &[String]) -> Option<Ty> {
         let shape = self.shape(names, None)?;
         let name = shape.split("::").next()?;
         Some(Ty::named(name).at(self.home_of(names, &shape, None)))
     }
 
-    /// What was looked up by the name of a type of this home.
-    fn by_name_of(&self, home: &Home, ty: Option<Ty>) -> Option<Ty> {
+    /// Keeps the homes in a type that was looked up by type name only if that name is unique.
+    fn by_unique_name(&self, home: &Home, ty: Option<Ty>) -> Option<Ty> {
         if self.symbols.is_only_one(home) {
             ty
         } else {
@@ -410,23 +415,25 @@ impl Reader<'_> {
         }
     }
 
-    /// Of a type parameter, what is known is its bound.
+    /// Replaces a type parameter with its bound, which is all that is known of it.
     fn bounded(&self, mut ty: Ty) -> Ty {
-        if let Some(bound) = self.place.bounds.get(&ty.name) {
-            let bound = self.symbols.settle(bound.clone(), self.place.module);
+        if let Some(bound) = self.context.bounds.get(&ty.name) {
+            let bound = self
+                .symbols
+                .resolve_type(bound.clone(), self.context.module);
             (ty.name, ty.also, ty.home) = (bound.name, bound.also, bound.home);
         }
         ty.args = ty.args.into_iter().map(|arg| self.bounded(arg)).collect();
         ty
     }
 
-    /// The struct or the variant (`Enum::Variant`) a path names.
+    /// The struct or the variant (`Enum::Variant`) that a path names.
     fn shape(&self, names: &[String], whole: Option<&Ty>) -> Option<String> {
         let last = names.last()?;
         if let Some(whole) = whole.filter(|whole| self.symbols.has_variant(&whole.name, last)) {
             return Some(format!("{}::{last}", whole.name));
         }
-        let own = |name: &str| match self.place.owner {
+        let own = |name: &str| match self.context.owner {
             Some(owner) if name == "Self" => owner.to_string(),
             _ => name.to_string(),
         };
@@ -436,7 +443,8 @@ impl Reader<'_> {
                 [.., name, variant] if self.symbols.has_variant(&own(name), variant) => {
                     Some(format!("{}::{variant}", own(name)))
                 }
-                // A variant this enum is not known to have (another has its name) is no type.
+                // A variant that this enum is not known to have (another enum has its name) is
+                // not a type.
                 [.., of, _] if self.symbols.types.contains(&own(of)) => None,
                 [.., name] if self.symbols.types.contains(&own(name)) => Some(own(name)),
                 _ => None,
@@ -476,8 +484,10 @@ impl Reader<'_> {
                 self.vars.push((name.ident.to_string(), ty));
             }
             Pat::Type(typed) => {
-                let said = self.written(&typed.ty).map(|said| filled(said, ty));
-                self.bind(&typed.pat, said);
+                let annotated = self
+                    .annotated(&typed.ty)
+                    .map(|named| fill_unknown(named, ty));
+                self.bind(&typed.pat, annotated);
             }
             Pat::Paren(inner) => self.bind(&inner.pat, ty),
             Pat::Reference(inner) => self.bind(&inner.pat, ty.map(Ty::owned)),
@@ -497,7 +507,7 @@ impl Reader<'_> {
                     })
                 };
                 let count = whole.as_ref().map_or(0, |whole| whole.args.len());
-                self.row(parts.elems.iter().collect(), count, of);
+                self.bind_elements(parts.elems.iter().collect(), count, of);
             }
             Pat::TupleStruct(parts) => {
                 let names = names_of(&parts.path);
@@ -523,7 +533,7 @@ impl Reader<'_> {
                     let part = symbols.full_field(&shape, &at.to_string(), ty.as_ref());
                     part.map(|part| if is_sure { part } else { part.of_any_home() })
                 };
-                self.row(parts.elems.iter().collect(), count, of);
+                self.bind_elements(parts.elems.iter().collect(), count, of);
             }
             Pat::Struct(parts) => {
                 let shape = self
@@ -533,13 +543,13 @@ impl Reader<'_> {
                 for part in &parts.fields {
                     let member = member(&part.member);
                     let field = self.symbols.full_field(&shape, &member, ty.as_ref());
-                    let field = self.by_name_of(&home, field);
+                    let field = self.by_unique_name(&home, field);
                     self.bind(&part.pat, field);
                 }
             }
             Pat::Slice(parts) => {
-                let whole = ty.filter(|ty| is_row(&ty.name));
-                let part = whole.as_ref().and_then(|ty| held(ty, ty.by_ref));
+                let whole = ty.filter(|ty| is_sequence(&ty.name));
+                let part = whole.as_ref().and_then(|ty| element_type(ty, ty.by_ref));
                 for inner in &parts.elems {
                     match inner {
                         // `rest @ ..`
@@ -558,8 +568,8 @@ impl Reader<'_> {
         }
     }
 
-    /// Parts in a row; what stands behind `..` is counted from the end.
-    fn row(&mut self, parts: Vec<&Pat>, count: usize, of: impl Fn(usize) -> Option<Ty>) {
+    /// Binds positional sub-patterns; those after `..` are counted from the end.
+    fn bind_elements(&mut self, parts: Vec<&Pat>, count: usize, of: impl Fn(usize) -> Option<Ty>) {
         let rest = parts.iter().position(|part| matches!(part, Pat::Rest(_)));
         for (idx, part) in parts.iter().enumerate() {
             let at = match rest {
@@ -586,11 +596,13 @@ impl Reader<'_> {
                             self.expr(otherwise);
                         }
                     }
-                    // Not `known`: the pattern may say what is collected.
+                    // Not `known`: the pattern may annotate what is collected.
                     match &local.pat {
                         Pat::Type(typed) => {
-                            let said = self.written(&typed.ty).map(|said| filled(said, ty));
-                            self.bind(&typed.pat, said);
+                            let annotated = self
+                                .annotated(&typed.ty)
+                                .map(|named| fill_unknown(named, ty));
+                            self.bind(&typed.pat, annotated);
                         }
                         pat => self.bind(pat, ty),
                     }
@@ -604,15 +616,15 @@ impl Reader<'_> {
                     last = ty.filter(|_| call.semi_token.is_none());
                 }
                 Stmt::Item(syn::Item::Fn(item)) => {
-                    let around = std::mem::take(&mut self.vars);
+                    let outer = std::mem::take(&mut self.vars);
                     for input in &item.sig.inputs {
                         if let syn::FnArg::Typed(param) = input {
-                            let ty = self.written(&param.ty);
+                            let ty = self.annotated(&param.ty);
                             self.bind(&param.pat, ty);
                         }
                     }
                     self.block(&item.block);
-                    self.vars = around;
+                    self.vars = outer;
                 }
                 Stmt::Item(_) => {}
             }
@@ -627,7 +639,8 @@ impl Reader<'_> {
 
     // ---- expressions ----
 
-    /// The type of an expression. The names a condition gives stay, for who asked.
+    /// The type of an expression. The variables bound by a `let` condition stay in scope for the
+    /// caller.
     fn expr(&mut self, expr: &Expr) -> Option<Ty> {
         let ty = self.type_of(expr);
         if let Some(ty) = ty.as_ref().filter(|ty| ty.is_known()) {
@@ -645,7 +658,7 @@ impl Reader<'_> {
                 {
                     return ty.clone();
                 }
-                self.made(&names)
+                self.constructed(&names)
             }
             Expr::Lit(lit) => match &lit.lit {
                 syn::Lit::Str(_) => Some(Ty::named("str").referenced()),
@@ -664,7 +677,7 @@ impl Reader<'_> {
             Expr::Unary(unary) => {
                 let ty = self.expr(&unary.expr);
                 match unary.op {
-                    syn::UnOp::Deref(_) => known(ty.map(behind)),
+                    syn::UnOp::Deref(_) => known(ty.map(deref_type)),
                     _ => ty.map(Ty::owned),
                 }
             }
@@ -677,7 +690,7 @@ impl Reader<'_> {
                     return Some(if base.by_ref { part.referenced() } else { part });
                 }
                 let ty = self.symbols.full_field(&base.name, &name, Some(base));
-                let ty = self.by_name_of(&base.home, ty);
+                let ty = self.by_unique_name(&base.home, ty);
                 let ty = ty.or_else(|| pipe_of(base, &name));
                 known(ty.map(|ty| self.bounded(ty)))
             }
@@ -686,7 +699,11 @@ impl Reader<'_> {
                 let at = self.expr(&index.index);
                 let base = base?.pointee().clone();
                 if at.is_some_and(|at| at.name == RANGE) {
-                    let name = if is_row(&base.name) { SLICE } else { "str" };
+                    let name = if is_sequence(&base.name) {
+                        SLICE
+                    } else {
+                        "str"
+                    };
                     return Some(
                         Ty {
                             name: name.to_string(),
@@ -696,7 +713,7 @@ impl Reader<'_> {
                     );
                 }
                 let at = usize::from(is_map(&base.name));
-                arg(&base, at).filter(|_| is_map(&base.name) || is_row(&base.name))
+                arg(&base, at).filter(|_| is_map(&base.name) || is_sequence(&base.name))
             }
             Expr::Range(range) => {
                 let ends = self.all(range.start.iter().chain(&range.end).map(|end| &**end));
@@ -708,7 +725,7 @@ impl Reader<'_> {
                 Some(Ty::tuple(parts))
             }
             Expr::Array(parts) => {
-                let of = self.all(&parts.elems).into_iter().fold(None, either);
+                let of = self.all(&parts.elems).into_iter().fold(None, join);
                 Some(Ty::with(ARRAY, vec![of.unwrap_or_else(Ty::unknown)]))
             }
             Expr::Repeat(repeat) => {
@@ -718,7 +735,7 @@ impl Reader<'_> {
             }
             Expr::Cast(cast) => {
                 self.expr(&cast.expr);
-                self.written(&cast.ty)
+                self.annotated(&cast.ty)
             }
             Expr::Call(call) => self.call(call),
             Expr::MethodCall(call) => self.method_call(call),
@@ -744,7 +761,7 @@ impl Reader<'_> {
                     .else_branch
                     .as_ref()
                     .and_then(|(_, other)| self.expr(other));
-                either(ty, other)
+                join(ty, other)
             }
             Expr::While(turn) => {
                 let base = self.vars.len();
@@ -756,14 +773,14 @@ impl Reader<'_> {
             Expr::ForLoop(turn) => {
                 let over = self.expr(&turn.expr);
                 let base = self.vars.len();
-                self.bind(&turn.pat, over.as_ref().and_then(round));
+                self.bind(&turn.pat, over.as_ref().and_then(iteration_item));
                 self.block(&turn.body);
                 self.vars.truncate(base);
                 None
             }
-            Expr::Let(held) => {
-                let ty = self.expr(&held.expr);
-                self.bind(&held.pat, ty);
+            Expr::Let(let_expr) => {
+                let ty = self.expr(&let_expr.expr);
+                self.bind(&let_expr.pat, ty);
                 Some(Ty::named("bool"))
             }
             Expr::Match(choice) => {
@@ -776,7 +793,7 @@ impl Reader<'_> {
                         self.expr(guard);
                     }
                     let of_arm = self.expr(&arm.body);
-                    ty = either(ty, of_arm);
+                    ty = join(ty, of_arm);
                     self.vars.truncate(base);
                 }
                 ty
@@ -798,7 +815,7 @@ impl Reader<'_> {
                     | BinOp::Ge(_)
                     | BinOp::And(_)
                     | BinOp::Or(_) => Some(Ty::named("bool")),
-                    // What an operator of the program gives is not looked up.
+                    // The output type of an operator implemented by the program is not looked up.
                     _ => {
                         let is_number = |ty: &Ty| is_number(&ty.name);
                         let ty = left.filter(|ty| is_number(ty) || ty.name == "String");
@@ -823,18 +840,18 @@ impl Reader<'_> {
                 self.expr(&wait.base);
                 None
             }
-            Expr::Struct(made) => {
-                for field in &made.fields {
+            Expr::Struct(literal) => {
+                for field in &literal.fields {
                     self.expr(&field.expr);
                 }
-                self.all(made.rest.as_deref());
-                self.made(&names_of(&made.path))
+                self.all(literal.rest.as_deref());
+                self.constructed(&names_of(&literal.path))
             }
             _ => None,
         }
     }
 
-    /// A closure that is called with values of these types, and what it gives.
+    /// The return type of a closure whose parameters have these types.
     fn closure(&mut self, closure: &syn::ExprClosure, given: &[Option<Ty>]) -> Option<Ty> {
         let base = self.vars.len();
         for (at, param) in closure.inputs.iter().enumerate() {
@@ -843,28 +860,30 @@ impl Reader<'_> {
         let ty = self.expr(&closure.body);
         self.vars.truncate(base);
         match &closure.output {
-            syn::ReturnType::Type(_, said) => self.written(said).map(|said| filled(said, ty)),
+            syn::ReturnType::Type(_, output) => {
+                self.annotated(output).map(|named| fill_unknown(named, ty))
+            }
             syn::ReturnType::Default => ty,
         }
     }
 
-    /// What an argument gives when it is called with values of these types.
-    fn called(&mut self, arg: Option<&Expr>, given: &[Option<Ty>]) -> Option<Ty> {
+    /// The return type of an argument that is called with values of these types.
+    fn callable_return(&mut self, arg: Option<&Expr>, given: &[Option<Ty>]) -> Option<Ty> {
         match arg? {
             Expr::Closure(closure) => self.closure(closure, given),
             Expr::Path(path) => {
                 let names = names_of_expr(path);
                 let first = given.first().cloned().flatten();
                 match names.last()?.as_str() {
-                    "Some" => some(first),
+                    "Some" => option_of(first),
                     "Ok" => Some(Ty::with(
                         "Result",
                         vec![first.unwrap_or_else(Ty::unknown), Ty::unknown()],
                     )),
                     "clone" => first.map(Ty::owned),
-                    "to_owned" => first.map(made_own),
+                    "to_owned" => first.map(owned_clone),
                     "to_string" => Some(Ty::named("String")),
-                    _ => self.path_gives(&names),
+                    _ => self.path_return(&names),
                 }
             }
             other => {
@@ -874,23 +893,25 @@ impl Reader<'_> {
         }
     }
 
-    /// What a call of this path gives, by the path alone.
-    fn path_gives(&self, names: &[String]) -> Option<Ty> {
+    /// The return type of a call of this path, inferred from the path alone.
+    fn path_return(&self, names: &[String]) -> Option<Ty> {
         let found = self.expand(names);
         if let Some(ty) = self
             .returns
-            .of_path(&found, self.place.owner, self.place.bounds)
+            .of_path(&found, self.context.owner, self.context.bounds)
         {
-            // A function that stands in a module is found by its place, a method by a name.
+            // A function of a module is found by its full path, a method by a type name.
             if found.first().is_some_and(|found| found.path.len() == 1) {
                 return known(Some(ty));
             }
             let home = match names.split_last() {
-                Some((_, [this])) if this == "Self" => self.place.owner_home.clone(),
-                Some((_, of)) => self.symbols.home_of(of, self.place.module, self.place.uses),
+                Some((_, [this])) if this == "Self" => self.context.owner_home.clone(),
+                Some((_, of)) => self
+                    .symbols
+                    .home_of(of, self.context.module, self.context.uses),
                 None => Home::Unknown,
             };
-            return known(self.by_name_of(&home, Some(ty)));
+            return known(self.by_unique_name(&home, Some(ty)));
         }
         // `Effect::op(..)`
         let op = found.iter().find_map(|found| match found.path.as_slice() {
@@ -904,18 +925,20 @@ impl Reader<'_> {
         if op.is_some() {
             return op;
         }
-        if let Some(made) = self.made(names) {
-            return Some(made);
+        if let Some(ty) = self.constructed(names) {
+            return Some(ty);
         }
         let [.., ty, name] = names else { return None };
-        let ty = self.symbols.settle(Ty::named(ty), self.place.module);
-        let makes = matches!(
+        let ty = self
+            .symbols
+            .resolve_type(Ty::named(ty), self.context.module);
+        let is_constructor = matches!(
             name.as_str(),
             "new" | "with_capacity" | "from" | "from_iter" | "default"
         );
         let is_std =
-            is_row(&ty.name) || is_set(&ty.name) || is_map(&ty.name) || is_number(&ty.name);
-        (makes && (is_std || ty.name == "String")).then_some(ty)
+            is_sequence(&ty.name) || is_set(&ty.name) || is_map(&ty.name) || is_number(&ty.name);
+        (is_constructor && (is_std || ty.name == "String")).then_some(ty)
     }
 
     fn call(&mut self, call: &syn::ExprCall) -> Option<Ty> {
@@ -938,33 +961,34 @@ impl Reader<'_> {
             .collect::<Vec<_>>()
             .as_slice()
         {
-            ["Some"] => some(first),
+            ["Some"] => option_of(first),
             ["Ok"] => Some(Ty::with("Result", vec![or_unknown(first), Ty::unknown()])),
             ["Err"] => Some(Ty::with("Result", vec![Ty::unknown(), or_unknown(first)])),
             [.., of @ ("Box" | "Rc" | "Arc"), "new"] => Some(Ty::with(of, vec![or_unknown(first)])),
             [.., "Rc" | "Arc" | "Clone", "clone"] => first.map(Ty::owned),
             [.., "mem", "take" | "replace"] => first.map(Ty::owned),
-            [.., "iter", "once"] => each(first),
+            [.., "iter", "once"] => iterator_of(first),
             [.., "from" | "from_iter"] if names.len() > 1 => {
-                let made = self.path_gives(&names)?;
+                let constructed = self.path_return(&names)?;
                 let item = first
                     .as_ref()
-                    .filter(|_| made.args.is_empty())
-                    .and_then(round);
-                let is_std = is_container(&made.name) && !self.symbols.types.contains(&made.name);
+                    .filter(|_| constructed.args.is_empty())
+                    .and_then(iteration_item);
+                let is_std = is_container(&constructed.name)
+                    && !self.symbols.types.contains(&constructed.name);
                 Some(match item.filter(|_| is_std) {
-                    Some(item) if is_map(&made.name) => Ty {
+                    Some(item) if is_map(&constructed.name) => Ty {
                         args: item.args,
-                        ..made
+                        ..constructed
                     },
                     Some(item) => Ty {
                         args: vec![item],
-                        ..made
+                        ..constructed
                     },
-                    None => made,
+                    None => constructed,
                 })
             }
-            _ => self.path_gives(&names),
+            _ => self.path_return(&names),
         }
     }
 
@@ -981,11 +1005,11 @@ impl Reader<'_> {
         }
         let args = macro_args(&name, mac)?;
         let given = args.iter().map(|arg| match arg {
-            // `name = value` names an argument of a format.
+            // `name = value` is a named format argument.
             Expr::Assign(named) => self.expr(&named.right),
             _ => self.expr(arg),
         });
-        let first = given.collect::<Vec<_>>().into_iter().fold(None, either);
+        let first = given.collect::<Vec<_>>().into_iter().fold(None, join);
         match name.as_str() {
             "vec" => Some(Ty::with("Vec", vec![first.unwrap_or_else(Ty::unknown)])),
             "format" => Some(Ty::named("String")),
@@ -1000,18 +1024,19 @@ impl Reader<'_> {
         let ty = known(self.expr(&call.receiver));
         let Some(ty) = ty else {
             self.all(&call.args);
-            return self.by_name(&name, None);
+            return self.by_method_name(&name, None);
         };
         self.reading
             .receivers
             .insert(call.method.span().byte_range().start, ty.clone());
-        // `Rc::clone` is of the `Rc`.
+        // `clone` on an `Rc` clones the `Rc`, not its pointee.
         let on = if name == "clone" { &ty } else { ty.pointee() };
         if self.symbols.types.contains(&on.name) || !is_std(&on.name) {
             let on = on.clone();
             self.all(&call.args);
-            let ty = self.by_name_of(&on.home, self.returns.of_method(&on, &name));
-            return known(ty.map(|ty| self.bounded(ty))).or_else(|| self.by_name(&name, Some(&on)));
+            let ty = self.by_unique_name(&on.home, self.returns.of_method(&on, &name));
+            return known(ty.map(|ty| self.bounded(ty)))
+                .or_else(|| self.by_method_name(&name, Some(&on)));
         }
         let mut on = on.clone();
         on.by_ref |= ty.by_ref;
@@ -1023,28 +1048,28 @@ impl Reader<'_> {
         };
         given.unwrap_or_else(|| {
             self.all(&call.args);
-            self.by_name(&name, Some(&on))
+            self.by_method_name(&name, Some(&on))
         })
     }
 
-    /// A container that was made without a word on what it is of (`Vec::new()`) is of what is put
-    /// into it.
-    fn learn(&mut self, into: &Expr, args: Option<Vec<Ty>>) {
+    /// Infers the type arguments of a container constructed without them (`Vec::new()`) from the
+    /// values inserted into it.
+    fn infer_args(&mut self, into: &Expr, args: Option<Vec<Ty>>) {
         if let (Expr::Path(path), Some(args)) = (into, args)
             && let Some(name) = path.path.get_ident()
             && let Some((_, Some(ty))) = self.vars.iter_mut().rev().find(|(var, _)| name == var)
         {
-            let got = Ty { args, ..ty.clone() };
-            *ty = filled(ty.clone(), Some(got));
+            let inferred = Ty { args, ..ty.clone() };
+            *ty = fill_unknown(ty.clone(), Some(inferred));
         }
     }
 
-    /// What some methods give on anything.
-    fn by_name(&self, name: &str, on: Option<&Ty>) -> Option<Ty> {
+    /// The return types of methods that are recognized by name.
+    fn by_method_name(&self, name: &str, on: Option<&Ty>) -> Option<Ty> {
         match name {
             "to_string" => Some(Ty::named("String")),
             "clone" => on.cloned().map(Ty::owned),
-            "to_owned" => on.cloned().map(made_own),
+            "to_owned" => on.cloned().map(owned_clone),
             "borrow" | "borrow_mut" if on.is_some_and(|on| on.name == "RefCell") => {
                 on.and_then(|on| arg(on, 0)).map(Ty::referenced)
             }
@@ -1054,7 +1079,7 @@ impl Reader<'_> {
                 let inside = on.and_then(|on| arg(on, 0)).map(Ty::referenced)?;
                 Some(Ty::with("Result", vec![inside, Ty::unknown()]))
             }
-            _ if on.is_some_and(|on| gives_itself(&on.name, name)) => {
+            _ if on.is_some_and(|on| returns_receiver(&on.name, name)) => {
                 on.cloned().map(Ty::referenced)
             }
             "as_ref" | "as_mut" | "borrow" | "borrow_mut" => on.cloned().map(Ty::referenced),
@@ -1065,7 +1090,7 @@ impl Reader<'_> {
         }
     }
 
-    /// `Some(..)` where the method is known, with what it gives.
+    /// `Some(..)` with the return type, where the method is known.
     fn on_wrapper(
         &mut self,
         call: &syn::ExprMethodCall,
@@ -1073,10 +1098,10 @@ impl Reader<'_> {
         on: &Ty,
     ) -> Option<Option<Ty>> {
         let is_option = on.name == "Option";
-        let lend = |ty: Ty| if on.by_ref { ty.referenced() } else { ty };
-        let inside = arg(on, 0).map(lend);
-        let error = arg(on, 1).map(lend);
-        let lent = |ty: &Option<Ty>| ty.clone().map(Ty::referenced);
+        let borrow_if = |ty: Ty| if on.by_ref { ty.referenced() } else { ty };
+        let inside = arg(on, 0).map(borrow_if);
+        let error = arg(on, 1).map(borrow_if);
+        let borrowed = |ty: &Option<Ty>| ty.clone().map(Ty::referenced);
         let (first, second) = (call.args.first(), call.args.get(1));
         let whole = |ty: Option<Ty>| {
             let args = std::iter::once(ty).chain((!is_option).then(|| error.clone()));
@@ -1099,7 +1124,7 @@ impl Reader<'_> {
                 inside.or(other)
             }
             "unwrap_or_else" => {
-                let other = self.called(first, &[error]);
+                let other = self.callable_return(first, &[error]);
                 inside.or(other)
             }
             "unwrap_err" | "expect_err" => {
@@ -1107,17 +1132,17 @@ impl Reader<'_> {
                 error
             }
             "map" => {
-                let made = self.called(first, &[inside]);
-                whole(made)
+                let mapped = self.callable_return(first, &[inside]);
+                whole(mapped)
             }
-            "and_then" => self.called(first, &[inside]),
+            "and_then" => self.callable_return(first, &[inside]),
             "filter" | "inspect" | "is_some_and" | "is_ok_and" | "is_none_or" | "is_err_and" => {
                 let given = match name {
-                    "filter" | "inspect" => lent(&inside),
+                    "filter" | "inspect" => borrowed(&inside),
                     "is_err_and" => error.clone(),
                     _ => inside.clone(),
                 };
-                self.called(first, &[given]);
+                self.callable_return(first, &[given]);
                 if name.starts_with("is") {
                     Some(Ty::named("bool"))
                 } else {
@@ -1126,38 +1151,38 @@ impl Reader<'_> {
             }
             "map_or" => {
                 let other = first.and_then(|other| self.expr(other));
-                let made = self.called(second, &[inside]);
-                known(other).or(made)
+                let mapped = self.callable_return(second, &[inside]);
+                known(other).or(mapped)
             }
             "map_or_else" => {
-                let other = self.called(first, &[error]);
-                let made = self.called(second, &[inside]);
-                known(other).or(made)
+                let other = self.callable_return(first, &[error]);
+                let mapped = self.callable_return(second, &[inside]);
+                known(other).or(mapped)
             }
             "map_err" => {
-                let made = self.called(first, &[error]);
-                result(inside, made)
+                let mapped = self.callable_return(first, &[error]);
+                result(inside, mapped)
             }
             "ok_or" => {
                 let error = first.and_then(|error| self.expr(error));
                 result(inside, error)
             }
             "ok_or_else" => {
-                let error = self.called(first, &[]);
+                let error = self.callable_return(first, &[]);
                 result(inside, error)
             }
             "context" | "with_context" => {
                 self.all(&call.args);
                 result(inside, None)
             }
-            "ok" => some(inside),
-            "err" => some(error),
+            "ok" => option_of(inside),
+            "err" => option_of(error),
             "or" | "xor" => {
                 self.all(&call.args);
                 whole(inside)
             }
             "or_else" => {
-                self.called(first, std::slice::from_ref(&error));
+                self.callable_return(first, std::slice::from_ref(&error));
                 whole(inside)
             }
             "and" => first.and_then(|other| self.expr(other)),
@@ -1165,7 +1190,7 @@ impl Reader<'_> {
                 let args = on.args.iter().cloned().map(Ty::referenced).collect();
                 Some(Ty::with(&on.name, args))
             }
-            "as_deref" | "as_deref_mut" => whole(inside.map(deref)),
+            "as_deref" | "as_deref_mut" => whole(inside.map(as_deref_type)),
             "clone" | "take" | "replace" => {
                 self.all(&call.args);
                 Some(on.clone().owned())
@@ -1176,14 +1201,14 @@ impl Reader<'_> {
                 let other = first
                     .and_then(|other| self.expr(other))
                     .and_then(|other| other.payload());
-                some(Some(Ty::tuple(vec![inside, other])))
+                option_of(Some(Ty::tuple(vec![inside, other])))
             }
-            "iter" | "iter_mut" => each(lent(&inside)),
-            "into_iter" => each(inside),
+            "iter" | "iter_mut" => iterator_of(borrowed(&inside)),
+            "into_iter" => iterator_of(inside),
             "is_some" | "is_none" | "is_ok" | "is_err" => Some(Ty::named("bool")),
             "insert" | "get_or_insert" | "get_or_insert_with" => {
                 self.all(&call.args);
-                lent(&inside)
+                borrowed(&inside)
             }
             _ => return None,
         })
@@ -1196,71 +1221,74 @@ impl Reader<'_> {
         on: &Ty,
     ) -> Option<Option<Ty>> {
         let item = arg(on, 0);
-        let lent = item.clone().map(Ty::referenced);
+        let borrowed = item.clone().map(Ty::referenced);
         let (first, second) = (call.args.first(), call.args.get(1));
         Some(match name {
             "map" => {
-                let made = self.called(first, &[item]);
-                each(known(made))
+                let mapped = self.callable_return(first, &[item]);
+                iterator_of(known(mapped))
             }
             "filter_map" | "map_while" => {
-                let made = self.called(first, &[item]);
-                each(made.and_then(|made| made.payload()))
+                let mapped = self.callable_return(first, &[item]);
+                iterator_of(mapped.and_then(|ty| ty.payload()))
             }
             "flat_map" => {
-                let made = self.called(first, &[item]);
-                each(made.as_ref().and_then(round))
+                let mapped = self.callable_return(first, &[item]);
+                iterator_of(mapped.as_ref().and_then(iteration_item))
             }
-            "flatten" => each(item.as_ref().and_then(round)),
-            "find_map" => self.called(first, &[item]),
+            "flatten" => iterator_of(item.as_ref().and_then(iteration_item)),
+            "find_map" => self.callable_return(first, &[item]),
             "filter" | "skip_while" | "take_while" | "inspect" => {
-                self.called(first, &[lent]);
-                each(item)
+                self.callable_return(first, &[borrowed]);
+                iterator_of(item)
             }
             "find" | "rfind" | "max_by_key" | "min_by_key" => {
-                self.called(first, &[lent]);
-                some(item)
+                self.callable_return(first, &[borrowed]);
+                option_of(item)
             }
             "max_by" | "min_by" => {
-                self.called(first, &[lent.clone(), lent]);
-                some(item)
+                self.callable_return(first, &[borrowed.clone(), borrowed]);
+                option_of(item)
             }
             "reduce" => {
-                self.called(first, &[item.clone(), item.clone()]);
-                some(item)
+                self.callable_return(first, &[item.clone(), item.clone()]);
+                option_of(item)
             }
             "any" | "all" => {
-                self.called(first, &[item]);
+                self.callable_return(first, &[item]);
                 Some(Ty::named("bool"))
             }
             "position" | "rposition" => {
-                self.called(first, &[item]);
-                some(Some(Ty::named("usize")))
+                self.callable_return(first, &[item]);
+                option_of(Some(Ty::named("usize")))
             }
             "for_each" | "try_for_each" => {
-                self.called(first, &[item]);
+                self.callable_return(first, &[item]);
                 None
             }
             "fold" | "try_fold" => {
                 let start = first.and_then(|start| self.expr(start));
-                self.called(second, &[start.clone(), item]);
+                self.callable_return(second, &[start.clone(), item]);
                 start.filter(|_| name == "fold")
             }
             "partition" => {
-                self.called(first, &[lent]);
+                self.callable_return(first, &[borrowed]);
                 let part = Some(Ty::with(COLLECTED, vec![item.unwrap_or_else(Ty::unknown)]));
                 Some(Ty::tuple(vec![part.clone(), part]))
             }
-            "enumerate" => each(Some(Ty::tuple(vec![Some(Ty::named("usize")), item]))),
+            "enumerate" => iterator_of(Some(Ty::tuple(vec![Some(Ty::named("usize")), item]))),
             "zip" => {
                 let other = first.and_then(|other| self.expr(other));
-                each(Some(Ty::tuple(vec![item, other.as_ref().and_then(round)])))
+                iterator_of(Some(Ty::tuple(vec![
+                    item,
+                    other.as_ref().and_then(iteration_item),
+                ])))
             }
             "chain" => {
                 let other = first.and_then(|other| self.expr(other));
-                each(either(item, other.as_ref().and_then(round)))
+                iterator_of(join(item, other.as_ref().and_then(iteration_item)))
             }
-            "by_ref" => each(item).map(Ty::referenced),
+            "by_ref" => iterator_of(item).map(Ty::referenced),
             "unzip" => {
                 let all = |part| Some(Ty::with(COLLECTED, vec![part]));
                 let parts = item.filter(Ty::is_tuple)?.args;
@@ -1269,24 +1297,24 @@ impl Reader<'_> {
             "rev" | "skip" | "take" | "step_by" | "fuse" | "cycle" | "peekable" | "iter"
             | "into_iter" | "clone" => {
                 self.all(&call.args);
-                each(item)
+                iterator_of(item)
             }
-            "cloned" | "copied" => each(item.map(Ty::owned)),
+            "cloned" | "copied" => iterator_of(item.map(Ty::owned)),
             "next" | "last" | "nth" | "next_back" | "max" | "min" => {
                 self.all(&call.args);
-                some(item)
+                option_of(item)
             }
-            "peek" => some(lent),
+            "peek" => option_of(borrowed),
             "count" | "len" => Some(Ty::named("usize")),
             "sum" | "product" => item.map(Ty::owned),
             "collect" => {
-                let got = Some(Ty::with(COLLECTED, vec![item.unwrap_or_else(Ty::unknown)]));
-                let said = call.turbofish.as_ref().and_then(|fish| fish.args.first());
-                match said {
-                    Some(syn::GenericArgument::Type(said)) => {
-                        self.written(said).map(|said| filled(said, got))
-                    }
-                    _ => got,
+                let inferred = Some(Ty::with(COLLECTED, vec![item.unwrap_or_else(Ty::unknown)]));
+                let turbofish = call.turbofish.as_ref().and_then(|fish| fish.args.first());
+                match turbofish {
+                    Some(syn::GenericArgument::Type(named)) => self
+                        .annotated(named)
+                        .map(|named| fill_unknown(named, inferred)),
+                    _ => inferred,
                 }
             }
             _ => return None,
@@ -1296,9 +1324,9 @@ impl Reader<'_> {
     fn on_text(&mut self, call: &syn::ExprMethodCall, name: &str) -> Option<Option<Ty>> {
         let text = || Some(Ty::named("str").referenced());
         let given = match name {
-            "chars" => each(Some(Ty::named("char"))),
-            "bytes" => each(Some(Ty::named("u8"))),
-            "char_indices" => each(Some(Ty::tuple(vec![
+            "chars" => iterator_of(Some(Ty::named("char"))),
+            "bytes" => iterator_of(Some(Ty::named("u8"))),
+            "char_indices" => iterator_of(Some(Ty::tuple(vec![
                 Some(Ty::named("usize")),
                 Some(Ty::named("char")),
             ]))),
@@ -1311,13 +1339,13 @@ impl Reader<'_> {
             | "split_terminator"
             | "split_inclusive"
             | "split_ascii_whitespace"
-            | "matches" => each(text()),
+            | "matches" => iterator_of(text()),
             "trim" | "trim_start" | "trim_end" | "trim_matches" | "trim_start_matches"
             | "trim_end_matches" | "as_str" => text(),
-            "strip_prefix" | "strip_suffix" | "get" => some(text()),
-            "split_once" | "rsplit_once" => some(Some(Ty::tuple(vec![text(), text()]))),
+            "strip_prefix" | "strip_suffix" | "get" => option_of(text()),
+            "split_once" | "rsplit_once" => option_of(Some(Ty::tuple(vec![text(), text()]))),
             "split_at" => Some(Ty::tuple(vec![text(), text()])),
-            "find" | "rfind" => some(Some(Ty::named("usize"))),
+            "find" | "rfind" => option_of(Some(Ty::named("usize"))),
             "as_bytes" => Some(Ty::with(SLICE, vec![Ty::named("u8")]).referenced()),
             "into_bytes" => Some(Ty::with("Vec", vec![Ty::named("u8")])),
             "to_uppercase" | "to_lowercase" | "to_ascii_uppercase" | "to_ascii_lowercase"
@@ -1332,7 +1360,7 @@ impl Reader<'_> {
                     .as_ref()
                     .and_then(|fish| fish.args.first())
                     .and_then(|arg| match arg {
-                        syn::GenericArgument::Type(ty) => self.written(ty),
+                        syn::GenericArgument::Type(ty) => self.annotated(ty),
                         _ => None,
                     })
                     .unwrap_or_else(Ty::unknown);
@@ -1342,7 +1370,7 @@ impl Reader<'_> {
         };
         for arg in &call.args {
             // `text.split(|c| ..)`
-            self.called(Some(arg), &[Some(Ty::named("char"))]);
+            self.callable_return(Some(arg), &[Some(Ty::named("char"))]);
         }
         Some(given)
     }
@@ -1355,7 +1383,7 @@ impl Reader<'_> {
     ) -> Option<Option<Ty>> {
         let is_map = is_map(&on.name);
         let first = call.args.first();
-        let lent = |at: usize| arg(on, at).map(Ty::referenced);
+        let borrowed = |at: usize| arg(on, at).map(Ty::referenced);
         let slice = || {
             Some(
                 Ty {
@@ -1365,59 +1393,63 @@ impl Reader<'_> {
                 .referenced(),
             )
         };
-        if is_filling(name) {
+        if is_inserting(name) {
             let given = self.all(&call.args);
-            self.learn(&call.receiver, added(name, on, &given));
+            self.infer_args(&call.receiver, inserted_type_args(name, on, &given));
             return Some(if name == "insert" && is_map {
-                some(arg(on, 1))
+                option_of(arg(on, 1))
             } else {
                 None
             });
         }
         let given = match name {
-            "iter" | "iter_mut" => each(held(on, true)),
-            "into_iter" => each(held(on, on.by_ref)),
-            "drain" => each(held(on, false)),
-            "keys" => each(lent(0)),
-            "values" | "values_mut" => each(lent(1)),
-            "into_keys" => each(arg(on, 0)),
-            "into_values" => each(arg(on, 1)),
-            "range" => each(held(on, true)),
-            "get" | "get_mut" if is_map => some(lent(1)),
+            "iter" | "iter_mut" => iterator_of(element_type(on, true)),
+            "into_iter" => iterator_of(element_type(on, on.by_ref)),
+            "drain" => iterator_of(element_type(on, false)),
+            "keys" => iterator_of(borrowed(0)),
+            "values" | "values_mut" => iterator_of(borrowed(1)),
+            "into_keys" => iterator_of(arg(on, 0)),
+            "into_values" => iterator_of(arg(on, 1)),
+            "range" => iterator_of(element_type(on, true)),
+            "get" | "get_mut" if is_map => option_of(borrowed(1)),
             "get" | "get_mut" => {
                 let at = first.and_then(|at| self.expr(at));
                 let is_range = at.is_some_and(|at| at.name == RANGE);
-                return Some(some(if is_range { slice() } else { lent(0) }));
+                return Some(option_of(if is_range { slice() } else { borrowed(0) }));
             }
             "first" | "last" | "first_mut" | "last_mut" | "front" | "back" | "front_mut"
-            | "back_mut" | "peek" => some(lent(0)),
-            "get_key_value" | "first_key_value" | "last_key_value" => some(held(on, true)),
-            "pop" | "pop_front" | "pop_back" => some(held(on, false)),
-            "pop_first" | "pop_last" => some(held(on, false)),
-            "remove" | "insert" if is_map => some(arg(on, 1)),
+            | "back_mut" | "peek" => option_of(borrowed(0)),
+            "get_key_value" | "first_key_value" | "last_key_value" => {
+                option_of(element_type(on, true))
+            }
+            "pop" | "pop_front" | "pop_back" => option_of(element_type(on, false)),
+            "pop_first" | "pop_last" => option_of(element_type(on, false)),
+            "remove" | "insert" if is_map => option_of(arg(on, 1)),
             "remove" if on.name == "Vec" => arg(on, 0),
-            "remove" if on.name == "VecDeque" => some(arg(on, 0)),
+            "remove" if on.name == "VecDeque" => option_of(arg(on, 0)),
             "swap_remove" => arg(on, 0),
-            "take" => some(arg(on, 0)),
-            "windows" | "chunks" | "chunks_exact" | "rchunks" => each(slice()),
+            "take" => option_of(arg(on, 0)),
+            "windows" | "chunks" | "chunks_exact" | "rchunks" => iterator_of(slice()),
             "as_slice" | "as_mut_slice" => slice(),
             "to_vec" | "into_vec" | "into_sorted_vec" | "split_off" => {
                 Some(Ty::with("Vec", on.args.clone()))
             }
             "split_at" => Some(Ty::tuple(vec![slice(), slice()])),
-            "split_first" => some(Some(Ty::tuple(vec![lent(0), slice()]))),
-            "split_last" => some(Some(Ty::tuple(vec![lent(0), slice()]))),
-            "union" | "intersection" | "difference" | "symmetric_difference" => each(lent(0)),
+            "split_first" => option_of(Some(Ty::tuple(vec![borrowed(0), slice()]))),
+            "split_last" => option_of(Some(Ty::tuple(vec![borrowed(0), slice()]))),
+            "union" | "intersection" | "difference" | "symmetric_difference" => {
+                iterator_of(borrowed(0))
+            }
             "len" => Some(Ty::named("usize")),
             "is_empty" | "contains" | "contains_key" | "starts_with" | "ends_with" => {
                 Some(Ty::named("bool"))
             }
             "retain" | "retain_mut" if is_map => {
-                self.called(first, &[lent(0), lent(1)]);
+                self.callable_return(first, &[borrowed(0), borrowed(1)]);
                 return Some(None);
             }
             "sort_by" | "sort_unstable_by" | "dedup_by" => {
-                self.called(first, &[lent(0), lent(0)]);
+                self.callable_return(first, &[borrowed(0), borrowed(0)]);
                 return Some(None);
             }
             "retain"
@@ -1429,12 +1461,12 @@ impl Reader<'_> {
             | "dedup_by_key"
             | "binary_search_by"
             | "split" => {
-                self.called(first, &[lent(0)]);
-                return Some(each(slice()).filter(|_| name == "split"));
+                self.callable_return(first, &[borrowed(0)]);
+                return Some(iterator_of(slice()).filter(|_| name == "split"));
             }
             "binary_search_by_key" => {
                 self.all(first);
-                self.called(call.args.get(1), &[lent(0)]);
+                self.callable_return(call.args.get(1), &[borrowed(0)]);
                 return Some(None);
             }
             _ => return None,
@@ -1444,16 +1476,16 @@ impl Reader<'_> {
     }
 }
 
-/// Methods that put values into a container.
-pub fn is_filling(name: &str) -> bool {
+/// Methods that insert values into a container.
+pub fn is_inserting(name: &str) -> bool {
     matches!(
         name,
         "push" | "push_back" | "push_front" | "insert" | "extend" | "append"
     )
 }
 
-/// The type arguments of a container by what one of these methods is given.
-pub fn added(name: &str, on: &Ty, given: &[Option<Ty>]) -> Option<Vec<Ty>> {
+/// The type arguments of a container, inferred from the arguments of one of these methods.
+pub fn inserted_type_args(name: &str, on: &Ty, given: &[Option<Ty>]) -> Option<Vec<Ty>> {
     let first = given.first().cloned().flatten();
     let of_map = is_map(&on.name);
     match name {
@@ -1462,7 +1494,7 @@ pub fn added(name: &str, on: &Ty, given: &[Option<Ty>]) -> Option<Vec<Ty>> {
                 by_ref: from.by_ref && name == "extend",
                 ..from.clone()
             });
-            let item = item.as_ref().and_then(round)?;
+            let item = item.as_ref().and_then(iteration_item)?;
             Some(if of_map { item.args } else { vec![item] })
         }
         "insert" if of_map => Some(
@@ -1472,7 +1504,7 @@ pub fn added(name: &str, on: &Ty, given: &[Option<Ty>]) -> Option<Vec<Ty>> {
                 .collect(),
         ),
         // `Vec::insert(at, value)`
-        "insert" if is_row(&on.name) => given.get(1).cloned().flatten().map(|ty| vec![ty]),
+        "insert" if is_sequence(&on.name) => given.get(1).cloned().flatten().map(|ty| vec![ty]),
         _ => first.map(|ty| vec![ty]),
     }
 }
@@ -1488,8 +1520,8 @@ fn pipe_of(on: &Ty, field: &str) -> Option<Ty> {
     (on.name == "Child").then(|| Ty::with("Option", vec![Ty::named(pipe)]))
 }
 
-/// The methods that give back what they are called on, to go on with it.
-fn gives_itself(on: &str, name: &str) -> bool {
+/// The methods that return their receiver, for method chaining.
+fn returns_receiver(on: &str, name: &str) -> bool {
     match on {
         "Command" => matches!(
             name,
@@ -1544,7 +1576,7 @@ pub fn is_std(name: &str) -> bool {
     matches!(
         name,
         "Option" | "Result" | ITERATOR | "Iterator" | RANGE | "str" | "String"
-    ) || is_row(name)
+    ) || is_sequence(name)
         || is_set(name)
         || is_map(name)
 }

@@ -1,10 +1,10 @@
-//! Integration tests for the program's own `macro_rules!`: what a call makes is checked as if it
-//! were written where the call stands.
+//! Integration tests for the program's own `macro_rules!`: the expansion of a call is checked as if
+//! it were written at the call site.
 
 use std::path::Path;
 use std::process::Command;
 
-/// What `rsfx check` says of `src`, and whether it accepts it.
+/// Runs `rsfx check` on `src`. Returns whether it succeeds, and its output.
 fn check(name: &str, src: &str) -> (bool, String) {
     run("check", name, src)
 }
@@ -24,9 +24,9 @@ fn run(command: &str, name: &str, src: &str) -> (bool, String) {
     (out.status.success(), String::from_utf8(text).unwrap())
 }
 
-/// The codes of the errors in `said`, in the order of their numbers.
-fn errors(said: &str) -> Vec<&str> {
-    let mut codes: Vec<&str> = said
+/// The error codes in `output`, sorted.
+fn errors(output: &str) -> Vec<&str> {
+    let mut codes: Vec<&str> = output
         .lines()
         .filter_map(|line| line.strip_prefix("error[")?.split(']').next())
         .collect();
@@ -34,9 +34,9 @@ fn errors(said: &str) -> Vec<&str> {
     codes
 }
 
-/// The lines of the errors in `said`, in order.
-fn lines_of(said: &str) -> Vec<usize> {
-    let mut lines: Vec<usize> = said
+/// The line numbers of the errors in `output`, sorted.
+fn lines_of(output: &str) -> Vec<usize> {
+    let mut lines: Vec<usize> = output
         .lines()
         .filter(|line| line.starts_with("error["))
         .map(|line| line.split(':').nth(1).unwrap().parse().unwrap())
@@ -45,7 +45,7 @@ fn lines_of(said: &str) -> Vec<usize> {
     lines
 }
 
-/// The lines of `src` that end with `// SAID`.
+/// The line numbers of the lines of `src` that end with `// SAID`.
 fn marked(src: &str) -> Vec<usize> {
     let lines = src.lines().enumerate();
     lines
@@ -54,30 +54,32 @@ fn marked(src: &str) -> Vec<usize> {
         .collect()
 }
 
-/// `src` is checked: each of its marked lines has one error of `code`, and there is no other.
-fn said_at(name: &str, src: &str, code: &str) -> String {
-    let (ok, said) = check(name, src);
+/// Checks `src` and asserts that each marked line has one error of `code` and that there is no other
+/// error.
+fn assert_errors_at(name: &str, src: &str, code: &str) -> String {
+    let (ok, output) = check(name, src);
     let lines = marked(src);
     assert!(!lines.is_empty(), "nothing is marked: {name}");
-    assert_eq!(errors(&said), vec![code; lines.len()], "{name}: {said}");
-    assert_eq!(lines_of(&said), lines, "{name}: {said}");
-    assert!(!ok, "{name}: {said}");
-    said
+    assert_eq!(errors(&output), vec![code; lines.len()], "{name}: {output}");
+    assert_eq!(lines_of(&output), lines, "{name}: {output}");
+    assert!(!ok, "{name}: {output}");
+    output
 }
 
 fn accepted(name: &str, src: &str) {
-    let (ok, said) = check(name, src);
-    assert!(ok && errors(&said).is_empty(), "{name}: {said}");
+    let (ok, output) = check(name, src);
+    assert!(ok && errors(&output).is_empty(), "{name}: {output}");
 }
 
-/// `item` as `declare!(given)` makes it, where the rule of `declare!` takes `args`.
+/// A program in which `declare!(given)` expands to `item`; the rule of `declare!` has the matcher
+/// `args`.
 fn declared(args: &str, item: &str, given: &str) -> String {
     format!(
         "macro_rules! declare {{\n    ({args}) => {{\n        {item}\n    }};\n}}\ndeclare!({given});\n"
     )
 }
 
-fn made(item: &str) -> String {
+fn expanded_from_macro(item: &str) -> String {
     declared("", item, "")
 }
 
@@ -86,12 +88,13 @@ const ADD: &str = "fetch_add(1, std::sync::atomic::Ordering::SeqCst)";
 const CLOCK: &str = "#[effect]\ntrait Tick { fn now(&self) -> u64; }\n";
 const NOW: &str = "std::time::SystemTime::now().elapsed().map_or(0, |d| d.as_secs())";
 
-/// Programs in two forms: with a macro, and with what it makes written out.
+/// Pairs of equivalent programs: one uses a macro, the other has its expansion written out.
 fn pairs() -> Vec<(&'static str, String, String)> {
     let mut pairs = Vec::new();
-    let mut pair = |name, with: String, written: String| pairs.push((name, with, written));
+    let mut pair =
+        |name, with_macro: String, expanded: String| pairs.push((name, with_macro, expanded));
 
-    // What is made, and what stands behind it.
+    // The items a macro generates, and the code that follows them.
     for (name, item, rest) in [
         (
             "static",
@@ -147,12 +150,12 @@ fn pairs() -> Vec<(&'static str, String, String)> {
     ] {
         pair(
             name,
-            format!("{}{rest}", made(&item)),
+            format!("{}{rest}", expanded_from_macro(&item)),
             format!("{item}\n{rest}"),
         );
     }
 
-    // A name that is handed in.
+    // A name passed to the macro.
     let counter = format!("static $n: {COUNTS} = {COUNTS}::new(0);");
     let hits = format!("static HITS: {COUNTS} = {COUNTS}::new(0);");
     for (name, rest) in [
@@ -179,7 +182,7 @@ fn pairs() -> Vec<(&'static str, String, String)> {
         format!("{hits}\nfn next() -> u64 {{ HITS.{ADD} }}"),
     );
 
-    // A type that is named by what is handed in.
+    // A type named by the macro argument.
     for (name, item, plain, rest) in [
         (
             "type-drop",
@@ -205,17 +208,20 @@ fn pairs() -> Vec<(&'static str, String, String)> {
     let calls = "fn f() -> u64 with { Tick } { Tick::now() }";
     pair(
         "handler",
-        format!("{CLOCK}struct Sys;\n{}{calls}", made(&handler)),
+        format!(
+            "{CLOCK}struct Sys;\n{}{calls}",
+            expanded_from_macro(&handler)
+        ),
         format!("{CLOCK}struct Sys;\n{handler}\n{calls}"),
     );
 
     let up = "mod low { macro_rules! up { () => { use crate::Tick; }; }\nup!();\n\
               pub fn f() -> u64 with { Tick } { Tick::now() } }";
-    let written = "mod low { use crate::Tick;\npub fn f() -> u64 with { Tick } { Tick::now() } }";
+    let expanded = "mod low { use crate::Tick;\npub fn f() -> u64 with { Tick } { Tick::now() } }";
     pair(
         "use-effect",
         format!("{CLOCK}{up}"),
-        format!("{CLOCK}{written}"),
+        format!("{CLOCK}{expanded}"),
     );
 
     let near = "mod low { pub fn f() {} }\nuse low::f;\n#[deps()]\nmod app {\n    use super::*;\n";
@@ -254,7 +260,7 @@ fn pairs() -> Vec<(&'static str, String, String)> {
         format!("{ceiling}    pub fn say() {{ println!(\"x\"); }}\n}}"),
     );
 
-    // A call that stands for members of a block.
+    // A macro call in member position of a block.
     let port = "fn at(&self, t: &dyn Tick) -> u64 { t.now() }";
     for (name, before, head, members, rest) in [
         ("impl-port", CLOCK, "impl S", port, ""),
@@ -293,7 +299,7 @@ fn pairs() -> Vec<(&'static str, String, String)> {
             "safe fn abs(n: i32) -> i32;",
             "fn f() -> i32 with {} { abs(1) }",
         ),
-        // The method is known to who calls it.
+        // The caller resolves the method on the concrete type.
         (
             "handler-called",
             CLOCK,
@@ -324,29 +330,29 @@ fn pairs() -> Vec<(&'static str, String, String)> {
 }
 
 #[test]
-fn what_a_macro_makes_is_checked_as_what_is_written_out() {
-    let mut unlike = Vec::new();
-    for (name, with, written) in pairs() {
-        let (with_ok, with_said) = check(
+fn macro_expansion_is_checked_like_handwritten_code() {
+    let mut mismatches = Vec::new();
+    for (name, with_macro, expanded) in pairs() {
+        let (macro_ok, macro_output) = check(
             &format!("{name}-macro"),
-            &format!("{with}\n\nfn main() {{}}\n"),
+            &format!("{with_macro}\n\nfn main() {{}}\n"),
         );
-        let (ok, said) = check(
+        let (ok, output) = check(
             &format!("{name}-written"),
-            &format!("{written}\n\nfn main() {{}}\n"),
+            &format!("{expanded}\n\nfn main() {{}}\n"),
         );
-        if (with_ok, errors(&with_said)) != (ok, errors(&said)) {
-            unlike.push(format!(
-                "{name}\n--- with the macro:\n{with_said}--- written out:\n{said}"
+        if (macro_ok, errors(&macro_output)) != (ok, errors(&output)) {
+            mismatches.push(format!(
+                "{name}\n--- with the macro:\n{macro_output}--- written out:\n{output}"
             ));
         }
     }
-    assert!(unlike.is_empty(), "{}", unlike.join("\n"));
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
 #[test]
-fn what_is_said_of_it_is_at_the_line_of_the_call_and_once() {
-    let said = said_at(
+fn diagnostic_in_an_expansion_is_reported_once_at_the_call_line() {
+    let output = assert_errors_at(
         "said",
         r#"
 macro_rules! declare {
@@ -363,12 +369,15 @@ fn main() {}
 "#,
         "E0101",
     );
-    assert!(said.contains(" (in what `declare!` makes)"), "{said}");
+    assert!(
+        output.contains(" (in the expansion of `declare!`)"),
+        "{output}"
+    );
 }
 
 #[test]
-fn a_literal_of_more_than_one_line_moves_nothing_from_the_line_of_the_call() {
-    said_at(
+fn multi_line_literal_does_not_shift_the_call_line() {
+    assert_errors_at(
         "lines-effect",
         r#"
 macro_rules! declare {
@@ -388,7 +397,7 @@ fn main() {}
 "#,
         "E0101",
     );
-    said_at(
+    assert_errors_at(
         "lines-alloc",
         r#"
 #[no_alloc]
@@ -414,7 +423,7 @@ fn main() {}
 }
 
 #[test]
-fn each_name_is_the_macro_that_rustc_takes_for_it() {
+fn macro_names_resolve_as_in_rustc() {
     accepted(
         "two-modules",
         r#"
@@ -431,7 +440,7 @@ mod b {
 fn main() { a::f(); }
 "#,
     );
-    said_at(
+    assert_errors_at(
         "two-modules-hole",
         r#"
 mod a {
@@ -460,7 +469,7 @@ make!();
 fn main() { a::f(); }
 "#,
     );
-    said_at(
+    assert_errors_at(
         "macro-use-mod",
         r#"
 #[macro_use]
@@ -471,7 +480,7 @@ fn main() {}
 "#,
         "E0101",
     );
-    said_at(
+    assert_errors_at(
         "macro-use-later",
         r#"
 macro_rules! make { () => { static N: u32 = 1; }; }
@@ -483,7 +492,7 @@ fn main() {}
 "#,
         "E0101",
     );
-    said_at(
+    assert_errors_at(
         "defined-again",
         r#"
 macro_rules! make { () => { static mut N: u32 = 1; }; }
@@ -499,7 +508,7 @@ fn main() {}
 }
 
 #[test]
-fn a_call_in_a_body_is_looked_up_from_its_module() {
+fn macro_call_in_a_body_resolves_from_its_module() {
     accepted(
         "expr-two-modules",
         r#"
@@ -514,7 +523,7 @@ mod b {
 fn main() { a::f(); }
 "#,
     );
-    said_at(
+    assert_errors_at(
         "expr-two-modules-hole",
         r#"
 mod a {
@@ -532,27 +541,27 @@ fn main() { a::f(); }
 }
 
 #[test]
-fn a_call_inside_of_a_macro_is_looked_up_from_where_that_macro_is_called() {
+fn nested_macro_call_resolves_at_the_outer_call_site() {
     for (name, first, second) in [
         ("call-site-first", r#"println!("x")"#, "()"),
         ("call-site-second", "()", r#"println!("x")"#),
     ] {
-        let said = |rules: &str| if rules == "()" { "" } else { " // SAID" };
+        let marker = |rules: &str| if rules == "()" { "" } else { " // SAID" };
         let src = format!(
             "macro_rules! outer {{ () => {{ say!() }}; }}\n\
              mod a {{\n    macro_rules! say {{ () => {{ {first} }}; }}\n    pub fn f() with {{}} {{ outer!() }}{}\n}}\n\
              mod b {{\n    macro_rules! say {{ () => {{ {second} }}; }}\n    pub fn g() with {{}} {{ outer!() }}{}\n}}\n\
              fn main() {{}}\n",
-            said(first),
-            said(second),
+            marker(first),
+            marker(second),
         );
-        said_at(name, &src, "E0101");
+        assert_errors_at(name, &src, "E0101");
     }
 }
 
 #[test]
-fn a_macro_that_a_macro_makes_is_followed() {
-    said_at(
+fn macro_defined_by_a_macro_is_expanded() {
+    assert_errors_at(
         "made-prints",
         r#"
 macro_rules! outer { () => { macro_rules! inner { () => { println!("x") }; } }; }
@@ -562,7 +571,7 @@ fn main() {}
 "#,
         "E0101",
     );
-    said_at(
+    assert_errors_at(
         "made-static",
         r#"
 macro_rules! outer { () => { macro_rules! inner { () => { static mut N: u32 = 0; }; } }; }
@@ -573,7 +582,7 @@ fn main() {}
 "#,
         "E0101",
     );
-    said_at(
+    assert_errors_at(
         "made-allocates",
         r#"
 macro_rules! outer { () => { macro_rules! inner { () => { vec![1u8] }; } }; }
@@ -587,45 +596,45 @@ fn main() {}
 }
 
 #[test]
-fn a_macro_that_a_macro_makes_is_known_in_other_modules() {
-    let maker = |rules: &str| {
+fn macro_defined_by_a_macro_resolves_from_other_modules() {
+    let exporting_module = |rules: &str| {
         format!(
             "mod a {{\n    macro_rules! outer {{ () => {{ macro_rules! inner {{ () => {{ {rules} }}; }} pub(crate) use inner; }}; }}\n    outer!();\n}}\n"
         )
     };
-    let prints = maker("println!(\"x\")");
-    said_at(
+    let prints = exporting_module("println!(\"x\")");
+    assert_errors_at(
         "made-elsewhere-prints",
         &format!(
             "{prints}mod b {{ pub fn f() with {{}} {{ crate::a::inner!() }} }} // SAID\nfn main() {{}}\n"
         ),
         "E0101",
     );
-    let allocates = maker("vec![1u8]");
-    said_at(
+    let allocates = exporting_module("vec![1u8]");
+    assert_errors_at(
         "made-elsewhere-allocates",
         &format!(
             "{allocates}mod b {{\n    #[no_alloc]\n    pub fn f() {{ let _ = crate::a::inner!(); }} // SAID\n}}\nfn main() {{}}\n"
         ),
         "E0404",
     );
-    let state = maker("static mut N: u32 = 0;");
+    let mutable_static = exporting_module("static mut N: u32 = 0;");
     let calls = "mod b {\n    crate::a::inner!();\n    pub fn f() -> u32 with {} { unsafe { N } } // SAID\n}\n";
     for (name, src) in [
         (
             "made-elsewhere-static",
-            format!("{state}{calls}fn main() {{}}\n"),
+            format!("{mutable_static}{calls}fn main() {{}}\n"),
         ),
-        // The call stands in front of what makes the macro.
+        // The call precedes the macro call that defines the macro.
         (
             "made-later-static",
-            format!("{calls}{state}fn main() {{}}\n"),
+            format!("{calls}{mutable_static}fn main() {{}}\n"),
         ),
     ] {
-        said_at(name, &src, "E0101");
+        assert_errors_at(name, &src, "E0101");
     }
-    // Without the `#[macro_use]`, the last `say` of the program would be meant.
-    said_at(
+    // Without the `#[macro_use]`, the call would resolve to the last `say` of the program.
+    assert_errors_at(
         "made-macro-use-mod",
         r#"
 macro_rules! m { () => { #[macro_use] mod inner { macro_rules! say { () => { println!("x") }; } } }; }
@@ -639,8 +648,8 @@ fn main() {}
 }
 
 #[test]
-fn a_path_names_the_macro_of_its_module_and_not_a_nearer_one() {
-    said_at(
+fn macro_path_resolves_to_the_module_it_names_not_a_closer_definition() {
+    assert_errors_at(
         "path-prints",
         r#"
 mod b {
@@ -665,7 +674,7 @@ mod a { macro_rules! say { () => { () }; } pub(crate) use say; }
 fn main() {}
 "#,
     );
-    said_at(
+    assert_errors_at(
         "path-allocates",
         r#"
 mod b {
@@ -679,7 +688,7 @@ fn main() {}
 "#,
         "E0404",
     );
-    said_at(
+    assert_errors_at(
         "path-makes",
         r#"
 mod a { macro_rules! make { () => { static mut N: u32 = 1; }; } pub(crate) use make; }
@@ -694,7 +703,7 @@ fn main() {}
 "#,
         "E0101",
     );
-    said_at(
+    assert_errors_at(
         "path-of-crate-in-rules",
         r#"
 #[macro_export]
@@ -710,8 +719,8 @@ fn main() {}
 "#,
         "E0101",
     );
-    // A `#[macro_export]` is called as one of the root, wherever it stands.
-    said_at(
+    // A `#[macro_export]` macro is called through the crate root, wherever it is defined.
+    assert_errors_at(
         "path-exported",
         r#"
 mod a { #[macro_export] macro_rules! make { () => { static mut N: u32 = 1; }; } }
@@ -726,8 +735,8 @@ fn main() {}
 }
 
 #[test]
-fn of_two_macros_of_one_name_in_the_rules_of_another_both_are_read() {
-    said_at(
+fn same_named_macros_called_by_the_rules_of_another_are_both_expanded() {
+    assert_errors_at(
         "rules-of-both",
         r#"
 mod a { macro_rules! say { () => { () }; } pub(crate) use say; }
@@ -738,7 +747,7 @@ fn main() {}
 "#,
         "E0101",
     );
-    said_at(
+    assert_errors_at(
         "rules-of-both-allocate",
         r#"
 mod a { macro_rules! say { () => { crate::b::say!() }; } pub(crate) use say; }
@@ -752,8 +761,8 @@ fn main() {}
 }
 
 #[test]
-fn the_rules_of_a_module_hold_in_a_mod_that_a_macro_makes() {
-    said_at(
+fn module_rules_apply_to_a_mod_generated_by_a_macro() {
+    assert_errors_at(
         "no-alloc-made-mod",
         r#"
 #[no_alloc]
@@ -765,7 +774,7 @@ fn main() {}
 "#,
         "E0404",
     );
-    said_at(
+    assert_errors_at(
         "ceiling-made-mod",
         r#"
 #[effect]
@@ -782,8 +791,8 @@ fn main() {}
 }
 
 #[test]
-fn a_call_inside_of_an_impl_is_read_by_the_rule_that_takes_it() {
-    // The names in the call and in the other rules are used by nothing.
+fn macro_call_in_an_impl_is_expanded_by_the_matching_rule() {
+    // Nothing uses the names that appear in the call and in the other rules.
     accepted(
         "in-impl-named-as-static",
         r#"
@@ -806,8 +815,8 @@ fn main() {}
 }
 
 #[test]
-fn what_stands_behind_a_call_among_members_stays_on_its_line() {
-    said_at(
+fn code_after_a_member_macro_call_keeps_its_line() {
+    assert_errors_at(
         "in-trait-lines",
         r#"
 macro_rules! m { ($e:literal) => { fn quiet() -> u32 { $e } }; }
@@ -826,8 +835,8 @@ fn main() {}
 }
 
 #[test]
-fn what_is_made_among_members_is_held_to_no_alloc_and_to_the_foreign_effect() {
-    said_at(
+fn macro_generated_members_are_checked_for_no_alloc_and_ffi() {
+    assert_errors_at(
         "in-impl-allocates",
         r#"
 #[no_alloc]
@@ -840,7 +849,7 @@ fn main() {}
 "#,
         "E0404",
     );
-    let said = said_at(
+    let output = assert_errors_at(
         "in-extern",
         r#"
 macro_rules! m { () => { safe fn abs(n: i32) -> i32; }; }
@@ -850,12 +859,13 @@ fn main() {}
 "#,
         "E0101",
     );
-    assert!(said.contains("`Ffi`"), "{said}");
+    assert!(output.contains("`Ffi`"), "{output}");
 }
 
 #[test]
-fn a_call_in_the_trait_of_an_effect_is_not_the_operation_of_its_name() {
-    // `rsfx` does not follow an `expr_2021`: the call stays, and is one value with that name.
+fn unexpanded_macro_call_in_an_effect_trait_is_not_the_operation_of_that_name() {
+    // `rsfx` does not expand a macro with an `expr_2021` matcher: the call remains, and is analyzed as
+    // one value named after the macro, not as the operation `say`.
     accepted(
         "in-effect-trait",
         r#"
@@ -873,21 +883,21 @@ fn main() {}
 }
 
 #[test]
-fn a_call_inside_of_an_impl_or_a_trait_is_looked_at() {
+fn macro_call_in_an_impl_or_trait_is_checked() {
     const SAY: &str = "struct S;\nmacro_rules! m { () => { fn say() { println!(\"x\"); } }; }\n";
-    said_at(
+    assert_errors_at(
         "in-impl",
         &format!("{SAY}impl S {{ m!(); }} // SAID\nfn main() {{}}\n"),
         "E0101",
     );
-    said_at(
+    assert_errors_at(
         "in-made-impl",
         &format!(
             "{SAY}macro_rules! declare {{ () => {{ impl S {{ m!(); }} }}; }}\ndeclare!(); // SAID\nfn main() {{}}\n"
         ),
         "E0101",
     );
-    said_at(
+    assert_errors_at(
         "in-trait",
         &format!("{SAY}trait Say {{\n    m!(); // SAID\n}}\nfn main() {{}}\n"),
         "E0101",
@@ -895,12 +905,12 @@ fn a_call_inside_of_an_impl_or_a_trait_is_looked_at() {
 }
 
 #[test]
-fn a_call_inside_of_a_handler_makes_methods_of_it() {
+fn macro_call_in_a_handler_impl_generates_its_methods() {
     let clock = format!(
         "#[effect]\ntrait Tick {{\n    fn now(&self) -> u64;\n    fn zero(&self) -> u64;\n}}\nstruct Sys;\n\
          macro_rules! m {{ () => {{ fn now(&self) -> u64 {{ {NOW} }} }}; }}\n"
     );
-    // The `ensures` makes it a block that rsfx reads itself.
+    // rsfx rewrites a block with an `ensures` itself.
     let block =
         "impl Tick for Sys {\n    m!();\n    fn zero(&self) -> u64 ensures result == 0 { 0 }\n}\n";
     accepted("in-handler", &format!("{clock}{block}fn main() {{}}\n"));
@@ -913,24 +923,24 @@ fn a_call_inside_of_a_handler_makes_methods_of_it() {
 }
 
 #[test]
-fn of_two_statics_of_one_name_under_a_cfg_the_state_counts() {
-    let state = "#[cfg(unix)]\n        static N: u32 = 1;";
-    let constant = "#[cfg(not(unix))]\n        static mut N: u32 = 1;";
+fn of_two_cfg_alternative_statics_the_mutable_one_counts() {
+    let immutable = "#[cfg(unix)]\n        static N: u32 = 1;";
+    let mutable = "#[cfg(not(unix))]\n        static mut N: u32 = 1;";
     for (name, first, second) in [
-        ("cfg-constant-first", state, constant),
-        ("cfg-state-first", constant, state),
+        ("cfg-constant-first", immutable, mutable),
+        ("cfg-state-first", mutable, immutable),
     ] {
         let src = format!(
             "{}fn f() -> u32 with {{}} {{ unsafe {{ N }} }} // SAID\nfn main() {{}}\n",
-            made(&format!("{first}\n        {second}"))
+            expanded_from_macro(&format!("{first}\n        {second}"))
         );
-        said_at(name, &src, "E0101");
+        assert_errors_at(name, &src, "E0101");
     }
 }
 
 #[test]
-fn what_is_made_is_held_to_what_is_asked_of_its_values_and_names() {
-    said_at(
+fn macro_generated_code_is_checked_for_linearity_std_names_and_properties() {
+    assert_errors_at(
         "linear-dropped",
         r#"
 #[linear]
@@ -941,7 +951,7 @@ fn main() {}
 "#,
         "E0201",
     );
-    said_at(
+    assert_errors_at(
         "returns-linear",
         r#"
 #[linear]
@@ -975,31 +985,31 @@ fn main() {}
 }
 
 #[test]
-fn a_property_takes_a_type_that_a_macro_makes_but_not_one_in_a_mod_it_makes() {
-    let of = |name: &str, item: &str| {
+fn property_input_can_be_a_macro_generated_type_but_not_one_in_a_generated_mod() {
+    let run_property = |name: &str, item: &str| {
         let src = format!(
             "macro_rules! ids {{ () => {{ {item} }}; }}\nids!();\n#[property]\nfn same(a: ids::Id) -> bool {{ a == a.clone() }}\nfn main() {{}}\n"
         );
         run("test", name, &src)
     };
     let id = "#[derive(Clone, Debug, PartialEq)] pub struct Id(pub u32);";
-    let (ok, said) = of("made-mod-type", &format!("pub mod ids {{ {id} }}"));
-    // There is no place to write what makes a value of it: it is said, and nothing breaks.
+    let (ok, output) = run_property("made-mod-type", &format!("pub mod ids {{ {id} }}"));
+    // There is nowhere to write its generator: rsfx reports the skip, and nothing fails to compile.
     assert!(
-        said.contains("SKIPPED same: there is no way to make a `ids::Id`"),
-        "{said}"
+        output.contains("SKIPPED same: cannot generate a value of type `ids::Id`"),
+        "{output}"
     );
-    assert!(!said.contains("error["), "{ok}: {said}");
+    assert!(!output.contains("error["), "{ok}: {output}");
     let src = format!(
         "mod ids {{\nmacro_rules! id {{ () => {{ {id} }}; }}\nid!();\n}}\n#[property]\nfn same(a: ids::Id) -> bool {{ a == a.clone() }}\nfn main() {{}}\n"
     );
-    let (ok, said) = run("test", "made-type", &src);
-    assert!(ok && said.contains("PASS same"), "{said}");
+    let (ok, output) = run("test", "made-type", &src);
+    assert!(ok && output.contains("PASS same"), "{output}");
 }
 
 #[test]
-fn a_call_that_cannot_be_followed_stays_a_call() {
-    let said = said_at(
+fn unexpandable_macro_call_is_left_unexpanded() {
+    let output = assert_errors_at(
         "unexpandable",
         r#"
 macro_rules! t { ($($t:tt)*) => { ${concat(a, b)} }; }
@@ -1008,5 +1018,5 @@ fn main() {}
 "#,
         "E0101",
     );
-    assert!(!said.contains("makes)"), "{said}");
+    assert!(!output.contains("in the expansion of"), "{output}");
 }

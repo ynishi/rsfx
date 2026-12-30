@@ -1,4 +1,4 @@
-// A usecase that `rsfx test` tries on many states of its store.
+// A usecase that `rsfx test` runs on many states of its store.
 
 mod ports {
     #[effect]
@@ -11,8 +11,8 @@ mod ports {
 mod bank {
     use crate::ports::Accounts;
 
-    /// Takes `amount` out of an account, and says what is left. The `covers` asks that at least
-    /// one case gets as far as that, and not each of them ends in an error.
+    /// Takes `amount` out of an account and returns the remaining balance. The `covers` requires
+    /// at least one case to succeed, so that the cases do not all end in an error.
     pub fn withdraw(from: &str, amount: u64) -> Result<u64, String>
         with { mut Accounts }
         ensures result.as_ref().map_or(true, |left| left.checked_add(amount).is_some())
@@ -24,7 +24,7 @@ mod bank {
         Ok(left)
     }
 
-    /// What the store holds afterwards is no part of `result`, so a property asks for it.
+    /// The stored balance after the call is not part of `result`, so a property checks it.
     #[property]
     fn an_error_takes_nothing(from: &str, amount: u64) -> bool
         with { mut Accounts }
@@ -41,8 +41,8 @@ mod memory {
     use crate::ports::Accounts;
     use std::collections::BTreeMap;
 
-    /// Handles `Accounts` for `main`, and as a `#[mock]` for `rsfx test`, too, which makes its
-    /// states with `new` and `open`.
+    /// Handles `Accounts` for `main`, and also serves as a `#[mock]` for `rsfx test`, which
+    /// constructs its states with `new` and `open`.
     #[mock(Accounts)]
     pub struct Memory {
         all: BTreeMap<String, u64>,

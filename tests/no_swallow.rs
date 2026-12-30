@@ -613,7 +613,7 @@ fn main() {}
 }
 
 #[test]
-fn allow_swallow_diagnostics_have_the_line_of_the_source() {
+fn allow_swallow_diagnostics_report_source_line_numbers() {
     let src = r#"
 fn may_fail() -> Result<i32, String> { Ok(1) }
 

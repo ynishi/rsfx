@@ -1,5 +1,5 @@
-//! `old(..)` in a contract is the value from before the call: what it is found from, how often and
-//! when, where it cannot stand (`E0414`), and what stays of the program.
+//! `old(..)` in a contract is the value before the call: what it can refer to, how often and when
+//! it is evaluated, where it is not allowed (`E0414`), and what the generated program keeps.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,8 +13,8 @@ fn write(name: &str, program: &str) -> PathBuf {
     dir
 }
 
-/// Whether the command went well, and what it said.
-fn said_of(name: &str, command: &str, program: &str) -> (bool, String) {
+/// Runs `command` and returns whether it succeeds, and its output.
+fn run_command(name: &str, command: &str, program: &str) -> (bool, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_rsfx"))
         .current_dir(write(name, program))
         .args(["--work-dir", "work", command, "main.rsfx"])
@@ -46,32 +46,32 @@ fn main() {}
 ";
 
 #[test]
-fn what_changed_and_what_went_away_can_be_spoken_of() {
+fn old_can_refer_to_mutated_and_moved_values() {
     for (name, program) in [("bump", BUMP), ("finish", FINISH)] {
         assert_eq!(
-            said_of(name, "check", program),
+            run_command(name, "check", program),
             (true, "OK\n".to_string()),
             "{name}"
         );
-        let (ok, text) = said_of(name, "test", program);
+        let (ok, text) = run_command(name, "test", program);
         assert!(ok && text.contains(&format!("PASS {name} (")), "{text}");
     }
-    let (ok, text) = said_of("bump_wrong", "test", &BUMP.replace("+= 1", "+= 2"));
+    let (ok, text) = run_command("bump_wrong", "test", &BUMP.replace("+= 1", "+= 2"));
     assert!(
         !ok && text.contains("rsfx ensures failed: *n == old(*n) + 1"),
         "{text}"
     );
 }
 
-/// The documentation shows it.
+/// The documentation shows this example.
 #[test]
-fn the_example_holds() {
+fn old_values_example_passes() {
     let example = include_str!("../examples/old_values.rsfx");
     assert_eq!(
-        said_of("example", "run", example),
+        run_command("example", "run", example),
         (true, "2 [3, 1]\nfalse\n".to_string())
     );
-    let (ok, text) = said_of("example", "test", example);
+    let (ok, text) = run_command("example", "test", example);
     assert!(
         ok && text.contains("ALL 3 PROPERTY TEST(S) PASSED"),
         "{text}"
@@ -79,23 +79,23 @@ fn the_example_holds() {
 }
 
 #[test]
-fn a_covers_may_speak_of_it() {
+fn covers_may_use_old() {
     let program = "pub fn step(n: &mut u32)\n    covers *n != old(*n)\n{\n    if *n < 5 { *n += 1; }\n}\nfn main() {}\n";
     assert_eq!(
-        said_of("covers", "check", program),
+        run_command("covers", "check", program),
         (true, "OK\n".to_string())
     );
-    let (ok, text) = said_of("covers", "test", program);
+    let (ok, text) = run_command("covers", "test", program);
     assert!(ok && text.contains("covered `*n != old(*n)` in "), "{text}");
-    let (ok, text) = said_of("covers_never", "test", &program.replace("+= 1", "+= 0"));
+    let (ok, text) = run_command("covers_never", "test", &program.replace("+= 1", "+= 0"));
     assert!(
         !ok && text.contains("no case met `covers *n != old(*n)` (line 2)"),
         "{text}"
     );
 }
 
-/// Every shape of a function. `seen` tells how often what is in an `old(..)` was asked for.
-const SHAPES: &str = r##"
+/// Every kind of function. `seen` counts how often the expression in an `old(..)` is evaluated.
+const FUNCTION_KINDS: &str = r##"
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -220,18 +220,18 @@ fn main() with { Console } {
 "##;
 
 #[test]
-fn in_every_shape_it_is_found_once_and_behind_the_requires() {
-    let (ok, text) = said_of("shapes", "check", SHAPES);
+fn old_is_evaluated_once_after_requires_in_every_kind_of_function() {
+    let (ok, text) = run_command("shapes", "check", FUNCTION_KINDS);
     assert!(ok, "{text}");
-    let (ok, text) = said_of("shapes", "run", SHAPES);
+    let (ok, text) = run_command("shapes", "run", FUNCTION_KINDS);
     let all = |one: &str| format!("[{}]\n", [one; 9].join(", "));
     let printed = format!("{}{}3 Some(2) 11 1\n", all("(true, 1)"), all("(false, 0)"));
     assert!(ok && text.contains(&printed), "{text}");
 }
 
-/// Where its body is a closure, it is no other than that of a function.
+/// rsfx puts the body in a closure; it must still behave like a function body.
 #[test]
-fn a_body_may_give_away_what_it_was_lent() {
+fn body_may_move_its_borrowed_parameters() {
     let program = "fn all((a, _): (u32, u32), v: &mut Vec<u32>)
     ensures v.len() == old(v.len()) && v.iter().all(|one| *one >= a)
 {
@@ -260,12 +260,12 @@ fn main() with { Console } {
     println!(\"{v:?} {n} {m}\");
 }
 ";
-    let (ok, text) = said_of("given_away", "run", program);
+    let (ok, text) = run_command("given_away", "run", program);
     assert!(ok && text.contains("[4, 5] 8 4\n"), "{text}");
-    let (ok, text) = said_of("given_away", "check", program);
+    let (ok, text) = run_command("given_away", "check", program);
     assert!(ok, "{text}");
     let wrong = program.replace("*m += more", "*m += 1");
-    let (ok, text) = said_of("given_away_wrong", "run", &wrong);
+    let (ok, text) = run_command("given_away_wrong", "run", &wrong);
     assert!(
         !ok && text.contains("rsfx ensures failed: *n == old(*n) + more"),
         "{text}"
@@ -273,23 +273,23 @@ fn main() with { Console } {
 }
 
 #[test]
-fn the_lines_behind_it_are_said_where_they_stand() {
+fn errors_after_old_keep_their_line_numbers() {
     let program = "fn f(n: &mut u32)\n    ensures *n == old(\n        *n\n    ) + 1\n        && \"x\"\n{ *n += 1; }\nfn g(n: &mut u32)\n    ensures *n == old(\n        missing\n    )\n{ *n += 0; }\nfn main() {}\n";
-    let (ok, text) = said_of("lines", "check", program);
-    for said in ["error[E0308] main.rsfx:5: ", "error[E0425] main.rsfx:9: "] {
-        assert!(!ok && text.contains(said), "{said}: {text}");
+    let (ok, text) = run_command("lines", "check", program);
+    for expected in ["error[E0308] main.rsfx:5: ", "error[E0425] main.rsfx:9: "] {
+        assert!(!ok && text.contains(expected), "{expected}: {text}");
     }
 }
 
 #[test]
-fn one_that_stands_for_nothing_is_refused() {
-    let of_n = "speaks of `n`, which the contract itself binds: give it another name there";
+fn invalid_old_is_rejected() {
+    let refers_to_binding = "refers to `n`, which the contract itself binds: rename that binding";
     for (name, clause, contract, why) in [
         (
             "in_requires",
             "requires",
             "*n == old(*n)",
-            "stands in a `requires`, which is looked at when the function is entered: write what is in it",
+            "is in a `requires`, which is checked on entry to the function: write the expression without `old(..)`",
         ),
         (
             "not_one",
@@ -301,69 +301,69 @@ fn one_that_stands_for_nothing_is_refused() {
             "of_result",
             "ensures",
             "old(result).is_none()",
-            "speaks of `result`, which is not there before the call",
+            "refers to `result`, which does not exist before the call",
         ),
         (
             "in_another",
             "covers",
             "old(old(*n)) == 1",
-            "stands in another one, which is from before the call already",
+            "is nested in another `old(..)`, which already denotes a value from before the call",
         ),
         (
             "of_match",
             "ensures",
             "(match result { Some(n) => n == old(n), None => false })",
-            of_n,
+            refers_to_binding,
         ),
         (
             "of_matches",
             "ensures",
             "matches!(result, Some(n) if n == old(n))",
-            of_n,
+            refers_to_binding,
         ),
         (
             "of_closure",
             "ensures",
             "result.iter().all(|n| *n == old(*n))",
-            of_n,
+            refers_to_binding,
         ),
         (
             "in_macro",
             "ensures",
             "either!(*n => old(*n))",
-            "stands in `either!`, whose arguments rsfx cannot read: take it out of the macro",
+            "is inside `either!`, whose arguments rsfx cannot parse: move it out of the macro",
         ),
     ] {
         let program = format!(
             "macro_rules! either {{ ($a:expr => $b:expr) => {{ $a == $b }}; }}\nfn f(n: &mut u32) -> Option<u32>\n    {clause} {contract}\n{{ Some(*n) }}\nfn main() {{}}\n"
         );
-        let said = format!(
+        let expected = format!(
             "error[E0414] main.rsfx:3: `old(..)` in the `{clause}` of function `f` {why}\n"
         );
         assert_eq!(
-            said_of(name, "check", &program),
-            (false, said),
+            run_command(name, "check", &program),
+            (false, expected),
             "{contract}"
         );
     }
 }
 
-/// Its body is a closure in it, which cannot give away what it borrows of the function.
+/// rsfx puts the body in a closure, which cannot move a borrow of a parameter out of the function.
 #[test]
-fn what_lends_and_takes_an_argument_apart_is_refused() {
-    let apart = "fn f<'a>((n, by): (&'a mut u32, u32)) -> &'a mut u32\n    ensures *result == old(*n) + by\n{ *n += by; n }\nfn main() {}\n";
-    let said = "error[E0113] main.rsfx:2: `f` lends something to be changed and takes an argument apart in its head, where the `old(..)` of its `ensures` cannot be held to; let it take the argument by a name\n";
+fn returning_a_mut_reference_from_a_destructured_parameter_is_rejected() {
+    let destructured = "fn f<'a>((n, by): (&'a mut u32, u32)) -> &'a mut u32\n    ensures *result == old(*n) + by\n{ *n += by; n }\nfn main() {}\n";
+    let expected = "error[E0113] main.rsfx:2: `f` returns a mutable reference and destructures a parameter in its signature, so the `old(..)` of its `ensures` cannot be checked; bind the parameter to a name\n";
     assert_eq!(
-        said_of("lends_apart", "check", apart),
-        (false, said.to_string())
+        run_command("lends_apart", "check", destructured),
+        (false, expected.to_string())
     );
     let by_name = "fn f(all: &mut (u32, u32)) -> &mut u32\n    ensures *result == old(all.0) + 1\n{ all.0 += 1; &mut all.0 }\nfn main() {}\n";
-    let (ok, text) = said_of("lends_by_name", "check", by_name);
+    let (ok, text) = run_command("lends_by_name", "check", by_name);
     assert!(ok, "{text}");
 }
 
 #[test]
-fn an_old_of_the_program_is_called_as_before() {
+fn program_item_named_old_is_still_called() {
     for (name, program, contract) in [
         (
             "function",
@@ -402,9 +402,9 @@ fn an_old_of_the_program_is_called_as_before() {
         ),
     ] {
         let program = format!("{}fn main() {{}}\n", program.replace("CONTRACT", contract));
-        let (ok, text) = said_of(name, "check", &program);
+        let (ok, text) = run_command(name, "check", &program);
         assert!(ok, "{name}: {text}");
-        let (ok, rust) = said_of(name, "emit-rust", &program);
+        let (ok, rust) = run_command(name, "emit-rust", &program);
         assert!(
             ok && rust.contains(&format!(
                 "    assert!({contract}, \"{{}}\", \"rsfx ensures failed: {contract}\");\n"
@@ -416,25 +416,25 @@ fn an_old_of_the_program_is_called_as_before() {
 }
 
 #[test]
-fn what_is_in_it_is_looked_at_like_any_contract() {
+fn old_argument_is_checked_like_other_contract_code() {
     let effect = "#[effect]\ntrait Clock { fn now(&self) -> u64; }\nfn f() -> u64 with { Clock }\n    ensures result >= old(Clock::now())\n{ Clock::now() }\nfn main() {}\n";
-    let (ok, text) = said_of("effect", "check", effect);
+    let (ok, text) = run_command("effect", "check", effect);
     assert!(!ok && text.contains("error[E0101] main.rsfx:4: "), "{text}");
     let sealed = "mod model { pub struct Note { pub raw: u32 } }\n#[seal_fields(Note::raw)]\nmod policy { use super::model::Note; pub fn of(note: &Note) -> u32 { note.raw } }\nmod other {\n    use super::model::Note;\n    pub fn f(note: &mut Note)\n        ensures old(note.raw) == 1\n    { let _ = note; }\n}\nfn main() {}\n";
-    let (ok, text) = said_of("sealed", "check", sealed);
+    let (ok, text) = run_command("sealed", "check", sealed);
     assert!(!ok && text.contains("error[E0412] main.rsfx:7: "), "{text}");
 }
 
 #[test]
-fn each_shape_is_written_so() {
+fn generated_rust_of_old_matches_snapshots() {
     for (name, program) in [
         ("arguments_by_name", BUMP),
         (
-            "an_argument_taken_apart",
+            "a_destructured_argument",
             "fn apart((a, more): (u32, u32), n: &mut u32) -> u32\n    requires a < 10\n    ensures *n == old(*n) + more, result == old(a)\n{\n    *n += more;\n    a\n}\nfn main() {}\n",
         ),
         (
-            "a_method_of_a_trait",
+            "a_trait_method",
             "trait Step { fn step(&mut self, more: u32) -> u32; }\nstruct Walk { at: u32 }\nimpl Step for Walk {\n    fn step(&mut self, more: u32) -> u32\n        ensures self.at == old(self.at) + more\n    {\n        self.at += more;\n        self.at\n    }\n}\nfn main() {}\n",
         ),
         (
@@ -442,13 +442,13 @@ fn each_shape_is_written_so() {
             "const fn half(n: u32) -> u32\n    requires n < 10\n    ensures result <= old(n)\n{\n    n / 2\n}\nfn main() {}\n",
         ),
         (
-            "a_const_fn_that_takes_an_argument_apart",
+            "a_const_fn_with_a_destructured_argument",
             "const fn sum((a, b): (u32, u32)) -> u32\n    requires a < 10\n    ensures result == old(a) + b\n{\n    a + b\n}\nfn main() {}\n",
         ),
     ] {
-        let (ok, text) = said_of(name, "check", program);
+        let (ok, text) = run_command(name, "check", program);
         assert!(ok, "{name}: {text}");
-        let (ok, rust) = said_of(name, "emit-rust", program);
+        let (ok, rust) = run_command(name, "emit-rust", program);
         assert!(ok, "{name}: {rust}");
         insta::assert_snapshot!(name, rust);
     }

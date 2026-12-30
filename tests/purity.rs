@@ -1,15 +1,15 @@
-//! `with {}` means pure. `tests/purity/refused_*.rsfx` are ways around that, each refused with the
-//! code its first line says; `accepted_*.rsfx` look alike and are fine.
+//! `with {}` means pure. Each `tests/purity/refused_*.rsfx` tries to bypass this and is rejected
+//! with the code on its first line; `accepted_*.rsfx` look similar and are accepted.
 
 use std::path::Path;
 use std::process::Command;
 
 #[test]
-fn what_is_not_pure_is_said_and_what_is_pure_is_left_alone() {
+fn rejects_impure_programs_and_accepts_pure_ones() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/purity");
     let work_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("purity");
-    let mut wrong = Vec::new();
-    let mut seen = (0, 0);
+    let mut failures = Vec::new();
+    let mut counts = (0, 0);
     for entry in std::fs::read_dir(dir).unwrap() {
         let file = entry.unwrap().path();
         let source = std::fs::read_to_string(&file).unwrap();
@@ -20,27 +20,27 @@ fn what_is_not_pure_is_said_and_what_is_pure_is_left_alone() {
             .arg(&file)
             .output()
             .unwrap();
-        let said = String::from_utf8_lossy(&out.stdout);
+        let stdout = String::from_utf8_lossy(&out.stdout);
         let first_line = source.lines().next().unwrap_or_default();
         let as_expected = match first_line.strip_prefix("// refused: ") {
             Some(code) => {
-                seen.0 += 1;
+                counts.0 += 1;
                 !out.status.success()
-                    && said
+                    && stdout
                         .lines()
                         .any(|line| line.starts_with(&format!("error[{code}]")))
             }
             None => {
-                seen.1 += 1;
+                counts.1 += 1;
                 assert_eq!(first_line, "// accepted", "{}", file.display());
                 out.status.success()
             }
         };
         if !as_expected {
             let errors = String::from_utf8_lossy(&out.stderr);
-            wrong.push(format!("{}: {said}{errors}", file.display()));
+            failures.push(format!("{}: {stdout}{errors}", file.display()));
         }
     }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    assert!(seen.0 > 0 && seen.1 > 0, "{seen:?}");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(counts.0 > 0 && counts.1 > 0, "{counts:?}");
 }

@@ -1,4 +1,5 @@
-//! The table of targets in `src/domain/targets.rs` is what the rustc of `rust-toolchain.toml` says.
+//! The target table in `src/domain/targets.rs` matches the output of the `rustc` of
+//! `rust-toolchain.toml`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -7,7 +8,7 @@ use std::process::Command;
 const FROM: &str = "pub const TARGETS: &[Target] = &[\n";
 const TO: &str = "];\n";
 
-/// The first of these stands for those that answer as it does.
+/// Targets listed first, so that each represents the other targets with the same `cfg` values.
 const FIRST: [&str; 4] = [
     "x86_64-unknown-linux-gnu",
     "aarch64-apple-darwin",
@@ -21,11 +22,11 @@ fn rustc(args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-/// The row of a target.
+/// The table row of a target.
 fn row(target: &str) -> String {
-    let said = rustc(&["--print", "cfg", "--target", target]);
+    let output = rustc(&["--print", "cfg", "--target", target]);
     let mut all: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for line in said.lines() {
+    for line in output.lines() {
         let (key, value) = line.split_once('=').unwrap_or((line, ""));
         all.entry(key).or_default().insert(value.trim_matches('"'));
     }
@@ -46,7 +47,7 @@ fn row(target: &str) -> String {
         take("target_pointer_width")[0],
         take("target_has_atomic"),
     );
-    // One that is new to rustc would be taken for a predicate that hangs on nothing.
+    // A key that is new in rustc would be treated as a predicate that does not depend on the target.
     let known = [
         "debug_assertions",
         "panic",
@@ -55,12 +56,12 @@ fn row(target: &str) -> String {
         "windows",
     ];
     all.retain(|key, _| !known.contains(key));
-    assert!(all.is_empty(), "{target} says {all:?}, too");
+    assert!(all.is_empty(), "unexpected atoms for {target}: {all:?}");
     row
 }
 
 #[test]
-fn the_table_of_targets_is_that_of_rustc() {
+fn target_table_matches_rustc() {
     let list = rustc(&["--print", "target-list"]);
     let others = list.lines().filter(|name| !FIRST.contains(name));
     let names: Vec<&str> = FIRST.into_iter().chain(others).collect();
@@ -91,6 +92,6 @@ fn the_table_of_targets_is_that_of_rustc() {
     }
     assert!(
         text[start..end] == table,
-        "`src/domain/targets.rs` is not what this rustc says: run `just targets`"
+        "`src/domain/targets.rs` does not match the output of this rustc: run `just targets`"
     );
 }

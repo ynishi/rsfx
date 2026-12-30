@@ -1,5 +1,5 @@
 //! Integration tests for `#[no_wildcard_match]` (`E0410`) and
-//! `#[allow_wildcard_match = "..."]` (`E0411` / `W0404`): what is reported and what is not,
+//! `#[allow_wildcard_match = "..."]` (`E0411` / `W0404`): reported and accepted matches,
 //! module inheritance across files, the opt-out, and `emit-rust` attribute stripping.
 
 use std::path::{Path, PathBuf};
@@ -44,15 +44,15 @@ fn marked_line(src: &str, name: &str) -> usize {
     at.unwrap_or_else(|| panic!("no line marked `{mark}`")) + 1
 }
 
-/// That `stdout` has one `E0410` for each of `hits` (function, what it hides), at the marked
-/// line of `src`, and no other.
+/// Asserts that `stdout` has exactly one `E0410` for each of `hits` (function, hidden variants), at
+/// the marked line of `src`.
 fn assert_hits(stdout: &str, file: &str, src: &str, hits: &[(&str, &str)]) {
     for (name, hidden) in hits {
         let line = marked_line(src, name);
-        let said = format!(
+        let expected = format!(
             "error[E0410] {file}:{line}: function `{name}` is in a `#[no_wildcard_match]` scope and hides {hidden} behind a catch-all arm"
         );
-        assert!(stdout.contains(&said), "no `{said}` in:\n{stdout}");
+        assert!(stdout.contains(&expected), "no `{expected}` in:\n{stdout}");
     }
     assert_eq!(
         stdout.matches("error[E0410]").count(),
@@ -258,7 +258,7 @@ fn main() {}
 }
 
 #[test]
-fn accepts_what_hides_no_variant_of_the_program() {
+fn accepts_matches_that_hide_no_variant_of_a_local_enum() {
     let src = r#"
 enum Token { Ident, Number, Punct }
 
@@ -394,38 +394,38 @@ fn main() {}
     let dir = write("opt_out", src);
     let (ok, stdout, _) = rsfx(&dir, &["check", "main.rsfx"]);
     assert!(!ok, "{stdout}");
-    let at = |name: &str| marked_line(src, name);
-    for said in [
+    let line_of = |name: &str| marked_line(src, name);
+    for expected in [
         format!(
             "error[E0411] main.rsfx:{}: `#[allow_wildcard_match]` on function `empty` requires a non-empty reason string",
-            at("empty")
+            line_of("empty")
         ),
         format!(
             "error[E0411] main.rsfx:{}: malformed `#[allow_wildcard_match]` on function `malformed`",
-            at("malformed")
+            line_of("malformed")
         ),
         format!(
             "warning[W0404] main.rsfx:{}: duplicate `#[allow_wildcard_match]` on function `duplicate`",
-            at("duplicate")
+            line_of("duplicate")
         ),
         format!(
             "warning[W0404] main.rsfx:{}: unnecessary `#[allow_wildcard_match]` on function `unused`: body contains no match that hides variants behind a catch-all arm",
-            at("unused")
+            line_of("unused")
         ),
         format!(
             "warning[W0404] main.rsfx:{}: unnecessary `#[allow_wildcard_match]` on function `outside`: not in a `#[no_wildcard_match]` scope",
-            at("outside")
+            line_of("outside")
         ),
         format!(
             "error[E0410] main.rsfx:{}: function `empty`",
-            at("empty_match")
+            line_of("empty_match")
         ),
         format!(
             "error[E0410] main.rsfx:{}: function `malformed`",
-            at("malformed_match")
+            line_of("malformed_match")
         ),
     ] {
-        assert!(stdout.contains(&said), "no `{said}` in:\n{stdout}");
+        assert!(stdout.contains(&expected), "no `{expected}` in:\n{stdout}");
     }
     assert_eq!(stdout.matches("E0410").count(), 2, "{stdout}");
     assert_eq!(stdout.matches("E0411").count(), 2, "{stdout}");
@@ -433,7 +433,7 @@ fn main() {}
 }
 
 #[test]
-fn opt_out_is_checked_in_a_program_with_no_mark() {
+fn opt_out_is_checked_in_a_program_without_no_wildcard_match() {
     let src = r#"
 #[allow_wildcard_match = "stale"]
 fn f() -> u8 { 0 }
@@ -486,7 +486,7 @@ fn main() {
 }
 
 #[test]
-fn an_enum_is_known_by_the_type_of_what_is_matched_alone() {
+fn enum_is_inferred_from_the_scrutinee_type_alone() {
     let src = r#"
 enum Token { Ident, Number }
 struct Holder { tok: Token }
@@ -533,7 +533,7 @@ fn main() {}
 }
 
 #[test]
-fn a_variant_is_found_wherever_a_pattern_is_looked_into() {
+fn finds_variants_in_nested_patterns() {
     let src = r#"
 enum Token { Ident, Number }
 enum Value { Held(Token), Text { a: u8, b: u8 } }
@@ -615,7 +615,7 @@ fn main() {}
 }
 
 #[test]
-fn a_variant_with_a_small_letter_is_no_catch_all() {
+fn lowercase_variant_is_not_a_catch_all() {
     let src = r#"
 #[allow(non_camel_case_types)]
 enum Low { red, green, blue }

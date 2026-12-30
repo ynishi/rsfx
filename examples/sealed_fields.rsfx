@@ -1,13 +1,13 @@
-// A field that one module alone may use, though another one declares its struct.
+// A field that only one module may access, although another module declares its struct.
 
 mod model {
     pub struct Header {
         pub name: String,
-        // As it came over the wire: what it means is for `policy` to say.
+        // The text as received over the network: only `policy` interprets it.
         pub raw: String,
     }
 
-    // To make a value is free to all: nothing is read out of the raw text here.
+    // Any module may construct a value: nothing is read from the raw text here.
     pub fn header(name: &str, raw: &str) -> Header {
         Header { name: name.to_string(), raw: raw.to_string() }
     }
@@ -25,7 +25,7 @@ mod policy {
 mod cache {
     use super::model::Header;
 
-    // `header.raw.contains("private")` here is E0412: ask `policy`.
+    // `header.raw.contains("private")` here is E0412: call `policy`.
     pub fn may_store(header: &Header) -> bool {
         !super::policy::is_private(header)
     }

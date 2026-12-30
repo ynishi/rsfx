@@ -16,23 +16,23 @@ use crate::domain::ast::{
 use crate::domain::body::parse_body;
 use crate::domain::cfg;
 
-/// Read an `.rsfx` source file into effect aliases, effect traits, linear structs,
-/// top-level functions, and pass-through Rust items. No name of an effect or an alias is settled:
+/// Parse an `.rsfx` source file into effect aliases, effect traits, linear structs,
+/// top-level functions, and pass-through Rust items. It resolves no effect or alias names:
 /// [`effect_names::resolve`](crate::domain::effect_names::resolve) does that once the whole program
-/// is there.
+/// is loaded.
 pub fn read_source(source: &str) -> Result<Program> {
     let items = Parser::new(source).parse_items(false)?;
     let mut program = Program {
         file: None,
         items,
         mocks: Vec::new(),
-        taken: BTreeMap::new(),
+        shadowed_effects: BTreeMap::new(),
     };
-    note_mocks(&mut program);
+    collect_mocks(&mut program);
     Ok(program)
 }
 
-/// [`read_source`] of a program that is one text, with its names settled.
+/// Runs [`read_source`] on a single-file program and resolves its names.
 #[cfg(test)]
 pub fn parse_program(source: &str) -> Result<Program> {
     let mut program = read_source(source)?;
@@ -41,12 +41,13 @@ pub fn parse_program(source: &str) -> Result<Program> {
     Ok(program)
 }
 
-/// Take the `#[mock(..)]` of every type out of its text, which is Rust's, and keep it beside.
-fn note_mocks(program: &mut Program) {
+/// Removes the `#[mock(..)]` of every type from its Rust source text and records it in
+/// [`Program::mocks`].
+fn collect_mocks(program: &mut Program) {
     let mut mocks = Vec::new();
     for item in &mut program.items {
         match item {
-            Item::ModInline { program, .. } => note_mocks(program),
+            Item::ModInline { program, .. } => collect_mocks(program),
             Item::RawRust {
                 text,
                 blanked,
@@ -65,7 +66,7 @@ fn note_mocks(program: &mut Program) {
                     for mark in attrs.iter().filter(|attr| attr.path().is_ident("mock")) {
                         mocks.push(MockDecl {
                             ty: name.to_string(),
-                            of: read_mock(mark),
+                            of: parse_mock(mark),
                             cfg: cfg::text_of(attrs),
                             span: Span::new(span.line + mark.span().start().line - 1),
                         });
@@ -79,8 +80,8 @@ fn note_mocks(program: &mut Program) {
     program.mocks.extend(mocks);
 }
 
-/// What a `#[mock(..)]` says.
-fn read_mock(mark: &syn::Attribute) -> MockOf {
+/// Parses the argument of a `#[mock(..)]`.
+fn parse_mock(mark: &syn::Attribute) -> MockOf {
     if let syn::Meta::Path(_) = mark.meta {
         return MockOf::Nothing;
     }
@@ -101,37 +102,38 @@ fn read_mock(mark: &syn::Attribute) -> MockOf {
     }
 }
 
-/// Which way a doc comment documents: what follows it, or what it stands in.
+/// Whether a doc comment is outer (documents the following item) or inner (documents the enclosing
+/// item).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DocStyle {
     Outer,
     Inner,
 }
 
-/// A doc comment that stands where rsfx cannot keep it.
+/// A doc comment at a position where rsfx cannot preserve it.
 struct MisplacedDoc {
     kind: MisplacedKind,
     span: Span,
 }
 
 enum MisplacedKind {
-    /// An inner one behind a member of its `impl`.
-    BehindMember,
-    /// An inner one between an outer one and the member that one documents.
-    BehindOuterDoc,
-    /// An outer one with no member behind it in its `impl`.
+    /// An inner doc comment after a member of its `impl`.
+    AfterMember,
+    /// An inner doc comment between an outer doc comment and the member that it documents.
+    AfterOuterDoc,
+    /// An outer doc comment with no member after it in its `impl`.
     DocumentsNothing,
-    /// An inner one between or behind attributes.
-    BehindAttribute,
+    /// An inner doc comment between or after attributes.
+    AfterAttribute,
 }
 
 impl MisplacedKind {
-    fn said(&self) -> &'static str {
+    fn message(&self) -> &'static str {
         match self {
-            Self::BehindMember => "an inner doc comment stands before the members of its `impl`",
-            Self::BehindOuterDoc => "an inner doc comment cannot follow an outer doc comment",
+            Self::AfterMember => "an inner doc comment must precede the members of its `impl`",
+            Self::AfterOuterDoc => "an inner doc comment cannot follow an outer doc comment",
             Self::DocumentsNothing => "this doc comment documents nothing",
-            Self::BehindAttribute => "an inner doc comment cannot follow an attribute",
+            Self::AfterAttribute => "an inner doc comment cannot follow an attribute",
         }
     }
 }
@@ -140,8 +142,8 @@ struct Parser<'a> {
     src: &'a str,
     pos: usize,
     line: usize,
-    /// Noted on the way, and said by [`Parser::parse_items`]: what a parser that only looks ahead
-    /// notes goes away with it.
+    /// Recorded during parsing and reported by [`Parser::parse_items`]. Entries recorded by a
+    /// lookahead parser are discarded with it.
     misplaced: Vec<MisplacedDoc>,
 }
 
@@ -155,7 +157,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Items up to the end of the text, or to the `}` of the module they are in.
+    /// Parses items up to the end of the text, or to the `}` of the enclosing module.
     fn parse_items(&mut self, in_module: bool) -> Result<Vec<Item>> {
         let mut items = Vec::new();
         loop {
@@ -163,7 +165,7 @@ impl<'a> Parser<'a> {
             if self.is_eof() || (in_module && self.peek_char() == Some('}')) {
                 return Ok(items);
             }
-            // An inner doc comment documents what it stands in, and stays where it is.
+            // An inner doc comment documents the enclosing item and stays in place.
             if self.doc_style() == Some(DocStyle::Inner) {
                 let line = self.current_line();
                 items.push(raw_item(Vec::new(), self.consume_inner_doc(), line));
@@ -173,7 +175,7 @@ impl<'a> Parser<'a> {
             let mut docs = Vec::new();
             self.consume_outer_docs(&mut docs);
             if self.is_eof() || (in_module && self.peek_char() == Some('}')) {
-                // They are kept, for rustc to say that they document nothing.
+                // Keep them, so that rustc reports that they document nothing.
                 if let Some(line) = docs.first().map(|doc| doc.span.line) {
                     items.push(raw_item(docs, String::new(), line));
                 }
@@ -203,15 +205,15 @@ impl<'a> Parser<'a> {
                 raw_item(Vec::new(), self.consume_raw_item(), start_line)
             };
             if let Some(doc) = self.misplaced.first() {
-                bail!("line {}: {}", doc.span.line, doc.kind.said());
+                bail!("line {}: {}", doc.span.line, doc.kind.message());
             }
             prepend_docs(&mut item, docs);
             items.push(item);
         }
     }
 
-    /// Whether a doc comment starts here, and which way it documents. Every reading of what is a
-    /// doc comment goes through here.
+    /// Returns the style of the doc comment that starts here, or `None` if none does. All doc
+    /// comment detection goes through this method.
     fn doc_style(&self) -> Option<DocStyle> {
         let rest = self.rest();
         if rest.starts_with("//!") || rest.starts_with("/*!") {
@@ -229,7 +231,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// The doc comment that starts here, as it is written.
+    /// Consumes the doc comment that starts here and returns its source text.
     fn consume_doc(&mut self) -> DocComment {
         let (start, line) = (self.pos, self.line);
         if self.rest().starts_with("//") {
@@ -243,8 +245,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Add to `docs` the outer doc comments from here on, passing over blank lines and other
-    /// comments. It stops at what is neither.
+    /// Appends to `docs` the outer doc comments from here on, skipping blank lines and other
+    /// comments. It stops at the first other token or inner doc comment.
     fn consume_outer_docs(&mut self, docs: &mut Vec<DocComment>) {
         loop {
             self.skip_ws_and_non_doc_comments();
@@ -255,8 +257,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// The inner doc comment that starts here, as text of what it stands in. `//!` lines that
-    /// follow each other are one text.
+    /// Consumes the inner doc comment that starts here and returns it as source text of the
+    /// enclosing item. Consecutive `//!` lines form one text.
     fn consume_inner_doc(&mut self) -> String {
         let mut text = self.consume_doc().text;
         while text.starts_with("//") {
@@ -276,7 +278,7 @@ impl<'a> Parser<'a> {
         text
     }
 
-    /// The inner attribute that starts here, as the outer one.
+    /// Consumes the inner attribute that starts here and returns it as an outer attribute.
     fn consume_inner_attr(&mut self) -> Option<Attr> {
         let start_line = self.line;
         let mut ahead = self.lookahead();
@@ -291,22 +293,22 @@ impl<'a> Parser<'a> {
             return None;
         }
         let span = Span::new(start_line);
-        // One that is not closed is left for who reads the body.
-        let said = ahead.consume_balanced('[', ']').ok()?;
+        // An unclosed one is left for the code that parses the body.
+        let brackets = ahead.consume_balanced('[', ']').ok()?;
         (self.pos, self.line) = (ahead.pos, ahead.line);
         Some(Attr {
-            text: format!("#{said}"),
+            text: format!("#{brackets}"),
             span,
             is_inner: true,
         })
     }
 
-    /// Skip whitespace and the comments that are no doc comments.
+    /// Skips whitespace and non-doc comments.
     fn skip_ws_and_non_doc_comments(&mut self) {
         self.skip_ws_and(false);
     }
 
-    /// `mod name { ... }`, with attributes or without.
+    /// Whether an inline `mod name { ... }` starts here, with or without attributes.
     fn looks_like_inline_mod(&self) -> bool {
         let mut ahead = self.lookahead();
         ahead.consume_attrs().is_ok()
@@ -342,7 +344,7 @@ impl<'a> Parser<'a> {
                 file: None,
                 items,
                 mocks: Vec::new(),
-                taken: BTreeMap::new(),
+                shadowed_effects: BTreeMap::new(),
             },
             span: Span::new(start_line),
         })
@@ -373,7 +375,7 @@ impl<'a> Parser<'a> {
         Some(ch)
     }
 
-    /// Skip whitespace and every comment, doc comments too.
+    /// Skips whitespace and all comments, including doc comments.
     fn skip_ws_and_comments(&mut self) {
         self.skip_ws_and(true);
     }
@@ -396,14 +398,14 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Consume the `//` comment that starts here, up to the end of its line.
+    /// Consumes the `//` comment that starts here, up to the end of its line.
     fn consume_line_comment(&mut self) {
         while self.peek_char().is_some_and(|ch| ch != '\n') {
             self.bump();
         }
     }
 
-    /// Consume the `/* .. */` comment that starts here; a comment may be inside a comment.
+    /// Consumes the `/* .. */` comment that starts here; block comments may be nested.
     fn consume_block_comment(&mut self) {
         let mut depth = 0usize;
         while !self.is_eof() {
@@ -433,7 +435,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Whether no name goes on here: a keyword at the end of one (`starts_with`) is none.
+    /// Whether the position is not inside an identifier: the end of an identifier (`starts_with`)
+    /// is not a keyword.
     fn is_at_word_start(&self) -> bool {
         !self.src[..self.pos].ends_with(is_ident_continue)
     }
@@ -525,7 +528,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `#[effect]` may stand before or after other attributes, too.
+    /// `#[effect]` may appear before or after other attributes.
     fn looks_like_effect_struct(&self) -> bool {
         let mut ahead = self.lookahead();
         ahead
@@ -539,7 +542,7 @@ impl<'a> Parser<'a> {
         self.rest().starts_with("#[effect]")
     }
 
-    /// `#[linear]` may stand before or after other attributes (`#[derive(Debug)]`).
+    /// `#[linear]` may appear before or after other attributes (`#[derive(Debug)]`).
     fn looks_like_linear_struct(&self) -> bool {
         self.lookahead()
             .consume_attrs()
@@ -555,7 +558,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// The outer attribute (`#[...]`) that starts here, if one does.
+    /// Consumes the outer attribute (`#[...]`) that starts here, if one does.
     fn consume_attr(&mut self) -> Result<Option<Attr>> {
         if !self.rest().starts_with("#[") {
             return Ok(None);
@@ -570,8 +573,8 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Consume the outer attributes the parser is at, without what follows them. The comments
-    /// between and behind them are passed over, doc comments too.
+    /// Consumes the outer attributes at the current position, but not the item after them. It skips
+    /// all comments between and after them, including doc comments.
     fn consume_attrs(&mut self) -> Result<Vec<Attr>> {
         let mut attrs = Vec::new();
         while let Some(attr) = self.consume_attr()? {
@@ -581,19 +584,20 @@ impl<'a> Parser<'a> {
         Ok(attrs)
     }
 
-    /// The attributes of an item that rsfx takes apart (`fn`, `impl`, `mod`). The doc comments
-    /// between and behind them are read by [`Parser::consume_docs_behind_attr`].
+    /// Consumes the attributes of an item that rsfx parses (`fn`, `impl`, `mod`).
+    /// [`Parser::consume_docs_after_attr`] reads the doc comments between and after them.
     fn consume_item_attrs(&mut self, docs: &mut Vec<DocComment>) -> Result<Vec<Attr>> {
         let mut attrs = Vec::new();
         while let Some(attr) = self.consume_attr()? {
             attrs.push(attr);
-            self.consume_docs_behind_attr(docs);
+            self.consume_docs_after_attr(docs);
         }
         Ok(attrs)
     }
 
-    /// Behind an attribute, the outer doc comments join `docs`; an inner one there is misplaced.
-    fn consume_docs_behind_attr(&mut self, docs: &mut Vec<DocComment>) {
+    /// After an attribute, appends the outer doc comments to `docs`; an inner doc comment there is
+    /// misplaced.
+    fn consume_docs_after_attr(&mut self, docs: &mut Vec<DocComment>) {
         loop {
             self.consume_outer_docs(docs);
             if self.doc_style() != Some(DocStyle::Inner) {
@@ -601,13 +605,13 @@ impl<'a> Parser<'a> {
             }
             let span = self.consume_doc().span;
             self.misplaced.push(MisplacedDoc {
-                kind: MisplacedKind::BehindAttribute,
+                kind: MisplacedKind::AfterAttribute,
                 span,
             });
         }
     }
 
-    /// Consume `pub` or `pub(...)`, where one stands.
+    /// Consumes `pub` or `pub(...)`, if present.
     fn consume_visibility(&mut self) -> Result<Visibility> {
         if !self.consume_keyword("pub") {
             return Ok(Visibility::Private);
@@ -618,10 +622,10 @@ impl<'a> Parser<'a> {
         }
         let limit = self.consume_balanced('(', ')')?;
         self.skip_ws_and_comments();
-        Ok(Visibility::Limited(limit))
+        Ok(Visibility::Restricted(limit))
     }
 
-    /// Consume the words between the visibility of a function and its `fn`.
+    /// Consumes the qualifiers between the visibility of a function and its `fn`.
     fn consume_qualifiers(&mut self) -> Qualifiers {
         let mut word = |qualifier: &str| {
             let is_there = self.consume_keyword(qualifier);
@@ -642,7 +646,7 @@ impl<'a> Parser<'a> {
             self.bump();
         }
         let mut docs = Vec::new();
-        self.consume_docs_behind_attr(&mut docs);
+        self.consume_docs_after_attr(&mut docs);
         let trait_start = self.pos;
         let trait_line = self.line;
 
@@ -672,14 +676,15 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// With what its `#[linear(..)]` says, where it has one.
+    /// Parses a struct with an rsfx attribute, with the options of its `#[linear(..)]` if it has
+    /// one.
     fn parse_marked_struct(
         &mut self,
         start_line: usize,
         mark: &str,
     ) -> Result<(StructDecl, LinearMark)> {
         let start = self.pos;
-        // Each with where it stands in the text that starts here.
+        // Each with its range in the text that starts here.
         let mut attrs = Vec::new();
         loop {
             let at = self.pos - start;
@@ -701,13 +706,13 @@ impl<'a> Parser<'a> {
             .iter()
             .filter(|(attr, _)| is_mark(attr) && mark == "#[linear")
         {
-            let Some(said) = linear_mark(attr) else {
+            let Some(options) = linear_mark(attr) else {
                 bail!(
-                    "line {start_line}: `{attr}` is no mark of a linear struct: write `#[linear]`, or with `or_error`, `ghost` or both, as `#[linear(ghost, or_error)]`"
+                    "line {start_line}: invalid attribute `{attr}`: write `#[linear]`, or add `or_error`, `ghost` or both, as in `#[linear(ghost, or_error)]`"
                 );
             };
-            linear.or_error |= said.or_error;
-            linear.ghost |= said.ghost;
+            linear.or_error |= options.or_error;
+            linear.ghost |= options.ghost;
         }
         if attrs
             .iter()
@@ -718,7 +723,7 @@ impl<'a> Parser<'a> {
 
         let _ = self.consume_visibility()?;
         if !self.consume_keyword("struct") {
-            bail!("line {}: expected `struct` after its mark", self.line);
+            bail!("line {}: expected `struct` after the attribute", self.line);
         }
         let name = self.parse_ident()?;
 
@@ -741,7 +746,7 @@ impl<'a> Parser<'a> {
             }
         }
 
-        // Rust has no such mark.
+        // Rust has no such attribute.
         let mut raw_struct = self.src[start..self.pos].to_string();
         let mut blanked = BTreeSet::new();
         for (_, at) in attrs.iter().filter(|(attr, _)| is_mark(attr)) {
@@ -767,8 +772,8 @@ impl<'a> Parser<'a> {
         ahead.peek_char() == Some('{') && !header.split_whitespace().any(|tok| tok == "for")
     }
 
-    /// An `impl Trait for Type { ... }` that Rust alone could not read: a method has a `with`
-    /// or a contract, or its body a `using`.
+    /// Whether an `impl Trait for Type { ... }` starts here that uses rsfx-specific syntax: a method
+    /// has a `with` or a contract, or its body has a `using` or a `with` closure.
     fn looks_like_rsfx_trait_impl(&self) -> bool {
         let mut ahead = self.lookahead();
         if ahead.consume_attrs().is_err() || !ahead.starts_with_keyword("impl") {
@@ -797,8 +802,8 @@ impl<'a> Parser<'a> {
         let mut inner_docs = Vec::new();
         let mut methods = Vec::new();
         let mut raw_items = Vec::new();
-        // Whether a member stands there that no inner doc comment may follow; an inner attribute
-        // is none.
+        // Whether a member was parsed, after which no inner doc comment may come; an inner
+        // attribute is not a member.
         let mut has_member = false;
         loop {
             let mut member_docs = Vec::new();
@@ -809,9 +814,9 @@ impl<'a> Parser<'a> {
                 }
                 let doc = self.consume_doc();
                 let kind = if has_member {
-                    MisplacedKind::BehindMember
+                    MisplacedKind::AfterMember
                 } else if !member_docs.is_empty() {
-                    MisplacedKind::BehindOuterDoc
+                    MisplacedKind::AfterOuterDoc
                 } else {
                     inner_docs.push(doc);
                     continue;
@@ -847,7 +852,7 @@ impl<'a> Parser<'a> {
                 raw_items.push(RawMember {
                     docs: member_docs,
                     text,
-                    made_by: None,
+                    expanded_from: None,
                     span: Span::new(m_line),
                 });
             }
@@ -863,8 +868,8 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `impl .. for ..`, up to its `{`, without the comments in it: of one, the ends of its lines
-    /// stay, so that what is behind it is on the line it was on.
+    /// Consumes the header of an `impl` up to its `{` and returns it without comments. The newlines
+    /// of each comment are kept, so that the text after it stays on the same line.
     fn consume_impl_header(&mut self) -> String {
         let mut header = String::new();
         while let Some(ch) = self.peek_char().filter(|ch| *ch != '{') {
@@ -959,7 +964,8 @@ impl<'a> Parser<'a> {
         bail!("line {}: unclosed '{open}'", self.line)
     }
 
-    /// Consume a comment or a literal, whose brackets and quotes mean nothing outside it.
+    /// Consumes a comment or a literal, if one starts here: brackets and quotes inside it have no
+    /// meaning outside it.
     fn consume_opaque(&mut self) -> Result<bool> {
         let rest = self.rest();
         if rest.starts_with("//") || rest.starts_with("/*") {
@@ -1068,7 +1074,7 @@ impl<'a> Parser<'a> {
             if self.consume_with(&mut effects, &mut effect_aliases)? {
                 declares = true;
             } else if self.starts_with_keyword("where") {
-                // It is kept behind the type that is returned, also where none is written.
+                // It is appended to the return type, even when none is written.
                 where_line.get_or_insert(self.line);
                 let bounds = self.consume_until_header_clause(true)?;
                 let returns = return_type.as_deref().unwrap_or("()");
@@ -1116,14 +1122,14 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// What stands behind the word of a contract: one expression, or some with commas between.
+    /// Parses the text after a contract keyword: one expression, or several separated by commas.
     fn consume_contracts(&mut self, kind: ContractKind) -> Result<Vec<Contract>> {
         self.skip_ws_and_comments();
         let line = self.line;
         let text = self.consume_until_header_clause(false)?;
         if text.ends_with(';') {
             bail!(
-                "line {line}: a contract ends without `;`: the body or the next clause follows it"
+                "line {line}: a contract takes no `;`: remove it, so that the body or the next clause follows directly"
             );
         }
         type Listed = syn::punctuated::Punctuated<syn::Expr, syn::Token![,]>;
@@ -1133,7 +1139,7 @@ impl<'a> Parser<'a> {
             span: Span::new(line),
             olds: Olds::default(),
         };
-        // One that cannot be read is said by who reads it as code.
+        // An expression that cannot be parsed is reported by the code that parses it later.
         let listed = Listed::parse_terminated
             .parse_str(&text)
             .unwrap_or_default();
@@ -1147,7 +1153,7 @@ impl<'a> Parser<'a> {
         Ok(listed.iter().map(of).collect())
     }
 
-    /// `with { .. }` or `with Alias`, if one stands here.
+    /// Consumes `with { .. }` or `with Alias`, if present.
     fn consume_with(&mut self, effects: &mut EffectSet, aliases: &mut Vec<String>) -> Result<bool> {
         if !self.consume_keyword("with") {
             return Ok(false);
@@ -1163,7 +1169,7 @@ impl<'a> Parser<'a> {
         Ok(true)
     }
 
-    /// A name, with the `::` segments in front of its last one.
+    /// Parses a path of `::`-separated identifiers.
     fn parse_path(&mut self) -> Result<String> {
         let mut path = self.parse_ident()?;
         loop {
@@ -1179,8 +1185,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// The type a method of a trait returns (and its `where` clause): up to its `with`, its `;`
-    /// or its body.
+    /// Consumes the return type of a trait method (and its `where` clause), up to its `with`, its
+    /// `;` or its body.
     fn consume_type_in_trait(&mut self) -> Result<String> {
         self.skip_ws_and_comments();
         let start = self.pos;
@@ -1204,19 +1210,19 @@ impl<'a> Parser<'a> {
         Ok(self.src[start..self.pos].trim().to_string())
     }
 
-    /// Whether a clause of a head starts here, with `before` in front of it: a type where
-    /// `in_type`, and else the expressions of a contract. The other words are kept for clauses;
-    /// `covers` may be a name of the program, and is one where what is before it does not end yet
-    /// (`x == covers`), or where it ends an expression or one goes on behind it
-    /// ([`Parser::is_name_before`]).
+    /// Whether a clause of a function signature starts here. `before` is the preceding text: a type
+    /// if `in_type`, otherwise the expressions of a contract. The other keywords are reserved for
+    /// clauses; `covers` may also be an identifier of the program. It is an identifier if `before`
+    /// is incomplete (`x == covers`), or if it ends an expression or the expression continues after
+    /// it ([`Parser::is_identifier`]).
     fn starts_clause(&self, before: &str, in_type: bool) -> bool {
         let is_clause = |kind: ContractKind| {
             self.starts_with_keyword(kind.word())
                 && match kind {
                     ContractKind::Requires | ContractKind::Ensures => true,
                     ContractKind::Covers => {
-                        !self.is_name_before(kind.word().len(), in_type)
-                            && is_whole(before, in_type)
+                        !self.is_identifier(kind.word().len(), in_type)
+                            && is_complete(before, in_type)
                     }
                 }
         };
@@ -1224,14 +1230,14 @@ impl<'a> Parser<'a> {
             && (self.starts_with_keyword("with") || ContractKind::ALL.into_iter().any(is_clause))
     }
 
-    /// Whether a word of this length that stands here is a name, by what is behind it: the head
-    /// ends there or has its next clause, or an expression goes on ([`goes_on`]). No type goes on
-    /// with a `(` behind such a name.
-    fn is_name_before(&self, len: usize, in_type: bool) -> bool {
+    /// Whether the word of length `len` here is an identifier, judged by the text after it: the
+    /// signature ends or its next clause starts, or the expression continues
+    /// ([`continues_expression`]). In a type, a `(` after the word means that it is not one.
+    fn is_identifier(&self, len: usize, in_type: bool) -> bool {
         let mut ahead = self.lookahead();
         ahead.bump_bytes(len);
-        let behind = ahead.rest();
-        if in_type && behind.starts_with('(') {
+        let after = ahead.rest();
+        if in_type && after.starts_with('(') {
             return false;
         }
         ahead.skip_ws_and_comments();
@@ -1239,13 +1245,14 @@ impl<'a> Parser<'a> {
             || ["requires", "ensures", "with", "where"]
                 .iter()
                 .any(|word| ahead.starts_with_keyword(word));
-        ends || goes_on(behind, ahead.rest())
+        ends || continues_expression(after, ahead.rest())
     }
 
     fn consume_until_header_clause(&mut self, track_angles: bool) -> Result<String> {
         self.skip_ws_and_comments();
         let start = self.pos;
-        // Up to here without a comment at the end, which would hide what is written behind it.
+        // The end of the text without a trailing comment, which would comment out any text appended
+        // to it.
         let mut end = start;
         let mut paren_depth = 0usize;
         let mut angle_depth = 0usize;
@@ -1288,8 +1295,9 @@ impl<'a> Parser<'a> {
         Ok(text)
     }
 
-    /// Consume an item that rsfx passes on: up to its `;`, or to the `}` of its block. Only a
-    /// `;` ends what may have braces before it (`use a::{b, c};`, `const A: T = T { .. };`).
+    /// Consumes an item that rsfx passes through: up to its `;`, or to the `}` of its block. Only a
+    /// `;` ends an item that may contain braces before it (`use a::{b, c};`,
+    /// `const A: T = T { .. };`).
     fn consume_raw_item(&mut self) -> String {
         let start = self.pos;
         if self.rest().starts_with("#![") {
@@ -1326,9 +1334,9 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// Whether a text of a head can be read as it stands: a type with its `where`, or a `where` alone,
-/// and else the expressions of a contract.
-fn is_whole(text: &str, in_type: bool) -> bool {
+/// Whether a part of a function signature parses as complete: with `in_type`, a type with its
+/// `where` clause or a `where` clause alone; otherwise the expressions of a contract.
+fn is_complete(text: &str, in_type: bool) -> bool {
     type Listed = syn::punctuated::Punctuated<syn::Expr, syn::Token![,]>;
     // `syn` reads the bounds of a type also with a `+` at the end.
     if text.trim().is_empty() || text.trim_end().ends_with('+') {
@@ -1344,10 +1352,10 @@ fn is_whole(text: &str, in_type: bool) -> bool {
     syn::parse_str::<syn::ItemFn>(&format!("fn f() {arrow} {text} {{}}")).is_ok()
 }
 
-/// Whether an expression that starts with a name goes on with the text behind the name: `next` is
-/// that text from its first token on.
-fn goes_on(behind: &str, next: &str) -> bool {
-    if behind.starts_with(['(', '[', '.', ',']) || behind.starts_with("::") {
+/// Whether an expression that starts with an identifier continues after it: `after` is the text
+/// after the identifier, and `next` is that text from its first token on.
+fn continues_expression(after: &str, next: &str) -> bool {
+    if after.starts_with(['(', '[', '.', ',']) || after.starts_with("::") {
         return true;
     }
     let is_cast = next
@@ -1361,11 +1369,11 @@ fn goes_on(behind: &str, next: &str) -> bool {
     {
         return true;
     }
-    // One may start with these (`covers *n > 0`): between two values they stand right behind the
-    // name, or have a blank behind them.
-    let after = next.trim_start_matches(['-', '*', '&', '|', '<']);
-    after.len() < next.len()
-        && (next.len() == behind.len() || after.starts_with(char::is_whitespace))
+    // An expression may start with these (`covers *n > 0`): as binary operators they come directly
+    // after the identifier, or are followed by whitespace.
+    let operand = next.trim_start_matches(['-', '*', '&', '|', '<']);
+    operand.len() < next.len()
+        && (next.len() == after.len() || operand.starts_with(char::is_whitespace))
 }
 
 fn extract_module_contract(attrs: &[Attr], line: usize) -> Result<(String, ModuleContract)> {
@@ -1423,7 +1431,7 @@ fn extract_module_contract(attrs: &[Attr], line: usize) -> Result<(String, Modul
     Ok((pass_through.join("\n"), contract))
 }
 
-/// What a `#[seal_fields(Type::field, ..)]` names, or what is wrong with it (`None`: it is another
+/// Returns the fields a `#[seal_fields(Type::field, ..)]` names, or the error (`None`: it is another
 /// attribute).
 pub fn seal_fields(attr: &str) -> Option<Result<Vec<SealedField>, String>> {
     if !attr.contains(SEAL_FIELDS) {
@@ -1468,18 +1476,18 @@ fn sealed_field(input: ParseStream<'_>) -> syn::Result<SealedField> {
     }
 }
 
-/// An item that rsfx passes on as it is.
+/// Creates an item that rsfx passes through unchanged.
 fn raw_item(docs: Vec<DocComment>, text: String, line: usize) -> Item {
     Item::RawRust {
         docs,
         text,
         blanked: BTreeSet::new(),
-        made_by: None,
+        expanded_from: None,
         span: Span::new(line),
     }
 }
 
-/// Put the doc comments that stand before an item in front of those found inside its head.
+/// Prepends the doc comments before an item to those found inside its signature.
 fn prepend_docs(item: &mut Item, mut docs: Vec<DocComment>) {
     let own = match item {
         Item::ModDecl { docs, .. } | Item::ModInline { docs, .. } | Item::RawRust { docs, .. } => {
@@ -1489,17 +1497,17 @@ fn prepend_docs(item: &mut Item, mut docs: Vec<DocComment>) {
         Item::LinearStruct(decl, _) | Item::EffectStruct(decl) => &mut decl.docs,
         Item::ImplBlock(block) => &mut block.docs,
         Item::Function(func) => &mut func.docs,
-        // An alias is not in the Rust.
+        // An alias is not emitted to Rust.
         Item::EffectAlias(_) => return,
     };
     docs.append(own);
     *own = docs;
 }
 
-/// Take the inner doc comments and the inner attributes at the start of a body out of it: they
-/// belong to the function, and rsfx writes code of its own before the body. An attribute is given
-/// back as the outer one that says the same (`#![allow(..)]` as `#[allow(..)]`). Blanks stay in
-/// their place, so that what follows keeps its place.
+/// Removes the inner doc comments and inner attributes at the start of a body and returns them:
+/// they belong to the function, and rsfx inserts its own code before the body. An attribute is
+/// returned as the equivalent outer one (`#![allow(..)]` as `#[allow(..)]`). Blanks replace them,
+/// so that the text after them keeps its position.
 fn take_inner(body: &mut String, line: usize) -> (Vec<DocComment>, Vec<Attr>) {
     let mut docs = Vec::new();
     let mut attrs = Vec::new();
@@ -1654,10 +1662,10 @@ fn split_top_level_commas(input: &str) -> Vec<&str> {
     parts
 }
 
-/// Take a mark of rsfx out of a text that goes to Rust. The text keeps its length and its
-/// lines. Noted in `blanked`, so that the blanks are not written: the lines that start with what
-/// the mark leaves, and, where it leaves its last line empty, the empty lines that follow, which
-/// would stand between a doc comment and what it documents.
+/// Replaces an rsfx attribute in Rust source text with blanks. The text keeps its length and its
+/// lines. `blanked` records the lines whose blanks are not to be emitted: the lines that start with
+/// these blanks, and, if the attribute leaves its last line empty, the empty lines that follow,
+/// which would separate a doc comment from its item.
 fn blank_mark(text: &mut String, mark: Range<usize>, blanked: &mut BTreeSet<usize>) {
     let before = &text[..mark.start];
     let first = before.matches('\n').count();
@@ -1674,13 +1682,13 @@ fn blank_mark(text: &mut String, mark: Range<usize>, blanked: &mut BTreeSet<usiz
     blanked.extend(last..last + empty);
 }
 
-/// Blanks in place of a piece of a text.
+/// Replaces a range of a text with blanks.
 fn blank_out(text: &mut String, piece: Range<usize>) {
     let blanks = blank(&text[piece.clone()]);
     text.replace_range(piece, &blanks);
 }
 
-/// Blanks for a piece of text; the lines stay as they are.
+/// Returns blanks of the same byte length as `text`, keeping its newlines.
 fn blank(text: &str) -> String {
     let blanks = |ch: char| {
         if ch == '\n' {
@@ -1692,8 +1700,8 @@ fn blank(text: &str) -> String {
     text.chars().map(blanks).collect()
 }
 
-/// The trait as Rust, the lines of it that [`blank_mark`] notes, and its methods, however they
-/// are laid out over lines. `body` is where the text inside the trait's braces is.
+/// Returns the trait as Rust, the lines that [`blank_mark`] records, and the trait's methods,
+/// however they are split over lines. `body` is the range of the text inside the trait's braces.
 fn read_effect_trait(
     text: &str,
     body: Range<usize>,
@@ -1702,7 +1710,7 @@ fn read_effect_trait(
     let line_at = |at: usize| first_line + text[..at].matches('\n').count();
     let mut parser = Parser::new(&text[..body.end]);
     parser.bump_bytes(body.start);
-    // What only rsfx reads: its marks, and its `with` clauses.
+    // The rsfx-specific syntax: its attributes and `with` clauses.
     let mut marks = Vec::new();
     let mut clauses = Vec::new();
     let mut methods = Vec::new();
@@ -1804,13 +1812,14 @@ fn read_effect_trait(
     Ok((raw, blanked, methods))
 }
 
-/// `#[linear]`, with an argument or without.
+/// Whether it is `#[linear]`, with or without arguments.
 fn is_linear_mark(attr: &str) -> bool {
     attr.strip_prefix("#[linear")
         .is_some_and(|rest| rest.starts_with([']', '(', ' ']))
 }
 
-/// What a mark that [`is_linear_mark`] says; `None`: a word there is not known, or stands twice.
+/// Parses the options of an attribute that [`is_linear_mark`] accepts. `None`: an option is
+/// unknown or duplicated.
 fn linear_mark(attr: &str) -> Option<LinearMark> {
     let text: String = attr.split_whitespace().collect();
     let mut mark = LinearMark::default();
@@ -1819,12 +1828,12 @@ fn linear_mark(attr: &str) -> Option<LinearMark> {
     }
     let words = text.strip_prefix("#[linear(")?.strip_suffix(")]")?;
     for word in words.strip_suffix(',').unwrap_or(words).split(',') {
-        let said = match word {
+        let flag = match word {
             "or_error" => &mut mark.or_error,
             "ghost" => &mut mark.ghost,
             _ => return None,
         };
-        if std::mem::replace(said, true) {
+        if std::mem::replace(flag, true) {
             return None;
         }
     }
@@ -1844,7 +1853,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_head_of_a_function_is_read_as_values_that_write_it_back() {
+    fn visibility_and_qualifiers_round_trip() {
         let heads = |source: &str| -> Vec<(Visibility, Qualifiers)> {
             let program = parse_program(source).unwrap();
             let functions = program.items.iter().flat_map(|item| match item {
@@ -1856,7 +1865,7 @@ mod tests {
                 .map(|func| (func.visibility.clone(), func.qualifiers))
                 .collect()
         };
-        let limited = |limit: &str| Visibility::Limited(limit.to_string());
+        let limited = |limit: &str| Visibility::Restricted(limit.to_string());
         let words = |is_const, is_async, is_unsafe| Qualifiers {
             is_const,
             is_async,
@@ -1904,7 +1913,7 @@ mod tests {
     }
 
     #[test]
-    fn a_linear_mark_says_what_its_struct_is() {
+    fn a_linear_attribute_sets_the_options_of_its_struct() {
         let mark = |marks: &str| match &parse_program(&format!("{marks}\nstruct P;\n")) {
             Ok(program) => match program.items.as_slice() {
                 [Item::LinearStruct(_, mark)] => Some((mark.or_error, mark.ghost)),

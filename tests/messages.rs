@@ -1,10 +1,9 @@
-//! What `check` says of a mistake that is easily made: once, where it is made, and with what it
-//! takes to mend it.
+//! Diagnostics of `check` for common mistakes: each is reported once, at its line, with the fix.
 
 use std::path::Path;
 use std::process::Command;
 
-fn checked(name: &str, program: &str) -> Vec<String> {
+fn check_lines(name: &str, program: &str) -> Vec<String> {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("messages")
         .join(name);
@@ -20,7 +19,7 @@ fn checked(name: &str, program: &str) -> Vec<String> {
     text.lines().map(str::to_string).collect()
 }
 
-/// The usecase of a counter; `with`, `clause` and `body` are what is written wrong.
+/// A counter use case. `with`, `clause`, and `body` are the parts where a test inserts mistakes.
 fn counter(with: &str, clause: &str, body: &str) -> String {
     format!(
         r#"mod app {{ pub mod count {{
@@ -47,102 +46,103 @@ fn main() {{}}
 }
 
 #[test]
-fn one_mistake_is_said_once() {
-    let right = counter(
+fn each_mistake_is_reported_once() {
+    let correct = counter(
         "with Work",
         "ensures result == result, name.len() < 99,",
         "let _ = name;",
     );
-    assert_eq!(checked("right", &right), ["OK"]);
+    assert_eq!(check_lines("right", &correct), ["OK"]);
 
-    let said = checked("no-with", &counter("", "", ""));
-    assert_eq!(said.len(), 2, "{said:#?}");
+    let lines = check_lines("no-with", &counter("", "", ""));
+    assert_eq!(lines.len(), 2, "{lines:#?}");
     assert!(
-        said[0].contains("main.rsfx:13: ") && said[0].contains("requiring effect `Store`"),
-        "{said:#?}"
+        lines[0].contains("main.rsfx:13: ") && lines[0].contains("requiring effect `Store`"),
+        "{lines:#?}"
     );
     assert!(
-        said[0].ends_with("(needed on lines 12, 15, too)"),
-        "{said:#?}"
+        lines[0].ends_with("(needed on lines 12, 15, too)"),
+        "{lines:#?}"
     );
     assert!(
-        said[1].contains("main.rsfx:15: ") && said[1].contains("requiring effect `Clock`"),
-        "{said:#?}"
-    );
-
-    let said = checked("not-mut", &counter("with { Store, Clock }", "", ""));
-    assert_eq!(said.len(), 1, "{said:#?}");
-    assert!(
-        said[0].contains("[E0104] main.rsfx:13: ") && said[0].ends_with("(needed on line 15, too)"),
-        "{said:#?}"
+        lines[1].contains("main.rsfx:15: ") && lines[1].contains("requiring effect `Clock`"),
+        "{lines:#?}"
     );
 
-    let said = checked("alias", &counter("with Works", "", ""));
-    assert_eq!(said.len(), 1, "{said:#?}");
+    let lines = check_lines("not-mut", &counter("with { Store, Clock }", "", ""));
+    assert_eq!(lines.len(), 1, "{lines:#?}");
     assert!(
-        said[0].contains("names `Works` in its `with`, which is no effect and no alias"),
-        "{said:#?}"
+        lines[0].contains("[E0104] main.rsfx:13: ")
+            && lines[0].ends_with("(needed on line 15, too)"),
+        "{lines:#?}"
     );
 
-    let said = checked(
+    let lines = check_lines("alias", &counter("with Works", "", ""));
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert!(
+        lines[0].contains("names `Works` in its `with`, which is not a declared effect or alias"),
+        "{lines:#?}"
+    );
+
+    let lines = check_lines(
         "contract",
         &counter("with Work", "ensures Clock::now() > 0", ""),
     );
-    assert_eq!(said.len(), 2, "{said:#?}");
+    assert_eq!(lines.len(), 2, "{lines:#?}");
     assert!(
-        said[0].starts_with("warning[W0401] main.rsfx:10: "),
-        "{said:#?}"
+        lines[0].starts_with("warning[W0401] main.rsfx:10: "),
+        "{lines:#?}"
     );
     assert!(
-        said[1].contains("main.rsfx:10: ") && said[1].ends_with("uses no effect"),
-        "{said:#?}"
+        lines[1].contains("main.rsfx:10: ") && lines[1].ends_with("may use no effect"),
+        "{lines:#?}"
     );
 
-    let said = checked(
+    let lines = check_lines(
         "semicolon",
         &counter("with Work", "ensures result > 0;", ""),
     );
     assert!(
-        said.len() == 1 && said[0].contains("line 10: a contract ends without `;`"),
-        "{said:#?}"
+        lines.len() == 1 && lines[0].contains("line 10: a contract takes no `;`"),
+        "{lines:#?}"
     );
 }
 
 #[test]
-fn a_mistake_in_types_is_said_beside_one_in_effects() {
-    // `loud` is wrong for rsfx, `count` for rustc.
+fn type_errors_are_reported_together_with_effect_errors() {
+    // `loud` has an rsfx error, `count` a rustc error.
     let loud = "\nfn loud() { println!(\"x\"); let n: u64 = \"x\"; }\n";
-    let said = checked(
+    let lines = check_lines(
         "both",
         &(counter("with Work", "", "let n: &str = was;") + loud),
     );
-    assert_eq!(said.len(), 2, "{said:#?}");
-    assert!(said[0].contains("[E0101] main.rsfx:21: "), "{said:#?}");
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    assert!(lines[0].contains("[E0101] main.rsfx:21: "), "{lines:#?}");
     assert!(
-        said[1].contains("[E0308] main.rsfx:14: mismatched types: expected `&str`, found `u64`"),
-        "{said:#?}"
+        lines[1].contains("[E0308] main.rsfx:14: mismatched types: expected `&str`, found `u64`"),
+        "{lines:#?}"
     );
 
-    let said = checked("value", &counter("with Work", "", "let _ = Clock.now();"));
+    let lines = check_lines("value", &counter("with Work", "", "let _ = Clock.now();"));
     assert!(
-        said.len() == 1 && said[0].contains("`Clock::operation(..)` uses it"),
-        "{said:#?}"
+        lines.len() == 1 && lines[0].contains("call `Clock::operation(..)` to use it"),
+        "{lines:#?}"
     );
 
-    // Where a file is missing, what rustc would say is of no use.
-    let said = checked("missing", "mod gone;\nfn main() { gone::f(); }\n");
-    assert!(said.len() == 1 && said[0].contains("E0583"), "{said:#?}");
+    // When a module file is missing, rustc errors would be noise, so only E0583 is reported.
+    let lines = check_lines("missing", "mod gone;\nfn main() { gone::f(); }\n");
+    assert!(lines.len() == 1 && lines[0].contains("E0583"), "{lines:#?}");
 }
 
 #[test]
-fn it_says_its_version() {
+fn version_flags_print_the_version() {
     for flag in ["--version", "-V"] {
         let out = Command::new(env!("CARGO_BIN_EXE_rsfx"))
             .arg(flag)
             .output()
             .unwrap();
-        let said = String::from_utf8(out.stdout).unwrap();
-        assert!(out.status.success(), "{flag}: {said}");
-        assert_eq!(said, concat!("rsfx ", env!("CARGO_PKG_VERSION"), "\n"));
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(out.status.success(), "{flag}: {stdout}");
+        assert_eq!(stdout, concat!("rsfx ", env!("CARGO_PKG_VERSION"), "\n"));
     }
 }

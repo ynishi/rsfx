@@ -1,5 +1,5 @@
-//! Integration tests for `#[deps(..)]`: which paths lead to a module that is not listed (`E0402`),
-//! and what is free.
+//! Integration tests for `#[deps(..)]`: which paths resolve to a module that is not listed
+//! (`E0402`), and which are allowed.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -28,9 +28,9 @@ fn rsfx(dir: &Path, args: &[&str]) -> (bool, String) {
     (out.status.success(), String::from_utf8(text).unwrap())
 }
 
-/// The lines of `said` with this code, in order.
-fn lines_of(said: &str, code: &str) -> Vec<usize> {
-    let mut lines: Vec<usize> = said
+/// Returns the sorted line numbers of the diagnostics in `output` with this code.
+fn lines_with_code(output: &str, code: &str) -> Vec<usize> {
+    let mut lines: Vec<usize> = output
         .lines()
         .filter(|line| line.contains(&format!("[{code}]")))
         .map(|line| line.split(':').nth(1).unwrap().parse().unwrap())
@@ -39,8 +39,8 @@ fn lines_of(said: &str, code: &str) -> Vec<usize> {
     lines
 }
 
-/// The lines of `src` that end with `// SAID`.
-fn marked(src: &str) -> Vec<usize> {
+/// Returns the numbers of the lines of `src` that end with `// SAID`.
+fn marked_lines(src: &str) -> Vec<usize> {
     let lines = src.lines().enumerate();
     lines
         .filter(|(_, line)| line.trim_end().ends_with("// SAID"))
@@ -48,23 +48,30 @@ fn marked(src: &str) -> Vec<usize> {
         .collect()
 }
 
-/// `src` is checked: its marked lines are `E0402`, and with none it is accepted.
+/// Checks `src`: exactly its marked lines report `E0402`, and with no marked line it is accepted.
 fn check(name: &str, src: &str) -> String {
     let dir = write_files(name, &[("main.rsfx", src)]);
-    let (ok, said) = rsfx(&dir, &["check", "main.rsfx"]);
-    assert_eq!(lines_of(&said, "E0402"), marked(src), "{said}");
-    assert_eq!(ok, marked(src).is_empty(), "{said}");
-    said
+    let (ok, output) = rsfx(&dir, &["check", "main.rsfx"]);
+    assert_eq!(
+        lines_with_code(&output, "E0402"),
+        marked_lines(src),
+        "{output}"
+    );
+    assert_eq!(ok, marked_lines(src).is_empty(), "{output}");
+    output
 }
 
-/// Each of these is said.
-fn assert_says(said: &str, messages: &[&str]) {
+/// Asserts that the output contains each of these messages.
+fn assert_contains_messages(output: &str, messages: &[&str]) {
     for message in messages {
-        assert!(said.contains(message), "not said: {message}\n{said}");
+        assert!(
+            output.contains(message),
+            "missing message: {message}\n{output}"
+        );
     }
 }
 
-const EVERY: &str = r#"
+const PATH_POSITIONS: &str = r#"
 mod low {
     pub struct T;
     pub struct U;
@@ -170,10 +177,10 @@ fn main() {}
 "#;
 
 #[test]
-fn every_way_of_writing_a_path_is_held() {
-    let said = check("every", EVERY);
-    assert_says(
-        &said,
+fn a_path_in_every_position_is_checked() {
+    let output = check("every", PATH_POSITIONS);
+    assert_contains_messages(
+        &output,
         &[
             "module `app` imports forbidden module `low` (not listed in `#[deps(...)]`)",
             "module `app` references forbidden module `low` (not listed in `#[deps(...)]`)",
@@ -181,7 +188,7 @@ fn every_way_of_writing_a_path_is_held() {
     );
 }
 
-const HEADS: &str = r#"
+const MULTILINE_HEADERS: &str = r#"
 mod low {
     pub struct T;
     pub trait Q {}
@@ -235,11 +242,11 @@ fn main() {}
 "#;
 
 #[test]
-fn a_head_over_many_lines_is_said_at_the_line_of_the_path() {
-    check("heads", HEADS);
+fn a_path_in_a_multiline_header_is_reported_at_its_line() {
+    check("heads", MULTILINE_HEADERS);
 }
 
-const AROUND: &str = r#"
+const ENCLOSING_USES: &str = r#"
 mod low {
     pub struct T;
     pub const LIMIT: u8 = 1;
@@ -306,22 +313,22 @@ fn main() {}
 "#;
 
 #[test]
-fn the_uses_of_the_modules_around_are_followed() {
-    let said = check("around", AROUND);
-    assert_says(
-        &said,
+fn uses_of_enclosing_modules_are_resolved() {
+    let output = check("around", ENCLOSING_USES);
+    assert_contains_messages(
+        &output,
         &[
-            "module `app` references forbidden module `low`, where `crate::f` leads (not listed in `#[deps(...)]`)",
-            "module `app` references forbidden module `low`, where `f` leads (not listed in `#[deps(...)]`)",
-            "module `app` references forbidden module `low`, where `LIMIT` leads (not listed in `#[deps(...)]`)",
+            "module `app` references forbidden module `low`, which `crate::f` resolves to (not listed in `#[deps(...)]`)",
+            "module `app` references forbidden module `low`, which `f` resolves to (not listed in `#[deps(...)]`)",
+            "module `app` references forbidden module `low`, which `LIMIT` resolves to (not listed in `#[deps(...)]`)",
             "module `app` references forbidden module `low` (not listed in `#[deps(...)]`)",
-            "module `brought` imports forbidden module `low`, where `crate::f` leads (not listed in `#[deps(...)]` of `app`)",
+            "module `brought` imports forbidden module `low`, which `crate::f` resolves to (not listed in `#[deps(...)]` of `app`)",
         ],
     );
 }
 
 #[test]
-fn a_use_of_a_free_module_is_no_way_around() {
+fn an_alias_of_an_ancestor_module_does_not_bypass_the_list() {
     const LOW: &str = "mod low {\n    pub struct T;\n    pub fn f() {}\n}\n\n";
     const OUT: &str = "mod out {\n    pub mod low { pub fn f() {} }\n\n";
     for (name, before, app) in [
@@ -403,7 +410,7 @@ mod app {
 }
 "#,
         ),
-        // One `use` of a body starts with what another brings.
+        // One `use` in a body starts with a name that another one imports.
         (
             "way-uses",
             LOW,
@@ -418,7 +425,7 @@ mod app {
 }
 "#,
         ),
-        // The `low` that the `use` starts with is the module, which the glob brings.
+        // The `low` at the start of the `use` is the module, which the glob imports.
         (
             "way-itself",
             "mod low {\n    pub fn low() {}\n    pub fn f() {}\n}\n\n",
@@ -465,7 +472,7 @@ mod app {
     }
 }
 
-const ONCE: &str = r#"
+const IMPORTED: &str = r#"
 mod low {
     pub struct T;
     pub fn f() {}
@@ -507,11 +514,11 @@ fn main() {}
 "#;
 
 #[test]
-fn what_a_use_brings_is_said_once_and_at_the_use() {
-    check("once", ONCE);
+fn a_forbidden_import_is_reported_once_at_the_use() {
+    check("once", IMPORTED);
 }
 
-const BOUND: &str = r#"
+const SHADOWING: &str = r#"
 mod low {
     pub struct Item;
     pub const LIMIT: u8 = 1;
@@ -601,8 +608,8 @@ fn main() {}
 "#;
 
 #[test]
-fn a_name_stands_for_itself_only_where_it_holds() {
-    check("bound", BOUND);
+fn a_local_binding_shadows_only_within_its_scope() {
+    check("bound", SHADOWING);
 }
 
 const RAW: &str = r#"
@@ -629,11 +636,11 @@ fn main() {}
 "#;
 
 #[test]
-fn a_name_is_the_same_with_an_r_before_it() {
+fn a_raw_identifier_matches_the_plain_one() {
     check("raw", RAW);
 }
 
-const FREE: &str = r#"
+const ALLOWED: &str = r#"
 mod low {
     pub fn f() {}
 }
@@ -693,11 +700,11 @@ fn main() {}
 "#;
 
 #[test]
-fn what_is_free_or_no_path_is_not_said() {
-    check("free", FREE);
+fn allowed_paths_and_non_paths_are_not_reported() {
+    check("free", ALLOWED);
 }
 
-const OWN: &str = r#"
+const LOCAL_NAMES: &str = r#"
 mod low {
     pub struct Item;
     pub struct Id;
@@ -747,8 +754,8 @@ fn main() {}
 "#;
 
 #[test]
-fn a_name_that_stands_for_itself_is_not_said() {
-    check("own", OWN);
+fn local_names_that_shadow_imports_are_not_reported() {
+    check("own", LOCAL_NAMES);
 }
 
 const GLOBS: &str = r#"
@@ -812,7 +819,7 @@ fn main() {}
 "#;
 
 #[test]
-fn a_glob_brings_what_can_be_seen_and_no_more() {
+fn a_glob_imports_only_visible_items() {
     check("globs", GLOBS);
     check("private", PRIVATE);
 }
@@ -845,24 +852,24 @@ fn main() {}
 "#;
 
 #[test]
-fn the_list_names_a_module_by_its_last_name() {
-    let said = check("names", NAMES);
-    assert_says(
-        &said,
+fn the_list_names_a_module_by_its_last_path_segment() {
+    let output = check("names", NAMES);
+    assert_contains_messages(
+        &output,
         &[
             "module `app` imports forbidden module `x` (not listed in `#[deps(...)]`)",
             "module `app` references forbidden module `x` (not listed in `#[deps(...)]`)",
             "module `app` references forbidden module `out::low` (not listed in `#[deps(...)]`; list it as `low`)",
         ],
     );
-    // Listed as it says, it is free.
+    // Listed as the diagnostic suggests, the module is allowed.
     check(
         "names-listed",
         "mod out {\n    pub mod low { pub fn f() {} }\n\n    #[deps(low)]\n    pub mod app {\n        pub fn a() { crate::out::low::f(); }\n    }\n}\n\nfn main() {}\n",
     );
 }
 
-const INSIDE: &str = r#"
+const NESTED: &str = r#"
 mod low { pub fn f() {} }
 mod mid { pub fn f() {} }
 
@@ -887,10 +894,10 @@ fn main() {}
 "#;
 
 #[test]
-fn a_module_inside_is_held_to_its_list_and_to_those_around_it() {
-    let said = check("inside", INSIDE);
-    assert_says(
-        &said,
+fn a_nested_module_obeys_its_own_list_and_the_enclosing_ones() {
+    let output = check("inside", NESTED);
+    assert_contains_messages(
+        &output,
         &[
             "module `own` references forbidden module `mid` (not listed in `#[deps(...)]` of `app`)",
             "module `own` references forbidden module `low` (not listed in `#[deps(...)]`)",
@@ -937,21 +944,21 @@ fn main() {}
 "#;
 
 #[test]
-fn a_list_inside_narrows_and_never_widens() {
-    let said = check("widened", WIDENED);
-    assert_says(
-        &said,
+fn a_nested_list_narrows_and_never_widens() {
+    let output = check("widened", WIDENED);
+    assert_contains_messages(
+        &output,
         &["module `inner` imports forbidden module `low` (not listed in `#[deps(...)]` of `app`)"],
     );
-    let said = check("narrowed", NARROWED);
-    assert_says(
-        &said,
+    let output = check("narrowed", NARROWED);
+    assert_contains_messages(
+        &output,
         &["module `inner` references forbidden module `mid` (not listed in `#[deps(...)]`)"],
     );
 }
 
 #[test]
-fn each_list_that_refuses_a_path_says_it_the_nearest_first() {
+fn each_list_that_forbids_a_path_reports_it_nearest_first() {
     let src = r#"
 mod low { pub fn f() {} }
 
@@ -966,17 +973,20 @@ mod app {
 fn main() {}
 "#;
     let dir = write_files("both", &[("main.rsfx", src)]);
-    let (ok, said) = rsfx(&dir, &["check", "main.rsfx"]);
-    assert!(!ok, "{said}");
-    assert_eq!(lines_of(&said, "E0402"), [8, 8], "{said}");
-    let own = said
+    let (ok, output) = rsfx(&dir, &["check", "main.rsfx"]);
+    assert!(!ok, "{output}");
+    assert_eq!(lines_with_code(&output, "E0402"), [8, 8], "{output}");
+    let own = output
         .find("module `inner` references forbidden module `low` (not listed in `#[deps(...)]`)");
-    let around = said.find(
+    let enclosing = output.find(
         "module `inner` references forbidden module `low` (not listed in `#[deps(...)]` of `app`)",
     );
-    assert!(own.is_some() && around.is_some() && own < around, "{said}");
+    assert!(
+        own.is_some() && enclosing.is_some() && own < enclosing,
+        "{output}"
+    );
 
-    // Listed in both, it is free.
+    // Listed in both, the module is allowed.
     check(
         "both-listed",
         "mod low { pub fn f() {} }\n\n#[deps(low)]\nmod app {\n    #[deps(low)]\n    pub mod inner {\n        pub fn a() { crate::low::f(); }\n    }\n}\n\nfn main() {}\n",
@@ -1011,7 +1021,7 @@ mod app {
 fn main() {}
 "#;
 
-const SIBLING_OF_A_NAME: &str = r#"
+const SIBLING_SAME_NAME: &str = r#"
 mod db { pub fn f() {} }
 
 #[deps()]
@@ -1029,18 +1039,18 @@ fn main() {}
 "#;
 
 #[test]
-fn what_is_free_is_told_for_each_list_by_itself() {
+fn each_list_decides_independently_what_is_allowed() {
     check("sibling", SIBLING);
-    let said = check("sibling-not-listed", SIBLING_NOT_LISTED);
-    assert_says(
-        &said,
+    let output = check("sibling-not-listed", SIBLING_NOT_LISTED);
+    assert_contains_messages(
+        &output,
         &[
             "module `web` references forbidden module `app::db` (not listed in `#[deps(...)]`; list it as `db`)",
         ],
     );
-    let said = check("sibling-of-a-name", SIBLING_OF_A_NAME);
-    assert_says(
-        &said,
+    let output = check("sibling-of-a-name", SIBLING_SAME_NAME);
+    assert_contains_messages(
+        &output,
         &["module `web` references forbidden module `db` (not listed in `#[deps(...)]` of `app`)"],
     );
 }
@@ -1064,17 +1074,17 @@ fn main() {}
 "#;
 
 #[test]
-fn the_list_of_a_module_further_out_is_held_and_named_from_the_root() {
-    let said = check("deep", DEEP);
-    assert_says(
-        &said,
+fn an_outer_list_applies_and_is_named_from_the_root() {
+    let output = check("deep", DEEP);
+    assert_contains_messages(
+        &output,
         &[
             "module `deep` references forbidden module `low` (not listed in `#[deps(...)]` of `out::app`)",
         ],
     );
 }
 
-const USE_AROUND: &str = r#"
+const ENCLOSING_USE: &str = r#"
 mod low { pub fn f() {} }
 
 #[deps()]
@@ -1110,24 +1120,24 @@ fn main() {}
 "#;
 
 #[test]
-fn a_use_of_a_module_around_is_followed_for_each_list_by_itself() {
-    let said = check("use-around", USE_AROUND);
-    assert_says(
-        &said,
+fn a_use_of_an_enclosing_module_is_resolved_for_each_list() {
+    let output = check("use-around", ENCLOSING_USE);
+    assert_contains_messages(
+        &output,
         &[
             "module `app` imports forbidden module `low` (not listed in `#[deps(...)]`)",
-            "module `inner` references forbidden module `low`, where `super::f` leads (not listed in `#[deps(...)]`)",
+            "module `inner` references forbidden module `low`, which `super::f` resolves to (not listed in `#[deps(...)]`)",
         ],
     );
-    let said = check("use-of-two-lists", USE_OF_TWO_LISTS);
-    assert_says(
-        &said,
+    let output = check("use-of-two-lists", USE_OF_TWO_LISTS);
+    assert_contains_messages(
+        &output,
         &["module `inner` imports forbidden module `low` (not listed in `#[deps(...)]` of `app`)"],
     );
 }
 
 #[test]
-fn a_module_in_a_file_inside_is_held_to_the_list_around_it() {
+fn a_nested_module_in_a_file_obeys_the_enclosing_list() {
     let inner = "pub fn a() { crate::low::f(); } // SAID\n";
     let app = "#[deps(low)]\npub mod inner;\n";
     let main = "mod low { pub fn f() {} }\n\n#[deps()]\nmod app;\n\nfn main() {}\n";
@@ -1139,11 +1149,15 @@ fn a_module_in_a_file_inside_is_held_to_the_list_around_it() {
             ("app/inner.rsfx", inner),
         ],
     );
-    let (ok, said) = rsfx(&dir, &["check", "main.rsfx"]);
-    assert!(!ok, "{said}");
-    assert_eq!(lines_of(&said, "E0402"), marked(inner), "{said}");
-    assert_says(
-        &said,
+    let (ok, output) = rsfx(&dir, &["check", "main.rsfx"]);
+    assert!(!ok, "{output}");
+    assert_eq!(
+        lines_with_code(&output, "E0402"),
+        marked_lines(inner),
+        "{output}"
+    );
+    assert_contains_messages(
+        &output,
         &[
             "inner.rsfx:1:",
             "module `inner` references forbidden module `low` (not listed in `#[deps(...)]` of `app`)",
@@ -1152,18 +1166,22 @@ fn a_module_in_a_file_inside_is_held_to_the_list_around_it() {
 }
 
 #[test]
-fn a_module_in_a_file_of_its_own_is_held() {
+fn a_module_in_its_own_file_is_checked() {
     let app = "pub fn a() { crate::low::f(); } // SAID\n";
     let main = "mod low { pub fn f() {} }\n\n#[deps()]\nmod app;\n\nfn main() {}\n";
     let dir = write_files("file", &[("main.rsfx", main), ("app.rsfx", app)]);
-    let (ok, said) = rsfx(&dir, &["check", "main.rsfx"]);
-    assert!(!ok, "{said}");
-    assert_eq!(lines_of(&said, "E0402"), marked(app), "{said}");
-    assert_says(&said, &["app.rsfx:1:"]);
+    let (ok, output) = rsfx(&dir, &["check", "main.rsfx"]);
+    assert!(!ok, "{output}");
+    assert_eq!(
+        lines_with_code(&output, "E0402"),
+        marked_lines(app),
+        "{output}"
+    );
+    assert_contains_messages(&output, &["app.rsfx:1:"]);
 }
 
 #[test]
-fn a_path_under_a_cfg_is_held() {
+fn a_path_under_cfg_is_checked() {
     let src = r#"
 mod low { pub fn f() {} }
 mod mid { pub fn f() {} }
@@ -1184,26 +1202,26 @@ fn main() {}
 }
 
 #[test]
-fn a_head_that_cannot_be_read_is_said() {
-    // No other check reads the head of a marked struct or of an `impl`.
+fn an_unparsable_item_header_is_reported() {
+    // No other check parses the header of a `#[linear]` struct or of an `impl`.
     for (name, item) in [
         ("struct", "#[linear] struct S { x: }"),
         ("impl", "impl S T { fn f(&self) {} }"),
     ] {
         let src = format!("#[deps()]\nmod app {{\n    {item}\n}}\n\nfn main() {{}}\n");
         let dir = write_files(name, &[("main.rsfx", src.as_str())]);
-        let (ok, said) = rsfx(&dir, &["check", "main.rsfx"]);
-        assert!(!ok, "{said}");
-        assert!(lines_of(&said, "E0001").contains(&3), "{said}");
-        assert_says(
-            &said,
-            &["rsfx cannot read this item, so it cannot check it"],
+        let (ok, output) = rsfx(&dir, &["check", "main.rsfx"]);
+        assert!(!ok, "{output}");
+        assert!(lines_with_code(&output, "E0001").contains(&3), "{output}");
+        assert_contains_messages(
+            &output,
+            &["rsfx cannot parse this item, so it cannot check it"],
         );
     }
 }
 
 #[test]
-fn a_head_that_cannot_be_read_is_said_once_under_two_lists() {
+fn an_unparsable_item_header_is_reported_once_under_two_lists() {
     for (name, item) in [
         ("struct-twice", "#[linear] struct S { x: }"),
         ("impl-twice", "impl S T { fn f(&self) {} }"),
@@ -1212,13 +1230,13 @@ fn a_head_that_cannot_be_read_is_said_once_under_two_lists() {
             "#[deps()]\nmod app {{\n    #[deps()]\n    pub mod inner {{\n        {item}\n    }}\n}}\n\nfn main() {{}}\n"
         );
         let dir = write_files(name, &[("main.rsfx", src.as_str())]);
-        let (ok, said) = rsfx(&dir, &["check", "main.rsfx"]);
-        assert!(!ok, "{said}");
-        assert!(lines_of(&said, "E0001").contains(&5), "{said}");
-        let times = said
-            .matches("rsfx cannot read this item, so it cannot check it")
+        let (ok, output) = rsfx(&dir, &["check", "main.rsfx"]);
+        assert!(!ok, "{output}");
+        assert!(lines_with_code(&output, "E0001").contains(&5), "{output}");
+        let count = output
+            .matches("rsfx cannot parse this item, so it cannot check it")
             .count();
-        assert_eq!(times, 1, "{said}");
+        assert_eq!(count, 1, "{output}");
     }
 }
 
@@ -1244,12 +1262,12 @@ fn main() {}
 "#;
 
 #[test]
-fn the_types_of_safe_and_unsafe_foreign_items_are_held() {
+fn types_of_safe_and_unsafe_foreign_items_are_checked() {
     check("foreign-types", FOREIGN);
 }
 
 #[test]
-fn an_argument_of_a_foreign_fn_that_a_cfg_takes_out_is_not_said() {
+fn a_foreign_fn_argument_removed_by_cfg_is_not_reported() {
     for (name, item) in [
         ("foreign-cfg", "pub fn go(#[cfg(any())] t: crate::low::T);"),
         (
@@ -1265,7 +1283,7 @@ fn an_argument_of_a_foreign_fn_that_a_cfg_takes_out_is_not_said() {
 }
 
 #[test]
-fn what_a_foreign_fn_names_its_arguments_holds_in_it_alone() {
+fn foreign_fn_argument_names_are_scoped_to_the_fn() {
     for (name, item) in [
         ("foreign-argument", "pub fn go(f: i32);"),
         ("foreign-argument-safe", "pub safe fn go(f: i32);"),
@@ -1278,7 +1296,7 @@ fn what_a_foreign_fn_names_its_arguments_holds_in_it_alone() {
 }
 
 #[test]
-fn a_name_that_a_macro_makes_is_of_the_module_that_calls_it() {
+fn a_macro_generated_name_belongs_to_the_invoking_module() {
     check(
         "made-name",
         r#"
@@ -1300,9 +1318,9 @@ fn main() {}
 }
 
 #[test]
-fn a_safe_fn_is_seen_where_its_visibility_says() {
-    // Here `rustc` has its own say on a name that cannot be seen: only `E0402` is asked about.
-    for (name, vis, said_at) in [
+fn a_safe_foreign_fn_is_visible_as_its_visibility_says() {
+    // `rustc` also reports a name that is not visible here, so only `E0402` is asserted.
+    for (name, vis, expected_lines) in [
         ("foreign-seen-super", "pub(super)", vec![]),
         ("foreign-seen-pub", "pub", vec![13]),
     ] {
@@ -1310,7 +1328,11 @@ fn a_safe_fn_is_seen_where_its_visibility_says() {
             "mod a {{\n    pub mod low {{\n        unsafe extern \"C\" {{\n            {vis} safe fn f();\n        }}\n    }}\n}}\n\nuse a::low::*;\n\n#[deps()]\nmod app {{\n    pub fn g() with {{ Ffi }} {{ crate::f(); }}\n}}\n\nfn main() {{}}\n"
         );
         let dir = write_files(name, &[("main.rsfx", src.as_str())]);
-        let (_, said) = rsfx(&dir, &["check", "main.rsfx"]);
-        assert_eq!(lines_of(&said, "E0402"), said_at, "{vis}: {said}");
+        let (_, output) = rsfx(&dir, &["check", "main.rsfx"]);
+        assert_eq!(
+            lines_with_code(&output, "E0402"),
+            expected_lines,
+            "{vis}: {output}"
+        );
     }
 }

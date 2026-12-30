@@ -17,11 +17,11 @@ Effect sets can be named with `type Policy = { ... };` to define reusable domain
 
 {{< file-example "approval_workflow.rsfx" >}}
 
-The marks (`mut`, `[1]`, `(Open -> Committed)`) are written at the effects in the alias, and not where the alias is used: the name of an alias takes none, in a `with`, in another alias or in `#[allow_effects(..)]` (`E0103`).
+Write the modifiers (`mut`, `[1]`, `(Open -> Committed)`) on the effects inside the alias, not where the alias is used. An alias name takes no modifier in a `with`, in another alias, or in `#[allow_effects(..)]` (`E0103`).
 
 ## Items of an `extern` block
 
-A call of a `fn` of an `extern` block that stands in a module asks for `Ffi`, and a use of a `static` of one for `Static`. It is the same with `safe` before it, which speaks of memory safety and of nothing else that the function may do:
+For an `extern` block at module level, calling one of its `fn`s requires `Ffi`, and using one of its `static`s requires `Static`. The same applies to an item marked `safe`: `safe` is a statement about memory safety only, not about other side effects of the function:
 
 ```rust
 unsafe extern "C" {
@@ -34,11 +34,11 @@ fn distance(n: i32) -> i32 with { Ffi } { abs(n) }
 fn variables() -> usize with { Static } { environ }
 ```
 
-No effect is asked for by the items of an `extern` block that stands in the body of a function.
+The items of an `extern` block inside a function body require no effect.
 
-## What a macro makes
+## Macro expansion
 
-What a `macro_rules!` of the program makes in a module is seen as if it were written where the call stands: the effects of its functions and `impl`s are asked for, and its `static`s, `extern` blocks, `use`s, types and modules are known by their names. A message about it is at the line of the call and names the macro. The same holds for a call that stands among the members of an `impl`, a trait or an `extern` block; there, only a message about an `impl` without a trait is sure to name the macro.
+`rsfx` checks the expansion of a `macro_rules!` of the program in a module as if it were written at the macro invocation. The functions and `impl`s in the expansion must declare their effects, and its `static`s, `extern` blocks, `use`s, types and modules are resolved by name. A diagnostic about the expansion points at the line of the invocation and names the macro. The same applies to an invocation among the members of an `impl`, a trait or an `extern` block; there, only a diagnostic about an inherent `impl` (one without a trait) is guaranteed to name the macro.
 
 ```rust
 macro_rules! counter {
@@ -55,11 +55,11 @@ fn hit() -> u64 with { Static } {
 }
 ```
 
-A macro cannot write a `with`, so a function that has an effect is written outside of it. A handler (`impl Clock for ..`) can be made by a macro.
+A macro expansion cannot contain a `with` clause, so write a function that has an effect outside the macro. A macro can generate a handler (`impl Clock for ..`).
 
-The items of a call that `rsfx` cannot expand are not seen: a macro of another crate, one whose rules use what `rsfx` does not follow, such as `${count(..)}`, calls that go more than 8 macros deep, as of one that calls itself, and a call that leads to more than 10000 calls, itself included. A macro that a `use` gives another name (`use a::say as shout;`) is not found by that name. No `#[cfg(..)]` inside of what is made is looked at, and all of it is taken to be there, so put the `#[cfg(..)]` on the call.
+`rsfx` does not check the items of an invocation that it cannot expand: a macro from another crate, a macro whose rules use unsupported syntax such as `${count(..)}`, an expansion nested more than 8 macros deep (as with a recursive macro), and an invocation that leads to more than 10000 invocations, itself included. `rsfx` does not resolve a macro through a name that a `use` gives it (`use a::say as shout;`). It ignores every `#[cfg(..)]` inside an expansion and treats all of the expansion as compiled, so put the `#[cfg(..)]` on the invocation.
 
-Not held to are `#[require_contracts]`, `#[owns]`, `#[no_swallow]` and `#[no_wildcard_match]`, and what is asked of the `impl`s of a `#[linear]` struct: write out what these are for. `rsfx test` cannot make values of a type in a `mod` that a macro makes: write out that `mod`.
+`rsfx` does not apply `#[require_contracts]`, `#[owns]`, `#[no_swallow]`, `#[no_wildcard_match]`, or the requirements on the `impl`s of a `#[linear]` struct to expanded code: write out, without a macro, the code that these rules are meant to check. `rsfx test` cannot construct values of a type in a `mod` that a macro expands to: write out that `mod`.
 
 ## `impl` methods and higher-order closures
 
@@ -71,11 +71,11 @@ Effect propagation works across inherent `impl` methods and closures marked with
 
 Standard Rust `mod` declarations resolve `.rsfx` submodules (`ports.rsfx`, `usecase.rsfx`, etc.) and share `#[effect]` traits, effect aliases, and `#[linear]` types across files. See `examples/multi_mod/` for a runnable multi-file example.
 
-The name of an effect is there once in a program: a second `#[effect]` declaration of it is an error that names both places (`E0114`). Only declarations in modules of one path that say the same, as where `#[cfg(..)]` chooses one of them, count as one.
+An effect name must be unique in a program: a second `#[effect]` declaration with the same name is a duplicate definition, and the error names both locations (`E0114`). Declarations count as one only when they are identical and are in modules with the same path, as when `#[cfg(..)]` selects one of them.
 
-## An effect of your own with the name of a built-in one
+## User-defined effects with a built-in name
 
-`rsfx` has names of its own for what functions do outside of the program: `Console`, `FS` (or `Fs`), `Clock`, `Net`, `STM` (or `Stm`), `Async`, `Blocking`, `Alloc`, `Env`, `Process`, `Thread`, `Random`, `Static` and `Ffi`. An `#[effect]` trait or struct may have one of these names, and is then another effect. The name alone stands for yours, and declaring it does not allow the standard library:
+`rsfx` has built-in effects for side effects outside the program: `Console`, `FS` (or `Fs`), `Clock`, `Net`, `STM` (or `Stm`), `Async`, `Blocking`, `Alloc`, `Env`, `Process`, `Thread`, `Random`, `Static` and `Ffi`. An `#[effect]` trait or struct may use one of these names. It is then a different effect. The unqualified name refers to yours, and declaring it does not permit the standard library operations:
 
 ```rust
 #[effect]
@@ -86,8 +86,8 @@ fn stamp() -> u64 with { Clock } { Clock::now() }
 fn wall() -> std::time::SystemTime with { std::Clock } { std::time::SystemTime::now() }
 ```
 
-`std::Clock` is the one of `rsfx`, written in `{ .. }` like any other effect. `stamp` does not have it, so that a call of `std::time::SystemTime::now()` in it is `E0101`. A handler (`impl Clock for ..`) calls the standard library as any handler does, and a function that it calls and that reads the clock declares `with { std::Clock }`. A type parameter of a function takes a name in the same way.
+`std::Clock` is the built-in effect of `rsfx`, written inside `{ .. }` like any other effect. `stamp` does not declare it, so a call of `std::time::SystemTime::now()` in `stamp` is `E0101`. A handler (`impl Clock for ..`) may call the standard library as any handler may, and a function that the handler calls and that reads the clock declares `with { std::Clock }`. A type parameter of a function shadows a built-in name in the same way.
 
-Where nothing in the program has the name, `Clock` and `std::Clock` are the same. What is forbidden of a built-in effect (`STM` with I/O, `Blocking` in `async`, `Alloc` under `#[no_alloc]`) is forbidden of yours too, by its name.
+When nothing in the program has the name, `Clock` and `std::Clock` are the same effect. The restrictions on a built-in effect (`STM` with I/O, `Blocking` in `async`, `Alloc` under `#[no_alloc]`) also apply to your effect of the same name.
 
-What an effect is may hang on the platform. How `rsfx` looks at `#[cfg(...)]` is told in [Platforms & Features](../platforms-and-features/).
+The definition of an effect may depend on the platform. [Platforms & Features](../platforms-and-features/) explains how `rsfx` handles `#[cfg(...)]`.

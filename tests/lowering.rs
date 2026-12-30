@@ -1,4 +1,5 @@
-//! Bodies that are hard to edit as text: they are checked, compiled by `rustc`, and run.
+//! Function bodies that are hard to rewrite as text: the generated code is checked, compiled by
+//! `rustc`, and run.
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -230,7 +231,7 @@ fn effect_trait_default_method_compiles_and_runs() {
     );
 }
 
-/// What `rsfx <command>` makes of a program.
+/// Returns the output of `rsfx <command>` on a program.
 fn rsfx(name: &str, command: &str, program: &str) -> Output {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     std::fs::create_dir_all(&dir).unwrap();
@@ -243,9 +244,9 @@ fn rsfx(name: &str, command: &str, program: &str) -> Output {
         .unwrap()
 }
 
-/// The Rust of a program that `rsfx check` accepts.
+/// Returns the Rust generated for a program that `rsfx check` accepts.
 fn emitted(name: &str, program: &str) -> String {
-    let succeeded = |command: &str| {
+    let stdout_of = |command: &str| {
         let out = rsfx(name, command, program);
         assert!(
             out.status.success(),
@@ -255,16 +256,16 @@ fn emitted(name: &str, program: &str) -> String {
         );
         String::from_utf8(out.stdout).unwrap()
     };
-    succeeded("check");
-    succeeded("emit-rust")
+    stdout_of("check");
+    stdout_of("emit-rust")
 }
 
-/// `doc` is written once, and the line behind it starts with `next`.
-fn stands_above(rust: &str, doc: &str, next: &str) {
+/// Asserts that `doc` appears exactly once and that the next line starts with `next`.
+fn assert_precedes(rust: &str, doc: &str, next: &str) {
     let lines: Vec<&str> = rust.lines().map(str::trim).collect();
-    let found: Vec<usize> = (0..lines.len()).filter(|at| lines[*at] == doc).collect();
-    assert_eq!(found.len(), 1, "{doc}: {rust}");
-    assert!(lines[found[0] + 1].starts_with(next), "{doc}: {rust}");
+    let matches: Vec<usize> = (0..lines.len()).filter(|i| lines[*i] == doc).collect();
+    assert_eq!(matches.len(), 1, "{doc}: {rust}");
+    assert!(lines[matches[0] + 1].starts_with(next), "{doc}: {rust}");
 }
 
 const MEMBER_DOCS_PROGRAM: &str = r##"
@@ -313,16 +314,16 @@ fn main() {}
 "##;
 
 #[test]
-fn doc_comments_of_members_stand_above_them() {
+fn doc_comments_of_members_precede_them() {
     let rust = emitted("member_docs", MEMBER_DOCS_PROGRAM);
-    for written in [
+    for expected in [
         "/// The largest value.\npub const MAX: u8 = 9;\n",
         "/** The smallest value. */\npub const MIN: u8 = 0;\n",
         "/// The step.\n#[allow(dead_code)]\n    const STEP: u8 = 1;\n",
         "/**\n     * The current value,\n     * as it is.\n     */\npub fn get(&self) -> u8 {\n",
         "/// The next one.\n/// Said behind the attribute.\n#[inline]\n#[must_use]\npub fn next(&self) -> u8 {\n",
     ] {
-        assert!(rust.contains(written), "{written}: {rust}");
+        assert!(rust.contains(expected), "{expected}: {rust}");
     }
     for comment in ["four slashes", "three stars", "/**/"] {
         assert!(!rust.contains(comment), "{comment}: {rust}");
@@ -383,14 +384,14 @@ fn main() {}
 "##;
 
 #[test]
-fn doc_comments_stand_on_the_public_function_alone() {
+fn doc_comments_are_emitted_only_on_the_public_function() {
     let rust = emitted("contract_docs", CONTRACT_DOCS_PROGRAM);
-    stands_above(&rust, "/// With a clock.", "pub fn at(");
-    stands_above(&rust, "/// Above nothing.", "pub fn above(");
-    stands_above(&rust, "/// Never less.", "pub fn grown(");
-    stands_above(&rust, "/// Known when compiled.", "pub const fn one(");
-    stands_above(&rust, "/// What it is counted in.", "type Unit = u64;");
-    stands_above(&rust, "/// Never nothing.", "fn size(");
+    assert_precedes(&rust, "/// With a clock.", "pub fn at(");
+    assert_precedes(&rust, "/// Above nothing.", "pub fn above(");
+    assert_precedes(&rust, "/// Never less.", "pub fn grown(");
+    assert_precedes(&rust, "/// Known when compiled.", "pub const fn one(");
+    assert_precedes(&rust, "/// What it is counted in.", "type Unit = u64;");
+    assert_precedes(&rust, "/// Never nothing.", "fn size(");
     insta::assert_snapshot!(rust);
 }
 
@@ -429,17 +430,17 @@ fn main() {}
 #[test]
 fn block_doc_comments_of_items_are_kept() {
     let rust = emitted("item_docs", ITEM_DOCS_PROGRAM);
-    // Behind the inner attribute of every generated file, and before the first item.
+    // After the inner attribute of every generated file, and before the first item.
     let at_top = "clippy::borrow_deref_ref)]\n/*! The file. */\n";
     assert!(rust.contains(at_top), "{rust}");
-    stands_above(&rust, "/** A struct. */", "pub struct Plain;");
-    stands_above(&rust, "/** An enum. */", "pub enum Kind");
-    stands_above(&rust, "/** A trait. */", "pub trait Shape");
-    stands_above(&rust, "/** A proof. */", "struct Proof;");
-    stands_above(&rust, "/** A function. */", "fn f()");
-    stands_above(&rust, "/** An impl. */", "impl Plain");
-    stands_above(&rust, "/** A module. */", "mod inner");
-    stands_above(&rust, "/** A constant. */", "const ONE");
+    assert_precedes(&rust, "/** A struct. */", "pub struct Plain;");
+    assert_precedes(&rust, "/** An enum. */", "pub enum Kind");
+    assert_precedes(&rust, "/** A trait. */", "pub trait Shape");
+    assert_precedes(&rust, "/** A proof. */", "struct Proof;");
+    assert_precedes(&rust, "/** A function. */", "fn f()");
+    assert_precedes(&rust, "/** An impl. */", "impl Plain");
+    assert_precedes(&rust, "/** A module. */", "mod inner");
+    assert_precedes(&rust, "/** A constant. */", "const ONE");
     assert_eq!(rust.matches("/*! Inside the module. */").count(), 1);
     insta::assert_snapshot!(rust);
 }
@@ -465,13 +466,13 @@ fn main() {}
 "##;
 
 #[test]
-fn inner_doc_comments_of_an_impl_stand_behind_its_brace() {
+fn inner_doc_comments_of_an_impl_follow_its_opening_brace() {
     let rust = emitted("impl_inner_docs", IMPL_INNER_DOCS_PROGRAM);
-    for written in [
+    for expected in [
         "impl A {\n//! What `A` does,\n//! said inside.\n",
         "impl B {\n/*! What `B` does. */\n",
     ] {
-        assert!(rust.contains(written), "{written}: {rust}");
+        assert!(rust.contains(expected), "{expected}: {rust}");
     }
     insta::assert_snapshot!(rust);
 }
@@ -502,7 +503,7 @@ fn main() {}
 "##;
 
 #[test]
-fn a_line_of_a_doc_comment_is_no_attribute() {
+fn a_doc_comment_line_is_not_an_attribute() {
     let rust = emitted("attributes_in_docs", ATTRIBUTES_IN_DOCS_PROGRAM);
     for attr in ["#[no_alloc]", "#[property]"] {
         let lines = rust.lines().filter(|line| line.trim() == attr);
@@ -523,10 +524,10 @@ fn main() {}
 "##;
 
 #[test]
-fn doc_comments_behind_the_effect_mark_are_kept() {
+fn doc_comments_after_the_effect_attribute_are_kept() {
     let rust = emitted("docs_behind_effect", DOCS_BEHIND_EFFECT_PROGRAM);
-    let written = "/// A clock.\n/** That counts. */\ntrait Clock {\n";
-    assert!(rust.contains(written), "{rust}");
+    let expected = "/// A clock.\n/** That counts. */\ntrait Clock {\n";
+    assert!(rust.contains(expected), "{rust}");
     insta::assert_snapshot!(rust);
 }
 
@@ -568,21 +569,21 @@ fn main() {}
 "##;
 
 #[test]
-fn a_mark_of_rsfx_leaves_no_line_of_blanks() {
+fn a_removed_rsfx_attribute_leaves_no_blank_line() {
     let rust = emitted("marks", MARKS_PROGRAM);
-    let blanks = rust
+    let has_blank_line = rust
         .lines()
         .any(|line| !line.is_empty() && line.trim().is_empty());
-    assert!(!blanks, "{rust}");
-    stands_above(&rust, "/// Opens it.", "fn open(");
-    stands_above(&rust, "/// A store for tests.", "struct Kept(");
-    stands_above(&rust, "/// A proof.", "struct Proof;");
-    stands_above(&rust, "/// Its ports.", "struct Ports");
+    assert!(!has_blank_line, "{rust}");
+    assert_precedes(&rust, "/// Opens it.", "fn open(");
+    assert_precedes(&rust, "/// A store for tests.", "struct Kept(");
+    assert_precedes(&rust, "/// A proof.", "struct Proof;");
+    assert_precedes(&rust, "/// Its ports.", "struct Ports");
     insta::assert_snapshot!(rust);
 }
 
 #[test]
-fn an_empty_line_behind_a_mark_is_not_written() {
+fn an_empty_line_after_an_rsfx_attribute_is_not_generated() {
     let program = r##"
 #[effect]
 trait Store {
@@ -621,16 +622,16 @@ struct Plain;
 fn main() {}
 "##;
     let rust = emitted("empty_behind_mark", program);
-    stands_above(&rust, "/// Opens it.", "fn open(");
-    stands_above(&rust, "/// A store for tests.", "struct Kept(");
-    stands_above(&rust, "/// A proof.", "struct Proof;");
-    stands_above(&rust, "/// Its ports.", "struct Ports");
+    assert_precedes(&rust, "/// Opens it.", "fn open(");
+    assert_precedes(&rust, "/// A store for tests.", "struct Kept(");
+    assert_precedes(&rust, "/// A proof.", "struct Proof;");
+    assert_precedes(&rust, "/// Its ports.", "struct Ports");
     let plain = "/// Not of a mark.\n#[derive(Debug)]\n\nstruct Plain;\n";
     assert!(rust.contains(plain), "{rust}");
 }
 
 #[test]
-fn a_mark_on_the_line_of_what_it_marks_leaves_no_blanks_before_it() {
+fn an_rsfx_attribute_on_the_line_of_its_item_leaves_no_leading_blanks() {
     let program = r##"
 #[effect]
 trait Store {
@@ -660,14 +661,14 @@ trait Door {
 fn main() {}
 "##;
     let rust = emitted("mark_on_the_line", program);
-    for written in [
+    for expected in [
         "/// Opens it.\nfn open(&mut self);\n",
         "/// A store for tests.\nstruct Kept(Vec<u64>);\n",
         "/// A pass.\npub struct Pass;\n",
         "/// A proof.\nstruct Proof;\n",
         "/// Its ports.\nstruct Ports<",
     ] {
-        assert!(rust.contains(written), "{written}: {rust}");
+        assert!(rust.contains(expected), "{expected}: {rust}");
     }
 }
 
@@ -681,10 +682,10 @@ fn main() {}
 "##;
 
 #[test]
-fn the_mark_is_taken_out_and_not_its_name_in_a_doc_comment() {
+fn only_the_attribute_is_removed_and_not_its_name_in_a_doc_comment() {
     let rust = emitted("mark_in_a_doc", MARK_IN_A_DOC_PROGRAM);
-    let written = "#[derive(Debug)]\n/// Not the mark: #[linear]\nstruct Token;\n";
-    assert!(rust.contains(written), "{rust}");
+    let expected = "#[derive(Debug)]\n/// Not the mark: #[linear]\nstruct Token;\n";
+    assert!(rust.contains(expected), "{rust}");
     insta::assert_snapshot!(rust);
 }
 
@@ -719,10 +720,10 @@ fn main() {}
 "##;
 
 #[test]
-fn inner_doc_comments_of_a_body_stand_behind_the_brace_of_the_public_function() {
+fn inner_doc_comments_of_a_body_follow_the_opening_brace_of_the_public_function() {
     let rust = emitted("body_inner_docs", BODY_INNER_DOCS_PROGRAM);
     let lines: Vec<&str> = rust.lines().collect();
-    for (doc, head) in [
+    for (doc, signature) in [
         ("//! Nothing is asked of it.", "pub fn plain("),
         ("//! Asked.", "pub fn asked("),
         ("/*! Promised. */", "pub fn promised("),
@@ -732,7 +733,7 @@ fn inner_doc_comments_of_a_body_stand_behind_the_brace_of_the_public_function() 
         let at = lines.iter().position(|line| line.trim() == doc).unwrap();
         let before = lines[at - 1];
         assert!(
-            before.starts_with(head) && before.ends_with('{'),
+            before.starts_with(signature) && before.ends_with('{'),
             "{doc}: {rust}"
         );
     }
@@ -740,7 +741,7 @@ fn inner_doc_comments_of_a_body_stand_behind_the_brace_of_the_public_function() 
 }
 
 #[test]
-fn a_word_of_a_doc_comment_is_no_derive() {
+fn derive_names_in_doc_comments_are_not_derives() {
     let program = r##"
 /// Neither `Clone` nor `Copy`.
 #[linear]
@@ -759,8 +760,8 @@ fn main() {}
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(!out.status.success(), "{text}");
     for line in [1, 4] {
-        let said = format!("error[E0202] main.rsfx:{line}: ");
-        assert!(text.contains(&said), "{said}: {text}");
+        let diagnostic = format!("error[E0202] main.rsfx:{line}: ");
+        assert!(text.contains(&diagnostic), "{diagnostic}: {text}");
     }
 }
 
@@ -835,7 +836,7 @@ impl First for Pair {
 "##;
 
 #[test]
-fn inner_attributes_of_a_body_are_of_the_function() {
+fn inner_attributes_of_a_body_apply_to_the_function() {
     let out = rsfx("body_inner_attrs_check", "check", BODY_INNER_ATTRS_PROGRAM);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{text}");
@@ -843,7 +844,7 @@ fn inner_attributes_of_a_body_are_of_the_function() {
 }
 
 #[test]
-fn an_attribute_holds_for_the_code_of_a_body_with_a_contract() {
+fn inner_attributes_apply_to_the_body_of_a_function_with_a_contract() {
     let program = r##"
 fn line(n: u32) -> u32
     requires n > 0
@@ -918,7 +919,7 @@ fn main() with { Console } {
 
 #[cfg(target_arch = "x86_64")]
 #[test]
-fn a_target_feature_holds_for_the_code_of_a_body_with_a_contract() {
+fn inner_target_feature_applies_to_the_body_of_a_function_with_a_contract() {
     let program = r##"
 use std::arch::x86_64::{__m256i, _mm256_add_epi32};
 pub fn twice(a: __m256i) -> __m256i

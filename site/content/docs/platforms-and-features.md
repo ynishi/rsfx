@@ -3,7 +3,7 @@ title: Platforms & Features
 weight: 8
 ---
 
-One text is a program of its own on each platform, and with each choice of the features. `rsfx` looks at every one of them, whatever it is run on, and says where something is wrong:
+The same source is a different program on each platform and with each set of enabled features. `rsfx` calls each of them a configuration. It checks every configuration, regardless of the machine it runs on, and reports the configuration where an error occurs:
 
 ```rust
 #[cfg(unix)]
@@ -18,34 +18,34 @@ pub fn stamp() -> u64 { read() }
 error[E0101] main.rsfx:6: function `stamp` calls function `read` requiring effect `Clock`, which is neither declared in `with { ... }` nor provided by `using Clock = ...` (where `unix`)
 ```
 
-Predicates about the target (`unix`, `target_os = "linux"`, ...) hold together as they do on a target that `rustc` knows, and every other one (`test`, `feature = "a"`) holds or does not. With `--manifest-path`, a feature comes with those it switches on.
+Target predicates (`unix`, `target_os = "linux"`, ...) are true in the combinations that occur on targets known to `rustc`. Every other predicate (`test`, `feature = "a"`) is independently true or false. With `--manifest-path`, enabling a feature also enables the features it activates.
 
-**What cannot be compiled is left out.** That is where a `compile_error!` is left, and where one name is there twice. The second is said in a line of its own, as it may be a mistake, unless a `compile_error!` rules the choice out:
+**Configurations that cannot compile are skipped.** These are configurations in which a `compile_error!` remains, or in which a name has a duplicate definition. A duplicate definition may be a mistake, so `rsfx` reports it on its own line, unless a `compile_error!` already excludes the configuration:
 
 ```text
-where `feature = "a"` and `feature = "b"`: `Entry` is there twice (main.rsfx:9), so that this is taken for no program
+where `feature = "a"` and `feature = "b"`: `Entry` is defined more than once (main.rsfx:9), so this configuration is treated as invalid
 ```
 
-**A name that is missing is a doubt.** A crate for unix and windows has no `imp` on any other target. `rsfx` looks at that way, too, but what is wrong there alone is a warning, which names what is missing. Say which targets the crate is for, and it is not looked at:
+**An unresolved name makes a configuration doubtful.** A crate for unix and windows has no `imp` on any other target. `rsfx` checks that configuration too, but an error that occurs only there is a warning, which names the unresolved name. Declare which targets the crate supports, and `rsfx` skips the others:
 
 ```rust
 #[cfg(not(any(unix, windows)))]
 compile_error!("this crate is for unix and windows");
 ```
 
-**The generated Rust is one text.** `rsfx` keeps the `#[cfg(...)]`s, and one text has to be right for all of them. Where a name needs a capability in one case and none in another, or stands for a `#[linear]` struct that is taken apart in one case alone, there is no such text. This is `E0105`: name the module (`unix_clock::read()`) under a `#[cfg(...)]` at the statement, or write the function once for each case.
+**The generated Rust is a single source.** `rsfx` keeps the `#[cfg(...)]` attributes, so the one generated source must be correct in every configuration. No such source exists when a name needs a capability in one configuration and none in another, or names a `#[linear]` struct that is destructured in only one configuration. This is `E0105`: qualify the call with the module (`unix_clock::read()`) under a `#[cfg(...)]` on the statement, or write the function once for each configuration.
 
-**Code that is in no program** is not looked at, and gives the warning `W0406`: `#[cfg(all(unix, windows))]` holds on no target. It is not said of `#[cfg(any())]`. Where nothing is left that can be compiled, there is nothing to look at, and that is `E0115`.
+**Code that is in no configuration** is not checked, and gives the warning `W0406`: `#[cfg(all(unix, windows))]` is true on no target. `rsfx` does not warn about `#[cfg(any())]`. If no configuration can compile, there is nothing to check, and that is `E0115`.
 
-With many predicates that do not hang on each other there are too many choices to look at all. (Features of which a `compile_error!` allows one at a time are as many choices as there are features.) `rsfx check` then takes so many that every three predicates are seen together in each way they can go, and every piece of code at least once, and says how many it looked at.
+With many independent predicates, there are too many configurations to check them all. (Features that a `compile_error!` makes mutually exclusive give only as many configurations as there are features.) `rsfx check` then selects a subset that covers every combination of values of any three predicates and includes every piece of code at least once, and reports how many configurations it checked.
 
-A `cfg_attr(...)` and a `cfg!(...)` are not followed: what they choose between is taken to be there. An `#[effect]` trait takes no `#[cfg(...)]` itself; put it on a module around the trait.
+`rsfx` does not evaluate `cfg_attr(...)` or `cfg!(...)`: it treats all the code they select between as compiled. An `#[effect]` trait cannot take a `#[cfg(...)]` itself; put it on an enclosing module.
 
-## What each command looks at
+## Configurations each command handles
 
-| Command | What it takes |
+| Command | Configurations |
 |---|---|
-| `rsfx check` | every way the `#[cfg(...)]`s can go, or, where there are too many, a choice of them; it says how many |
-| `rsfx verify` | the same; it says `VERIFIED` only when it looked at all of them ([more](../verification/#platforms-and-features)) |
-| `rsfx test` | what is there on the machine it runs on; the rest is `SKIPPED` |
+| `rsfx check` | every configuration, or, where there are too many, a subset of them; it reports how many |
+| `rsfx verify` | the same; it reports `VERIFIED` only when it verified all of them ([more](../verification/#platforms-and-features)) |
+| `rsfx test` | the one of the machine it runs on; the rest is `SKIPPED` |
 | `rsfx run`, `rsfx build` | check as `rsfx check` does, and compile for this machine |

@@ -1,26 +1,26 @@
-//! How a macro leaves the code around it, judged by its name alone.
+//! How a macro affects control flow, judged by its name alone.
 
-/// How a macro leaves the code around it.
+/// How a macro affects the control flow around it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Leaves {
+pub enum MacroExit {
     /// It panics (`panic!`, `unreachable!`, `todo!`, `unimplemented!`).
     Panics,
-    /// It gives back an error (`bail!`).
+    /// It returns an error (`bail!`).
     ReturnsError,
-    /// It gives back an error, or goes on (`ensure!`).
+    /// It returns an error, or continues (`ensure!`).
     MayReturnError,
-    /// It goes on, as far as is known.
-    GoesOn,
+    /// It continues, as far as is known.
+    Continues,
 }
 
-/// By the last name of its path.
-pub fn leaves(mac: &syn::Macro) -> Leaves {
+/// Classifies `mac` by the last segment of its path.
+pub fn macro_exit(mac: &syn::Macro) -> MacroExit {
     let name = mac.path.segments.last().map(|last| last.ident.to_string());
     match name.as_deref() {
-        Some("panic" | "unreachable" | "todo" | "unimplemented") => Leaves::Panics,
-        Some("bail") => Leaves::ReturnsError,
-        Some("ensure") => Leaves::MayReturnError,
-        _ => Leaves::GoesOn,
+        Some("panic" | "unreachable" | "todo" | "unimplemented") => MacroExit::Panics,
+        Some("bail") => MacroExit::ReturnsError,
+        Some("ensure") => MacroExit::MayReturnError,
+        _ => MacroExit::Continues,
     }
 }
 
@@ -29,22 +29,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_macro_leaves_as_the_last_name_of_its_path_says() {
+    fn a_macro_is_classified_by_the_last_segment_of_its_path() {
         for (text, expected) in [
-            ("panic!()", Leaves::Panics),
-            ("unreachable!()", Leaves::Panics),
-            ("todo!()", Leaves::Panics),
-            ("unimplemented!()", Leaves::Panics),
-            ("std::panic!()", Leaves::Panics),
-            ("bail!(\"no\")", Leaves::ReturnsError),
-            ("anyhow::bail!(\"no\")", Leaves::ReturnsError),
-            ("ensure!(k, \"no\")", Leaves::MayReturnError),
-            ("assert!(k)", Leaves::GoesOn),
-            ("println!(\"no\")", Leaves::GoesOn),
-            ("unknown!()", Leaves::GoesOn),
+            ("panic!()", MacroExit::Panics),
+            ("unreachable!()", MacroExit::Panics),
+            ("todo!()", MacroExit::Panics),
+            ("unimplemented!()", MacroExit::Panics),
+            ("std::panic!()", MacroExit::Panics),
+            ("bail!(\"no\")", MacroExit::ReturnsError),
+            ("anyhow::bail!(\"no\")", MacroExit::ReturnsError),
+            ("ensure!(k, \"no\")", MacroExit::MayReturnError),
+            ("assert!(k)", MacroExit::Continues),
+            ("println!(\"no\")", MacroExit::Continues),
+            ("unknown!()", MacroExit::Continues),
         ] {
             let mac: syn::Macro = syn::parse_str(text).unwrap();
-            assert_eq!(leaves(&mac), expected, "{text}");
+            assert_eq!(macro_exit(&mac), expected, "{text}");
         }
     }
 }

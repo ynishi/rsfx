@@ -2,7 +2,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::domain::cfg::On;
+use crate::domain::cfg::CfgSet;
 use crate::domain::cfg_ways::Package;
 
 /// Port for reading `.rsfx` sources and writing generated Rust files.
@@ -23,17 +23,18 @@ pub struct ExecOutput {
 pub trait RustCompiler {
     fn check(&self, rust_file: &Path, work_dir: &Path, is_lib: bool) -> Result<ExecOutput>;
     fn build(&self, rust_file: &Path, output_bin: &Path) -> Result<ExecOutput>;
-    /// The same as `build`, with what stands under `#[cfg(test)]`.
+    /// Like `build`, but includes the `#[cfg(test)]` code.
     fn build_test(&self, rust_file: &Path, output_bin: &Path) -> Result<ExecOutput>;
-    /// The predicates that hold where `build_test` compiles.
-    fn test_cfg(&self, work_dir: &Path) -> Result<On>;
-    /// What is known of the package that the program is of.
+    /// The `cfg` predicates that are set when `build_test` compiles.
+    fn test_cfg(&self, work_dir: &Path) -> Result<CfgSet>;
+    /// The information about the package of the program.
     fn package(&self) -> Result<Package>;
     fn run_binary(&self, binary: &Path) -> Result<ExecOutput>;
 }
 
 /// Port for delegating Layer 2 contract proofs (`requires` / `ensures`) to Verus.
 pub trait VerusVerifier {
-    /// Read a file, and prove what it says if `proves`. The errors are JSON, as `rustc` writes them.
+    /// Parses and type-checks a file, and also verifies it if `proves`. The errors are JSON, in the
+    /// format of `rustc`.
     fn verify(&self, verus_file: &Path, proves: bool) -> Result<ExecOutput>;
 }

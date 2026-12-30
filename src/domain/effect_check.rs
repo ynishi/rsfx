@@ -15,7 +15,7 @@ use crate::domain::flow::analyze;
 use crate::domain::ghost::check_ghosts;
 use crate::domain::lower::{CoversIn, body_in_closure, checked_after};
 use crate::domain::macros::expanded;
-use crate::domain::module_contract::{check_handed_ports, check_module_contracts, effect_ceilings};
+use crate::domain::module_contract::{check_module_contracts, check_port_params, effect_ceilings};
 use crate::domain::no_alloc::check_no_alloc;
 use crate::domain::no_swallow::check_no_swallow;
 use crate::domain::no_wildcard_match::check_no_wildcard_match;
@@ -34,17 +34,17 @@ use crate::domain::trait_impls::{StdTrait, TraitImpl, derived, impls_for_linear}
 /// `requires false` and `covers false`, those that reference no parameter, `self`, `const` generic,
 /// or `result`, and a `covers` that references only the verdict of a `#[property]`).
 ///
-/// Where [`effects_declared_twice`] reports anything, that is all that is said.
+/// If [`effects_declared_twice`] reports anything, only those diagnostics are returned.
 pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
-    // What would be said of effects that are mixed up is not to be trusted.
-    let twice = effects_declared_twice(program);
-    if !twice.is_empty() {
-        return twice;
+    // Other diagnostics are unreliable when two effects are confused with each other.
+    let conflicts = effects_declared_twice(program);
+    if !conflicts.is_empty() {
+        return conflicts;
     }
     check_with(program, &Symbols::of(program))
 }
 
-/// The same of a program that declares no effect twice.
+/// Runs the checks of [`check_effects`] on a program without conflicting effect declarations.
 pub fn check_with(program: &Program, symbols: &Symbols) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     let impls = impls_for_linear(program, symbols);
@@ -59,19 +59,19 @@ pub fn check_with(program: &Program, symbols: &Symbols) -> Vec<Diagnostic> {
     check_no_wildcard_match(program, symbols, &mut diagnostics);
     check_seal_fields(program, symbols, &mut diagnostics);
     check_port_structs(program, None, symbols, &mut diagnostics);
-    // What a macro of the program makes is looked at as what is written where its call stands.
-    let made = expanded(program);
-    let (all_code, unreadable) = symbols.code_of(&made.program);
+    // The expansion of a program macro is checked as code written at the place of the call.
+    let expansion = expanded(program);
+    let (all_code, unreadable) = symbols.code_of(&expansion.program);
     diagnostics.extend(unreadable);
 
-    let ceilings = effect_ceilings(&made.program);
+    let ceilings = effect_ceilings(&expansion.program);
     for placed in all_code {
         let func = &*placed.func;
         let file = symbols.file_of(&placed.module);
         let from = diagnostics.len();
-        // A name of its `with` that is refused (`with UnknownPolicy`, `with { Alias[1] }`).
+        // A name of its `with` that is rejected (`with UnknownPolicy`, `with { Alias[1] }`).
         for UnresolvedEffect { name, why } in &func.unresolved {
-            if let Some(why) = why.said(name) {
+            if let Some(why) = why.message(name) {
                 let message = format!(
                     "function `{}` names `{name}` in its `with`, {why}",
                     func.name
@@ -84,7 +84,7 @@ pub fn check_with(program: &Program, symbols: &Symbols) -> Vec<Diagnostic> {
         check_olds(&placed, &mut diagnostics);
         check_ensures(&placed, &mut diagnostics);
         check_vacuous_contracts(&placed, &mut diagnostics);
-        check_handed_ports(&placed, symbols, &ceilings, &mut diagnostics);
+        check_port_params(&placed, symbols, &ceilings, &mut diagnostics);
 
         // STM isolation: STM cannot mix external IO effects.
         let declared = |built_in: Effect| func.effects.iter().find(|e| e.has_name_of(&built_in));
@@ -121,10 +121,12 @@ pub fn check_with(program: &Program, symbols: &Symbols) -> Vec<Diagnostic> {
 
         match analyze(&placed, symbols) {
             Ok(analysis) => {
-                // What a `with` that is not known would give, or give as `mut`, is not known, too.
-                let known = func.unresolved.is_empty();
-                diagnostics.extend(analysis.diagnostics.into_iter().filter(|said| {
-                    known || (said.code != RsfxCode::E0101 && said.code != RsfxCode::E0104)
+                // With an incomplete `with`, a missing effect or `mut` cannot be determined.
+                let complete = func.unresolved.is_empty();
+                diagnostics.extend(analysis.diagnostics.into_iter().filter(|diagnostic| {
+                    complete
+                        || (diagnostic.code != RsfxCode::E0101
+                            && diagnostic.code != RsfxCode::E0104)
                 }));
             }
             Err(error) => {
@@ -135,15 +137,16 @@ pub fn check_with(program: &Program, symbols: &Symbols) -> Vec<Diagnostic> {
                 ));
             }
         }
-        for said in &mut diagnostics[from..] {
-            said.file = file.map(str::to_string);
-            if let Some(name) = &placed.made_by {
-                said.message
-                    .push_str(&format!(" (in what `{name}!` makes)"));
+        for diagnostic in &mut diagnostics[from..] {
+            diagnostic.file = file.map(str::to_string);
+            if let Some(name) = &placed.expanded_from {
+                diagnostic
+                    .message
+                    .push_str(&format!(" (in the expansion of `{name}!`)"));
             }
-            if placed.is_contract && said.code == RsfxCode::E0101 {
-                said.message.push_str(
-                    "; a contract speaks of the arguments and of `result`, and uses no effect",
+            if placed.is_contract && diagnostic.code == RsfxCode::E0101 {
+                diagnostic.message.push_str(
+                    "; a contract may refer to the arguments and `result` only, and may use no effect",
                 );
             }
         }
@@ -152,20 +155,19 @@ pub fn check_with(program: &Program, symbols: &Symbols) -> Vec<Diagnostic> {
     diagnostics
 }
 
-/// Two `#[effect]` declarations that have one name and are not the same
-/// ([`E0114`](crate::domain::code::RsfxCode::E0114)): each is said at
-/// the later one, with the place of the first. `Fs` and `FS`, the names of one built-in effect,
-/// count as one name ([`Effect::parse`] reads them as that one): a `with` and a `using` take
-/// either of them for an effect that is declared by the other, so that with two such effects it is
-/// not settled which is meant.
+/// Reports two different `#[effect]` declarations with the same name
+/// ([`E0114`](crate::domain::code::RsfxCode::E0114)), at the later one, with the location of the
+/// first. `Fs` and `FS`, the names of one built-in effect, count as the same name
+/// ([`Effect::parse`] parses both as that effect): a `with` and a `using` accept either name for an
+/// effect declared with the other, so with two such effects the reference is ambiguous.
 ///
-/// An effect is known by its name alone, so what is known of one of the two would be said of the
-/// other. They are not the same where they are in modules of two paths, are written with two names
-/// (`Fs` and `FS`), or say something else of the effect: its operations, but for their bodies, its
-/// supertraits, or the generics and fields of an `#[effect] struct`. Two that are the same in all
-/// of this, as where a `#[cfg(..)]` chooses one of them, are one. To mend it, give one effect a
-/// name of its own, keep one of the declarations, or write both the same where a `#[cfg(..)]`
-/// chooses one.
+/// An effect is identified by its name alone, so information about one of the two would be applied
+/// to the other. The declarations differ if they are in modules with different paths, use two
+/// spellings (`Fs` and `FS`), or declare the effect differently: its operations (ignoring their
+/// bodies), its supertraits, or the generics and fields of an `#[effect] struct`. Declarations that
+/// are identical in all of these, as when a `#[cfg(..)]` selects one of them, are one effect. To fix
+/// it, rename one effect, keep only one declaration, or make both identical where a `#[cfg(..)]`
+/// selects one.
 pub fn effects_declared_twice(program: &Program) -> Vec<Diagnostic> {
     // Only for the types of two operations of one name, which few programs have.
     let symbols = LazyCell::new(|| Symbols::of(program));
@@ -176,44 +178,44 @@ pub fn effects_declared_twice(program: &Program) -> Vec<Diagnostic> {
     for later in &all {
         let first = *firsts.entry(Effect::parse(later.name)).or_insert(later);
         let (name, first_name) = (later.name, first.name);
-        let module = module_said(&first.module);
-        let place = first.place();
+        let module = describe_module(&first.module);
+        let location = first.location();
         let message = if name != first_name {
             format!(
-                "effect `{name}` has the name of the same built-in effect as `{first_name}`, which is declared in {module} ({place}): keep one of them"
+                "effect `{name}` names the same built-in effect as `{first_name}`, which is declared in {module} ({location}): keep one of them"
             )
         } else if later.module != first.module {
             format!(
-                "effect `{name}` is declared in {module}, too ({place}): rsfx knows an effect by its name alone, so give one of them another"
+                "effect `{name}` is also declared in {module} ({location}): rsfx identifies an effect by its name alone, so rename one of them"
             )
-        } else if later.known != first.known
-            || !later
-                .known
-                .gives_types_of(&first.known, |ty| symbols.settle(ty.clone(), &first.module))
+        } else if later.signature != first.signature
+            || !later.signature.return_types_match(&first.signature, |ty| {
+                symbols.resolve_type(ty.clone(), &first.module)
+            })
         {
             format!(
-                "effect `{name}` is declared in {module} more than once, and not the same each time ({place}): keep one of them, or write both the same where a `#[cfg(..)]` chooses one"
+                "effect `{name}` has conflicting declarations in {module} ({location}): keep one of them, or make them identical where a `#[cfg(..)]` selects one"
             )
         } else {
             continue;
         };
-        let said = Diagnostic::new(RsfxCode::E0114, message, later.line);
-        diagnostics.push(said.in_file(later.file));
+        let diagnostic = Diagnostic::new(RsfxCode::E0114, message, later.line);
+        diagnostics.push(diagnostic.in_file(later.file));
     }
     diagnostics
 }
 
-/// One `#[effect]` declaration, and where it is.
+/// One `#[effect]` declaration and its location.
 struct DeclaredEffect<'a> {
     name: &'a str,
     module: String,
     file: Option<&'a str>,
     line: usize,
-    known: KnownEffect<'a>,
+    signature: EffectSignature<'a>,
 }
 
 impl DeclaredEffect<'_> {
-    fn place(&self) -> String {
+    fn location(&self) -> String {
         match self.file {
             Some(file) => format!("{file}:{}", self.line),
             None => format!("line {}", self.line),
@@ -221,19 +223,19 @@ impl DeclaredEffect<'_> {
     }
 }
 
-/// What rsfx knows of an effect from one declaration of it. What cannot be read, which rustc says,
-/// is compared by its text.
+/// The information rsfx takes from one declaration of an effect. Text that cannot be parsed (rustc
+/// reports it) is compared as text.
 #[derive(PartialEq)]
-enum KnownEffect<'a> {
+enum EffectSignature<'a> {
     Trait {
-        ops: BTreeMap<&'a str, KnownOp<'a>>,
+        ops: BTreeMap<&'a str, OpSignature<'a>>,
         supers: Result<BTreeSet<Vec<String>>, &'a str>,
     },
-    Struct(Result<KnownPorts, &'a str>),
+    Struct(Result<PortFields, &'a str>),
 }
 
 #[derive(PartialEq)]
-struct KnownOp<'a> {
+struct OpSignature<'a> {
     takes_mut: bool,
     returns: Option<Result<Ty, &'a str>>,
     transition: Option<&'a StateTransition>,
@@ -242,18 +244,18 @@ struct KnownOp<'a> {
 }
 
 #[derive(PartialEq)]
-struct KnownPorts {
-    /// The bounds of a type parameter say what port a field of it is.
+struct PortFields {
+    /// The bounds of a type parameter determine which port a field of that type is.
     generics: String,
     /// The name and the type of each field.
     fields: Vec<(Option<String>, String)>,
 }
 
-impl<'a> KnownEffect<'a> {
+impl<'a> EffectSignature<'a> {
     fn of_trait(decl: &'a EffectTraitDecl) -> Self {
         let ops = decl.methods.iter().map(|method| {
             let returns = method.return_type.as_deref();
-            let op = KnownOp {
+            let op = OpSignature {
                 takes_mut: method.takes_mut,
                 returns: returns.map(|text| Ty::parse_full(text).ok_or(text)),
                 transition: method.transition.as_ref(),
@@ -278,10 +280,10 @@ impl<'a> KnownEffect<'a> {
         }
     }
 
-    /// Whether the operations, which are equal, give types that the program declares at the same
-    /// places: two [`Ty`] of one name are equal wherever they are from. `settle` follows the names
-    /// in a type.
-    fn gives_types_of(&self, other: &Self, settle: impl Fn(&Ty) -> Ty) -> bool {
+    /// Whether the return types of the operations, which compare equal, refer to the same
+    /// definitions in the program: two [`Ty`]s with the same name compare equal regardless of where
+    /// they are defined. `resolve_type` resolves the names in a type.
+    fn return_types_match(&self, other: &Self, resolve_type: impl Fn(&Ty) -> Ty) -> bool {
         let (Self::Trait { ops, .. }, Self::Trait { ops: others, .. }) = (self, other) else {
             return true;
         };
@@ -289,7 +291,7 @@ impl<'a> KnownEffect<'a> {
             .zip(others.values())
             .all(|(op, other)| match (&op.returns, &other.returns) {
                 (Some(Ok(ty)), Some(Ok(other))) => {
-                    are_of_the_same_places(&settle(ty), &settle(other))
+                    have_same_definitions(&resolve_type(ty), &resolve_type(other))
                 }
                 _ => true,
             })
@@ -305,30 +307,30 @@ impl<'a> KnownEffect<'a> {
             let name = field.ident.as_ref().map(ToString::to_string);
             (name, field.ty.to_token_stream().to_string())
         });
-        Self::Struct(Ok(KnownPorts {
+        Self::Struct(Ok(PortFields {
             generics: quote!(#generics #bounds).to_string(),
             fields: fields.collect(),
         }))
     }
 }
 
-/// Whether two settled types, and those in them, are declared at the same places of the program.
-/// One that is not declared in it (`io::Result`, `std::io::Result`) is known by its name alone.
-fn are_of_the_same_places(one: &Ty, other: &Ty) -> bool {
-    fn place(ty: &Ty) -> Option<&Home> {
+/// Whether two resolved types, and their type arguments, refer to the same definitions in the
+/// program. A type not defined in it (`io::Result`, `std::io::Result`) is identified by name alone.
+fn have_same_definitions(one: &Ty, other: &Ty) -> bool {
+    fn definition(ty: &Ty) -> Option<&Home> {
         Some(&ty.home).filter(|home| matches!(home, Home::Own { .. }))
     }
-    place(one) == place(other)
+    definition(one) == definition(other)
         && one.args.len() == other.args.len()
         && one
             .args
             .iter()
             .zip(&other.args)
-            .all(|(one, other)| are_of_the_same_places(one, other))
+            .all(|(one, other)| have_same_definitions(one, other))
 }
 
-/// Names each lifetime of a struct by its number, in the order they are declared: `App<'a>` and
-/// `App<'b>` say the same.
+/// Renames each lifetime of a struct to its index in declaration order, so that `App<'a>` and
+/// `App<'b>` compare equal.
 #[derive(Default)]
 struct NumberLifetimes(Vec<syn::Ident>);
 
@@ -348,18 +350,18 @@ impl VisitMut for NumberLifetimes {
     }
 }
 
-/// The `#[effect]` declarations of a program, in the order they are written.
+/// Collects the `#[effect]` declarations of a program, in source order.
 fn declared_effects<'a>(
     program: &'a Program,
     module: &str,
-    within: Option<&'a str>,
+    parent_file: Option<&'a str>,
     all: &mut Vec<DeclaredEffect<'a>>,
 ) {
-    let file = program.file.as_deref().or(within);
+    let file = program.file.as_deref().or(parent_file);
     for item in &program.items {
-        let (name, span, known) = match item {
-            Item::EffectTrait(decl) => (&decl.name, decl.span, KnownEffect::of_trait(decl)),
-            Item::EffectStruct(decl) => (&decl.name, decl.span, KnownEffect::of_struct(decl)),
+        let (name, span, signature) = match item {
+            Item::EffectTrait(decl) => (&decl.name, decl.span, EffectSignature::of_trait(decl)),
+            Item::EffectStruct(decl) => (&decl.name, decl.span, EffectSignature::of_struct(decl)),
             Item::ModInline { name, program, .. } => {
                 declared_effects(program, &submodule(module, name), file, all);
                 continue;
@@ -371,13 +373,13 @@ fn declared_effects<'a>(
             module: module.to_string(),
             file,
             line: span.line,
-            known,
+            signature,
         });
     }
 }
 
-/// A module as a message names it.
-fn module_said(module: &str) -> String {
+/// Returns the name of a module as used in a message.
+fn describe_module(module: &str) -> String {
     if module.is_empty() {
         "the root of the program".to_string()
     } else {
@@ -385,8 +387,8 @@ fn module_said(module: &str) -> String {
     }
 }
 
-/// Whoever calls a method of a trait sees the `with` of the trait alone: a handler has the same,
-/// and a method of any other trait has none.
+/// A caller of a trait method sees only the `with` of the trait, so a handler must declare the same
+/// `with`, and a method of any other trait must have none.
 fn check_handler(placed: &Placed<'_>, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
     let func = &*placed.func;
     if !placed.of_trait || placed.nameless {
@@ -395,14 +397,14 @@ fn check_handler(placed: &Placed<'_>, symbols: &Symbols, diagnostics: &mut Vec<D
     let message = match &placed.handles {
         None if func.effects.is_empty() => return,
         None => format!(
-            "method `{}` has a `with`, but its trait is no `#[effect] trait`: its callers would not know",
+            "method `{}` has a `with`, but its trait is not an `#[effect] trait`, so callers cannot see it: make the trait an `#[effect]`, or remove the `with`",
             func.name
         ),
         Some(effect) => {
             let Some(op) = symbols.op(effect, &func.name) else {
                 return;
             };
-            // What either `with` holds may not be all known.
+            // Either `with` may be incomplete.
             if !func.unresolved.is_empty() || !op.given_is_whole || op.given == func.effects {
                 return;
             }
@@ -410,44 +412,44 @@ fn check_handler(placed: &Placed<'_>, symbols: &Symbols, diagnostics: &mut Vec<D
             format!(
                 "method `{}` has `with {{ {} }}`, but `{effect}` declares it with `{{ {} }}`",
                 func.name,
-                say(&func.effects, symbols, &open),
-                say(&op.given, symbols, &Open::new())
+                format_effects(&func.effects, symbols, &open),
+                format_effects(&op.given, symbols, &Open::new())
             )
         }
     };
     diagnostics.push(Diagnostic::new(RsfxCode::E0109, message, func.span.line));
 }
 
-fn say(effects: &EffectSet, symbols: &Symbols, open: &Open) -> String {
+fn format_effects(effects: &EffectSet, symbols: &Symbols, open: &Open) -> String {
     let specs = effects.specs().map(|spec| {
-        let mut front = String::new();
-        let mut behind = String::new();
+        let mut prefix = String::new();
+        let mut suffix = String::new();
         if let Some(marks) = spec.marks() {
             for mark in marks.iter() {
                 match mark {
-                    Mark::Mut => front = format!("{mark} "),
-                    Mark::Grade(_) | Mark::Step(_) => behind.push_str(&mark.to_string()),
+                    Mark::Mut => prefix = format!("{mark} "),
+                    Mark::Grade(_) | Mark::Step(_) => suffix.push_str(&mark.to_string()),
                 }
             }
         }
-        format!("{front}{}{behind}", symbols.shown(&spec.effect, open))
+        format!("{prefix}{}{suffix}", symbols.shown(&spec.effect, open))
     });
     specs.collect::<Vec<_>>().join(", ")
 }
 
-/// A mock is for effects there are.
+/// Checks that each `#[mock(..)]` names declared effects.
 fn check_mocks(
     program: &Program,
-    within: Option<&str>,
+    parent_file: Option<&str>,
     symbols: &Symbols,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let file = program.file.as_deref().or(within);
+    let file = program.file.as_deref().or(parent_file);
     for mock in &program.mocks {
         let mut about = About::Code;
-        let said: Vec<String> = match &mock.of {
+        let messages: Vec<String> = match &mock.of {
             MockOf::Nothing => vec![format!(
-                "`{}` is marked as a mock of nothing: write `#[mock(Effect)]`",
+                "`#[mock]` on `{}` names no effect: write `#[mock(Effect)]`",
                 mock.ty
             )],
             MockOf::Effects(names) => {
@@ -458,23 +460,23 @@ fn check_mocks(
                 unknown
                     .map(|name| {
                         format!(
-                            "`{}` is marked as a mock of `{name}`, which is no `#[effect] trait`",
+                            "`{}` is marked as a mock of `{name}`, which is not an `#[effect] trait`",
                             mock.ty
                         )
                     })
                     .collect()
             }
             MockOf::Malformed(why) => vec![format!(
-                "`#[mock(..)]` on `{}` cannot be read ({why}): write `#[mock(Effect)]`, or `#[mock(One, Two)]`",
+                "`#[mock(..)]` on `{}` cannot be parsed ({why}): write `#[mock(Effect)]`, or `#[mock(One, Two)]`",
                 mock.ty
             )],
         };
-        let said = said.into_iter().map(|said| {
-            Diagnostic::new(RsfxCode::E0103, said, mock.span.line)
+        let reports = messages.into_iter().map(|message| {
+            Diagnostic::new(RsfxCode::E0103, message, mock.span.line)
                 .in_file(file)
                 .about(about)
         });
-        diagnostics.extend(said);
+        diagnostics.extend(reports);
     }
     for item in &program.items {
         if let Item::ModInline { program, .. } = item {
@@ -483,35 +485,36 @@ fn check_mocks(
     }
 }
 
-/// The `with` of an operation, and an effect alias, name only what there is.
+/// Reports the rejected names in the `with` of each operation and in each effect alias.
 fn check_declared_names(
     program: &Program,
-    within: Option<&str>,
+    parent_file: Option<&str>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let file = program.file.as_deref().or(within);
+    let file = program.file.as_deref().or(parent_file);
     for item in &program.items {
         match item {
             Item::EffectTrait(decl) => {
                 for method in &decl.methods {
                     for UnresolvedEffect { name, why } in &method.unresolved {
-                        if let Some(why) = why.said(name) {
+                        if let Some(why) = why.message(name) {
                             let message = format!(
                                 "operation `{}::{}` names `{name}` in its `with`, {why}",
                                 decl.name, method.name
                             );
-                            let said = Diagnostic::new(RsfxCode::E0103, message, method.span.line);
-                            diagnostics.push(said.in_file(file));
+                            let diagnostic =
+                                Diagnostic::new(RsfxCode::E0103, message, method.span.line);
+                            diagnostics.push(diagnostic.in_file(file));
                         }
                     }
                 }
             }
             Item::EffectAlias(decl) => {
                 for UnresolvedEffect { name, why } in &decl.unresolved {
-                    if let Some(why) = why.said(name) {
+                    if let Some(why) = why.message(name) {
                         let message = format!("effect alias `{}` names `{name}`, {why}", decl.name);
-                        let said = Diagnostic::new(RsfxCode::E0103, message, decl.span.line);
-                        diagnostics.push(said.in_file(file));
+                        let diagnostic = Diagnostic::new(RsfxCode::E0103, message, decl.span.line);
+                        diagnostics.push(diagnostic.in_file(file));
                     }
                 }
             }
@@ -521,14 +524,14 @@ fn check_declared_names(
     }
 }
 
-/// An `#[effect] struct` is one for the ports in it.
+/// An `#[effect] struct` is a capability for the ports it holds, so it needs at least one.
 fn check_port_structs(
     program: &Program,
-    within: Option<&str>,
+    parent_file: Option<&str>,
     symbols: &Symbols,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let file = program.file.as_deref().or(within);
+    let file = program.file.as_deref().or(parent_file);
     for item in &program.items {
         match item {
             Item::EffectStruct(decl)
@@ -537,11 +540,11 @@ fn check_port_structs(
                     .is_empty() =>
             {
                 let message = format!(
-                    "`#[effect] struct {}` holds no port: none of its fields names an `#[effect] trait`",
+                    "`#[effect] struct {}` has no port field: none of its fields names an `#[effect] trait`",
                     decl.name
                 );
-                let said = Diagnostic::new(RsfxCode::E0112, message, decl.span.line);
-                diagnostics.push(said.in_file(file));
+                let diagnostic = Diagnostic::new(RsfxCode::E0112, message, decl.span.line);
+                diagnostics.push(diagnostic.in_file(file));
             }
             Item::ModInline { program, .. } => {
                 check_port_structs(program, file, symbols, diagnostics);
@@ -551,8 +554,8 @@ fn check_port_structs(
     }
 }
 
-/// A `#[linear]` struct that has `Clone` or `Copy`, by `derive` or by an `impl` in `impls`,
-/// could be spent more than once.
+/// A `#[linear]` struct that implements `Clone` or `Copy`, by `derive` or by an `impl` in `impls`,
+/// could be consumed more than once.
 fn check_linear_not_copied(
     program: &Program,
     symbols: &Symbols,
@@ -560,37 +563,37 @@ fn check_linear_not_copied(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     check_linear_not_derived(program, "", None, symbols, diagnostics);
-    for one in impls.iter().filter(|one| one.of.makes_a_second()) {
+    for one in impls.iter().filter(|one| one.of.duplicates_value()) {
         let message = format!(
             "linear struct `{}` must not implement `{}`: its value could be used more than once",
             one.name,
             one.of.name()
         );
-        let said = Diagnostic::new(RsfxCode::E0202, message, one.line);
-        diagnostics.push(said.in_file(one.file.as_deref()));
+        let diagnostic = Diagnostic::new(RsfxCode::E0202, message, one.line);
+        diagnostics.push(diagnostic.in_file(one.file.as_deref()));
     }
 }
 
-/// The same of the `derive`s, for the linear structs of a module and of those inside of it.
+/// Checks the `derive`s of the linear structs of a module and of its nested modules.
 fn check_linear_not_derived(
     program: &Program,
     module: &str,
-    within: Option<&str>,
+    parent_file: Option<&str>,
     symbols: &Symbols,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let file = program.file.as_deref().or(within);
+    let file = program.file.as_deref().or(parent_file);
     for item in &program.items {
         match item {
             Item::LinearStruct(decl, _) => {
-                // One that cannot be read is said by rustc.
+                // rustc reports a struct that cannot be parsed.
                 let read = syn::parse_str::<syn::ItemStruct>(&decl.raw_struct);
                 let has_derive = read.is_ok_and(|read| {
                     let mut attrs = read.attrs.iter();
                     attrs.any(|attr| derives_copy(&attr.meta, module, symbols))
                 });
                 if has_derive {
-                    let said = Diagnostic::new(
+                    let diagnostic = Diagnostic::new(
                         RsfxCode::E0202,
                         format!(
                             "linear struct `{}` must not derive `Clone` or `Copy`",
@@ -598,7 +601,7 @@ fn check_linear_not_derived(
                         ),
                         decl.span.line,
                     );
-                    diagnostics.push(said.in_file(file));
+                    diagnostics.push(diagnostic.in_file(file));
                 }
             }
             Item::ModInline { name, program, .. } => {
@@ -610,7 +613,8 @@ fn check_linear_not_derived(
     }
 }
 
-/// An `old(..)` that stands for no value from before the call ([`old`](crate::domain::old)).
+/// Reports each `old(..)` that denotes no value from before the call
+/// ([`old`](crate::domain::old)).
 fn check_olds(placed: &Placed<'_>, diagnostics: &mut Vec<Diagnostic>) {
     let func = &*placed.func;
     for contract in &func.contracts {
@@ -618,19 +622,20 @@ fn check_olds(placed: &Placed<'_>, diagnostics: &mut Vec<Diagnostic>) {
             continue;
         };
         let why = match how {
-            Misused::InRequires => "stands in a `requires`, which is looked at when the function is entered: write what is in it".to_string(),
+            Misused::InRequires => "is in a `requires`, which is checked on entry to the function: write the expression without `old(..)`".to_string(),
             Misused::NotOne => "takes one expression".to_string(),
             Misused::OfResult => {
-                "speaks of `result`, which is not there before the call".to_string()
+                "refers to `result`, which does not exist before the call".to_string()
             }
             Misused::InAnother => {
-                "stands in another one, which is from before the call already".to_string()
+                "is nested in another `old(..)`, which already denotes a value from before the call"
+                    .to_string()
             }
             Misused::OfBound(name) => format!(
-                "speaks of `{name}`, which the contract itself binds: give it another name there"
+                "refers to `{name}`, which the contract itself binds: rename that binding"
             ),
             Misused::InMacro(name) => format!(
-                "stands in `{name}!`, whose arguments rsfx cannot read: take it out of the macro"
+                "is inside `{name}!`, whose arguments rsfx cannot parse: move it out of the macro"
             ),
         };
         let clause = contract.kind.word();
@@ -645,32 +650,33 @@ fn check_olds(placed: &Placed<'_>, diagnostics: &mut Vec<Diagnostic>) {
     }
 }
 
-/// What is lent to be changed is with who asked for it: a function whose body is a closure in it
-/// has no place to look at it on the way.
+/// A returned `&mut` reference keeps its borrow with the caller: a function whose body is wrapped
+/// in a closure has no point at which to check the borrowed value before returning.
 fn check_ensures(placed: &Placed<'_>, diagnostics: &mut Vec<Diagnostic>) {
     let func = &*placed.func;
     if !body_in_closure(placed, CoversIn::Counted) {
         return;
     }
-    let looked_at = checked_after(func, CoversIn::Counted);
+    let checked = checked_after(func, CoversIn::Counted);
     let returns = func
         .return_type
         .as_deref()
         .and_then(|ty| syn::parse_str::<syn::Type>(ty).ok());
-    let lends = matches!(returns, Some(syn::Type::Reference(lent)) if lent.mutability.is_some());
-    // Outside of a trait it is the `old(..)` that asks for the closure.
-    let mut asks = looked_at
+    let returns_mut_ref =
+        matches!(returns, Some(syn::Type::Reference(reference)) if reference.mutability.is_some());
+    // Outside of a trait, only an `old(..)` requires the closure.
+    let mut needing_closure = checked
         .iter()
         .filter(|one| placed.of_trait || !one.before().is_empty());
-    if let Some(contract) = asks.next().filter(|_| lends) {
+    if let Some(contract) = needing_closure.next().filter(|_| returns_mut_ref) {
         let clause = contract.kind.word();
         let message = match placed.of_trait {
             true => format!(
-                "`{}` lends something to be changed from an `impl Trait for ..`, where its `{clause}` cannot be held to; let a method of the type's own `impl` do it, with the `{clause}` there",
+                "`{}` returns a mutable reference from an `impl Trait for ..`, where its `{clause}` cannot be checked; move it to a method of an inherent `impl`, with the `{clause}` there",
                 func.name
             ),
             false => format!(
-                "`{}` lends something to be changed and takes an argument apart in its head, where the `old(..)` of its `{clause}` cannot be held to; let it take the argument by a name",
+                "`{}` returns a mutable reference and destructures a parameter in its signature, so the `old(..)` of its `{clause}` cannot be checked; bind the parameter to a name",
                 func.name
             ),
         };
@@ -700,7 +706,7 @@ fn check_vacuous_contracts(placed: &Placed<'_>, diagnostics: &mut Vec<Diagnostic
                 ContractKind::Requires | ContractKind::Ensures => {
                     "it is always `false`, making the contract vacuously satisfied"
                 }
-                ContractKind::Covers => "it is always `false`, so no case can meet it",
+                ContractKind::Covers => "it is always `false`, so no test case can satisfy it",
             },
             VacuousReason::Unbound => match contract.kind {
                 ContractKind::Requires => "it does not reference any parameter or `self`",
@@ -709,7 +715,7 @@ fn check_vacuous_contracts(placed: &Placed<'_>, diagnostics: &mut Vec<Diagnostic
                 }
             },
             VacuousReason::PassingVerdict => {
-                "it only references `result`, which says `true` in each case that passes"
+                "it only references `result`, which is `true` in every passing test case"
             }
         };
         diagnostics.push(Diagnostic::new(
@@ -735,10 +741,10 @@ fn derives_copy(attr: &syn::Meta, module: &str, symbols: &Symbols) -> bool {
     if list.path.is_ident("derive") {
         given.iter().any(|one| {
             let of = derived(one.path(), module, symbols);
-            of.is_some_and(StdTrait::makes_a_second)
+            of.is_some_and(StdTrait::duplicates_value)
         })
     } else {
-        // The first of a `cfg_attr` is its condition.
+        // The first argument of a `cfg_attr` is its predicate.
         let mut given = given.iter().skip(1);
         list.path.is_ident("cfg_attr") && given.any(|one| derives_copy(one, module, symbols))
     }
@@ -1085,7 +1091,7 @@ fn risky() -> Result<(), String> with { mut Store } {
         assert_eq!(diags[0].code, RsfxCode::E0201);
     }
 
-    /// `f` with this body, where `Gate::pass` gives a linear `Pass` in a `Result`.
+    /// `f` with this body, where `Gate::pass` returns a linear `Pass` in a `Result`.
     fn check_gate_body(body: &str) -> Vec<Diagnostic> {
         let src = format!(
             r#"
@@ -1137,7 +1143,7 @@ fn f(k: bool) -> Result<u64, String>
     }
 
     #[test]
-    fn allows_linear_value_unwrapped_and_spent() {
+    fn allows_linear_value_unwrapped_and_consumed() {
         let diags = check_gate_body(
             "    let green = Gate::pass(1).map_err(|e| e)?;\n    let n = spend(green);\n    let Ok(two) = Gate::pass(2) else {\n        return Ok(0);\n    };\n    Ok(n + spend(two))",
         );

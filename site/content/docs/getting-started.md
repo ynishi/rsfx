@@ -11,7 +11,7 @@ weight: 1
 cargo install rsfx --locked
 ```
 
-Or with [mise](https://mise.jdx.dev), which builds it with `cargo`, too. `-g` installs it for yourself. With `--pin`, and without `-g`, mise writes the version into the `mise.toml` of the project, so that everyone who works on it has the same one:
+Or with [mise](https://mise.jdx.dev), which also builds it with `cargo`. `-g` installs it for your user account. With `--pin`, and without `-g`, mise writes the version into the `mise.toml` of the project, so that everyone who works on the project uses the same version:
 
 ```sh
 mise use -g cargo:rsfx
@@ -24,9 +24,9 @@ Or build from a local checkout:
 cargo install --path . --locked
 ```
 
-`rsfx --version` says which one you have.
+`rsfx --version` prints the installed version.
 
-`rsfx verify` runs [Verus](https://github.com/verus-lang/verus), which has to be in your `PATH`. No other command needs it.
+`rsfx verify` runs [Verus](https://github.com/verus-lang/verus), which must be in your `PATH`. No other command needs it.
 
 ## Your first `.rsfx` program
 
@@ -54,7 +54,7 @@ rsfx emit-rust hello.rsfx
 
 ## Running property and contract tests
 
-`rsfx test` runs deterministic property-based tests (`#[property]`) and automatically exercises functions that declare `ensures` or `covers` contracts:
+`rsfx test` runs deterministic property-based tests (`#[property]`) and automatically tests functions that declare `ensures` or `covers` contracts:
 
 ```sh
 rsfx test examples/pbt_chemistry.rsfx

@@ -1,53 +1,53 @@
-//! The items that the program's own `macro_rules!` make, written out: `id!(Key);` may stand for
-//! a type and its `impl`s.
+//! Expansion of the program's own `macro_rules!` into items: `id!(Key);` may expand to a type and
+//! its `impl`s.
 //!
-//! [`expanded`] gives the program with those items where the calls stand, and the [`Macros`] of
-//! it. The names that [`Symbols::of`](crate::domain::symbols::Symbols::of) knows are read from
-//! that program, and so is the code that is looked at by the check of effects, by `#[no_alloc]`,
-//! by the proofs ([`verus_lower`](crate::domain::verus_lower)) and for the values of `rsfx test`
-//! ([`own_types`](crate::domain::own_types)).
+//! [`expanded`] returns the program with each call replaced by its expansion, and the [`Macros`]
+//! of the program. [`Symbols::of`](crate::domain::symbols::Symbols::of) reads its names from the
+//! expanded program. The effect check, `#[no_alloc]`, the proofs
+//! ([`verus_lower`](crate::domain::verus_lower)) and the value generators of `rsfx test`
+//! ([`own_types`](crate::domain::own_types)) analyze the expanded code too.
 //!
-//! A call is followed where it stands for items of a module, and where it stands for members of an
-//! `impl`, a `trait` or an `extern` block.
+//! A call is expanded in item position in a module, and in member position in an `impl`, a `trait`
+//! or an `extern` block.
 //!
-//! ## Which macro a name is
+//! ## Name resolution
 //!
 //! ```text
-//! the items, in their order --> `macro_rules! m` --> `m` is added to the names
-//!                           --> `mod { .. }` ----> what it adds is gone behind its `}`,
-//!                           |                      but for a `#[macro_use] mod`
-//!                           --> `m!(..);` -------> the last `m` of the names; its items are
-//!                                                  read in the same way
-//!                           --> `a::m!(..);` ----> the last `m` that the module `a` defines
+//! the items, in order --> `macro_rules! m` --> `m` enters textual scope
+//!                     --> `mod { .. }` ----> its macros leave scope at its `}`,
+//!                     |                      except those of a `#[macro_use] mod`
+//!                     --> `m!(..);` -------> the last `m` in scope; the items of the
+//!                                            expansion are processed in the same way
+//!                     --> `a::m!(..);` ----> the last `m` that the module `a` defines
 //! ```
 //!
-//! The module of a path is the one it leads to from where the call stands. Where that has no `m`
-//! and the path starts with none of `crate`, `self` and `super`, a `use` may have brought the
-//! module: it is the last `m` of the modules whose paths end with that one.
+//! The module of a path is resolved from the module of the call. If that module defines no `m` and
+//! the path starts with none of `crate`, `self` and `super`, a `use` may have imported the module:
+//! the result is the last `m` of the modules whose paths end with the path.
 //!
-//! Where this finds none (`#[macro_export]`, a `use` of the macro), it is the last `m` that is
-//! defined anywhere. All of this holds for a macro that a macro makes, too: a program is read again
-//! for as long as more of them are found (`MOST_ROUNDS` at most), so that a call may stand in front
-//! of what makes its macro.
+//! If none of these finds a macro (`#[macro_export]`, a `use` of the macro), the result is the last
+//! `m` defined anywhere. All of this also applies to a macro that another macro expands to: the
+//! program is expanded again as long as that finds more macros (at most `MAX_ROUNDS` times), so a
+//! call may precede the call that defines its macro.
 //!
-//! A call in a body is looked up with the names at the end of its module, and a call inside of a
-//! macro with those of where that macro is called, as rustc does.
+//! A call in a function body is resolved with the names in scope at the end of its module. A call
+//! inside a macro is resolved with the names in scope where that macro is called, as in rustc.
 //!
-//! ## What is not followed
+//! ## What is not expanded
 //!
-//! Calls that go too deep, as of a macro that calls itself (`MOST_DEPTH`), and a call that leads
-//! to too many others (`MOST_CALLS`): of that one, nothing is written out.
+//! A call nested deeper than `MAX_DEPTH`, as in a recursive macro, stays unexpanded. If one call
+//! written in the program leads to more than `MAX_CALLS` calls, none of it is expanded.
 //!
-//! ## Where this is not as rustc has it
+//! ## Differences from rustc
 //!
-//! * A macro that a `use` gives another name (`use a::say as shout;`) is not found by that name.
-//! * Where a module defines a macro again behind a function, a call in the body of that function
-//!   is taken for the later one.
-//! * No `#[cfg(..)]` inside of what is made is looked at: what it asks for is taken to be there.
-//!   Put it on the call.
-//! * A name that the rules give a local and one that the call hands in are one name here, where
-//!   rustc keeps them apart: `h!(t)` of rules that have a `let t`. A correct program may be
-//!   refused for it. Give the local of the rules another name.
+//! * A macro that a `use` renames (`use a::say as shout;`) is not found by the new name.
+//! * If a module redefines a macro after a function, a call in the body of that function resolves
+//!   to the later definition.
+//! * A `#[cfg(..)]` inside an expansion is not evaluated: every item it gates is treated as
+//!   present. Put the attribute on the call.
+//! * Macro hygiene is not implemented: a local of the rule and an identifier passed in by the call
+//!   are the same name here if they are spelled alike (`h!(t)` for a rule that has a `let t`). A
+//!   correct program may be rejected for it. Rename the local in the rule.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -63,17 +63,17 @@ use crate::domain::ast::{
 };
 use crate::domain::symbols::{module_at, names_of, submodule};
 
-/// How deep a macro may make calls of macros.
-const MOST_DEPTH: usize = 8;
+/// The maximum depth of nested macro expansion.
+const MAX_DEPTH: usize = 8;
 
-/// How many calls are followed for one that the program writes, that one included: a macro that
-/// calls itself more than once makes more of them with each step down.
-const MOST_CALLS: usize = 10_000;
+/// The maximum number of calls expanded for one call written in the program, that one included: a
+/// macro that calls itself more than once multiplies the calls at each level of recursion.
+const MAX_CALLS: usize = 10_000;
 
-/// How often a program is read to find the macros that macros make.
-const MOST_ROUNDS: usize = 8;
+/// The maximum number of times a program is expanded to find the macros that macros define.
+const MAX_ROUNDS: usize = 8;
 
-/// The macros that give tokens back as they are: what stands in them is no code here.
+/// Whether the macro quotes its input tokens: they are not code of this program.
 pub fn is_quote(name: &str) -> bool {
     matches!(
         name,
@@ -81,32 +81,32 @@ pub fn is_quote(name: &str) -> bool {
     )
 }
 
-/// What [`expanded`] gives.
+/// The result of [`expanded`].
 pub struct Expanded<'a> {
-    /// The program with the items its macros make in place of the calls.
+    /// The program with each macro call replaced by the items it expands to.
     pub program: Cow<'a, Program>,
-    /// The macros of the program, to look up a call in a body.
+    /// The macros of the program, to resolve a call in a function body.
     pub macros: Macros,
 }
 
-/// The `macro_rules!` of a program, and which of them a name is in each module.
+/// The `macro_rules!` of a program, and the one each name resolves to in each module.
 #[derive(Default)]
 pub struct Macros {
-    /// Those that the names stand for at the end of each module.
+    /// The rules of each name in scope at the end of each module.
     at_end: HashMap<String, BTreeMap<String, TokenStream>>,
-    /// All of each name, with the module each is defined in, in the order of the program.
+    /// Every definition of each name, with its module, in program order.
     all: BTreeMap<String, Vec<(String, TokenStream)>>,
 }
 
-/// A `macro_rules!`, written or made, with the module it stands in.
-struct Defined {
+/// A `macro_rules!`, from the source or from an expansion, with its module.
+struct MacroDef {
     module: String,
     name: String,
     rules: TokenStream,
 }
 
 impl Macros {
-    fn new(at_end: HashMap<String, BTreeMap<String, TokenStream>>, found: Vec<Defined>) -> Self {
+    fn new(at_end: HashMap<String, BTreeMap<String, TokenStream>>, found: Vec<MacroDef>) -> Self {
         let mut all: BTreeMap<String, Vec<(String, TokenStream)>> = BTreeMap::new();
         for one in found {
             all.entry(one.name)
@@ -116,30 +116,30 @@ impl Macros {
         Self { at_end, all }
     }
 
-    /// The rules of the macro that a path names in a body of `module` (`None`: the program has
-    /// none of its last name). A `$crate` is written as `crate`.
+    /// Returns the rules of the macro that `path` resolves to in a function body of `module`
+    /// (`None`: the program defines no macro of its last name). `$crate` is written as `crate`.
     pub fn rules(&self, path: &[String], module: &str) -> Option<&TokenStream> {
         self.look_up(path, module, |name| self.at_end.get(module)?.get(name))
     }
 
-    /// The same, where `near` knows the names that hold where the call stands.
+    /// Like [`Self::rules`], where `in_scope` looks up a name in the textual scope of the call.
     fn look_up<'a>(
         &'a self,
         path: &[String],
         module: &str,
-        near: impl FnOnce(&str) -> Option<&'a TokenStream>,
+        in_scope: impl FnOnce(&str) -> Option<&'a TokenStream>,
     ) -> Option<&'a TokenStream> {
         let (name, modules) = path.split_last()?;
         let found = match modules.first() {
-            None => near(name),
+            None => in_scope(name),
             Some(first) => {
-                let led_to = module_at(modules, module);
-                let there = self.last(name, |of| of == led_to);
+                let target = module_at(modules, module);
+                let in_target = self.last(name, |of| of == target);
                 match first.as_str() {
-                    "crate" | "self" | "super" => there,
-                    _ => there.or_else(|| {
-                        let end = format!("::{}", modules.join("::"));
-                        self.last(name, |of| format!("::{of}").ends_with(&end))
+                    "crate" | "self" | "super" => in_target,
+                    _ => in_target.or_else(|| {
+                        let suffix = format!("::{}", modules.join("::"));
+                        self.last(name, |of| format!("::{of}").ends_with(&suffix))
                     }),
                 }
             }
@@ -147,57 +147,57 @@ impl Macros {
         found.or_else(|| self.last(name, |_| true))
     }
 
-    /// The last macro of a name in the modules that `is_there` takes.
-    fn last(&self, name: &str, is_there: impl Fn(&str) -> bool) -> Option<&TokenStream> {
+    /// Returns the last macro named `name` among the modules that `accepts` accepts.
+    fn last(&self, name: &str, accepts: impl Fn(&str) -> bool) -> Option<&TokenStream> {
         let mut all = self.all.get(name)?.iter().rev();
-        let found = all.find(|(module, _)| is_there(module));
+        let found = all.find(|(module, _)| accepts(module));
         found.map(|(_, rules)| rules)
     }
 }
 
-/// Note the macros that the program writes, before any call is followed.
-fn written(program: &Program, module: &str, found: &mut Vec<Defined>) {
+/// Collects the macros defined in the source, before any call is expanded.
+fn collect_source_macros(program: &Program, module: &str, found: &mut Vec<MacroDef>) {
     for item in &program.items {
         match item {
             Item::ModInline { name, program, .. } => {
-                written(program, &submodule(module, name), found);
+                collect_source_macros(program, &submodule(module, name), found);
             }
             Item::RawRust { text, .. } => {
                 let items = items_in(text);
-                found.extend(items.iter().filter_map(|item| defined(item, module)));
+                found.extend(items.iter().filter_map(|item| macro_def(item, module)));
             }
             _ => {}
         }
     }
 }
 
-/// The macro that an item defines, if it is a `macro_rules!`.
-fn defined(item: &syn::Item, module: &str) -> Option<Defined> {
+/// Returns the macro that an item defines, if it is a `macro_rules!`.
+fn macro_def(item: &syn::Item, module: &str) -> Option<MacroDef> {
     let syn::Item::Macro(item) = item else {
         return None;
     };
-    Some(Defined {
+    Some(MacroDef {
         module: module.to_string(),
         name: item.ident.as_ref()?.to_string(),
         rules: item.mac.tokens.clone(),
     })
 }
 
-/// The items of Rust that is passed on, where a macro may stand in it. What cannot be read is said
-/// by the check of its code.
+/// Parses the items of raw Rust that may contain a macro. The check of the code reports a parse
+/// error.
 fn items_in(text: &str) -> Vec<syn::Item> {
     if !text.contains('!') {
         return Vec::new();
     }
-    let read = syn::parse_str::<syn::File>(text);
-    read.map(|file| file.items).unwrap_or_default()
+    let parsed = syn::parse_str::<syn::File>(text);
+    parsed.map(|file| file.items).unwrap_or_default()
 }
 
-/// The program with what its macros make in place of the calls, with those macros. A call that
-/// cannot be followed stays. What is made counts as on the line of the call.
+/// Returns the program with its macro calls expanded, and its macros. A call that cannot be
+/// expanded stays. Expanded code is attributed to the line of the call.
 pub fn expanded(program: &Program) -> Expanded<'_> {
     let mut known = Vec::new();
-    written(program, "", &mut known);
+    collect_source_macros(program, "", &mut known);
     if known.is_empty() {
         return Expanded {
             program: Cow::Borrowed(program),
@@ -212,14 +212,14 @@ pub fn expanded(program: &Program) -> Expanded<'_> {
             known: Macros::new(HashMap::new(), known),
             found: Vec::new(),
             ends: Vec::new(),
-            followed: 0,
+            calls: 0,
         };
-        let made = walk.program(program, "");
+        let result = walk.program(program, "");
         walk.leave(String::new(), 0, "");
-        // Where a macro made another, a call in front of it was read without that one.
-        if walk.found.len() <= count || round == MOST_ROUNDS {
+        // If a macro defined another one, a call that precedes it was expanded without that one.
+        if walk.found.len() <= count || round == MAX_ROUNDS {
             return Expanded {
-                program: Cow::Owned(made),
+                program: Cow::Owned(result),
                 macros: Macros::new(walk.ends.into_iter().collect(), walk.found),
             };
         }
@@ -228,23 +228,23 @@ pub fn expanded(program: &Program) -> Expanded<'_> {
     }
 }
 
-/// Reads a program in its order, which is how rustc gives names to macros.
+/// Traverses a program in source order, which is how rustc scopes `macro_rules!` textually.
 struct Walk {
-    /// The macros that have a name here: of two with one name, the later is meant.
+    /// The macros in textual scope: a later one shadows an earlier one of the same name.
     names: Vec<(String, TokenStream)>,
-    /// The macros known before this reading.
+    /// The macros known before this pass.
     known: Macros,
-    /// Those met so far, written and made.
-    found: Vec<Defined>,
-    /// The names at the end of each module that was left.
+    /// The definitions found so far, in the source and in expansions.
+    found: Vec<MacroDef>,
+    /// The names in scope at the end of each module traversed so far.
     ends: Vec<(String, BTreeMap<String, TokenStream>)>,
-    /// How many calls were followed for the one that the program writes.
-    followed: usize,
+    /// The number of calls expanded for the current call written in the program.
+    calls: usize,
 }
 
-/// What may stand among the members of an `impl`, a `trait` or an `extern` block.
+/// A member of an `impl`, a `trait` or an `extern` block.
 trait Member: Parse + ToTokens {
-    /// The call that stands for members (`None`: it is a member itself).
+    /// Returns the macro call, if this member is one (`None`: it is an ordinary member).
     fn call(&self) -> Option<&syn::Macro>;
 }
 
@@ -275,15 +275,15 @@ impl Member for syn::ForeignItem {
     }
 }
 
-/// A piece of a text, and what is put in its place.
+/// A byte range of a text, and its replacement.
 type Edit = (Range<usize>, String);
 
-/// Where what a call makes stands.
+/// The call site that an expansion is attributed to.
 #[derive(Clone, Copy)]
-struct Call<'a> {
+struct CallSite<'a> {
     module: &'a str,
-    /// The name of the outermost call.
-    by: &'a str,
+    /// The name of the macro of the outermost call.
+    outermost: &'a str,
     span: Span,
 }
 
@@ -318,15 +318,15 @@ impl Walk {
                 Item::RawRust { text, span, .. } => {
                     let read = items_in(text);
                     if let [syn::Item::Macro(call)] = read.as_slice()
-                        && let Some(mut made) = self.items_of(call, module, *span)
+                        && let Some(mut expansion) = self.expand_item_call(call, module, *span)
                     {
-                        items.append(&mut made);
+                        items.append(&mut expansion);
                         continue;
                     }
                     read.iter().for_each(|one| self.define(one, module));
                     let mut item = item.clone();
                     if let Item::RawRust { text, .. } = &mut item {
-                        self.in_blocks(text, &read, module);
+                        self.expand_in_blocks(text, &read, module);
                     }
                     items.push(item);
                 }
@@ -346,12 +346,12 @@ impl Walk {
             file: program.file.clone(),
             items,
             mocks: program.mocks.clone(),
-            taken: program.taken.clone(),
+            shadowed_effects: program.shadowed_effects.clone(),
         }
     }
 
-    /// Note the names at the end of a module. Those it added are gone behind it, but for those of
-    /// a `#[macro_use] mod`.
+    /// Records the names in scope at the end of a module. The macros it defined go out of scope,
+    /// unless it is a `#[macro_use] mod`.
     fn leave(&mut self, module: String, mark: usize, attrs: &str) {
         let names = self.names.iter().cloned().collect();
         self.ends.push((module, names));
@@ -360,48 +360,53 @@ impl Walk {
         }
     }
 
-    /// Add the macro that an item defines, if it is a `macro_rules!`.
+    /// Adds the macro that an item defines, if it is a `macro_rules!`.
     fn define(&mut self, item: &syn::Item, module: &str) {
-        if let Some(one) = defined(item, module) {
+        if let Some(one) = macro_def(item, module) {
             self.names.push((one.name.clone(), one.rules.clone()));
             self.found.push(one);
         }
     }
 
-    /// Follow a call that the program writes. One that takes too many others is not followed, and
-    /// nothing that was met in it stays.
-    fn follow<T>(&mut self, made: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+    /// Runs the expansion of a call written in the program. If it leads to too many calls, it is
+    /// rejected, and everything recorded during it is discarded.
+    fn expand_outermost<T>(
+        &mut self,
+        expand_call: impl FnOnce(&mut Self) -> Option<T>,
+    ) -> Option<T> {
         let (names, found, ends) = (self.names.len(), self.found.len(), self.ends.len());
-        self.followed = 0;
-        let made = made(self).filter(|_| self.followed <= MOST_CALLS);
-        if made.is_none() {
+        self.calls = 0;
+        let result = expand_call(self).filter(|_| self.calls <= MAX_CALLS);
+        if result.is_none() {
             self.names.truncate(names);
             self.found.truncate(found);
             self.ends.truncate(ends);
         }
-        made
+        result
     }
 
-    /// What a call makes (`None`: it is of no macro of the program, or cannot be followed).
+    /// Expands a call (`None`: it calls no macro of the program, or cannot be expanded).
     fn expansion(&mut self, call: &syn::Macro, module: &str, depth: usize) -> Option<TokenStream> {
-        if depth >= MOST_DEPTH {
+        if depth >= MAX_DEPTH {
             return None;
         }
-        let near = |name: &str| {
+        let in_scope = |name: &str| {
             let mut names = self.names.iter().rev();
             names.find(|(of, _)| of == name).map(|(_, rules)| rules)
         };
-        let rules = self.known.look_up(&names_of(&call.path), module, near)?;
+        let rules = self
+            .known
+            .look_up(&names_of(&call.path), module, in_scope)?;
         let rules = rules.clone();
-        self.followed += 1;
-        if self.followed > MOST_CALLS {
+        self.calls += 1;
+        if self.calls > MAX_CALLS {
             return None;
         }
         expand(rules, call.tokens.clone())
     }
 
-    /// The items that a call in a module makes, as [`Walk::expansion`].
-    fn made_items(
+    /// Expands a call in item position into items, as [`Walk::expansion`].
+    fn expand_items(
         &mut self,
         call: &syn::ItemMacro,
         module: &str,
@@ -410,34 +415,39 @@ impl Walk {
         if call.ident.is_some() {
             return None;
         }
-        let made = self.expansion(&call.mac, module, depth)?;
-        Some(syn::parse2::<syn::File>(made).ok()?.items)
+        let tokens = self.expansion(&call.mac, module, depth)?;
+        Some(syn::parse2::<syn::File>(tokens).ok()?.items)
     }
 
-    /// What a call that the program writes in a module stands for.
-    fn items_of(&mut self, call: &syn::ItemMacro, module: &str, span: Span) -> Option<Vec<Item>> {
-        let by = name_of(&call.mac);
-        let place = Call {
+    /// Expands a call written in item position in a module into the items of the program.
+    fn expand_item_call(
+        &mut self,
+        call: &syn::ItemMacro,
+        module: &str,
+        span: Span,
+    ) -> Option<Vec<Item>> {
+        let outermost = name_of(&call.mac);
+        let site = CallSite {
             module,
-            by: &by,
+            outermost: &outermost,
             span,
         };
-        self.follow(|walk| {
-            let made = walk.made_items(call, module, 0)?;
+        self.expand_outermost(|walk| {
+            let expansion = walk.expand_items(call, module, 0)?;
             let mut items = Vec::new();
-            walk.made(made, place, 1, &mut items);
+            walk.add_expansion(expansion, site, 1, &mut items);
             Some(items)
         })
     }
 
-    /// The members that a call among such members makes, as [`Walk::expansion`].
-    fn made_members<T: Member>(
+    /// Expands a call in member position into members, as [`Walk::expansion`].
+    fn expand_members<T: Member>(
         &mut self,
         call: &syn::Macro,
         module: &str,
         depth: usize,
     ) -> Option<Vec<T>> {
-        let made = self.expansion(call, module, depth)?;
+        let tokens = self.expansion(call, module, depth)?;
         let all = |input: ParseStream<'_>| -> syn::Result<Vec<T>> {
             let mut all = Vec::new();
             while !input.is_empty() {
@@ -445,25 +455,25 @@ impl Walk {
             }
             Ok(all)
         };
-        let made = all.parse2(made).ok()?;
-        Some(self.members(made, module, depth + 1))
+        let expansion = all.parse2(tokens).ok()?;
+        Some(self.members(expansion, module, depth + 1))
     }
 
-    /// The members, with those that the calls among them make in place of these.
+    /// Returns the members with each macro call replaced by its expansion.
     fn members<T: Member>(&mut self, members: Vec<T>, module: &str, depth: usize) -> Vec<T> {
         let mut all = Vec::new();
         for member in members {
             let call = member.call();
-            match call.and_then(|call| self.made_members::<T>(call, module, depth)) {
-                Some(made) => all.extend(made),
+            match call.and_then(|call| self.expand_members::<T>(call, module, depth)) {
+                Some(expansion) => all.extend(expansion),
                 None => all.push(member),
             }
         }
         all
     }
 
-    /// An item that is made, with what the calls among its members make.
-    fn with_members(&mut self, item: syn::Item, module: &str, depth: usize) -> syn::Item {
+    /// Expands the calls among the members of an item that comes from an expansion.
+    fn expand_member_calls(&mut self, item: syn::Item, module: &str, depth: usize) -> syn::Item {
         match item {
             syn::Item::Impl(mut block) => {
                 block.items = self.members(block.items, module, depth);
@@ -481,45 +491,55 @@ impl Walk {
         }
     }
 
-    /// A member of an `impl` that rsfx reads, or the members it makes if it is a call.
+    /// Returns a raw member of an `impl`, or its expansion if it is a macro call.
     fn member(&mut self, member: RawMember, module: &str) -> RawMember {
         let Ok(call) = syn::parse_str::<syn::ImplItemMacro>(&member.text) else {
             return member;
         };
-        let made = self.follow(|walk| walk.made_members::<syn::ImplItem>(&call.mac, module, 0));
-        match made {
-            Some(made) => RawMember {
+        let expansion = self
+            .expand_outermost(|walk| walk.expand_members::<syn::ImplItem>(&call.mac, module, 0));
+        match expansion {
+            Some(members) => RawMember {
                 docs: Vec::new(),
-                text: line_of(&made),
-                made_by: Some(name_of(&call.mac)),
+                text: one_line_text(&members),
+                expanded_from: Some(name_of(&call.mac)),
                 span: member.span,
             },
             None => member,
         }
     }
 
-    /// Put what the calls among the members of the blocks in a text make in place of these. All
-    /// that is behind them stays on its line.
-    fn in_blocks(&mut self, text: &mut String, items: &[syn::Item], module: &str) -> Vec<Edit> {
+    /// Replaces the calls among the members of the blocks in a text with their expansions. The
+    /// text after each call stays on its line.
+    fn expand_in_blocks(
+        &mut self,
+        text: &mut String,
+        items: &[syn::Item],
+        module: &str,
+    ) -> Vec<Edit> {
         let mut edits = Vec::new();
         for item in items {
             match item {
-                syn::Item::Impl(block) => self.in_block(&block.items, text, module, &mut edits),
-                syn::Item::Trait(decl) => self.in_block(&decl.items, text, module, &mut edits),
+                syn::Item::Impl(block) => {
+                    self.expand_in_block(&block.items, text, module, &mut edits);
+                }
+                syn::Item::Trait(decl) => {
+                    self.expand_in_block(&decl.items, text, module, &mut edits)
+                }
                 syn::Item::ForeignMod(block) => {
-                    self.in_block(&block.items, text, module, &mut edits);
+                    self.expand_in_block(&block.items, text, module, &mut edits);
                 }
                 _ => {}
             }
         }
-        // From the last on, so that the places of the others hold.
-        for (at, made) in edits.iter().rev() {
-            text.replace_range(at.clone(), made);
+        // Apply the last edit first, so that the ranges of the others stay valid.
+        for (at, replacement) in edits.iter().rev() {
+            text.replace_range(at.clone(), replacement);
         }
         edits
     }
 
-    fn in_block<T: Member>(
+    fn expand_in_block<T: Member>(
         &mut self,
         members: &[T],
         text: &str,
@@ -528,22 +548,24 @@ impl Walk {
     ) {
         for member in members {
             let Some(call) = member.call() else { continue };
-            let made = self.follow(|walk| walk.made_members::<T>(call, module, 0));
-            if let Some(made) = made {
+            let expansion = self.expand_outermost(|walk| walk.expand_members::<T>(call, module, 0));
+            if let Some(expansion) = expansion {
                 let at = member.span().byte_range();
                 let breaks = text[at.clone()].matches('\n').count();
-                edits.push((at, line_of(&made) + &"\n".repeat(breaks)));
+                edits.push((at, one_line_text(&expansion) + &"\n".repeat(breaks)));
             }
         }
     }
 
-    /// The trait of an effect, with what the calls among its members make.
+    /// Expands the calls among the members of the trait of an effect.
     fn effect_trait(&mut self, mut decl: EffectTraitDecl, module: &str) -> EffectTraitDecl {
         let read = items_in(&decl.raw_trait);
-        let edits = self.in_blocks(&mut decl.raw_trait, &read, module);
+        let edits = self.expand_in_blocks(&mut decl.raw_trait, &read, module);
         let moved = |at: usize| {
             let before = edits.iter().filter(|(range, _)| range.end <= at);
-            before.fold(at, |at, (range, made)| at + made.len() - range.len())
+            before.fold(at, |at, (range, replacement)| {
+                at + replacement.len() - range.len()
+            })
         };
         for method in &mut decl.methods {
             method.params_end = moved(method.params_end);
@@ -554,24 +576,30 @@ impl Walk {
         decl
     }
 
-    /// Read what a call makes where it stands.
-    fn made(&mut self, made: Vec<syn::Item>, call: Call<'_>, depth: usize, items: &mut Vec<Item>) {
+    /// Adds the items of an expansion to `items`.
+    fn add_expansion(
+        &mut self,
+        expansion: Vec<syn::Item>,
+        site: CallSite<'_>,
+        depth: usize,
+        items: &mut Vec<Item>,
+    ) {
         let mut rest = TokenStream::new();
-        self.read_made(made, call, depth, &mut rest, items);
-        pass_on(rest, call, items);
+        self.add_expanded_items(expansion, site, depth, &mut rest, items);
+        push_raw_rust(rest, site, items);
     }
 
-    /// A `mod` that is made is one of the program, and the rest is Rust that is passed on, which
-    /// is gathered in `rest`.
-    fn read_made(
+    /// An expanded `mod` becomes a module of the program. The other items are raw Rust, collected
+    /// in `rest`.
+    fn add_expanded_items(
         &mut self,
-        made: Vec<syn::Item>,
-        call: Call<'_>,
+        expansion: Vec<syn::Item>,
+        site: CallSite<'_>,
         depth: usize,
         rest: &mut TokenStream,
         items: &mut Vec<Item>,
     ) {
-        for item in made {
+        for item in expansion {
             match item {
                 syn::Item::Mod(syn::ItemMod {
                     attrs,
@@ -580,18 +608,18 @@ impl Walk {
                     content: Some((_, inner)),
                     ..
                 }) => {
-                    pass_on(std::mem::take(rest), call, items);
+                    push_raw_rust(std::mem::take(rest), site, items);
                     let name = ident.to_string();
-                    let module = submodule(call.module, &name);
+                    let module = submodule(site.module, &name);
                     let attrs = outer_text(&attrs);
                     let mark = self.names.len();
                     let mut within = Vec::new();
-                    let inside = Call {
+                    let inside = CallSite {
                         module: &module,
-                        by: call.by,
-                        span: call.span,
+                        outermost: site.outermost,
+                        span: site.span,
                     };
-                    self.made(inner, inside, depth, &mut within);
+                    self.add_expansion(inner, inside, depth, &mut within);
                     self.leave(module, mark, &attrs);
                     items.push(Item::ModInline {
                         docs: Vec::new(),
@@ -603,53 +631,57 @@ impl Walk {
                             file: None,
                             items: within,
                             mocks: Vec::new(),
-                            taken: BTreeMap::new(),
+                            shadowed_effects: BTreeMap::new(),
                         },
-                        span: call.span,
+                        span: site.span,
                     });
                 }
-                syn::Item::Macro(inner) => match self.made_items(&inner, call.module, depth) {
-                    Some(made) => self.read_made(made, call, depth + 1, rest, items),
+                syn::Item::Macro(inner) => match self.expand_items(&inner, site.module, depth) {
+                    Some(nested) => {
+                        self.add_expanded_items(nested, site, depth + 1, rest, items);
+                    }
                     None => {
                         let inner = syn::Item::Macro(inner);
-                        self.define(&inner, call.module);
+                        self.define(&inner, site.module);
                         inner.to_tokens(rest);
                     }
                 },
-                item => self.with_members(item, call.module, depth).to_tokens(rest),
+                item => self
+                    .expand_member_calls(item, site.module, depth)
+                    .to_tokens(rest),
             }
         }
     }
 }
 
-/// The last name of the path of a call.
+/// The last segment of the path of a call.
 fn name_of(call: &syn::Macro) -> String {
     names_of(&call.path).pop().unwrap_or_default()
 }
 
-/// Members that are made, as text of one line.
-fn line_of<T: Member>(made: &[T]) -> String {
+/// Returns expanded members as one line of text.
+fn one_line_text<T: Member>(members: &[T]) -> String {
     let mut tokens = TokenStream::new();
-    made.iter().for_each(|one| one.to_tokens(&mut tokens));
+    members.iter().for_each(|one| one.to_tokens(&mut tokens));
     on_one_line(tokens).to_string()
 }
 
-/// Put Rust that is made and passed on into `items`, on the line of its call.
-fn pass_on(made: TokenStream, call: Call<'_>, items: &mut Vec<Item>) {
-    if made.is_empty() {
+/// Adds expanded raw Rust to `items`, on the line of its call.
+fn push_raw_rust(tokens: TokenStream, site: CallSite<'_>, items: &mut Vec<Item>) {
+    if tokens.is_empty() {
         return;
     }
     items.push(Item::RawRust {
         docs: Vec::new(),
-        text: on_one_line(made).to_string(),
+        text: on_one_line(tokens).to_string(),
         blanked: BTreeSet::new(),
-        made_by: Some(call.by.to_string()),
-        span: call.span,
+        expanded_from: Some(site.outermost.to_string()),
+        span: site.span,
     });
 }
 
-/// The tokens with no line break among them: a literal that has one is written with `\n`, and has
-/// the same value.
+/// Returns the tokens without line breaks: a literal that contains one is written with `\n`, which
+/// keeps its value.
 fn on_one_line(tokens: TokenStream) -> TokenStream {
     tokens
         .into_iter()
@@ -671,12 +703,12 @@ fn escaped(literal: Literal) -> Literal {
         syn::Lit::Str(text) => Literal::string(&text.value()),
         syn::Lit::ByteStr(bytes) => Literal::byte_string(&bytes.value()),
         syn::Lit::CStr(text) => Literal::c_string(&text.value()),
-        // No other literal is written with a line break.
+        // No other kind of literal contains a line break.
         _ => literal,
     }
 }
 
-/// The attributes that stand before an item, as [`Item::ModInline`] keeps them.
+/// The outer attributes of an item, as [`Item::ModInline`] stores them.
 fn outer_text(attrs: &[syn::Attribute]) -> String {
     let outer = attrs
         .iter()
@@ -697,22 +729,23 @@ fn visibility_of(vis: &syn::Visibility) -> Visibility {
         syn::Visibility::Inherited => Visibility::Private,
         syn::Visibility::Public(_) => Visibility::Public,
         syn::Visibility::Restricted(vis) => {
-            let said = vis.to_token_stream().to_string();
-            Visibility::Limited(said.trim_start_matches("pub").trim().to_string())
+            let text = vis.to_token_stream().to_string();
+            Visibility::Restricted(text.trim_start_matches("pub").trim().to_string())
         }
     }
 }
 
-/// What the rules of a `macro_rules!` make of these tokens: the first rule that takes them all.
-fn expand(rules: TokenStream, given: TokenStream) -> Option<TokenStream> {
+/// Expands `input` with the rules of a `macro_rules!`: the first rule whose matcher matches all of
+/// it is used.
+fn expand(rules: TokenStream, input: TokenStream) -> Option<TokenStream> {
     let rules: Vec<TokenTree> = rules.into_iter().collect();
-    let given: Vec<TokenTree> = given.into_iter().collect();
+    let input: Vec<TokenTree> = input.into_iter().collect();
     for rule in rules.split(|token| is_punct(Some(token), ';')) {
         let [
-            TokenTree::Group(pattern),
+            TokenTree::Group(matcher),
             arrow,
             end,
-            TokenTree::Group(makes),
+            TokenTree::Group(transcriber),
         ] = rule
         else {
             continue;
@@ -720,36 +753,37 @@ fn expand(rules: TokenStream, given: TokenStream) -> Option<TokenStream> {
         if !is_punct(Some(arrow), '=') || !is_punct(Some(end), '>') {
             continue;
         }
-        let mut bound = Bound::new();
-        if take(&parts(pattern.stream())?, &given, &mut bound) == Some(given.len()) {
-            return fill(&parts(makes.stream())?, &bound);
+        let mut bindings = Bindings::new();
+        if match_parts(&parts(matcher.stream())?, &input, &mut bindings) == Some(input.len()) {
+            return transcribe(&parts(transcriber.stream())?, &bindings);
         }
     }
     None
 }
 
-/// A piece of a rule, on either side of its `=>`.
+/// A piece of the matcher or the transcriber of a rule.
 enum Part {
     Token(TokenTree),
     Group(Delimiter, Vec<Part>),
-    /// `$name:kind`, and `$name` where it is put (the kind is empty).
+    /// `$name:kind` in a matcher, and `$name` in a transcriber (the kind is empty).
     Name(String, String),
     /// `$( .. ) , *`
     Repeat {
         inner: Vec<Part>,
-        between: Option<TokenTree>,
-        how: char,
+        separator: Option<TokenTree>,
+        operator: char,
     },
 }
 
-/// What stands for a name: once, or once for each round of the `$( .. )` it is in.
+/// The binding of a metavariable: one fragment, or one binding per repetition of the enclosing
+/// `$( .. )`.
 #[derive(Clone)]
 enum Value {
     One(TokenStream),
     Each(Vec<Value>),
 }
 
-type Bound = BTreeMap<String, Value>;
+type Bindings = BTreeMap<String, Value>;
 
 fn is_punct(token: Option<&TokenTree>, ch: char) -> bool {
     matches!(token, Some(TokenTree::Punct(p)) if p.as_char() == ch)
@@ -786,30 +820,30 @@ fn parts(tokens: TokenStream) -> Option<Vec<Part>> {
                 TokenTree::Group(group) => {
                     let inner = parts(group.stream())?;
                     at += 1;
-                    let how = |token: Option<&TokenTree>| match token {
+                    let operator_of = |token: Option<&TokenTree>| match token {
                         Some(TokenTree::Punct(p)) if matches!(p.as_char(), '*' | '+' | '?') => {
                             Some(p.as_char())
                         }
                         _ => None,
                     };
-                    let (between, how) = match how(tokens.get(at + 1)) {
+                    let (separator, operator) = match operator_of(tokens.get(at + 1)) {
                         // `$( .. ),*`, and not `$( .. )* *`
                         Some(after)
-                            if how(tokens.get(at + 2)).is_some()
-                                || how(tokens.get(at)).is_none() =>
+                            if operator_of(tokens.get(at + 2)).is_some()
+                                || operator_of(tokens.get(at)).is_none() =>
                         {
                             at += 2;
                             (tokens.get(at - 2).cloned(), after)
                         }
                         _ => {
                             at += 1;
-                            (None, how(tokens.get(at - 1))?)
+                            (None, operator_of(tokens.get(at - 1))?)
                         }
                     };
                     all.push(Part::Repeat {
                         inner,
-                        between,
-                        how,
+                        separator,
+                        operator,
                     });
                 }
                 // `${count(..)}` and the like
@@ -821,7 +855,8 @@ fn parts(tokens: TokenStream) -> Option<Vec<Part>> {
     Some(all)
 }
 
-/// `$name:kind`; what makes may have a `:` of its own behind a name (`$field: u64`).
+/// Whether `name` is a fragment specifier. A transcriber may have a literal `:` after a
+/// metavariable (`$field: u64`).
 fn is_kind(name: &Ident) -> bool {
     matches!(
         name.to_string().as_str(),
@@ -842,8 +877,9 @@ fn is_kind(name: &Ident) -> bool {
     )
 }
 
-/// How many of the tokens the parts take, with what they give a name to.
-fn take(parts: &[Part], tokens: &[TokenTree], bound: &mut Bound) -> Option<usize> {
+/// Matches the parts against a prefix of `tokens`, and records the bindings. Returns the number of
+/// tokens matched.
+fn match_parts(parts: &[Part], tokens: &[TokenTree], bindings: &mut Bindings) -> Option<usize> {
     let mut at = 0;
     for part in parts {
         let rest = &tokens[at..];
@@ -854,13 +890,13 @@ fn take(parts: &[Part], tokens: &[TokenTree], bound: &mut Bound) -> Option<usize
                     return None;
                 };
                 let within: Vec<TokenTree> = group.stream().into_iter().collect();
-                let all =
-                    group.delimiter() == *delimiter && take(inner, &within, bound)? == within.len();
+                let all = group.delimiter() == *delimiter
+                    && match_parts(inner, &within, bindings)? == within.len();
                 all.then_some(1)?
             }
             Part::Name(name, kind) => {
                 let count = fragment(kind, rest)?;
-                bound.insert(
+                bindings.insert(
                     name.clone(),
                     Value::One(rest[..count].iter().cloned().collect()),
                 );
@@ -868,53 +904,53 @@ fn take(parts: &[Part], tokens: &[TokenTree], bound: &mut Bound) -> Option<usize
             }
             Part::Repeat {
                 inner,
-                between,
-                how,
+                separator,
+                operator,
             } => {
-                let mut taken = 0;
-                let mut rounds = Vec::new();
+                let mut matched = 0;
+                let mut repetitions = Vec::new();
                 loop {
-                    let between = usize::from(between.is_some() && !rounds.is_empty());
-                    let separated = between == 0 || separates(part, rest.get(taken));
-                    let mut round = Bound::new();
-                    let next = rest.get(taken + between..).filter(|_| separated);
-                    match next.and_then(|next| take(inner, next, &mut round)) {
-                        Some(count) if count > 0 => taken += between + count,
+                    let skip = usize::from(separator.is_some() && !repetitions.is_empty());
+                    let separated = skip == 0 || is_separator(part, rest.get(matched));
+                    let mut repetition = Bindings::new();
+                    let next = rest.get(matched + skip..).filter(|_| separated);
+                    match next.and_then(|next| match_parts(inner, next, &mut repetition)) {
+                        Some(count) if count > 0 => matched += skip + count,
                         _ => break,
                     }
-                    rounds.push(round);
-                    if *how == '?' {
+                    repetitions.push(repetition);
+                    if *operator == '?' {
                         break;
                     }
                 }
-                if *how == '+' && rounds.is_empty() {
+                if *operator == '+' && repetitions.is_empty() {
                     return None;
                 }
                 let mut names = Vec::new();
                 names_in(inner, &mut names);
                 for name in names {
-                    let each = rounds
+                    let each = repetitions
                         .iter()
-                        .filter_map(|round| round.get(&name).cloned())
+                        .filter_map(|repetition| repetition.get(&name).cloned())
                         .collect();
-                    bound.insert(name, Value::Each(each));
+                    bindings.insert(name, Value::Each(each));
                 }
-                taken
+                matched
             }
         };
     }
     Some(at)
 }
 
-fn separates(repeat: &Part, token: Option<&TokenTree>) -> bool {
+fn is_separator(repeat: &Part, token: Option<&TokenTree>) -> bool {
     match (repeat, token) {
         (
             Part::Repeat {
-                between: Some(between),
+                separator: Some(separator),
                 ..
             },
             Some(token),
-        ) => between.to_string() == token.to_string(),
+        ) => separator.to_string() == token.to_string(),
         _ => false,
     }
 }
@@ -929,14 +965,14 @@ fn names_in(parts: &[Part], names: &mut Vec<String>) {
     }
 }
 
-/// How many tokens a fragment of this kind takes.
+/// Returns the number of tokens that a fragment of this specifier matches.
 fn fragment(kind: &str, tokens: &[TokenTree]) -> Option<usize> {
     fn one<T: Parse>(input: ParseStream<'_>) -> syn::Result<()> {
         input.parse::<T>().map(drop)
     }
     let parse: fn(ParseStream<'_>) -> syn::Result<()> = match kind {
         "tt" => return tokens.first().map(|_| 1),
-        // Any word but `_`, one of the language too.
+        // Any identifier or keyword except `_`.
         "ident" => {
             return matches!(tokens.first(), Some(TokenTree::Ident(name)) if name != "_")
                 .then_some(1);
@@ -964,8 +1000,8 @@ fn fragment(kind: &str, tokens: &[TokenTree]) -> Option<usize> {
     (count > 0 || kind == "vis").then_some(count)
 }
 
-/// The parts with each name replaced by what stands for it.
-fn fill(parts: &[Part], bound: &Bound) -> Option<TokenStream> {
+/// Transcribes the parts, replacing each metavariable with its binding.
+fn transcribe(parts: &[Part], bindings: &Bindings) -> Option<TokenStream> {
     let mut out = TokenStream::new();
     for part in parts {
         match part {
@@ -973,33 +1009,35 @@ fn fill(parts: &[Part], bound: &Bound) -> Option<TokenStream> {
             Part::Group(delimiter, inner) => {
                 out.extend([TokenTree::Group(Group::new(
                     *delimiter,
-                    fill(inner, bound)?,
+                    transcribe(inner, bindings)?,
                 ))]);
             }
-            Part::Name(name, _) => match bound.get(name)? {
+            Part::Name(name, _) => match bindings.get(name)? {
                 Value::One(tokens) => out.extend(tokens.clone()),
                 Value::Each(_) => return None,
             },
-            Part::Repeat { inner, between, .. } => {
+            Part::Repeat {
+                inner, separator, ..
+            } => {
                 let mut names = Vec::new();
                 names_in(inner, &mut names);
                 let each: Vec<(&String, &Vec<Value>)> = names
                     .iter()
-                    .filter_map(|name| match bound.get(name) {
+                    .filter_map(|name| match bindings.get(name) {
                         Some(Value::Each(each)) => Some((name, each)),
                         _ => None,
                     })
                     .collect();
-                let rounds = each.first()?.1.len();
-                for round in 0..rounds {
-                    let mut here = bound.clone();
+                let count = each.first()?.1.len();
+                for repetition in 0..count {
+                    let mut here = bindings.clone();
                     for (name, each) in &each {
-                        here.insert((*name).clone(), each.get(round)?.clone());
+                        here.insert((*name).clone(), each.get(repetition)?.clone());
                     }
-                    if round > 0 {
-                        out.extend(between.clone());
+                    if repetition > 0 {
+                        out.extend(separator.clone());
                     }
-                    out.extend(fill(inner, &here)?);
+                    out.extend(transcribe(inner, &here)?);
                 }
             }
         }
@@ -1018,12 +1056,16 @@ mod tests {
         Some(rules.to_string().replace(' ', ""))
     }
 
-    /// The Rust that is passed on at the root, with who made it.
-    fn passed_on(program: &Program) -> Vec<(&str, Option<&str>)> {
+    /// The raw Rust items at the root, each with the macro it was expanded from.
+    fn raw_rust(program: &Program) -> Vec<(&str, Option<&str>)> {
         let items = program.items.iter();
         items
             .filter_map(|item| match item {
-                Item::RawRust { text, made_by, .. } => Some((text.as_str(), made_by.as_deref())),
+                Item::RawRust {
+                    text,
+                    expanded_from,
+                    ..
+                } => Some((text.as_str(), expanded_from.as_deref())),
                 _ => None,
             })
             .collect()
@@ -1065,7 +1107,7 @@ mod tests {
     }
 
     #[test]
-    fn a_path_leads_to_the_macro_of_its_module() {
+    fn a_path_resolves_to_the_macro_of_its_module() {
         let program = parse_program(
             "macro_rules! m { () => { struct Root; }; }\n\
              mod a {\n\
@@ -1089,12 +1131,12 @@ mod tests {
             ("super::m", "b", "Root"),
             ("super::a::m", "b", "A"),
             ("super::m", "a::low", "A"),
-            // The module in the one that calls, and else one that a `use` may have brought.
+            // A submodule of the calling module, or else a module that a `use` may have imported.
             ("low::m", "a", "LowOfA"),
             ("a::m", "b", "A"),
             ("low::m", "b", "LowOfA"),
             ("crate::b::made", "a", "Made"),
-            // As a `#[macro_export]` is called: it is not in the module that is named.
+            // A call of a `#[macro_export]` macro: the named module does not define it.
             ("crate::made", "a", "Made"),
             ("crate::a::low::none::m", "b", "Last"),
         ] {
@@ -1106,7 +1148,7 @@ mod tests {
     }
 
     #[test]
-    fn a_call_may_stand_in_front_of_what_makes_its_macro() {
+    fn a_call_may_precede_the_expansion_that_defines_its_macro() {
         let program = parse_program(
             "mod b { crate::a::inner!(); }\n\
              mod a {\n\
@@ -1115,30 +1157,30 @@ mod tests {
              }\n",
         )
         .unwrap();
-        let made = expanded(&program).program;
-        let Item::ModInline { program: b, .. } = &made.items[0] else {
-            panic!("{made:?}");
+        let result = expanded(&program).program;
+        let Item::ModInline { program: b, .. } = &result.items[0] else {
+            panic!("{result:?}");
         };
-        assert_eq!(passed_on(b), [("struct T ;", Some("inner"))]);
+        assert_eq!(raw_rust(b), [("struct T ;", Some("inner"))]);
     }
 
     #[test]
-    fn a_macro_that_calls_itself_is_followed_so_deep_and_no_deeper() {
+    fn a_recursive_macro_is_expanded_only_to_the_maximum_depth() {
         let program = parse_program(
             "macro_rules! m { () => {}; ($n:ident $($r:tt)*) => { struct $n; m!($($r)*); }; }\n\
              m!(A B C D E F G H I J);\n",
         )
         .unwrap();
-        let made = expanded(&program).program;
-        let (text, by) = passed_on(&made).last().copied().unwrap();
+        let result = expanded(&program).program;
+        let (text, by) = raw_rust(&result).last().copied().unwrap();
         assert_eq!(by, Some("m"));
         assert!(text.contains("struct H ;"), "{text}");
         assert!(!text.contains("struct I ;"), "{text}");
     }
 
     #[test]
-    fn a_call_that_leads_to_too_many_others_is_not_followed() {
-        // Each step down makes so many calls of the next.
+    fn a_call_that_leads_to_too_many_calls_is_not_expanded() {
+        // Each level of recursion expands to `calls` calls of the next.
         let of = |calls: usize| {
             let calls = "m!($($t)* a);".repeat(calls);
             parse_program(&format!(
@@ -1155,25 +1197,25 @@ mod tests {
         };
         let program = of(6);
         let Expanded {
-            program: made,
+            program: result,
             macros,
         } = expanded(&program);
-        // As it was written, and nothing is known of what was met on the way.
-        assert_eq!(*made, program);
+        // The program is unchanged, and nothing found during the expansion is kept.
+        assert_eq!(*result, program);
         assert_eq!(rules_of(&macros, "inside", ""), None);
         assert_eq!(macros.at_end.len(), 1);
 
         let program = of(2);
         let Expanded {
-            program: made,
+            program: result,
             macros,
         } = expanded(&program);
-        assert!(made.items.len() > program.items.len());
+        assert!(result.items.len() > program.items.len());
         assert!(rules_of(&macros, "inside", "").is_some());
     }
 
     #[test]
-    fn what_a_call_among_members_makes_is_put_in_its_place_and_moves_no_line() {
+    fn a_call_in_member_position_is_replaced_by_its_expansion_and_moves_no_line() {
         let program = parse_program(
             "macro_rules! one { ($n:ident) => { fn $n() {} }; }\n\
              macro_rules! two { ($a:ident $b:ident) => { one!($a); one!($b); }; }\n\
@@ -1191,8 +1233,8 @@ mod tests {
              impl T { two!(f g); other::three!(h); }\n",
         )
         .unwrap();
-        let made = expanded(&program).program;
-        let passed = passed_on(&made);
+        let result = expanded(&program).program;
+        let passed = raw_rust(&result);
         let texts: Vec<(&str, Option<&str>)> = passed[passed.len() - 3..].to_vec();
         assert_eq!(
             texts,
@@ -1205,14 +1247,20 @@ mod tests {
                 ("impl T { fn e () { } }", Some("block")),
             ]
         );
-        let members = made.items.iter().find_map(|item| match item {
+        let members = result.items.iter().find_map(|item| match item {
             Item::ImplBlock(block) => Some(&block.raw_items),
             _ => None,
         });
         let members: Vec<(&str, Option<&str>, usize)> = members
             .unwrap()
             .iter()
-            .map(|one| (one.text.as_str(), one.made_by.as_deref(), one.span.line))
+            .map(|one| {
+                (
+                    one.text.as_str(),
+                    one.expanded_from.as_deref(),
+                    one.span.line,
+                )
+            })
             .collect();
         assert_eq!(
             members,
@@ -1224,7 +1272,7 @@ mod tests {
     }
 
     #[test]
-    fn the_places_in_the_trait_of_an_effect_hold_behind_a_call() {
+    fn the_ranges_in_the_trait_of_an_effect_stay_valid_after_a_call() {
         let program = parse_program(
             "macro_rules! m { () => { fn first(&self) -> u32 { 1 } }; }\n\
              #[effect]\n\
@@ -1235,8 +1283,8 @@ mod tests {
              }\n",
         )
         .unwrap();
-        let made = expanded(&program).program;
-        let decl = made.items.iter().find_map(|item| match item {
+        let result = expanded(&program).program;
+        let decl = result.items.iter().find_map(|item| match item {
             Item::EffectTrait(decl) => Some(decl),
             _ => None,
         });
@@ -1254,7 +1302,7 @@ mod tests {
     }
 
     #[test]
-    fn a_call_is_followed_with_the_names_where_it_stands() {
+    fn a_call_is_resolved_in_its_textual_scope() {
         let program = parse_program(
             "macro_rules! m { () => { struct First; }; }\n\
              m!();\n\
@@ -1262,8 +1310,8 @@ mod tests {
              m!();\n",
         )
         .unwrap();
-        let made = expanded(&program).program;
-        let texts: Vec<&str> = passed_on(&made)
+        let result = expanded(&program).program;
+        let texts: Vec<&str> = raw_rust(&result)
             .into_iter()
             .filter(|(_, by)| by.is_some())
             .map(|(text, _)| text)
@@ -1272,15 +1320,15 @@ mod tests {
     }
 
     #[test]
-    fn what_is_made_is_of_the_outermost_call_and_a_made_mod_is_one_of_the_program() {
+    fn an_expansion_belongs_to_the_outermost_call_and_an_expanded_mod_is_a_module() {
         let program = parse_program(
             "macro_rules! inner { ($n:ident) => { pub(crate) mod $n { pub struct T; } struct After; }; }\n\
              macro_rules! outer { () => { inner!(m); }; }\n\
              outer!();\n",
         )
         .unwrap();
-        let made = expanded(&program).program;
-        let found = made.items.iter().find_map(|item| match item {
+        let result = expanded(&program).program;
+        let found = result.items.iter().find_map(|item| match item {
             Item::ModInline {
                 name,
                 visibility,
@@ -1292,16 +1340,16 @@ mod tests {
         });
         let (name, visibility, within, line) = found.unwrap();
         assert_eq!((name, line), ("m", 3));
-        assert_eq!(*visibility, Visibility::Limited("(crate)".to_string()));
-        assert_eq!(passed_on(within), [("pub struct T ;", Some("outer"))]);
+        assert_eq!(*visibility, Visibility::Restricted("(crate)".to_string()));
+        assert_eq!(raw_rust(within), [("pub struct T ;", Some("outer"))]);
         assert_eq!(
-            passed_on(&made).last(),
+            raw_rust(&result).last(),
             Some(&("struct After ;", Some("outer")))
         );
     }
 
     #[test]
-    fn what_is_made_stands_on_one_line_and_has_the_same_values() {
+    fn an_expansion_is_on_one_line_and_keeps_its_values() {
         let program = parse_program(
             "macro_rules! text { () => {\n\
              /** one\n\
@@ -1313,8 +1361,8 @@ mod tests {
              text!();\n",
         )
         .unwrap();
-        let made = expanded(&program).program;
-        let passed = passed_on(&made);
+        let result = expanded(&program).program;
+        let passed = raw_rust(&result);
         let (text, _) = passed.last().copied().unwrap();
         assert!(!text.contains('\n'), "{text}");
         let file = syn::parse_file(text).unwrap();
@@ -1350,49 +1398,49 @@ mod tests {
         assert_eq!(doc, " one\ntwo ");
     }
 
-    fn made(rules: &str, given: &str) -> Option<String> {
-        let made = expand(rules.parse().unwrap(), given.parse().unwrap())?;
-        Some(made.to_string())
+    fn expand_str(rules: &str, input: &str) -> Option<String> {
+        let tokens = expand(rules.parse().unwrap(), input.parse().unwrap())?;
+        Some(tokens.to_string())
     }
 
-    fn same(rules: &str, given: &str, want: &str) {
+    fn assert_expands(rules: &str, input: &str, want: &str) {
         let close = |text: String| text.replace(' ', "");
         assert_eq!(
-            made(rules, given).map(close),
+            expand_str(rules, input).map(close),
             Some(close(want.to_string())),
             "{rules}"
         );
     }
 
     #[test]
-    fn a_rule_is_filled_with_what_it_took() {
-        same(
+    fn a_rule_is_transcribed_with_its_bindings() {
+        assert_expands(
             "($n:ident) => { struct $n(String); }",
             "Key",
             "struct Key(String);",
         );
-        same(
+        assert_expands(
             "($(#[$m:meta])* $v:vis $n:ident) => { $(#[$m])* $v struct $n { at: u64 } };",
             "#[doc = \"a\"] #[derive(Clone)] pub(crate) Key",
             "#[doc = \"a\"] #[derive(Clone)] pub(crate) struct Key { at: u64 }",
         );
-        same("($n:ident) => { struct $n; }", "Key", "struct Key;");
-        same(
+        assert_expands("($n:ident) => { struct $n; }", "Key", "struct Key;");
+        assert_expands(
             "($n:ident { $($f:ident: $t:ty),* $(,)? }) => { struct $n { $($f: Vec<$t>),* } }",
             "Row { a: u64, b: Option<(u8, u8)>, }",
             "struct Row { a: Vec<u64>, b: Vec<Option<(u8, u8)>> }",
         );
-        same(
+        assert_expands(
             "($($n:ident => [$($t:ty)|+]);* ) => { $(enum $n { $(A($t)),+ })* }",
             "A => [u8 | u16]; B => [String]",
             "enum A { A(u8), A(u16) } enum B { A(String) }",
         );
-        same(
+        assert_expands(
             "($($a:expr),+) => { [$($a),+] }",
             "1 + 2, f(3)",
             "[1 + 2, f(3)]",
         );
-        same(
+        assert_expands(
             "($t:ty) => { impl $crate::T for $t {} }",
             "a::B<C>",
             "impl crate::T for a::B<C> {}",
@@ -1400,11 +1448,11 @@ mod tests {
     }
 
     #[test]
-    fn the_first_rule_that_fits_is_taken() {
+    fn the_first_matching_rule_is_used() {
         let rules = "(one $n:ident) => { struct $n(u64); }; ($n:ident) => { struct $n(String); };";
-        same(rules, "one Key", "struct Key(u64);");
-        same(rules, "Key", "struct Key(String);");
-        assert_eq!(made(rules, "Key + 1"), None);
-        assert_eq!(made("($($n:ident)+) => { }", ""), None);
+        assert_expands(rules, "one Key", "struct Key(u64);");
+        assert_expands(rules, "Key", "struct Key(String);");
+        assert_eq!(expand_str(rules, "Key + 1"), None);
+        assert_eq!(expand_str("($($n:ident)+) => { }", ""), None);
     }
 }

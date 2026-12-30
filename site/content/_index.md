@@ -44,11 +44,11 @@ mise use -g cargo:rsfx
   >}}
   {{< hextra/feature-card
     title="Module Architecture Contracts"
-    subtitle="Enforce dependency direction (`#[deps]`), aggregate ownership roots (`#[owns]`), fields left to one module (`#[seal_fields]`), effect ceilings (`#[allow_effects]`), contract coverage (`#[require_contracts]`), errors that are not dropped (`#[no_swallow]`), and allocation-free paths (`#[no_alloc]`)."
+    subtitle="Enforce dependency direction (`#[deps]`), aggregate ownership roots (`#[owns]`), sealed fields (`#[seal_fields]`), effect ceilings (`#[allow_effects]`), contract coverage (`#[require_contracts]`), no swallowed errors (`#[no_swallow]`), and allocation-free paths (`#[no_alloc]`)."
   >}}
   {{< hextra/feature-card
     title="Gradual Verification"
-    subtitle="Write `requires` and `ensures` in plain Rust, with `old(..)` for what was there before the call: checked at runtime, exercised automatically by `rsfx test` (deterministic PBT with shrinking and `#[mock(Effect)]`), and selectively lowered to Verus."
+    subtitle="Write `requires` and `ensures` in plain Rust, with `old(..)` for the value of an expression before the call: checked at run time, tested automatically by `rsfx test` (deterministic PBT with shrinking and `#[mock(Effect)]`), and selectively lowered to Verus."
   >}}
 {{< /hextra/feature-grid >}}
 

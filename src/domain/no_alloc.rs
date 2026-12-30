@@ -1,10 +1,10 @@
-//! `#[no_alloc]`: a function that allocates nothing on the heap, by itself or through what it
-//! calls ([`E0404`](crate::domain::code::RsfxCode::E0404)). Who allocates need not say so: the
-//! bodies of the program are read.
+//! `#[no_alloc]`: a function that allocates nothing on the heap, itself or through the functions
+//! that it calls ([`E0404`](crate::domain::code::RsfxCode::E0404)). An allocating function need
+//! not declare it: the bodies of the program are analyzed.
 //!
-//! A body is read as tokens, so that no form of expression and no argument of a macro is left
-//! out. Not followed: a handler behind its effect, a closure that is handed in, an operator, and
-//! what is not of the program beyond the names in `allocates` and `method_allocates`.
+//! A body is analyzed as tokens, so that no form of expression and no argument of a macro is
+//! missed. Not followed: the handler of an effect, a closure that is passed in, an operator, and
+//! code outside the program other than the names in `allocates` and `method_allocates`.
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -18,7 +18,7 @@ use crate::domain::rule_scope::RuleScope;
 use crate::domain::symbols::{
     ARRAY, Found, Imports, Placed, Receiver, SLICE, Symbols, Ty, params_of,
 };
-use crate::domain::types::{Returns, read_placed};
+use crate::domain::types::{ReturnTypes, infer_types};
 
 pub fn check_no_alloc(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
     let scope_of =
@@ -26,10 +26,10 @@ pub fn check_no_alloc(program: &Program, symbols: &Symbols, diagnostics: &mut Ve
     if scope_of(program).is_empty() {
         return;
     }
-    let made = expanded(program);
-    // A `mod` that a macro makes is inside of what is said of the one around it.
-    let scope = scope_of(&made.program);
-    let (code, _) = symbols.code_of(&made.program);
+    let expansion = expanded(program);
+    // A `mod` expanded from a macro inherits the `#[no_alloc]` of the enclosing module.
+    let scope = scope_of(&expansion.program);
+    let (code, _) = symbols.code_of(&expansion.program);
     let returns = ProgramReturns::new(code, symbols);
     let marked: Vec<bool> = returns
         .iter_placed()
@@ -49,7 +49,7 @@ pub fn check_no_alloc(program: &Program, symbols: &Symbols, diagnostics: &mut Ve
     }
 }
 
-/// Shared [`Returns`] implementation resolving function and method return types across a
+/// Shared [`ReturnTypes`] implementation resolving function and method return types across a
 /// program's collected [`Placed`] items.
 pub struct ProgramReturns<'a> {
     entries: Vec<ReturnEntry<'a>>,
@@ -86,7 +86,7 @@ impl<'a> ProgramReturns<'a> {
         self.entries.iter().map(|entry| &entry.placed)
     }
 
-    /// The functions a path may name: those of the first place it leads to that has any.
+    /// The functions a path may name: those of the first resolution of the path that has any.
     pub(crate) fn functions(
         &self,
         found: &[Found],
@@ -105,7 +105,7 @@ impl<'a> ProgramReturns<'a> {
                         .cloned()
                         .unwrap_or_else(|| Ty::named(qualifier)),
                 };
-                let ty = self.symbols.settle(ty, &place.module);
+                let ty = self.symbols.resolve_type(ty, &place.module);
                 std::iter::once(ty.name).chain(ty.also).collect()
             });
             let all = self.named(name, |entry| match &owners {
@@ -119,7 +119,7 @@ impl<'a> ProgramReturns<'a> {
         Vec::new()
     }
 
-    /// The methods a call on a value may mean.
+    /// The methods that a method call on a value may refer to.
     pub(crate) fn methods(&self, ty: Option<&Ty>, name: &str) -> Vec<usize> {
         self.named(name, |entry| {
             entry.is_method
@@ -147,8 +147,8 @@ impl<'a> ProgramReturns<'a> {
             .collect()
     }
 
-    /// What all of these functions give back, where it is the same.
-    fn what_they_give(&self, all: &[usize], on: Option<&Ty>) -> Option<Ty> {
+    /// The return type of these functions, if they all have the same one.
+    fn common_return_type(&self, all: &[usize], on: Option<&Ty>) -> Option<Ty> {
         let mut each = all
             .iter()
             .map(|at| self.symbols.full_return(&self.entries[*at].placed, on));
@@ -158,30 +158,30 @@ impl<'a> ProgramReturns<'a> {
     }
 }
 
-impl Returns for ProgramReturns<'_> {
+impl ReturnTypes for ProgramReturns<'_> {
     fn of_path(
         &self,
         found: &[Found],
         owner: Option<&str>,
         bounds: &HashMap<String, Ty>,
     ) -> Option<Ty> {
-        self.what_they_give(&self.functions(found, owner, bounds), None)
+        self.common_return_type(&self.functions(found, owner, bounds), None)
     }
 
     fn of_method(&self, on: &Ty, name: &str) -> Option<Ty> {
-        self.what_they_give(&self.methods(Some(on), name), Some(on))
+        self.common_return_type(&self.methods(Some(on), name), Some(on))
     }
 }
 
 struct Bodies<'a> {
     returns: ProgramReturns<'a>,
-    /// It is checked itself, so who calls it need not look into it.
+    /// The functions marked `#[no_alloc]`: each is checked itself, so a caller need not analyze it.
     marked: Vec<bool>,
     facts: Vec<OnceCell<Facts>>,
     symbols: &'a Symbols,
 }
 
-/// What a body does, by itself and through others.
+/// The allocations and the calls in a body.
 #[derive(Default)]
 struct Facts {
     allocates: Vec<(String, usize)>,
@@ -191,10 +191,11 @@ struct Facts {
 struct Call {
     shown: String,
     line: usize,
-    /// The functions it may be, by their place among the nodes.
-    may_be: Vec<usize>,
-    /// Whether the type of the value is known: without it, any method of the name may be meant.
-    is_sure: bool,
+    /// The functions that may be called, by their index in [`ProgramReturns`].
+    candidates: Vec<usize>,
+    /// Whether the type of the receiver is known: if not, the call may refer to any method of that
+    /// name.
+    is_receiver_known: bool,
 }
 
 impl Bodies<'_> {
@@ -210,30 +211,30 @@ impl Bodies<'_> {
         let placed = self.returns.placed(at);
         let func = &*placed.func;
         let file = self.symbols.file_of(&placed.module);
-        let mut say = |what: String, line: usize| {
-            let message = format!("function `{}` is marked `#[no_alloc]` {what}", func.name);
+        let mut report = |problem: String, line: usize| {
+            let message = format!("function `{}` is marked `#[no_alloc]` {problem}", func.name);
             diagnostics.push(Diagnostic::new(RsfxCode::E0404, message, line).in_file(file));
         };
         if let Some(alloc) = self.declared_alloc(placed) {
-            say(format!("but declares `{alloc}` effect"), func.span.line);
+            report(format!("but declares `{alloc}` effect"), func.span.line);
         }
         let facts = self.facts(at);
-        for (what, line) in &facts.allocates {
-            say(
-                format!("and cannot perform heap allocation `{what}`"),
+        for (alloc, line) in &facts.allocates {
+            report(
+                format!("and cannot perform heap allocation `{alloc}`"),
                 *line,
             );
         }
         for call in &facts.calls {
-            if let Some(way) = self.way_to_heap(&call.may_be) {
-                let may = if call.is_sure {
+            if let Some(chain) = self.allocation_path(&call.candidates) {
+                let note = if call.is_receiver_known {
                     ""
                 } else {
-                    " (the type of the value is not known here, and one of the methods of that name does)"
+                    " (the type of the receiver is unknown here, and one of the methods of that name allocates)"
                 };
-                say(
+                report(
                     format!(
-                        "and cannot call `{}`, which allocates: {way}{may}",
+                        "and cannot call `{}`, which allocates: {chain}{note}",
                         call.shown
                     ),
                     call.line,
@@ -242,8 +243,8 @@ impl Bodies<'_> {
         }
     }
 
-    /// The `Alloc` in the `with` of a function, the built-in one or one of the program, as it is
-    /// said there.
+    /// The `Alloc` in the `with` of a function, the built-in one or one of the program, as written
+    /// there.
     fn declared_alloc(&self, placed: &Placed<'_>) -> Option<String> {
         let func = &*placed.func;
         let mut effects = func.effects.iter();
@@ -252,8 +253,8 @@ impl Bodies<'_> {
         Some(self.symbols.shown(alloc, &open))
     }
 
-    /// The shortest way from one of these functions to an allocation, in words.
-    fn way_to_heap(&self, from: &[usize]) -> Option<String> {
+    /// The shortest call chain from one of these functions to an allocation, as text.
+    fn allocation_path(&self, from: &[usize]) -> Option<String> {
         let mut before: BTreeMap<usize, Option<usize>> =
             from.iter().map(|at| (*at, None)).collect();
         let mut next: VecDeque<usize> = from.iter().copied().collect();
@@ -277,19 +278,19 @@ impl Bodies<'_> {
                 facts
                     .allocates
                     .first()
-                    .map(|(what, line)| format!("`{what}` ({})", place(*line)))
+                    .map(|(alloc, line)| format!("`{alloc}` ({})", place(*line)))
             };
             if let Some(end) = end {
-                let mut way = vec![end];
+                let mut chain = vec![end];
                 let mut step = Some(at);
                 while let Some(at) = step {
-                    way.push(format!("`{}`", self.name(at)));
+                    chain.push(format!("`{}`", self.name(at)));
                     step = before[&at];
                 }
-                way.reverse();
-                return Some(way.join(" -> "));
+                chain.reverse();
+                return Some(chain.join(" -> "));
             }
-            for to in facts.calls.iter().flat_map(|call| &call.may_be) {
+            for to in facts.calls.iter().flat_map(|call| &call.candidates) {
                 before.entry(*to).or_insert_with(|| {
                     next.push_back(*to);
                     Some(at)
@@ -318,7 +319,7 @@ impl Bodies<'_> {
         }
         let mut bounds = placed.bounds.clone();
         bounds.extend(params.bounds);
-        let receivers = read_placed(placed, &uses, self.symbols, &self.returns).receivers;
+        let receivers = infer_types(placed, &uses, self.symbols, &self.returns).receivers;
         let mut scan = Scan {
             bodies: self,
             module: &placed.module,
@@ -331,7 +332,7 @@ impl Bodies<'_> {
             facts: Facts::default(),
         };
         scan.tokens(tokens, Lines::From(func.body_span.line));
-        // What it requires is checked each time it is called.
+        // The `requires` are checked on each call, so they count too.
         for contract in func
             .contracts
             .iter()
@@ -345,7 +346,7 @@ impl Bodies<'_> {
         scan.facts
     }
 
-    /// The functions a path may name: those of the first place it leads to that has any.
+    /// Calls [`ProgramReturns::functions`].
     fn functions(
         &self,
         found: &[Found],
@@ -355,27 +356,30 @@ impl Bodies<'_> {
         self.returns.functions(found, owner, bounds)
     }
 
-    /// The methods a call on a value may mean.
+    /// Calls [`ProgramReturns::methods`].
     fn methods(&self, ty: Option<&Ty>, name: &str) -> Vec<usize> {
         self.returns.methods(ty, name)
     }
 
-    /// What a clone of a value of this type allocates for: the type itself, or the field that
-    /// holds such a one. The `clone`s of the program it calls go to `calls`.
-    fn held_by(
+    /// Returns the allocation that a clone of a value of this type performs: the type itself, or a
+    /// field that contains an allocating type. The `clone` methods of the program that the clone
+    /// calls are added to `calls`.
+    fn clone_allocation(
         &self,
         ty: &Ty,
         seen: &mut BTreeSet<String>,
         calls: &mut Vec<usize>,
     ) -> Option<String> {
-        // Of a reference that is held, only the reference is cloned.
+        // Cloning a reference copies the reference only.
         if ty.by_ref {
             return None;
         }
         let name = ty.name.as_str();
         if !self.symbols.types.contains(name) {
             return if ty.is_wrapper() || ty.is_tuple() || name == ARRAY {
-                ty.args.iter().find_map(|ty| self.held_by(ty, seen, calls))
+                ty.args
+                    .iter()
+                    .find_map(|ty| self.clone_allocation(ty, seen, calls))
             } else {
                 owns_heap(name).then(|| ty.to_string())
             };
@@ -389,17 +393,17 @@ impl Bodies<'_> {
         if !seen.insert(name.to_string()) {
             return None;
         }
-        let ways = self
+        let variants = self
             .symbols
-            .ways(ty)
+            .variants_with_linearity(ty)
             .into_iter()
             .flatten()
-            .map(|(way, _)| format!("{name}::{way}"));
-        for owner in std::iter::once(name.to_string()).chain(ways) {
+            .map(|(variant, _)| format!("{name}::{variant}"));
+        for owner in std::iter::once(name.to_string()).chain(variants) {
             for field in self.symbols.fields_of(&owner) {
                 let ty = self.symbols.full_field(&owner, field, Some(ty));
-                if let Some(what) = ty.and_then(|ty| self.held_by(&ty, seen, calls)) {
-                    return Some(format!("{owner}.{field}: {what}"));
+                if let Some(found) = ty.and_then(|ty| self.clone_allocation(&ty, seen, calls)) {
+                    return Some(format!("{owner}.{field}: {found}"));
                 }
             }
         }
@@ -407,19 +411,19 @@ impl Bodies<'_> {
     }
 }
 
-/// Whether it is a function of this type, or of an `impl` of this trait. What stands behind an
-/// effect is not looked at: which handler it is, is said elsewhere.
+/// Whether it is a function of this type, or of an `impl` of this trait. The handlers of an effect
+/// are not included: which handler an effect uses is determined elsewhere.
 fn of_placed(placed: &Placed<'_>, owner: &str) -> bool {
     placed.owner.as_deref() == Some(owner)
         || (placed.handles.is_none() && placed.trait_name.as_deref() == Some(owner))
 }
 
-/// Which line of the source a token is on.
+/// The source line of the tokens.
 #[derive(Clone, Copy)]
 enum Lines {
-    /// The text starts on this one.
+    /// The text starts on this line.
     From(usize),
-    /// All of it counts as this one: a macro, where it is called.
+    /// Every token counts as this line: the expansion of a macro, at its call.
     At(usize),
 }
 
@@ -438,12 +442,12 @@ struct Scan<'a> {
     owner: Option<&'a str>,
     /// The `use`s in the body.
     uses: Imports,
-    /// What the body and its parameters give a name to.
+    /// The names that the body and its parameters bind.
     names: BTreeSet<String>,
     bounds: HashMap<String, Ty>,
-    /// What methods are called on, by the place of the method's name.
+    /// The types of the method receivers, keyed by the position of the method name.
     receivers: BTreeMap<usize, Ty>,
-    /// The paths of the macros of the program that were read already.
+    /// The paths of the macros of the program that are being analyzed.
     macros: BTreeSet<Vec<String>>,
     facts: Facts,
 }
@@ -465,7 +469,7 @@ impl Scan<'_> {
                     continue;
                 }
                 TokenTree::Ident(_) => read_path(&tokens, at),
-                // `<Vec<u64>>::new`, where no comparison can stand.
+                // `<Vec<u64>>::new`, in a position where `<` cannot be a comparison.
                 TokenTree::Punct(p) if p.as_char() == '<' && starts_value(&tokens, at) => {
                     read_path(&tokens, at)
                 }
@@ -475,7 +479,7 @@ impl Scan<'_> {
                 }
             };
             self.path(&tokens, at, &path, end, lines);
-            // What stands between `<` and `>` is types.
+            // Only types appear between `<` and `>`.
             at = end.max(at + 1);
         }
     }
@@ -501,42 +505,42 @@ impl Scan<'_> {
             self.macro_call(path, last, line);
             return;
         }
-        // `fn name(..)` in a body is no call.
+        // `fn name(..)` in a body is not a call.
         if matches!(before, Some(TokenTree::Ident(before)) if before == "fn") {
             return;
         }
-        // A function that is handed on is called by who takes it.
+        // A function passed as a value may be called by the code that receives it.
         let is_value = |token: Option<&TokenTree>| match token {
             None => true,
             Some(TokenTree::Punct(p)) => matches!(p.as_char(), ',' | '=' | ';'),
             Some(_) => false,
         };
-        let is_known = path.len() > 1
+        let is_reference = path.len() > 1
             || is_called
             || (is_value(before) && is_value(tokens.get(end)) && !self.names.contains(last));
-        if !is_known {
+        if !is_reference {
             return;
         }
         let found = self.expand(path);
-        let may_be = self.bodies.functions(&found, self.owner, &self.bounds);
+        let candidates = self.bodies.functions(&found, self.owner, &self.bounds);
         let shown = path.join("::");
         let of_type = match path {
             [.., ty, name] if name == "clone" => Some((ty, name)),
             _ => None,
         };
-        if !may_be.is_empty() {
+        if !candidates.is_empty() {
             self.facts.calls.push(Call {
                 shown,
                 line,
-                may_be,
-                is_sure: true,
+                candidates,
+                is_receiver_known: true,
             });
         } else if let Some((ty, _)) = of_type {
             let ty = match (ty.as_str(), self.owner) {
                 ("Self", Some(owner)) => owner,
                 (ty, _) => ty,
             };
-            let ty = self.bodies.symbols.settle(Ty::named(ty), self.module);
+            let ty = self.bodies.symbols.resolve_type(Ty::named(ty), self.module);
             self.clone_of(&ty, shown, line);
         } else if found.iter().any(|found| self.allocates(found)) {
             self.facts.allocates.push((shown, line));
@@ -546,21 +550,21 @@ impl Scan<'_> {
     fn method(&mut self, ty: Option<Ty>, name: &str, line: usize) {
         let ty = ty.filter(Ty::is_known);
         if let Some(ty) = &ty {
-            // `Option::cloned` clones what it refers to.
+            // `Option::cloned` clones the referent of its payload.
             let inside = ty.payload().filter(|_| name == "cloned");
             if name == "clone" || inside.is_some() {
                 self.clone_of(inside.as_ref().unwrap_or(ty), format!(".{name}()"), line);
                 return;
             }
         }
-        let may_be = self.bodies.methods(ty.as_ref().map(Ty::pointee), name);
-        if ty.is_some() && !may_be.is_empty() {
+        let candidates = self.bodies.methods(ty.as_ref().map(Ty::pointee), name);
+        if ty.is_some() && !candidates.is_empty() {
             let shown = format!(".{name}()");
             self.facts.calls.push(Call {
                 shown,
                 line,
-                may_be,
-                is_sure: true,
+                candidates,
+                is_receiver_known: true,
             });
         } else if method_allocates(name)
             || ty
@@ -568,44 +572,44 @@ impl Scan<'_> {
                 .is_some_and(|ty| method_of_std_allocates(&ty.pointee().name, name))
         {
             self.facts.allocates.push((format!(".{name}()"), line));
-        } else if !may_be.is_empty() && !is_everywhere(name) {
+        } else if !candidates.is_empty() && !is_std_method_name(name) {
             let shown = format!(".{name}()");
             self.facts.calls.push(Call {
                 shown,
                 line,
-                may_be,
-                is_sure: false,
+                candidates,
+                is_receiver_known: false,
             });
         }
     }
 
-    /// What cloning a value does is known by its type alone.
+    /// Records the allocation or the calls of a clone, which depend only on the type.
     fn clone_of(&mut self, ty: &Ty, shown: String, line: usize) {
-        let mut may_be = Vec::new();
-        if let Some(what) =
+        let mut clones = Vec::new();
+        if let Some(allocation) =
             self.bodies
-                .held_by(&ty.clone().owned(), &mut BTreeSet::new(), &mut may_be)
+                .clone_allocation(&ty.clone().owned(), &mut BTreeSet::new(), &mut clones)
         {
             self.facts
                 .allocates
-                .push((format!("{shown}` of `{what}"), line));
-        } else if !may_be.is_empty() {
+                .push((format!("{shown}` of `{allocation}"), line));
+        } else if !clones.is_empty() {
             self.facts.calls.push(Call {
                 shown,
                 line,
-                may_be,
-                is_sure: true,
+                candidates: clones,
+                is_receiver_known: true,
             });
         }
     }
 
-    /// Its arguments are read with the rest; here is what it does with them.
+    /// Analyzes what a macro call does. Its arguments are analyzed with the rest of the tokens.
     fn macro_call(&mut self, path: &[String], name: &str, line: usize) {
         if let Some(tokens) = self.bodies.symbols.macro_rules(path, self.module) {
             if self.macros.insert(path.to_vec()) {
                 let mut inside = Scan {
                     bodies: self.bodies,
-                    // What it names is named where it is called.
+                    // Names in the expansion are resolved where the macro is called.
                     module: self.module,
                     owner: None,
                     uses: Imports::default(),
@@ -619,7 +623,7 @@ impl Scan<'_> {
                 let facts = inside.facts;
                 self.facts.allocates.extend(facts.allocates);
                 self.facts.calls.extend(facts.calls);
-                // Once for each call of it, and once inside itself.
+                // Removed so that each call is analyzed; a recursive call inside it is skipped.
                 self.macros.remove(path);
             }
         } else if matches!(name, "vec" | "format") {
@@ -641,7 +645,7 @@ impl Scan<'_> {
         let ty = self
             .bodies
             .symbols
-            .settle(Ty::named(ty), &found.module)
+            .resolve_type(Ty::named(ty), &found.module)
             .name;
         matches!(
             (ty.as_str(), name.as_str()),
@@ -657,8 +661,8 @@ impl Scan<'_> {
     }
 }
 
-/// The types of the standard library whose clone is a new piece of the heap (`Rc` and `Arc` only
-/// count).
+/// The types of the standard library whose clone allocates (`Rc` and `Arc` only increment a
+/// reference count).
 fn owns_heap(ty: &str) -> bool {
     ty == "Box" || is_text(ty) || is_collection(ty)
 }
@@ -681,7 +685,7 @@ fn is_collection(ty: &str) -> bool {
     )
 }
 
-/// Methods whose names say too little: they count on these types alone.
+/// Methods whose names are too common to tell: they count as allocating on these types only.
 fn method_of_std_allocates(ty: &str, name: &str) -> bool {
     let grows = matches!(
         name,
@@ -722,14 +726,15 @@ fn method_allocates(name: &str) -> bool {
     matches!(
         name,
         "to_string" | "to_owned" | "to_vec" | "into_boxed_slice" | "push" | "push_str" | "extend" | "collect"
-            // The stable ones: `sort_unstable` needs no room.
+            // The stable sorts allocate: `sort_unstable` does not.
             | "sort" | "sort_by" | "sort_by_key" | "sort_by_cached_key"
     )
 }
 
-/// Methods of slices, texts, numbers, options and iterators. On a value whose type is not known
-/// they are taken for those: any program has a `get` of its own somewhere.
-fn is_everywhere(name: &str) -> bool {
+/// Methods of slices, strings, numbers, options and iterators. On a receiver of unknown type, a
+/// call to one of them is assumed to be the standard library's: any program has a `get` of its own
+/// somewhere.
+fn is_std_method_name(name: &str) -> bool {
     matches!(
         name,
         "abs"
@@ -789,7 +794,7 @@ fn is_punct(token: Option<&TokenTree>, ch: char) -> bool {
     matches!(token, Some(TokenTree::Punct(p)) if p.as_char() == ch)
 }
 
-/// Whether a value starts here: after a value, `<` compares.
+/// Whether an expression can start here: after a value, `<` is a comparison.
 fn starts_value(tokens: &[TokenTree], at: usize) -> bool {
     match at.checked_sub(1).map(|before| &tokens[before]) {
         None => true,
@@ -805,12 +810,13 @@ fn starts_value(tokens: &[TokenTree], at: usize) -> bool {
     }
 }
 
-/// The names of a path and where it ends: `a::b::<T>::c`, and `<a::T<U> as Trait>::c` as `T::c`.
+/// The segments of a path and the index where it ends: `a::b::<T>::c`, and `<a::T<U> as Trait>::c`
+/// as `T::c`.
 fn read_path(tokens: &[TokenTree], from: usize) -> (Vec<String>, usize) {
     let mut path = Vec::new();
     let mut at = from;
     if is_punct(tokens.get(at), '<') {
-        let end = after_angles(tokens, at);
+        let end = skip_angles(tokens, at);
         while let Some(TokenTree::Punct(p)) = tokens.get(at) {
             if !matches!(p.as_char(), '<' | '&') {
                 break;
@@ -834,15 +840,15 @@ fn read_path(tokens: &[TokenTree], from: usize) -> (Vec<String>, usize) {
                 path.push(ident.to_string());
                 at += 3;
             }
-            Some(TokenTree::Punct(p)) if p.as_char() == '<' => at = after_angles(tokens, at + 2),
+            Some(TokenTree::Punct(p)) if p.as_char() == '<' => at = skip_angles(tokens, at + 2),
             _ => break,
         }
     }
     (path, at)
 }
 
-/// Behind the `>` of the `<` that stands here.
-fn after_angles(tokens: &[TokenTree], from: usize) -> usize {
+/// The index after the `>` that closes the `<` at `from`.
+fn skip_angles(tokens: &[TokenTree], from: usize) -> usize {
     let mut depth = 0usize;
     for (at, token) in tokens.iter().enumerate().skip(from) {
         if is_punct(Some(token), '<') {
@@ -857,7 +863,7 @@ fn after_angles(tokens: &[TokenTree], from: usize) -> usize {
     tokens.len()
 }
 
-/// The `use`s of a body, and the names its `let`s, loops and closures give.
+/// Collects the `use`s of a body, and the names that its `let`s, loops and closures bind.
 pub fn uses_and_names(tokens: TokenStream, uses: &mut Imports, names: &mut BTreeSet<String>) {
     let tokens: Vec<TokenTree> = tokens.into_iter().collect();
     let mut at = 0;
@@ -897,7 +903,7 @@ pub fn uses_and_names(tokens: TokenStream, uses: &mut Imports, names: &mut BTree
     }
 }
 
-/// Every name in a pattern that is not of a type or a constant.
+/// Collects every identifier in the tokens of a pattern, including those of types and constants.
 fn pattern_names(tokens: TokenStream, names: &mut BTreeSet<String>) {
     for token in tokens {
         match token {
@@ -957,8 +963,8 @@ fn bad_calls_alloc() -> Vec<u64> with { Alloc } {
         );
     }
 
-    /// What is said of `hot`, which is `#[no_alloc]` and has this body.
-    fn said(body: &str) -> Vec<String> {
+    /// The diagnostics about `hot`, which is `#[no_alloc]` and has this body.
+    fn diagnostics_of_hot(body: &str) -> Vec<String> {
         let src = format!(
             r#"
 use std::collections::BTreeMap;
@@ -1038,7 +1044,7 @@ fn hot<T: Shape + Clone>(n: u64, ring: &mut Ring, log: &Log, shape: &dyn Shape, 
 
     #[test]
     fn an_allocation_is_found_in_every_form() {
-        for (body, what) in [
+        for (body, expected) in [
             ("if let Some(v) = Some(vec![n]) { }", "`vec!`"),
             ("for _ in 0..vec![n].len() { }", "`vec!`"),
             ("assert!(vec![n].len() == 1);", "`vec!`"),
@@ -1062,7 +1068,7 @@ fn hot<T: Shape + Clone>(n: u64, ring: &mut Ring, log: &Log, shape: &dyn Shape, 
                 "`V::new`",
             ),
             ("let _ = BTreeMap::<u64, u64>::new();", "`BTreeMap::new`"),
-            // Through what it calls.
+            // Through the functions that it calls.
             (
                 "deep(n);",
                 "`deep`, which allocates: `deep` -> `deeper` -> `.to_string()` (line 14)",
@@ -1126,7 +1132,7 @@ fn hot<T: Shape + Clone>(n: u64, ring: &mut Ring, log: &Log, shape: &dyn Shape, 
                 "`Trail::clone` of `Trail.all: Vec<Point>`",
             ),
             ("Vec::clone(v);", "`Vec::clone` of `Vec`"),
-            // Through closures, patterns and places in a container.
+            // Through closures, patterns and elements of a container.
             (
                 "trail.all.iter().map(|p| p.name).for_each(drop); all.iter().for_each(|t| drop(t.clone()));",
                 "of `Trail.all",
@@ -1201,19 +1207,19 @@ fn hot<T: Shape + Clone>(n: u64, ring: &mut Ring, log: &Log, shape: &dyn Shape, 
             ("text.to_uppercase();", "`.to_uppercase()`"),
             (
                 "n.elsewhere().copy();",
-                "the type of the value is not known here",
+                "the type of the receiver is unknown here",
             ),
         ] {
-            let said = said(body);
+            let found = diagnostics_of_hot(body);
             assert!(
-                said.len() == 1 && said[0].starts_with("E0404") && said[0].contains(what),
-                "{body}: {said:?}"
+                found.len() == 1 && found[0].starts_with("E0404") && found[0].contains(expected),
+                "{body}: {found:?}"
             );
         }
     }
 
     #[test]
-    fn what_allocates_nothing_is_left_alone() {
+    fn code_that_allocates_nothing_is_accepted() {
         for body in [
             "far::plain(n); round(n);",
             // Its own `push`, on its own type.
@@ -1222,29 +1228,29 @@ fn hot<T: Shape + Clone>(n: u64, ring: &mut Ring, log: &Log, shape: &dyn Shape, 
             "ring.area(); shape.twice(); any.twice();",
             "twice!(n);",
             "n.clone(); text.clone(); point.clone(); cheap.clone(); of_n.clone(); any.clone();",
-            // Only counted, or only the reference.
+            // Only a reference count, or only the reference.
             "shared.clone(); Arc::clone(&shared); seen.clone(); maybe.clone();",
             "v.iter().map(|n| n.clone()).max(); for n in v.iter() { n.clone(); } v[0].clone();",
             "if let Some((n, _)) = pairs.first() { n.clone(); } map.iter().for_each(|(k, _)| drop(k.clone()));",
             "names.iter().map(|name| name.as_str()).map(|name| name.clone()).max();",
-            // The name of the outer one stands for something else inside.
+            // The outer name is shadowed by another binding inside.
             "let name = n; names.iter().for_each(|_| drop(name.clone()));",
             "v.sort_unstable(); v.len(); map.get(&n); v.swap(0, 1); v.pop();",
-            // It is said where that function stands.
+            // It is reported at that function.
             "checked(n);",
-            // A name is no call.
+            // A name is not a call.
             "let deep = n; f(deep); let _ = deep < n && n > 1;",
             "let push = n; let _ = push + 1;",
-            // What a handler does, and what is handed in, is of who gives it.
+            // What a handler or a passed-in closure does is charged to the caller that provides it.
             "Store::put(n); f(n);",
             "assert!(n != 1, \"vec![1]\"); let _ = |vec: u64| vec != 1;",
         ] {
-            assert_eq!(said(body), Vec::<String>::new(), "{body}");
+            assert_eq!(diagnostics_of_hot(body), Vec::<String>::new(), "{body}");
         }
     }
 
     #[test]
-    fn a_type_that_a_macro_makes_is_known() {
+    fn a_type_expanded_from_a_macro_is_known() {
         let src = r#"
 macro_rules! id {
     ($(#[$doc:meta])* $n:ident) => {
@@ -1277,7 +1283,7 @@ fn hot(key: &Key, row: &Row, names: &[Name], at: At) {
 }
 "#;
         let diags = check_effects(&parse_program(src).unwrap());
-        let said: Vec<(usize, bool)> = diags
+        let found: Vec<(usize, bool)> = diags
             .iter()
             .map(|d| {
                 (
@@ -1287,7 +1293,7 @@ fn hot(key: &Key, row: &Row, names: &[Name], at: At) {
             })
             .collect();
         assert_eq!(
-            said,
+            found,
             [(23, true), (24, true), (25, true), (26, true)],
             "{diags:?}"
         );

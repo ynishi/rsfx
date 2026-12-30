@@ -1,12 +1,12 @@
 //! Opt-outs that give a reason (`#[<name> = "<non-empty reason>"]` on a function or method):
-//! how one is written, that it is written once, and the warning for one that is not needed.
-//! Whether it is needed is for the rule it opts out of to say.
+//! their syntax, the rule that each appears once, and the warning for an unnecessary one. The rule
+//! that is opted out of decides whether the attribute is necessary.
 
 use crate::domain::ast::{About, Diagnostic, FnDecl};
 use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::{ReasonAttr, parse_reason_attr};
 
-/// The opt-out attribute of one rule, with the codes said about it.
+/// The opt-out attribute of one rule, with the diagnostic codes for it.
 pub struct OptOutRule {
     /// The name of the attribute.
     pub attr: &'static str,
@@ -16,17 +16,18 @@ pub struct OptOutRule {
     pub unneeded_code: RsfxCode,
 }
 
-/// What the attributes of a function say about one opt-out.
+/// Whether the attributes of a function opt out of one rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OptOut {
-    /// No attribute with a valid reason: the rule holds.
+    /// No attribute with a valid reason: the rule applies.
     Absent,
-    /// The function is let off, needed or not.
+    /// The function is exempt, whether or not the attribute is necessary.
     Exempt,
 }
 
-/// Checks every attribute of `func` that is `rule`'s opt-out. `unneeded` says why the function
-/// needs none (`None`: it is needed), and is warned about at the first valid one.
+/// Checks every attribute of `func` that is `rule`'s opt-out. `unneeded` is the reason why the
+/// function needs none (`None`: it needs one). If it is given, a warning is reported at the first
+/// valid attribute.
 pub fn check(
     func: &FnDecl,
     file: Option<&str>,
@@ -42,7 +43,7 @@ pub fn check(
     let mut found = OptOut::Absent;
     for attr in &func.attrs {
         let line = attr.span.line;
-        let said = match parse_reason_attr(attr, name) {
+        let diagnostic = match parse_reason_attr(attr, name) {
             None => continue,
             Some(ReasonAttr::EmptyReason) => Diagnostic::new(
                 invalid_code,
@@ -76,11 +77,11 @@ pub fn check(
                         format!("unnecessary `#[{name}]` on function `{}`: {why}", func.name),
                         line,
                     )
-                    .about(About::Need)
+                    .about(About::Unused)
                 }
             },
         };
-        diagnostics.push(said.in_file(file));
+        diagnostics.push(diagnostic.in_file(file));
     }
     found
 }

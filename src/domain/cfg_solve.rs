@@ -1,215 +1,218 @@
-//! Finds predicates that can hold together.
+//! A small SAT solver that finds values of `cfg` predicates that are consistent.
 //!
-//! What is known of them (a target, a `compile_error!`, a feature with those it switches on) is
-//! kept as clauses, of each of which one part has to be so. To look for a way is to settle one
-//! predicate after the other, to take what follows from it at once, and to go back to the last one
-//! that was free where a clause has no part left. So what cannot be is known not to be, and is not
-//! only what was not found, unless the search is given up: [`Found::GivenUp`].
+//! The constraints (the targets, each `compile_error!`, the feature implications) are clauses. The
+//! search decides one variable at a time, applies unit propagation, and on a conflict backtracks to
+//! the last decision (DPLL). So unsatisfiability is proved, not inferred from a failed search,
+//! unless the search exceeds its budget: [`SolveResult::Unknown`].
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use crate::domain::cfg::{Atom, Pred};
 
-/// A predicate, or something made of some, that is so or is not.
+/// A literal: a variable, or its negation. A variable is a predicate or an auxiliary variable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Lit {
-    of: usize,
-    is: bool,
+    var: usize,
+    value: bool,
 }
 
 impl Lit {
-    pub fn new(of: usize, is: bool) -> Self {
-        Self { of, is }
+    pub fn new(var: usize, value: bool) -> Self {
+        Self { var, value }
     }
 
     pub fn not(self) -> Self {
-        Self::new(self.of, !self.is)
+        Self::new(self.var, !self.value)
     }
 
-    /// Whether it is so where these are.
+    /// Whether the literal is true under these values.
     pub fn holds(self, values: &[bool]) -> bool {
-        values[self.of] == self.is
+        values[self.var] == self.value
     }
 
     fn index(self) -> usize {
-        self.of * 2 + usize::from(self.is)
+        self.var * 2 + usize::from(self.value)
     }
 }
 
-/// What came of a search.
+/// The result of a search.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Found {
-    /// The value of each predicate, in the order they were given in, and of what is made of them.
-    Way(Vec<bool>),
-    /// There is no way.
-    None,
-    /// It would take too long.
-    GivenUp,
+pub enum SolveResult {
+    /// Satisfiable: the value of each variable, the predicates first, in the order they were given.
+    Sat(Vec<bool>),
+    /// Unsatisfiable.
+    Unsat,
+    /// The search exceeded its budget.
+    Unknown,
 }
 
 pub struct Solver {
-    /// By number: the predicates first, then what is made of them.
-    count: usize,
+    /// The number of variables: the predicates first, then the auxiliary ones.
+    num_vars: usize,
     atoms: BTreeMap<Atom, usize>,
-    made: BTreeMap<Pred, Lit>,
+    encoded: BTreeMap<Pred, Lit>,
     clauses: Vec<Vec<Lit>>,
-    /// The clauses that each has a part in.
-    within: Vec<Vec<usize>>,
-    /// What is so in every way (`None`: there is no way).
-    settled: Option<Vec<Option<bool>>>,
-    /// How often a search may still go back.
-    effort: Cell<usize>,
+    /// For each literal, the clauses that contain it.
+    occurrences: Vec<Vec<usize>>,
+    /// The values that the clauses imply (`None`: unsatisfiable).
+    fixed: Option<Vec<Option<bool>>>,
+    /// The number of backtracks that remain.
+    budget: Cell<usize>,
 }
 
 impl Solver {
     pub fn new(atoms: &[Atom]) -> Self {
-        /// For all searches together.
-        const EFFORT: usize = 50_000;
+        /// The budget for all searches together.
+        const TOTAL_BACKTRACKS: usize = 50_000;
         let numbered = atoms.iter().cloned().enumerate();
         Self {
-            count: atoms.len(),
+            num_vars: atoms.len(),
             atoms: numbered.map(|(at, atom)| (atom, at)).collect(),
-            made: BTreeMap::new(),
+            encoded: BTreeMap::new(),
             clauses: Vec::new(),
-            within: vec![Vec::new(); atoms.len() * 2],
-            settled: Some(vec![None; atoms.len()]),
-            effort: Cell::new(EFFORT),
+            occurrences: vec![Vec::new(); atoms.len() * 2],
+            fixed: Some(vec![None; atoms.len()]),
+            budget: Cell::new(TOTAL_BACKTRACKS),
         }
     }
 
-    /// Whether there is nothing left to search with.
-    pub fn is_spent(&self) -> bool {
-        self.effort.get() == 0
+    /// Whether the backtracking budget is exhausted.
+    pub fn is_exhausted(&self) -> bool {
+        self.budget.get() == 0
     }
 
-    /// One that nothing is known of.
-    pub fn another(&mut self) -> Lit {
-        self.within.extend([Vec::new(), Vec::new()]);
-        if let Some(settled) = &mut self.settled {
-            settled.push(None);
+    /// A new unconstrained variable.
+    pub fn new_var(&mut self) -> Lit {
+        self.occurrences.extend([Vec::new(), Vec::new()]);
+        if let Some(fixed) = &mut self.fixed {
+            fixed.push(None);
         }
-        self.count += 1;
-        Lit::new(self.count - 1, true)
+        self.num_vars += 1;
+        Lit::new(self.num_vars - 1, true)
     }
 
-    /// What is so where a predicate holds, and nowhere else.
-    pub fn of(&mut self, pred: &Pred) -> Lit {
+    /// The literal that is true exactly when the predicate holds.
+    pub fn encode(&mut self, pred: &Pred) -> Lit {
         if let Pred::Is(atom) = pred
             && let Some(at) = self.atoms.get(atom)
         {
             return Lit::new(*at, true);
         }
         if let Pred::Not(one) = pred {
-            return self.of(one).not();
+            return self.encode(one).not();
         }
-        if let Some(lit) = self.made.get(pred) {
+        if let Some(lit) = self.encoded.get(pred) {
             return *lit;
         }
         let lit = match pred {
             Pred::Any(all) => {
-                let parts: Vec<Lit> = all.iter().map(|one| self.of(one)).collect();
-                self.any(&parts)
+                let parts: Vec<Lit> = all.iter().map(|one| self.encode(one)).collect();
+                self.encode_or(&parts)
             }
             Pred::All(all) => {
-                let parts: Vec<Lit> = all.iter().map(|one| self.of(one).not()).collect();
-                self.any(&parts).not()
+                let parts: Vec<Lit> = all.iter().map(|one| self.encode(one).not()).collect();
+                self.encode_or(&parts).not()
             }
-            Pred::Is(_) | Pred::Not(_) => self.another(),
+            Pred::Is(_) | Pred::Not(_) => self.new_var(),
         };
-        self.made.insert(pred.clone(), lit);
+        self.encoded.insert(pred.clone(), lit);
         lit
     }
 
-    /// What is so where one of these is, and nowhere else.
-    pub fn any(&mut self, parts: &[Lit]) -> Lit {
+    /// The literal that is true exactly when one of these is.
+    pub fn encode_or(&mut self, parts: &[Lit]) -> Lit {
         if let [one] = parts {
             return *one;
         }
-        let whole = self.another();
+        let output = self.new_var();
         for part in parts {
-            self.one_of(&[part.not(), whole]);
+            self.add_clause(&[part.not(), output]);
         }
-        self.one_of(&[parts, &[whole.not()]].concat());
-        whole
+        self.add_clause(&[parts, &[output.not()]].concat());
+        output
     }
 
-    /// Say that one of these is so in every way.
-    pub fn one_of(&mut self, parts: &[Lit]) {
+    /// Adds a clause: at least one of these literals is true.
+    pub fn add_clause(&mut self, parts: &[Lit]) {
         for part in parts {
-            self.within[part.index()].push(self.clauses.len());
+            self.occurrences[part.index()].push(self.clauses.len());
         }
         self.clauses.push(parts.to_vec());
-        // What follows from it alone.
-        let Some(settled) = self.settled.take() else {
+        // Propagate what the new clause implies.
+        let Some(fixed) = self.fixed.take() else {
             return;
         };
-        let mut search = Search::new(self, settled);
-        let is_fine = match search.left_of(self.clauses.len() - 1) {
-            Clause::Broken => false,
-            Clause::One(lit) => search.take(lit),
-            Clause::Fine => true,
+        let mut search = Search::new(self, fixed);
+        let is_consistent = match search.state_of(self.clauses.len() - 1) {
+            ClauseState::Conflict => false,
+            ClauseState::Unit(lit) => search.assign(lit),
+            ClauseState::Open => true,
         };
         let values = search.values;
-        self.settled = is_fine.then_some(values);
+        self.fixed = is_consistent.then_some(values);
     }
 
-    /// A way in which all of these are so. What is free goes as `prefer` says, which is given what is
-    /// settled so far.
-    pub fn find(&self, held: &[Lit], prefer: &dyn Fn(&[Option<bool>], usize) -> bool) -> Found {
-        /// How often one search may go back.
-        const MOST: usize = 4_000;
-        let Some(settled) = &self.settled else {
-            return Found::None;
+    /// Searches for values that make all of these assumptions true. `prefer` chooses the value to
+    /// try first for a variable, given the values assigned so far.
+    pub fn solve(
+        &self,
+        assumptions: &[Lit],
+        prefer: &dyn Fn(&[Option<bool>], usize) -> bool,
+    ) -> SolveResult {
+        /// The backtracking limit of one search.
+        const MAX_BACKTRACKS: usize = 4_000;
+        let Some(fixed) = &self.fixed else {
+            return SolveResult::Unsat;
         };
-        let mut search = Search::new(self, settled.clone());
-        if !held.iter().all(|lit| search.take(*lit)) {
-            return Found::None;
+        let mut search = Search::new(self, fixed.clone());
+        if !assumptions.iter().all(|lit| search.assign(*lit)) {
+            return SolveResult::Unsat;
         }
-        // What was tried, with how much was settled before.
-        let mut tried: Vec<(usize, Lit)> = Vec::new();
-        let mut went_back = 0;
-        let mut from = 0;
+        // Each decision, with the length of the trail before it.
+        let mut decisions: Vec<(usize, Lit)> = Vec::new();
+        let mut backtracks = 0;
+        let mut start = 0;
         loop {
-            let open = search.values[from..].iter().position(Option::is_none);
-            let Some(next) = open.map(|at| from + at) else {
-                return Found::Way(search.values.into_iter().flatten().collect());
+            let open = search.values[start..].iter().position(Option::is_none);
+            let Some(next) = open.map(|at| start + at) else {
+                return SolveResult::Sat(search.values.into_iter().flatten().collect());
             };
-            from = next;
+            start = next;
             let lit = Lit::new(next, prefer(&search.values, next));
-            tried.push((search.order.len(), lit));
-            let mut is_fine = search.take(lit);
-            while !is_fine {
-                let Some((before, lit)) = tried.pop() else {
-                    return Found::None;
+            decisions.push((search.trail.len(), lit));
+            let mut is_consistent = search.assign(lit);
+            while !is_consistent {
+                let Some((before, lit)) = decisions.pop() else {
+                    return SolveResult::Unsat;
                 };
-                // With what was tried before it, it is the other way round.
-                search.forget(before);
-                went_back += 1;
-                if went_back > MOST || self.effort.get() == 0 {
-                    return Found::GivenUp;
+                // The decisions before it now imply the opposite value.
+                search.undo_to(before);
+                backtracks += 1;
+                if backtracks > MAX_BACKTRACKS || self.budget.get() == 0 {
+                    return SolveResult::Unknown;
                 }
-                self.effort.set(self.effort.get() - 1);
-                is_fine = search.take(lit.not());
-                from = 0;
+                self.budget.set(self.budget.get() - 1);
+                is_consistent = search.assign(lit.not());
+                start = 0;
             }
         }
     }
 }
 
-enum Clause {
-    /// One part is so, or more than one may be.
-    Fine,
-    /// This has to be so.
-    One(Lit),
-    Broken,
+enum ClauseState {
+    /// Satisfied, or at least two literals are unassigned.
+    Open,
+    /// A unit clause: this literal must be true.
+    Unit(Lit),
+    Conflict,
 }
 
 struct Search<'a> {
     solver: &'a Solver,
     values: Vec<Option<bool>>,
-    /// Those that were settled, in their order.
-    order: Vec<usize>,
+    /// The assigned variables, in order of assignment.
+    trail: Vec<usize>,
 }
 
 impl<'a> Search<'a> {
@@ -217,48 +220,48 @@ impl<'a> Search<'a> {
         Self {
             solver,
             values,
-            order: Vec::new(),
+            trail: Vec::new(),
         }
     }
 
-    /// Settle one, and all that follows. Whether that can be.
-    fn take(&mut self, lit: Lit) -> bool {
+    /// Assigns a literal and propagates. Returns false on a conflict.
+    fn assign(&mut self, lit: Lit) -> bool {
         let mut left = vec![lit];
         while let Some(lit) = left.pop() {
-            match self.values[lit.of] {
-                Some(is) if is == lit.is => continue,
+            match self.values[lit.var] {
+                Some(value) if value == lit.value => continue,
                 Some(_) => return false,
                 None => {}
             }
-            self.values[lit.of] = Some(lit.is);
-            self.order.push(lit.of);
-            for clause in &self.solver.within[lit.not().index()] {
-                match self.left_of(*clause) {
-                    Clause::Fine => {}
-                    Clause::One(lit) => left.push(lit),
-                    Clause::Broken => return false,
+            self.values[lit.var] = Some(lit.value);
+            self.trail.push(lit.var);
+            for clause in &self.solver.occurrences[lit.not().index()] {
+                match self.state_of(*clause) {
+                    ClauseState::Open => {}
+                    ClauseState::Unit(lit) => left.push(lit),
+                    ClauseState::Conflict => return false,
                 }
             }
         }
         true
     }
 
-    fn left_of(&self, clause: usize) -> Clause {
+    fn state_of(&self, clause: usize) -> ClauseState {
         let mut open = None;
         for lit in &self.solver.clauses[clause] {
-            match self.values[lit.of] {
-                Some(is) if is == lit.is => return Clause::Fine,
+            match self.values[lit.var] {
+                Some(value) if value == lit.value => return ClauseState::Open,
                 Some(_) => {}
-                None if open.is_some_and(|other| other != *lit) => return Clause::Fine,
+                None if open.is_some_and(|other| other != *lit) => return ClauseState::Open,
                 None => open = Some(*lit),
             }
         }
-        open.map_or(Clause::Broken, Clause::One)
+        open.map_or(ClauseState::Conflict, ClauseState::Unit)
     }
 
-    fn forget(&mut self, before: usize) {
-        for of in self.order.drain(before..) {
-            self.values[of] = None;
+    fn undo_to(&mut self, before: usize) {
+        for var in self.trail.drain(before..) {
+            self.values[var] = None;
         }
     }
 }
@@ -266,7 +269,7 @@ impl<'a> Search<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::cfg::On;
+    use crate::domain::cfg::CfgSet;
 
     fn atoms(count: usize) -> Vec<Atom> {
         (0..count)
@@ -274,7 +277,7 @@ mod tests {
             .collect()
     }
 
-    /// A predicate of these, made of what `next` gives.
+    /// A random predicate over these options, built from the values of `next`.
     fn pred(atoms: &[Atom], next: &mut dyn FnMut(usize) -> usize, depth: usize) -> Pred {
         match if depth == 0 { 0 } else { next(5) } {
             0 | 1 => Pred::Is(atoms[next(atoms.len())].clone()),
@@ -291,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn a_way_is_found_where_there_is_one_and_nowhere_else() {
+    fn a_solution_is_found_exactly_when_one_exists() {
         const COUNT: usize = 6;
         let atoms = atoms(COUNT);
         let mut seed = 7u64;
@@ -306,84 +309,89 @@ mod tests {
             let bits = next(1 << COUNT);
             let mut solver = Solver::new(&atoms);
             for one in &known {
-                let lit = solver.of(one);
-                solver.one_of(&[lit]);
+                let lit = solver.encode(one);
+                solver.add_clause(&[lit]);
             }
-            let lit = solver.of(&asked);
-            let found = solver.find(&[lit], &|_, at| bits >> (at % COUNT) & 1 == 1);
+            let lit = solver.encode(&asked);
+            let found = solver.solve(&[lit], &|_, at| bits >> (at % COUNT) & 1 == 1);
 
-            let on = |bits: usize| -> On {
+            let on = |bits: usize| -> CfgSet {
                 let there = (0..COUNT).filter(|at| bits >> at & 1 == 1);
                 there.map(|at| atoms[at].clone()).collect()
             };
-            let is_way = |on: &On| asked.holds(on) && known.iter().all(|one| one.holds(on));
+            let is_solution =
+                |on: &CfgSet| asked.holds(on) && known.iter().all(|one| one.holds(on));
             match found {
-                Found::Way(values) => {
+                SolveResult::Sat(values) => {
                     let bits = (0..COUNT).filter(|at| values[*at]);
                     let on = on(bits.map(|at| 1 << at).sum());
-                    assert!(is_way(&on), "{known:?} {asked:?}: {on:?}");
+                    assert!(is_solution(&on), "{known:?} {asked:?}: {on:?}");
                     assert!(lit.holds(&values));
                     some += 1;
                 }
-                Found::None => {
-                    assert!(!(0..1 << COUNT).any(|bits| is_way(&on(bits))));
+                SolveResult::Unsat => {
+                    assert!(!(0..1 << COUNT).any(|bits| is_solution(&on(bits))));
                     none += 1;
                 }
-                Found::GivenUp => panic!("six predicates are few"),
+                SolveResult::Unknown => panic!("six predicates are within the budget"),
             }
         }
         assert!(
             some > 300 && none > 300,
-            "{some} with a way, {none} without"
+            "{some} satisfiable, {none} unsatisfiable"
         );
     }
 
     #[test]
-    fn what_is_preferred_is_taken_where_it_can_be() {
+    fn the_preferred_value_is_chosen_when_consistent() {
         let atoms = atoms(30);
         let mut solver = Solver::new(&atoms);
         let all: Vec<Lit> = (0..30).map(|at| Lit::new(at, true)).collect();
-        // One of them, and no two.
-        solver.one_of(&all);
+        // Exactly one of them is true.
+        solver.add_clause(&all);
         for (nth, one) in all.iter().enumerate() {
             for other in &all[nth + 1..] {
-                solver.one_of(&[one.not(), other.not()]);
+                solver.add_clause(&[one.not(), other.not()]);
             }
         }
         for is in [true, false] {
-            let Found::Way(values) = solver.find(&[], &|_, _| is) else {
-                panic!("there are thirty ways");
+            let SolveResult::Sat(values) = solver.solve(&[], &|_, _| is) else {
+                panic!("there are thirty solutions");
             };
             assert_eq!(values.iter().filter(|is| **is).count(), 1);
         }
-        assert_eq!(solver.find(&[all[3], all[7]], &|_, _| true), Found::None);
-        // Of a predicate that is not one of them, both are open.
-        let other = solver.of(&Pred::Is(Atom::new("other", None)));
+        assert_eq!(
+            solver.solve(&[all[3], all[7]], &|_, _| true),
+            SolveResult::Unsat
+        );
+        // A predicate that is not among the options is unconstrained.
+        let other = solver.encode(&Pred::Is(Atom::new("other", None)));
         for one in [other, other.not()] {
-            let found = solver.find(&[one, all[2]], &|_, _| false);
-            assert!(matches!(found, Found::Way(values) if values[2] && one.holds(&values)));
+            let found = solver.solve(&[one, all[2]], &|_, _| false);
+            assert!(matches!(found, SolveResult::Sat(values) if values[2] && one.holds(&values)));
         }
     }
 
     #[test]
-    fn a_search_that_takes_too_long_is_given_up() {
-        // Ten things in nine places, no two in one: only trying tells that it cannot be.
+    fn a_search_over_budget_returns_unknown() {
+        // The pigeonhole problem, ten items in nine places: only exhaustive search proves it
+        // unsatisfiable.
         const PLACES: usize = 9;
         let atoms = atoms((PLACES + 1) * PLACES);
         let mut solver = Solver::new(&atoms);
         let at = |thing: usize, place: usize| Lit::new(thing * PLACES + place, true);
         for thing in 0..=PLACES {
-            solver.one_of(
+            solver.add_clause(
                 &(0..PLACES)
                     .map(|place| at(thing, place))
                     .collect::<Vec<_>>(),
             );
             for other in 0..thing {
                 for place in 0..PLACES {
-                    solver.one_of(&[at(thing, place).not(), at(other, place).not()]);
+                    solver.add_clause(&[at(thing, place).not(), at(other, place).not()]);
                 }
             }
         }
-        assert_eq!(solver.find(&[], &|_, _| true), Found::GivenUp);
+        assert_eq!(solver.solve(&[], &|_, _| true), SolveResult::Unknown);
     }
 }

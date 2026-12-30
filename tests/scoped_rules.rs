@@ -1,6 +1,6 @@
-//! What `rsfx check` says about the reason-bearing opt-outs (`#[allow_swallow]`,
-//! `#[no_contract]`) and the scope of `#[no_alloc]`, word for word: these checks share code, and
-//! a test that looks for a diagnostic code alone would not see one message put for another.
+//! The exact `rsfx check` diagnostics for the opt-outs that take a reason (`#[allow_swallow]`,
+//! `#[no_contract]`) and for the scope of `#[no_alloc]`: these checks share code, and a test that
+//! looks only for the diagnostic code would miss a swapped message.
 
 use std::path::Path;
 use std::process::Command;
@@ -162,12 +162,12 @@ fn main() {}
 }
 
 #[test]
-fn the_example_of_the_rules_holds_and_needs_what_it_says() {
+fn strict_rules_example_passes_and_needs_each_attribute() {
     let example = include_str!("../examples/strict_rules.rsfx");
-    let said = |name: &str, text: &str| check(name, &[("main.rsfx", text)]);
-    assert_eq!(said("example", example), "OK\n");
+    let check_source = |name: &str, text: &str| check(name, &[("main.rsfx", text)]);
+    assert_eq!(check_source("example", example), "OK\n");
 
-    let hidden = said(
+    let hidden = check_source(
         "example_hides",
         &example.replace("Load::High => 5", "_ => 5"),
     );
@@ -175,16 +175,16 @@ fn the_example_of_the_rules_holds_and_needs_what_it_says() {
         hidden.contains("error[E0410]") && hidden.contains("hides `Load::High`"),
         "{hidden}"
     );
-    let without = |mark: &str| -> String {
-        let lines = example.lines().filter(|line| !line.contains(mark));
+    let without = |attribute: &str| -> String {
+        let lines = example.lines().filter(|line| !line.contains(attribute));
         lines.map(|line| format!("{line}\n")).collect()
     };
-    let bare = said("example_no_reason", &without("#[no_contract"));
+    let bare = check_source("example_no_reason", &without("#[no_contract"));
     assert!(
         bare.contains("error[E0403]") && bare.contains("`width`"),
         "{bare}"
     );
-    let bare = said("example_swallows", &without("#[allow_swallow"));
+    let bare = check_source("example_swallows", &without("#[allow_swallow"));
     assert!(
         bare.contains("error[E0408]") && bare.contains("`width`"),
         "{bare}"

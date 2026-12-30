@@ -17,17 +17,20 @@ const NO_CONTRACT: OptOutRule = OptOutRule {
 };
 
 /// Enforce module-level architecture contracts:
-/// - [`E0401`](crate::domain::code::RsfxCode::E0401): the signature of a function or method, and
-///   the ports it takes
-/// - [`E0403`](crate::domain::code::RsfxCode::E0403): a contract of substance is a `requires` or
-///   an `ensures`; `#[no_contract = "..."]` lets a function off
-/// - [`E0405`](crate::domain::code::RsfxCode::E0405): a child type that is made directly
-/// - [`E0406`](crate::domain::code::RsfxCode::E0406): a cycle, several roots, or none
+/// - [`E0401`](crate::domain::code::RsfxCode::E0401): an effect of the signature of a function or
+///   method, or of a port it takes, that the module does not allow
+/// - [`E0403`](crate::domain::code::RsfxCode::E0403): a public function in a
+///   `#[require_contracts]` module has no substantive contract (a `requires` or an `ensures`);
+///   `#[no_contract = "..."]` exempts a function
+/// - [`E0405`](crate::domain::code::RsfxCode::E0405): an owned child type is constructed outside
+///   its owning module
+/// - [`E0406`](crate::domain::code::RsfxCode::E0406): the ownership graph has a cycle, several
+///   roots, or none
 /// - [`E0407`](crate::domain::code::RsfxCode::E0407): malformed, or an empty reason string
 /// - [`W0402`](crate::domain::code::RsfxCode::W0402): outside `#[require_contracts]`, private,
 ///   redundant with a substantive contract, or duplicated
 ///
-/// `#[deps(..)]` is held by [`deps`](crate::domain::deps).
+/// [`deps`](crate::domain::deps) checks `#[deps(..)]`.
 pub fn check_module_contracts(
     program: &Program,
     symbols: &Symbols,
@@ -287,13 +290,13 @@ fn walk_module(
                 span,
                 ..
             } => {
-                for UnresolvedEffect { name: said, why } in &contract.unresolved {
-                    if let Some(why) = why.said(said) {
+                for UnresolvedEffect { name: effect, why } in &contract.unresolved {
+                    if let Some(why) = why.message(effect) {
                         let message = format!(
-                            "module `{name}` names `{said}` in `#[allow_effects(..)]`, {why}"
+                            "module `{name}` names `{effect}` in `#[allow_effects(..)]`, {why}"
                         );
-                        let said = Diagnostic::new(RsfxCode::E0103, message, span.line);
-                        diagnostics.push(said.in_file(file));
+                        let diagnostic = Diagnostic::new(RsfxCode::E0103, message, span.line);
+                        diagnostics.push(diagnostic.in_file(file));
                     }
                 }
 
@@ -377,9 +380,9 @@ fn collect_ceilings(
 }
 
 /// A function without a `with` has the effects of the ports it takes as arguments: the ceiling of
-/// its module holds for these too ([`E0401`](crate::domain::code::RsfxCode::E0401)). A handler is
-/// where effects happen.
-pub fn check_handed_ports(
+/// its module applies to these too ([`E0401`](crate::domain::code::RsfxCode::E0401)). A handler is
+/// exempt: effects are performed there.
+pub fn check_port_params(
     placed: &Placed<'_>,
     symbols: &Symbols,
     ceilings: &BTreeMap<String, EffectSet>,
@@ -392,8 +395,8 @@ pub fn check_handed_ports(
         return;
     }
     let func = &*placed.func;
-    let mut ports = symbols.handed_ports(placed);
-    // A type parameter in the `with` is one of the effects it is bound by.
+    let mut ports = symbols.parameter_ports(placed);
+    // A type parameter in the `with` stands for one of the effects that bound it.
     let open = symbols.open_effects(func, &placed.module);
     for (param, bounds) in &open {
         let is_mut = func.effects.get(param).is_some_and(|spec| spec.is_mut);
@@ -401,7 +404,8 @@ pub fn check_handed_ports(
             ports.insert_mut(bound.clone(), is_mut);
         }
     }
-    // A struct that holds ports is what its ports are, unless the module names the struct.
+    // A struct that holds ports has the effects of its ports, unless the module allows the struct
+    // by name.
     let structs = ports.iter().chain(func.effects.iter());
     let structs: BTreeSet<Effect> = structs
         .filter(|e| symbols.is_port_struct(e))
@@ -454,8 +458,8 @@ fn narrow_effect_ceiling(
     }
 }
 
-/// Whether the effect is a type parameter of the function, which the one of rsfx of its name is
-/// not.
+/// Whether the effect is a type parameter of the function. The built-in effect of the same name is
+/// not one.
 fn is_type_param(func: &FnDecl, effect: &Effect) -> bool {
     matches!(effect, Effect::Custom(name) if func.type_params().contains(name))
 }
@@ -476,8 +480,8 @@ fn check_fn_against_module_contract(
     if let Some(ceiling) = effect_ceiling {
         let open = symbols.open_effects(func, mod_path);
         for spec in func.effects.specs() {
-            // `check_handed_ports` judges a type parameter by its bounds, and a struct by the
-            // ports in it.
+            // `check_port_params` checks a type parameter by its bounds, and a struct by its
+            // ports.
             if is_type_param(func, &spec.effect) || symbols.is_port_struct(&spec.effect) {
                 continue;
             }
@@ -517,7 +521,7 @@ fn check_fn_against_module_contract(
     // 2. Layer 2 contract obligation (`#[require_contracts]` -> E0403) and `#[no_contract]` (E0407, W0402)
     let is_e0403_target = require_contracts && func.visibility.is_public();
     let has_substantive_contract = func
-        .promises()
+        .requires_and_ensures()
         .any(|c| matches!(classify_contract(func, c), ContractSubstance::Substantive));
 
     let unneeded = if !is_e0403_target {
@@ -530,7 +534,7 @@ fn check_fn_against_module_contract(
     let no_contract = opt_out::check(func, file, &NO_CONTRACT, unneeded, diagnostics);
 
     if is_e0403_target && !has_substantive_contract && no_contract == OptOut::Absent {
-        let message = if func.promises().next().is_none() {
+        let message = if func.requires_and_ensures().next().is_none() {
             format!(
                 "public function `{}` in `#[require_contracts]` module `{mod_name}` must declare at least one `requires` or `ensures` contract",
                 func.name
@@ -714,7 +718,7 @@ mod query {
     }
 
     #[test]
-    fn a_type_parameter_with_the_name_of_an_effect_of_rsfx_does_not_let_that_one_in() {
+    fn a_type_parameter_named_like_a_built_in_effect_does_not_allow_that_effect() {
         let src = r#"
 #[effect]
 trait Store { fn put(&self); }

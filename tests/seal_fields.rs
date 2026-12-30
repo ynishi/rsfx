@@ -1,5 +1,6 @@
-//! Integration tests for `#[seal_fields(..)]`: what uses a sealed field (`E0412`), what cannot be
-//! told (`W0405`), what an attribute may name (`E0413`), and what it leaves in the Rust.
+//! Integration tests for `#[seal_fields(..)]`: which code uses a sealed field (`E0412`), which uses
+//! cannot be inferred (`W0405`), which names the attribute accepts (`E0413`), and what remains in
+//! the generated Rust.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -26,9 +27,9 @@ fn rsfx(dir: &Path, args: &[&str]) -> (bool, String) {
     (out.status.success(), String::from_utf8(text).unwrap())
 }
 
-/// The lines of `said` with this code, in order.
-fn lines_of(said: &str, code: &str) -> Vec<usize> {
-    let mut lines: Vec<usize> = said
+/// The line numbers of the diagnostics with this code in `output`, sorted.
+fn lines_of(output: &str, code: &str) -> Vec<usize> {
+    let mut lines: Vec<usize> = output
         .lines()
         .filter(|line| line.contains(&format!("[{code}]")))
         .map(|line| line.split(':').nth(1).unwrap().parse().unwrap())
@@ -37,7 +38,7 @@ fn lines_of(said: &str, code: &str) -> Vec<usize> {
     lines
 }
 
-/// The lines of `src` that end with `// <mark>`.
+/// The line numbers of the lines of `src` that end with `// <mark>`.
 fn marked(src: &str, mark: &str) -> Vec<usize> {
     let mark = format!("// {mark}");
     let lines = src.lines().enumerate();
@@ -47,22 +48,23 @@ fn marked(src: &str, mark: &str) -> Vec<usize> {
         .collect()
 }
 
-/// `src` is checked, and has what its marks say: `// SEALED` is `E0412`, `// UNSURE` is `W0405`.
+/// Checks `src` and asserts that the diagnostics match its markers: a `// SEALED` line has `E0412`,
+/// a `// UNSURE` line has `W0405`.
 fn check(name: &str, src: &str) -> String {
     let dir = write_files(name, &[("main.rsfx", src)]);
-    let (ok, said) = rsfx(&dir, &["check", "main.rsfx"]);
+    let (ok, output) = rsfx(&dir, &["check", "main.rsfx"]);
     assert_eq!(
-        lines_of(&said, "E0412"),
+        lines_of(&output, "E0412"),
         marked(src, "SEALED"),
-        "E0412\n{said}"
+        "E0412\n{output}"
     );
     assert_eq!(
-        lines_of(&said, "W0405"),
+        lines_of(&output, "W0405"),
         marked(src, "UNSURE"),
-        "W0405\n{said}"
+        "W0405\n{output}"
     );
-    assert_eq!(ok, marked(src, "SEALED").is_empty(), "{said}");
-    said
+    assert_eq!(ok, marked(src, "SEALED").is_empty(), "{output}");
+    output
 }
 
 const AST: &str = r#"
@@ -97,7 +99,7 @@ fn with_ast(consumer: &str) -> String {
 }
 
 #[test]
-fn the_example_of_the_issue() {
+fn example_from_the_issue() {
     let src = r##"
 mod ast {
     pub struct Attr {
@@ -124,15 +126,15 @@ mod consumer {
 
 fn main() {}
 "##;
-    let said = check("issue", src);
+    let output = check("issue", src);
     assert!(
-        said.contains("function `check` in module `consumer` uses the field `Attr::text`, which `#[seal_fields(..)]` leaves to module `classifier`"),
-        "{said}"
+        output.contains("function `check` in module `consumer` uses the field `Attr::text`, which `#[seal_fields(..)]` restricts to module `classifier`"),
+        "{output}"
     );
 }
 
 #[test]
-fn every_way_to_use_the_field_of_a_value() {
+fn every_use_of_a_sealed_field_is_reported() {
     check(
         "uses",
         &with_ast(
@@ -182,7 +184,7 @@ fn every_way_to_use_the_field_of_a_value() {
 }
 
 #[test]
-fn a_pattern_uses_what_it_binds() {
+fn pattern_binding_a_sealed_field_is_a_use() {
     check(
         "patterns",
         &with_ast(
@@ -225,7 +227,7 @@ fn a_pattern_uses_what_it_binds() {
 }
 
 #[test]
-fn what_is_no_use_of_the_field() {
+fn accepts_code_that_does_not_use_the_field() {
     check(
         "free",
         &with_ast(
@@ -255,7 +257,7 @@ fn what_is_no_use_of_the_field() {
 }
 
 #[test]
-fn all_code_is_looked_at() {
+fn checks_code_in_every_location() {
     check(
         "places",
         &with_ast(
@@ -298,8 +300,8 @@ fn all_code_is_looked_at() {
 }
 
 #[test]
-fn what_cannot_be_told_is_a_warning() {
-    let said = check(
+fn uninferred_receiver_type_is_a_warning() {
+    let output = check(
         "unsure",
         &with_ast(
             r#"
@@ -330,13 +332,13 @@ fn what_cannot_be_told_is_a_warning() {
         ),
     );
     assert!(
-        said.contains("function `deref` in module `consumer` may use the field `Attr::text`, which `#[seal_fields(..)]` leaves to module `classifier`: rsfx cannot tell the type of the value; write it"),
-        "{said}"
+        output.contains("function `deref` in module `consumer` may use the field `Attr::text`, which `#[seal_fields(..)]` restricts to module `classifier`: rsfx cannot infer the type of the value; add a type annotation"),
+        "{output}"
     );
 }
 
 #[test]
-fn two_structs_of_one_name_are_told_apart() {
+fn same_named_structs_are_distinguished() {
     check(
         "one_name",
         r#"
@@ -365,7 +367,7 @@ fn main() {}
 }
 
 #[test]
-fn a_type_of_another_crate_does_not_give_what_one_of_its_name_does() {
+fn external_type_is_not_confused_with_a_local_type_of_the_same_name() {
     check(
         "outside",
         r#"
@@ -397,7 +399,7 @@ fn main() {}
 }
 
 #[test]
-fn two_types_of_one_name_do_not_lend_each_other_their_fields() {
+fn same_named_types_do_not_share_field_types() {
     check(
         "lent",
         r#"
@@ -436,7 +438,7 @@ fn main() {}
 }
 
 #[test]
-fn what_a_trait_of_the_program_gives() {
+fn infers_types_returned_by_trait_methods() {
     check(
         "traits",
         &with_ast(
@@ -459,7 +461,7 @@ fn what_a_trait_of_the_program_gives() {
 }
 
 #[test]
-fn a_tuple_struct_of_a_function_is_no_reason_to_stop() {
+fn local_tuple_struct_shadowing_a_sealed_one_is_accepted() {
     check(
         "shadow",
         r#"
@@ -485,7 +487,7 @@ fn main() {}
 }
 
 #[test]
-fn what_a_macro_is_given() {
+fn checks_macro_arguments() {
     check(
         "macros",
         &with_ast(
@@ -504,7 +506,7 @@ fn what_a_macro_is_given() {
 }
 
 #[test]
-fn a_module_in_a_file_of_its_own() {
+fn checks_a_module_in_a_separate_file() {
     let consumer = "use super::ast::Attr;\n\npub fn f(a: &Attr) -> usize {\n    a.text.len()\n}\n";
     let main =
         "mod ast;\n#[seal_fields(Attr::text)]\nmod classifier;\nmod consumer;\nfn main() {}\n";
@@ -517,15 +519,15 @@ fn a_module_in_a_file_of_its_own() {
             ("consumer.rsfx", consumer),
         ],
     );
-    let (ok, said) = rsfx(&dir, &["check", "main.rsfx"]);
-    assert!(!ok, "{said}");
-    assert!(said.contains("error[E0412] consumer.rsfx:4:"), "{said}");
-    assert_eq!(said.matches("E0412").count(), 1, "{said}");
+    let (ok, output) = rsfx(&dir, &["check", "main.rsfx"]);
+    assert!(!ok, "{output}");
+    assert!(output.contains("error[E0412] consumer.rsfx:4:"), "{output}");
+    assert_eq!(output.matches("E0412").count(), 1, "{output}");
 }
 
 #[test]
-fn what_the_attribute_may_name() {
-    let of = |attr: &str| {
+fn rejects_invalid_seal_fields_arguments() {
+    let program_with = |attr: &str| {
         format!(
             "mod ast {{\n    pub struct Attr {{ pub text: String }}\n    pub enum Kind {{ A }}\n}}\n{attr}\nmod seals {{\n    use super::ast::{{Attr, Kind}};\n}}\nmod user {{\n    pub fn f(a: &super::ast::Attr) -> usize {{ a.text.len() }}\n}}\nfn main() {{}}\n"
         )
@@ -536,25 +538,34 @@ fn what_the_attribute_may_name() {
         ("#[seal_fields(text)]", "malformed"),
         ("#[seal_fields(Attr.text)]", "malformed"),
         ("#[seal_fields(Attr::txt)]", "has no field `txt`"),
-        ("#[seal_fields(Atr::text)]", "`Atr` leads to no struct"),
-        ("#[seal_fields(Kind::A)]", "`Kind` is no struct"),
+        (
+            "#[seal_fields(Atr::text)]",
+            "`Atr` does not resolve to a struct",
+        ),
+        ("#[seal_fields(Kind::A)]", "`Kind` is not a struct"),
     ];
     for (at, (attr, why)) in cases.into_iter().enumerate() {
-        let dir = write_files(&format!("names_{at}"), &[("main.rsfx", &of(attr))]);
-        let (ok, said) = rsfx(&dir, &["check", "main.rsfx"]);
-        assert!(!ok && said.contains(why), "{attr}: {said}");
-        assert_eq!(lines_of(&said, "E0413").len(), 1, "{attr}: {said}");
-        assert!(!said.contains("E0412"), "{attr}: {said}");
+        let dir = write_files(
+            &format!("names_{at}"),
+            &[("main.rsfx", &program_with(attr))],
+        );
+        let (ok, output) = rsfx(&dir, &["check", "main.rsfx"]);
+        assert!(!ok && output.contains(why), "{attr}: {output}");
+        assert_eq!(lines_of(&output, "E0413").len(), 1, "{attr}: {output}");
+        assert!(!output.contains("E0412"), "{attr}: {output}");
     }
-    // One that is wrong does not hide behind one that is right.
-    let both = of("#[seal_fields(Attr::text)]\n#[seal_fields()]");
+    // A valid attribute does not suppress the error of an invalid one.
+    let both = program_with("#[seal_fields(Attr::text)]\n#[seal_fields()]");
     let dir = write_files("names_both", &[("main.rsfx", &both)]);
-    let (_, said) = rsfx(&dir, &["check", "main.rsfx"]);
-    assert!(said.contains("E0413") && said.contains("E0412"), "{said}");
+    let (_, output) = rsfx(&dir, &["check", "main.rsfx"]);
+    assert!(
+        output.contains("E0413") && output.contains("E0412"),
+        "{output}"
+    );
 }
 
 #[test]
-fn a_field_is_left_to_one_module() {
+fn field_can_be_sealed_by_only_one_module() {
     let src = r#"
 mod ast { pub struct Attr { pub text: String } }
 #[seal_fields(crate::ast::Attr::text)]
@@ -567,37 +578,38 @@ fn f(a: &ast::Attr) -> usize { a.text.len() }
 fn main() {}
 "#;
     let dir = write_files("contested", &[("main.rsfx", src)]);
-    let (ok, said) = rsfx(&dir, &["check", "main.rsfx"]);
-    assert!(!ok, "{said}");
+    let (ok, output) = rsfx(&dir, &["check", "main.rsfx"]);
+    assert!(!ok, "{output}");
     assert!(
-        said.contains("modules `outer` and `outer::inner` both seal `Attr::text`"),
-        "{said}"
+        output.contains("modules `outer` and `outer::inner` both seal `Attr::text`"),
+        "{output}"
     );
-    assert_eq!(said.matches("E0413").count(), 1, "{said}");
-    assert!(!said.contains("E0412"), "{said}");
+    assert_eq!(output.matches("E0413").count(), 1, "{output}");
+    assert!(!output.contains("E0412"), "{output}");
 }
 
 #[test]
-fn it_stands_on_a_module_alone() {
+fn seal_fields_is_allowed_only_on_modules() {
     let src = "#[seal_fields(Attr::text)]\npub struct Attr { pub text: String }\n#[seal_fields(Attr::text)]\nfn f() {}\n#[seal_fields(Attr::text)]\nimpl Attr {\n    fn g(&self) {}\n}\nfn main() { f() }\n";
     let dir = write_files("misplaced", &[("main.rsfx", src)]);
-    let (ok, said) = rsfx(&dir, &["check", "main.rsfx"]);
-    assert!(!ok, "{said}");
-    assert_eq!(lines_of(&said, "E0413"), [1, 3, 5], "{said}");
+    let (ok, output) = rsfx(&dir, &["check", "main.rsfx"]);
+    assert!(!ok, "{output}");
+    assert_eq!(lines_of(&output, "E0413"), [1, 3, 5], "{output}");
 }
 
 #[test]
-fn the_attribute_does_not_reach_the_rust() {
+fn attribute_is_stripped_from_generated_code() {
     let dir = write_files("emitted", &[("main.rsfx", &with_ast(""))]);
     for emit in ["emit-rust", "emit-verus", "emit-test"] {
-        let (ok, said) = rsfx(&dir, &[emit, "main.rsfx"]);
-        assert!(ok && !said.contains("seal_fields"), "{emit}: {said}");
+        let (ok, output) = rsfx(&dir, &[emit, "main.rsfx"]);
+        assert!(ok && !output.contains("seal_fields"), "{emit}: {output}");
     }
 }
 
-/// What a `type` leads to may be seen in fewer places than the `type` that a glob brings.
+/// The struct behind a `type` alias may be visible in fewer places than the alias that a glob
+/// imports.
 #[test]
-fn a_type_behind_a_glob_leads_to_what_the_glob_cannot_see() {
+fn type_alias_from_a_glob_resolves_to_a_struct_the_glob_cannot_see() {
     let src = "mod m {
     #[seal_fields(T::id)]
     mod i {
@@ -614,7 +626,7 @@ fn main() {}
 }
 
 #[test]
-fn a_glob_in_a_function_takes_no_private_use_apart() {
+fn glob_in_a_function_does_not_import_a_private_use() {
     let src = "#[seal_fields(T::id)]
 mod z {
     pub struct T { pub id: u64 }

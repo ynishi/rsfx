@@ -1,25 +1,25 @@
-//! What is said of a program, and how it becomes Rust, over all the ways its `#[cfg(..)]`s go.
+//! Checks every configuration of a program, and merges the diagnostics and the lowering to Rust.
 //!
 //! ```text
-//! text --+-- where `unix` ------- what is wrong -+- its changes --+--> what is said of the text
-//!        +-- where `not(unix)` -- what is wrong -+- its changes --+--> one Rust for all of them
+//! text --+-- where `unix` ------- diagnostics -+- edits --+--> the diagnostics of the text
+//!        +-- where `not(unix)` -- diagnostics -+- edits --+--> one Rust source for all of them
 //! ```
 //!
-//! Each way is a program of its own, and is looked at as one. What is wrong in one of them is
-//! wrong, and is said with where it is.
+//! Each configuration is checked as a separate program. An error in one of them is an error, and
+//! the diagnostic names the condition.
 //!
-//! A way that is likely to be no program (see [`Doubt`]) is looked at, too. What is wrong there
-//! alone is a warning, which says what the doubt is: who means the way can mend it, and who does
-//! not can say so with a `compile_error!`.
+//! A configuration that is probably invalid (see [`SuspectedError`]) is checked, too. An error that only
+//! such a configuration has is a warning, which states the doubt: fix it if the configuration is
+//! intended, or else reject the configuration with a `compile_error!`.
 //!
-//! What is said here, beside what the checks say:
+//! Diagnostics that this module reports, in addition to those of the checks:
 //!
-//! - [`E0105`](crate::domain::code::RsfxCode::E0105): name the module of what is called, or write
-//!   the function once for each `#[cfg(..)]`.
-//! - [`E0115`](crate::domain::code::RsfxCode::E0115): mend the name that is there twice, or the
+//! - [`E0105`](crate::domain::code::RsfxCode::E0105): qualify the called name with its module, or
+//!   write the function once for each `#[cfg(..)]`.
+//! - [`E0115`](crate::domain::code::RsfxCode::E0115): fix the duplicate definition, or the
 //!   `compile_error!`.
-//! - [`W0406`](crate::domain::code::RsfxCode::W0406): mend the `#[cfg(..)]` of the code, or take
-//!   it out.
+//! - [`W0406`](crate::domain::code::RsfxCode::W0406): fix the `#[cfg(..)]` of the code, or remove
+//!   the code.
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,241 +28,253 @@ use std::fmt;
 use serde::Serialize;
 
 use crate::domain::ast::{About, Diagnostic, Program, Severity};
-use crate::domain::cfg::On;
-use crate::domain::cfg_doubt::{Anywhere, missing};
-use crate::domain::cfg_strip::{Off, strip};
-use crate::domain::cfg_ways::{Doubt, OneWay, Package, Part, Ways, Why, apart, ways};
-use crate::domain::changes::{Changes, Place, Told, merged, told};
+use crate::domain::cfg::CfgSet;
+use crate::domain::cfg_doubt::{AllNames, unresolved_name};
+use crate::domain::cfg_strip::{RemovedLines, strip};
+use crate::domain::cfg_ways::{
+    Configuration, Configurations, Package, PartialCoverage, SuspectedError, Why, configurations,
+    distinguishing_condition,
+};
+use crate::domain::changes::{Changes, PieceEdits, PieceId, edits_of, merged};
 use crate::domain::code::RsfxCode;
 use crate::domain::effect_check::{check_with, effects_declared_twice};
 use crate::domain::symbols::Symbols;
 
-/// So many ways are all looked at.
+/// If there are at most this many configurations, all of them are checked.
 const MOST: usize = 64;
 
-/// What is known of a program.
+/// The result of checking a program.
 #[derive(Debug, Default)]
-pub struct Judged {
-    pub said: Vec<Diagnostic>,
+pub struct CheckResult {
+    pub diagnostics: Vec<Diagnostic>,
     pub changes: Changes,
-    pub looked: Looked,
+    pub coverage: Coverage,
 }
 
-/// How far a program was looked at, where that is not all there is to it.
+/// How many configurations of a program were checked, and which were not.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-pub struct Looked {
-    /// The ways that were looked at.
-    pub ways: usize,
-    /// Said where not every one was looked at.
+pub struct Coverage {
+    /// The number of configurations that were checked.
+    #[serde(rename = "ways")]
+    pub configurations: usize,
+    /// Set if not every configuration was checked.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub part: Option<Part>,
-    /// The ways that were taken for no program.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub left_out: Vec<LeftOut>,
+    pub part: Option<PartialCoverage>,
+    /// The configurations that were treated as invalid.
+    #[serde(rename = "left_out", skip_serializing_if = "Vec::is_empty")]
+    pub excluded: Vec<Excluded>,
 }
 
-/// Ways that were taken for no program, and why.
+/// Configurations that were treated as invalid, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct LeftOut {
+pub struct Excluded {
     #[serde(rename = "where")]
-    pub place: String,
+    pub condition: String,
     pub name: String,
     pub why: Why,
     pub file: Option<String>,
     pub line: usize,
 }
 
-impl Looked {
-    /// What there is to say, a line for each.
+impl Coverage {
+    /// The report, one line for each entry.
     pub fn lines(&self) -> Vec<String> {
-        let mut lines: Vec<String> = self.left_out.iter().map(ToString::to_string).collect();
+        let mut lines: Vec<String> = self.excluded.iter().map(ToString::to_string).collect();
         if let Some(part) = &self.part {
             let how = match part.every_three {
-                true => ": every three of them together",
-                false => ", and not every three of them together",
+                true => ": every combination of three predicates is covered",
+                false => ", but not every combination of three predicates is covered",
             };
-            lines.push(format!("looked at {}{how}", self.how_many(part)));
+            lines.push(format!("checked {}{how}", self.how_many(part)));
         }
         lines
     }
 
-    /// In how many ways, of how many.
-    pub fn how_many(&self, part: &Part) -> String {
-        let ways = self.ways;
+    /// The number of checked configurations, out of how many.
+    pub fn how_many(&self, part: &PartialCoverage) -> String {
+        let configurations = self.configurations;
         match part.of_at_most {
-            Some(count) => format!("{ways} of at most {count} ways the `#[cfg(..)]`s can go"),
-            None => format!("{ways} of more ways the `#[cfg(..)]`s can go than can be counted"),
+            Some(count) => {
+                format!("{configurations} of at most {count} `#[cfg(..)]` configurations")
+            }
+            None => {
+                format!("{configurations} of more `#[cfg(..)]` configurations than can be counted")
+            }
         }
     }
 }
 
-impl fmt::Display for LeftOut {
+impl fmt::Display for Excluded {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let how = how(self.why);
-        let at = at(self.file.as_deref(), self.line);
+        let how = describe(self.why);
+        let at = location(self.file.as_deref(), self.line);
         write!(
             f,
-            "{}: `{}` is {how} ({at}), so that this is taken for no program",
-            self.place, self.name
+            "{}: `{}` is {how} ({at}), so this configuration is treated as invalid",
+            self.condition, self.name
         )
     }
 }
 
-fn how(why: Why) -> &'static str {
+fn describe(why: Why) -> &'static str {
     match why {
-        Why::Twice => "there twice",
-        Why::Missing => "missing",
+        Why::Duplicate => "defined more than once",
+        Why::Unresolved => "unresolved",
     }
 }
 
-fn at(file: Option<&str>, line: usize) -> String {
+fn location(file: Option<&str>, line: usize) -> String {
     match file {
         Some(file) => format!("{file}:{line}"),
         None => format!("line {line}"),
     }
 }
 
-/// What the doubt is, behind what is said of a way that is likely to be no program.
-pub fn doubted(doubt: &Doubt, there: &str) -> String {
+/// The note that follows a diagnostic of a probably invalid configuration.
+pub fn doubt_note(doubt: &SuspectedError, there: &str) -> String {
     format!(
-        "; {there} `{}` is {} ({}), so that it is likely to be no program: say so with a `compile_error!`, or mend this",
+        "; {there} `{}` is {} ({}), so this configuration is probably invalid: reject it with a `compile_error!`, or fix the name",
         doubt.name,
-        how(doubt.why),
-        at(doubt.file.as_deref(), doubt.line),
+        describe(doubt.why),
+        location(doubt.file.as_deref(), doubt.line),
     )
 }
 
-/// Tells whether a way lacks a name that others have.
-pub struct Lacks<'a> {
+/// Finds names that are unresolved in one configuration and defined in another.
+pub struct UnresolvedNames<'a> {
     program: &'a Program,
     package: &'a Package,
-    anywhere: OnceCell<Anywhere>,
+    all_names: OnceCell<AllNames>,
 }
 
-impl<'a> Lacks<'a> {
+impl<'a> UnresolvedNames<'a> {
     pub fn new(program: &'a Program, package: &'a Package) -> Self {
         Self {
             program,
             package,
-            anywhere: OnceCell::new(),
+            all_names: OnceCell::new(),
         }
     }
 
-    /// What is missing in `there`, which is the program in one of its ways.
-    pub fn of(&self, there: &Program) -> Option<Doubt> {
-        let anywhere = self.anywhere.get_or_init(|| Anywhere::of(self.program));
-        missing(there, anywhere, self.package.crates.as_ref())
+    /// The first unresolved name in `stripped`, which is one configuration of the program.
+    pub fn of(&self, stripped: &Program) -> Option<SuspectedError> {
+        let all_names = self.all_names.get_or_init(|| AllNames::of(self.program));
+        unresolved_name(stripped, all_names, self.package.crates.as_ref())
     }
 }
 
-/// One way of a program, as it was looked at.
-pub struct Way {
-    on: Vec<On>,
+/// The result of checking one configuration.
+pub struct Checked {
+    on: Vec<CfgSet>,
     program: Program,
-    off: Off,
-    said: Vec<Diagnostic>,
-    told: BTreeMap<Place, Told>,
-    doubt: OnceCell<Option<Doubt>>,
+    removed: RemovedLines,
+    diagnostics: Vec<Diagnostic>,
+    edits: BTreeMap<PieceId, PieceEdits>,
+    doubt: OnceCell<Option<SuspectedError>>,
 }
 
-/// Looks at some ways, and gives what was seen of each, in their order.
-pub type Each<'a> = &'a dyn Fn(Vec<Vec<On>>, &(dyn Fn(Vec<On>) -> Way + Sync)) -> Vec<Way>;
+/// Checks a list of configurations, and returns the results in the same order.
+pub type CheckAll<'a> =
+    &'a dyn Fn(Vec<Vec<CfgSet>>, &(dyn Fn(Vec<CfgSet>) -> Checked + Sync)) -> Vec<Checked>;
 
-/// One after the other.
+/// Checks them sequentially.
 #[cfg(test)]
-pub fn in_turn(all: Vec<Vec<On>>, look: &(dyn Fn(Vec<On>) -> Way + Sync)) -> Vec<Way> {
-    all.into_iter().map(look).collect()
+pub fn in_turn(
+    all: Vec<Vec<CfgSet>>,
+    check: &(dyn Fn(Vec<CfgSet>) -> Checked + Sync),
+) -> Vec<Checked> {
+    all.into_iter().map(check).collect()
 }
 
-/// Every `#[cfg(..)]` says the same in all of `on`.
-fn look(program: &Program, on: Vec<On>) -> Way {
+/// Every `#[cfg(..)]` has the same value in all of `on`.
+fn check_configuration(program: &Program, on: Vec<CfgSet>) -> Checked {
     let first = on.first().cloned().unwrap_or_default();
-    let (there, off) = strip(program, &first);
-    let symbols = Symbols::of(&there);
-    Way {
-        said: check_with(&there, &symbols),
-        told: told(program, &there, Some(&first), &symbols),
+    let (stripped, removed) = strip(program, &first);
+    let symbols = Symbols::of(&stripped);
+    Checked {
+        diagnostics: check_with(&stripped, &symbols),
+        edits: edits_of(program, &stripped, Some(&first), &symbols),
         doubt: OnceCell::new(),
         on,
-        program: there,
-        off,
+        program: stripped,
+        removed,
     }
 }
 
-/// Look at every way of a program. Where two declarations stand for one effect, that is all that
-/// is said: what would be said of effects that are mixed up is not to be trusted.
-pub fn judge(program: &Program, package: &Package, each: Each<'_>) -> Judged {
-    let as_written = |said: Option<Vec<Diagnostic>>| {
+/// Checks every configuration of a program. If two declarations define one effect, only that is
+/// reported: other diagnostics about conflated effects would be unreliable.
+pub fn judge(program: &Program, package: &Package, check_all: CheckAll<'_>) -> CheckResult {
+    let as_written = |diagnostics: Option<Vec<Diagnostic>>| {
         let symbols = Symbols::of(program);
-        Judged {
-            said: said.unwrap_or_else(|| check_with(program, &symbols)),
+        CheckResult {
+            diagnostics: diagnostics.unwrap_or_else(|| check_with(program, &symbols)),
             changes: Changes::of(program, &symbols),
-            looked: Looked {
-                ways: 1,
-                ..Looked::default()
+            coverage: Coverage {
+                configurations: 1,
+                ..Coverage::default()
             },
         }
     };
-    let twice = effects_declared_twice(program);
-    if !twice.is_empty() {
-        return as_written(Some(twice));
+    let duplicates = effects_declared_twice(program);
+    if !duplicates.is_empty() {
+        return as_written(Some(duplicates));
     }
-    let Some(chosen) = ways(program, package, MOST) else {
+    let Some(chosen) = configurations(program, package, MOST) else {
         return as_written(None);
     };
     if chosen.all.is_empty() {
-        return as_written(Some(vec![no_program(&chosen)]));
+        return as_written(Some(vec![no_valid_configuration(&chosen)]));
     }
-    let left_out = chosen.twice.into_iter().filter_map(|one| {
-        Some(LeftOut {
-            place: one.place?,
+    let excluded = chosen.duplicates.into_iter().filter_map(|one| {
+        Some(Excluded {
+            condition: one.condition?,
             name: one.name,
-            why: Why::Twice,
+            why: Why::Duplicate,
             file: one.file,
             line: one.line,
         })
     });
-    let mut looked = Looked {
-        ways: chosen.all.len(),
+    let mut coverage = Coverage {
+        configurations: chosen.all.len(),
         part: chosen.part,
-        left_out: left_out.collect(),
+        excluded: excluded.collect(),
     };
     let all = chosen
         .all
         .into_iter()
-        .map(|OneWay { on, doubt }| (on, doubt));
-    let (all, doubts): (Vec<Vec<On>>, Vec<Option<Doubt>>) = all.unzip();
-    let ways = each(all, &|on| look(program, on));
-    for (way, doubt) in ways.iter().zip(doubts) {
+        .map(|Configuration { on, doubt }| (on, doubt));
+    let (all, doubts): (Vec<Vec<CfgSet>>, Vec<Option<SuspectedError>>) = all.unzip();
+    let checked = check_all(all, &|on| check_configuration(program, on));
+    for (config, doubt) in checked.iter().zip(doubts) {
         if doubt.is_some() {
-            let _ = way.doubt.set(doubt);
+            let _ = config.doubt.set(doubt);
         }
     }
-    let joined = Joined {
+    let merge = Merge {
         program,
-        ways,
-        lacks: Lacks::new(program, package),
-        is_sure: looked.part.as_ref().is_none_or(|part| part.every_three),
+        checked,
+        unresolved: UnresolvedNames::new(program, package),
+        is_exhaustive: coverage.part.as_ref().is_none_or(|part| part.every_three),
     };
-    let mut said = joined.said();
-    let (changes, torn) = joined.changes(&mut looked);
-    // What is wrong already may be why.
-    if !said.iter().any(Diagnostic::is_error) {
-        said.extend(torn);
+    let mut diagnostics = merge.diagnostics();
+    let (changes, conflicts) = merge.changes(&mut coverage);
+    // An existing error may be the cause of the conflict.
+    if !diagnostics.iter().any(Diagnostic::is_error) {
+        diagnostics.extend(conflicts);
     }
-    Judged {
-        said,
+    CheckResult {
+        diagnostics,
         changes,
-        looked,
+        coverage,
     }
 }
 
-/// What is said of a text that is no program anywhere, so that there is nothing to look at.
-fn no_program(chosen: &Ways) -> Diagnostic {
-    let twice = chosen.twice.first();
-    let (file, line, why) = match (&chosen.refused, twice) {
+/// The diagnostic for a program with no valid configuration, of which nothing is checked.
+fn no_valid_configuration(chosen: &Configurations) -> Diagnostic {
+    let duplicate = chosen.duplicates.first();
+    let (file, line, why) = match (&chosen.compile_error, duplicate) {
         (_, Some(one)) => {
-            let why = format!(" (`{}` is there twice)", one.name);
+            let why = format!(" (duplicate definition of `{}`)", one.name);
             (&one.file, one.line, why)
         }
         (Some((file, line)), None) => (file, *line, " (see this `compile_error!`)".to_string()),
@@ -270,147 +282,157 @@ fn no_program(chosen: &Ways) -> Diagnostic {
     };
     let found = match chosen.part.as_ref().is_none_or(|part| part.every_three) {
         true => {
-            "no target that rustc knows, and no choice of the other `#[cfg(..)]`s, gives a program"
+            "no target known to rustc, with any setting of the other `#[cfg(..)]` predicates, gives a valid configuration"
         }
-        false => "no way the `#[cfg(..)]`s can go was found that gives a program",
+        false => "found no valid `#[cfg(..)]` configuration",
     };
-    let message = format!("{found}{why}: nothing was looked at");
+    let message = format!("{found}{why}: nothing was checked");
     Diagnostic::new(RsfxCode::E0115, message, line).in_file(file.as_deref())
 }
 
-/// The ways of a program that are put together.
-struct Joined<'a> {
+/// The checked configurations of a program, to be merged.
+struct Merge<'a> {
     program: &'a Program,
-    ways: Vec<Way>,
-    lacks: Lacks<'a>,
-    /// Whether code that none of the ways has is known to be in none at all.
-    is_sure: bool,
+    checked: Vec<Checked>,
+    unresolved: UnresolvedNames<'a>,
+    /// Whether code that no checked configuration contains is known to be in no configuration.
+    is_exhaustive: bool,
 }
 
-impl Joined<'_> {
-    /// Why a way is likely to be no program.
-    fn doubt(&self, way: &Way) -> Option<Doubt> {
-        way.doubt
-            .get_or_init(|| self.lacks.of(&way.program))
+impl Merge<'_> {
+    /// Why a configuration is probably invalid.
+    fn doubt(&self, config: &Checked) -> Option<SuspectedError> {
+        config
+            .doubt
+            .get_or_init(|| self.unresolved.of(&config.program))
             .clone()
     }
 
-    /// Where these ways are, of those.
-    fn place(these: &[&Way], those: &[&Way]) -> Option<String> {
+    /// The condition that distinguishes `these` configurations from `those`.
+    fn condition(these: &[&Checked], those: &[&Checked]) -> Option<String> {
         let [these, those] =
-            [these, those].map(|all| all.iter().flat_map(|way| &way.on).collect::<Vec<_>>());
-        apart(&these, &those)
+            [these, those].map(|all| all.iter().flat_map(|config| &config.on).collect::<Vec<_>>());
+        distinguishing_condition(&these, &those)
     }
 
-    fn said(&self) -> Vec<Diagnostic> {
+    fn diagnostics(&self) -> Vec<Diagnostic> {
         let mut out: Vec<Diagnostic> = Vec::new();
         let mut seen: Vec<&Diagnostic> = Vec::new();
-        for one in self.ways.iter().flat_map(|way| &way.said) {
+        for one in self.checked.iter().flat_map(|config| &config.diagnostics) {
             if !seen.contains(&one) {
                 seen.push(one);
-                out.extend(self.of_all(one));
+                out.extend(self.merge_diagnostic(one));
             }
         }
-        out.extend(self.never_there());
+        out.extend(self.unreachable_code());
         out
     }
 
-    /// What a diagnostic of some way says of the program.
-    fn of_all(&self, one: &Diagnostic) -> Option<Diagnostic> {
-        let there = self.ways.iter().filter(|way| !way.off.has(one));
-        let (these, those): (Vec<&Way>, Vec<&Way>) = there.partition(|way| way.said.contains(one));
-        let place = Self::place(&these, &those);
+    /// Turns a diagnostic of one configuration into a diagnostic of the program.
+    fn merge_diagnostic(&self, one: &Diagnostic) -> Option<Diagnostic> {
+        let present = self
+            .checked
+            .iter()
+            .filter(|config| !config.removed.contains(one));
+        let (these, those): (Vec<&Checked>, Vec<&Checked>) =
+            present.partition(|config| config.diagnostics.contains(one));
+        let condition = Self::condition(&these, &those);
         let mut one = one.clone();
         match one.about {
-            About::Need if place.is_some() => return None,
-            About::Name if place.is_some() => one.severity = Severity::Warning,
+            About::Unused if condition.is_some() => return None,
+            About::Name if condition.is_some() => one.severity = Severity::Warning,
             _ => {}
         }
-        if let Some(place) = &place {
-            one.message.push_str(&format!(" ({place})"));
+        if let Some(condition) = &condition {
+            one.message.push_str(&format!(" ({condition})"));
         }
         if one.is_error() {
-            let doubts: Option<Vec<Doubt>> = these.iter().map(|way| self.doubt(way)).collect();
+            let doubts: Option<Vec<SuspectedError>> =
+                these.iter().map(|config| self.doubt(config)).collect();
             if let Some(doubt) = doubts.and_then(|all| all.into_iter().next()) {
                 one.severity = Severity::Warning;
-                let there = place.map_or("wherever this is,", |_| "there");
-                one.message.push_str(&doubted(&doubt, there));
+                let there = condition.map_or("in every configuration with this code,", |_| "there");
+                one.message.push_str(&doubt_note(&doubt, there));
             }
         }
         Some(one)
     }
 
-    /// The code that is in no way at all.
-    fn never_there(&self) -> Vec<Diagnostic> {
-        // What is in no way is not in the first.
-        let first = self.ways.iter().take(1);
-        let gone = first.flat_map(|way| way.off.iter());
-        let never = gone.filter(|lines| {
-            lines.asked.is_some() && self.ways.iter().all(|way| way.off.has_lines(lines))
+    /// Warns about code that no configuration contains.
+    fn unreachable_code(&self) -> Vec<Diagnostic> {
+        // Code that is in no configuration is not in the first one.
+        let first = self.checked.iter().take(1);
+        let removed = first.flat_map(|config| config.removed.iter());
+        let never = removed.filter(|lines| {
+            lines.own_cfg.is_some()
+                && self
+                    .checked
+                    .iter()
+                    .all(|config| config.removed.contains_range(lines))
         });
         let mut out: Vec<Diagnostic> = Vec::new();
         for lines in never {
-            let message = match self.is_sure {
+            let message = match self.is_exhaustive {
                 true => {
-                    "no target that rustc knows, and no choice of the other `#[cfg(..)]`s, gives a program with this code: it is not looked at"
+                    "no target known to rustc, with any setting of the other `#[cfg(..)]` predicates, gives a valid configuration with this code: it is not checked"
                 }
                 false => {
-                    "no way the `#[cfg(..)]`s can go was found that gives a program with this code: it is not looked at"
+                    "found no valid `#[cfg(..)]` configuration with this code: it is not checked"
                 }
             };
-            let said = Diagnostic::new(RsfxCode::W0406, message, lines.first);
-            let said = said.in_file(lines.file.as_deref());
-            if !out.contains(&said) {
-                out.push(said);
+            let warning = Diagnostic::new(RsfxCode::W0406, message, lines.first);
+            let warning = warning.in_file(lines.file.as_deref());
+            if !out.contains(&warning) {
+                out.push(warning);
             }
         }
         out
     }
 
-    fn changes(&self, looked: &mut Looked) -> (Changes, Vec<Diagnostic>) {
-        let told: Vec<_> = self.ways.iter().map(|way| &way.told).collect();
-        let mut yielded = BTreeSet::new();
-        let (changes, torn) = merged(
+    fn changes(&self, coverage: &mut Coverage) -> (Changes, Vec<Diagnostic>) {
+        let edits: Vec<_> = self.checked.iter().map(|config| &config.edits).collect();
+        let mut overridden = BTreeSet::new();
+        let (changes, conflicts) = merged(
             self.program,
-            &told,
-            &|at| self.doubt(&self.ways[at]).is_some(),
+            &edits,
+            &|at| self.doubt(&self.checked[at]).is_some(),
             &mut |at| {
-                yielded.insert(at);
+                overridden.insert(at);
             },
         );
-        // What Rust there is for these ways is not known to be right.
-        let mut by_doubt: Vec<(Doubt, Vec<&Way>)> = Vec::new();
-        for way in yielded.into_iter().map(|at| &self.ways[at]) {
-            let Some(doubt) = self.doubt(way) else {
+        // The generated Rust is not known to be correct for these configurations.
+        let mut by_doubt: Vec<(SuspectedError, Vec<&Checked>)> = Vec::new();
+        for config in overridden.into_iter().map(|at| &self.checked[at]) {
+            let Some(doubt) = self.doubt(config) else {
                 continue;
             };
             match by_doubt.iter_mut().find(|(other, _)| *other == doubt) {
-                Some((_, ways)) => ways.push(way),
-                None => by_doubt.push((doubt, vec![way])),
+                Some((_, same)) => same.push(config),
+                None => by_doubt.push((doubt, vec![config])),
             }
         }
         for (doubt, these) in by_doubt {
-            let is_other = |way: &&Way| !these.iter().any(|one| std::ptr::eq(*one, *way));
-            let those: Vec<&Way> = self.ways.iter().filter(is_other).collect();
-            looked.left_out.push(LeftOut {
-                place: Self::place(&these, &those).unwrap_or_default(),
+            let is_other = |config: &&Checked| !these.iter().any(|one| std::ptr::eq(*one, *config));
+            let those: Vec<&Checked> = self.checked.iter().filter(is_other).collect();
+            coverage.excluded.push(Excluded {
+                condition: Self::condition(&these, &those).unwrap_or_default(),
                 name: doubt.name,
                 why: doubt.why,
                 file: doubt.file,
                 line: doubt.line,
             });
         }
-        let torn = torn.into_iter().map(|one| {
+        let errors = conflicts.into_iter().map(|one| {
             let what = match one.name.as_str() {
                 "" => "this code".to_string(),
                 name => format!("function `{name}`"),
             };
             let message = format!(
-                "{what}: what a name in it stands for hangs on a `#[cfg(..)]`, and no one text in Rust fits every case; name its module, or write the function once for each"
+                "{what}: a name in it resolves differently depending on `#[cfg(..)]`, and no single Rust source is correct for every configuration; qualify the name with its module, or write the function once for each configuration"
             );
             Diagnostic::new(RsfxCode::E0105, message, one.line).in_file(one.file.as_deref())
         });
-        (changes, torn.collect())
+        (changes, errors.collect())
     }
 }
 
@@ -425,15 +447,15 @@ mod tests {
     use crate::domain::lower::lower_to_rust;
     use crate::domain::parser::parse_program;
 
-    fn judged(text: &str) -> (Program, Judged) {
+    fn judged(text: &str) -> (Program, CheckResult) {
         let program = parse_program(text).unwrap_or_else(|error| panic!("{error}\n{text}"));
         let judged = judge(&program, &Package::default(), &in_turn);
         (program, judged)
     }
 
-    // ---- one text, and what it is in each way, with nothing of rsfx in between ----
+    // ---- the merged result against each configuration alone, without rsfx in between ----
 
-    /// Some lines, or some that stand behind a `#[cfg(..)]` on a line before them.
+    /// Lines of source, or nodes under a `#[cfg(..)]` on the preceding line.
     enum Node {
         Text(String),
         Where(&'static str, Vec<Node>),
@@ -443,11 +465,11 @@ mod tests {
         Node::Text(line.into())
     }
 
-    /// The text: as it is written, or of what is there on one way with every line where it was.
-    fn write(nodes: &[Node], on: Option<&On>, is_there: bool, out: &mut String) {
+    /// Writes the source: the full text, or one configuration of it with every line in place.
+    fn write(nodes: &[Node], on: Option<&CfgSet>, is_enabled: bool, out: &mut String) {
         for node in nodes {
             match node {
-                Node::Text(text) if is_there => out.push_str(&format!("{text}\n")),
+                Node::Text(text) if is_enabled => out.push_str(&format!("{text}\n")),
                 Node::Text(text) => out.push_str(&"\n".repeat(text.matches('\n').count() + 1)),
                 Node::Where(pred, nodes) => {
                     let holds = on.is_none_or(|on| holds(&syn::parse_str(pred).unwrap(), on));
@@ -455,13 +477,13 @@ mod tests {
                         None => out.push_str(&format!("#[cfg({pred})]\n")),
                         Some(_) => out.push('\n'),
                     }
-                    write(nodes, on, is_there && holds, out);
+                    write(nodes, on, is_enabled && holds, out);
                 }
             }
         }
     }
 
-    fn holds(pred: &syn::Meta, on: &On) -> bool {
+    fn holds(pred: &syn::Meta, on: &CfgSet) -> bool {
         let read = |list: &syn::MetaList| {
             let all = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
             list.parse_args_with(all).unwrap()
@@ -491,24 +513,24 @@ mod tests {
         path.get_ident().unwrap().to_string()
     }
 
-    /// Takes out of some Rust what is not there on one way, as rustc does.
-    struct Taker<'a>(&'a On);
+    /// Removes from Rust what a configuration removes, as rustc does.
+    struct CfgRemover<'a>(&'a CfgSet);
 
-    impl Taker<'_> {
-        fn is_there(&self, attrs: &mut Vec<syn::Attribute>) -> bool {
-            let mut is_there = true;
+    impl CfgRemover<'_> {
+        fn is_enabled(&self, attrs: &mut Vec<syn::Attribute>) -> bool {
+            let mut is_enabled = true;
             attrs.retain(|attr| {
                 let is_cfg = attr.path().is_ident("cfg");
                 if is_cfg {
-                    is_there &= holds(&attr.parse_args().unwrap(), self.0);
+                    is_enabled &= holds(&attr.parse_args().unwrap(), self.0);
                 }
                 !is_cfg
             });
-            is_there
+            is_enabled
         }
 
         fn has_item(&self, item: &mut syn::Item) -> bool {
-            self.is_there(match item {
+            self.is_enabled(match item {
                 syn::Item::Const(item) => &mut item.attrs,
                 syn::Item::Fn(item) => &mut item.attrs,
                 syn::Item::Impl(item) => &mut item.attrs,
@@ -521,7 +543,7 @@ mod tests {
         }
 
         fn has_stmt(&self, stmt: &mut syn::Stmt) -> bool {
-            self.is_there(match stmt {
+            self.is_enabled(match stmt {
                 syn::Stmt::Local(local) => &mut local.attrs,
                 syn::Stmt::Item(item) => return self.has_item(item),
                 syn::Stmt::Macro(mac) => &mut mac.attrs,
@@ -535,7 +557,7 @@ mod tests {
         }
     }
 
-    impl VisitMut for Taker<'_> {
+    impl VisitMut for CfgRemover<'_> {
         fn visit_file_mut(&mut self, file: &mut syn::File) {
             file.items.retain_mut(|item| self.has_item(item));
             visit_mut::visit_file_mut(self, file);
@@ -550,7 +572,7 @@ mod tests {
 
         fn visit_item_impl_mut(&mut self, item: &mut syn::ItemImpl) {
             item.items.retain_mut(|one| match one {
-                syn::ImplItem::Fn(method) => self.is_there(&mut method.attrs),
+                syn::ImplItem::Fn(method) => self.is_enabled(&mut method.attrs),
                 _ => panic!("a member that none of the programs has"),
             });
             visit_mut::visit_item_impl_mut(self, item);
@@ -562,21 +584,21 @@ mod tests {
         }
 
         fn visit_expr_match_mut(&mut self, expr: &mut syn::ExprMatch) {
-            expr.arms.retain_mut(|arm| self.is_there(&mut arm.attrs));
+            expr.arms.retain_mut(|arm| self.is_enabled(&mut arm.attrs));
             visit_mut::visit_expr_match_mut(self, expr);
         }
     }
 
-    /// Rust as rustc has it on one way, without what is only written.
-    fn taken(rust: &str, on: &On) -> String {
+    /// The Rust as rustc sees it in one configuration, without formatting differences.
+    fn expand_cfg(rust: &str, on: &CfgSet) -> String {
         let mut file = syn::parse_file(rust).unwrap_or_else(|error| panic!("{error}\n{rust}"));
-        Taker(on).visit_file_mut(&mut file);
+        CfgRemover(on).visit_file_mut(&mut file);
         quote::quote!(#file).to_string()
     }
 
-    // ---- programs of which each way is one that rustc takes ----
+    // ---- programs whose every configuration rustc accepts ----
 
-    /// Of two predicates one holds, and never both.
+    /// Exactly one predicate of each pair is true.
     const PAIRS: [(&str, &str); 6] = [
         ("unix", "not(unix)"),
         ("windows", "not(windows)"),
@@ -615,7 +637,7 @@ pub mod clock { use crate::Clk; pub fn run() -> u64 with { Clk } { Clk::now() } 
             all[self.roll(all.len())]
         }
 
-        /// One of two that are never there together, each in its turn first.
+        /// Two mutually exclusive alternatives, in random order.
         fn either(&mut self, one: Vec<Node>, other: Vec<Node>) -> [Node; 2] {
             let (a, b) = self.of(&PAIRS);
             let mut both = [Node::Where(a, one), Node::Where(b, other)];
@@ -626,7 +648,8 @@ pub mod clock { use crate::Clk; pub fn run() -> u64 with { Clk } { Clk::now() } 
         }
 
         fn effects(&mut self) -> &'static str {
-            // Mostly all that may be needed: what is wrong hides how the Rust is made.
+            // Mostly every effect that may be needed: an error would hide how the Rust is
+            // generated.
             match self.roll(12) {
                 0 => "",
                 1 => " with { mut Log }",
@@ -636,7 +659,7 @@ pub mod clock { use crate::Clk; pub fn run() -> u64 with { Clk } { Clk::now() } 
         }
     }
 
-    /// A function that says in many ways what another gives.
+    /// A function body that uses the result of a call in different forms.
     fn body(dice: &mut Dice, call: &str) -> Vec<Node> {
         let other = format!("{}::run()", dice.of(&MODULES));
         let mut out = Vec::new();
@@ -733,8 +756,8 @@ pub mod clock { use crate::Clk; pub fn run() -> u64 with { Clk } { Clk::now() } 
         out
     }
 
-    /// Every way the predicates of these programs go: a target, a feature, and a test or none.
-    fn every_way() -> Vec<On> {
+    /// Every configuration of these programs: a target, a feature, and `test` or not.
+    fn all_configurations() -> Vec<CfgSet> {
         let mut out = Vec::new();
         for target in [Some("unix"), Some("windows"), None] {
             for bits in 0..4 {
@@ -747,27 +770,27 @@ pub mod clock { use crate::Clk; pub fn run() -> u64 with { Clk } { Clk::now() } 
         out
     }
 
-    fn errors(judged: &Judged) -> BTreeSet<(usize, String)> {
-        let errors = judged.said.iter().filter(|one| one.is_error());
+    fn errors(judged: &CheckResult) -> BTreeSet<(usize, String)> {
+        let errors = judged.diagnostics.iter().filter(|one| one.is_error());
         errors.map(|one| (one.line, one.code.to_string())).collect()
     }
 
-    /// What came of one random program.
+    /// The outcome for one random program.
     #[derive(PartialEq)]
-    enum Came {
-        /// Rust that is right on every way.
-        Made,
-        /// What is wrong on some way.
-        Wrong,
-        /// There is no one text for its ways.
-        Torn,
+    enum Outcome {
+        /// The generated Rust is correct in every configuration.
+        Lowered,
+        /// Some configuration has an error.
+        Rejected,
+        /// No single Rust source is correct for every configuration.
+        Conflict,
     }
 
-    fn compared(seed: u64) -> Came {
+    fn compared(seed: u64) -> Outcome {
         let nodes = program(&mut Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)));
         let mut whole = String::new();
         write(&nodes, None, true, &mut whole);
-        let alone = every_way().into_iter().map(|on| {
+        let alone = all_configurations().into_iter().map(|on| {
             let mut text = String::new();
             write(&nodes, Some(&on), true, &mut text);
             let (program, judged) = judged(&text);
@@ -777,45 +800,49 @@ pub mod clock { use crate::Clk; pub fn run() -> u64 with { Clk } { Clk::now() } 
         let right: BTreeSet<_> = alone.iter().flat_map(|(_, _, one)| errors(one)).collect();
 
         let (program, judged) = judged(&whole);
-        let mut said = errors(&judged);
-        assert!(judged.looked.left_out.is_empty(), "seed {seed}:\n{whole}");
-        if right.is_empty() && !said.is_empty() {
-            said.retain(|(_, code)| *code != RsfxCode::E0105.as_str());
-            assert!(said.is_empty(), "seed {seed}: {said:?}\n{whole}");
-            return Came::Torn;
+        let mut diagnostics = errors(&judged);
+        assert!(judged.coverage.excluded.is_empty(), "seed {seed}:\n{whole}");
+        if right.is_empty() && !diagnostics.is_empty() {
+            diagnostics.retain(|(_, code)| *code != RsfxCode::E0105.as_str());
+            assert!(
+                diagnostics.is_empty(),
+                "seed {seed}: {diagnostics:?}\n{whole}"
+            );
+            return Outcome::Conflict;
         }
-        assert_eq!(said, right, "seed {seed}:\n{whole}");
+        assert_eq!(diagnostics, right, "seed {seed}:\n{whole}");
         if !right.is_empty() {
-            return Came::Wrong;
+            return Outcome::Rejected;
         }
         let rust = lower_to_rust(&program, &judged.changes).code;
         for (on, program, judged) in &alone {
             let own = lower_to_rust(program, &judged.changes).code;
             assert_eq!(
-                taken(&rust, on),
-                taken(&own, on),
-                "seed {seed}, on {on:?}:\n{whole}\nbecomes\n{rust}"
+                expand_cfg(&rust, on),
+                expand_cfg(&own, on),
+                "seed {seed}, on {on:?}:\n{whole}\nlowered to\n{rust}"
             );
         }
-        Came::Made
+        Outcome::Lowered
     }
 
     #[test]
-    fn every_way_is_judged_and_made_as_if_it_were_all_there_is() {
+    fn merged_checking_and_lowering_match_each_configuration_alone() {
         const PROGRAMS: u64 = 96;
         const THREADS: u64 = 8;
-        let all: Vec<Came> = std::thread::scope(|scope| {
+        let all: Vec<Outcome> = std::thread::scope(|scope| {
             let part = |first| (first..PROGRAMS).step_by(THREADS as usize).map(compared);
             let parts = (0..THREADS).map(|first| scope.spawn(move || part(first).collect()));
-            let parts: Vec<std::thread::ScopedJoinHandle<'_, Vec<Came>>> = parts.collect();
+            let parts: Vec<std::thread::ScopedJoinHandle<'_, Vec<Outcome>>> = parts.collect();
             let parts = parts.into_iter().map(|part| part.join().unwrap());
             parts.flatten().collect()
         });
-        let [made, wrong, torn] = [Came::Made, Came::Wrong, Came::Torn]
-            .map(|came| all.iter().filter(|one| **one == came).count());
+        let [lowered, rejected, conflicts] =
+            [Outcome::Lowered, Outcome::Rejected, Outcome::Conflict]
+                .map(|outcome| all.iter().filter(|one| **one == outcome).count());
         assert!(
-            made > 20 && wrong > 20 && torn > 5,
-            "{made} made, {wrong} wrong, {torn} torn"
+            lowered > 20 && rejected > 20 && conflicts > 5,
+            "{lowered} lowered, {rejected} rejected, {conflicts} conflicts"
         );
     }
 }

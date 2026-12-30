@@ -1,11 +1,11 @@
-//! `#[linear]` structs through `rsfx check` and `rsfx run`: rsfx says what is lost, and rustc what
-//! is used twice.
+//! `#[linear]` structs through `rsfx check` and `rsfx run`: rsfx reports values that are never
+//! consumed, and rustc reports values that are used twice.
 
 use std::path::Path;
 use std::process::Command;
 
-/// What `rsfx <command>` says of a program.
-fn said_by(command: &str, name: &str, program: &str) -> String {
+/// Runs `rsfx <command>` on a program and returns its output.
+fn run_rsfx(command: &str, name: &str, program: &str) -> String {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("linear")
         .join(name);
@@ -19,11 +19,12 @@ fn said_by(command: &str, name: &str, program: &str) -> String {
     String::from_utf8([out.stdout, out.stderr].concat()).unwrap()
 }
 
-/// `struct P;`, which is taken apart by its name alone, and `struct B {}`, which is not.
-const UNIT: &str = "#[linear]\npub struct P;\n#[linear]\npub struct B {}\nmod m { #[linear] pub struct Q; }\nuse m::Q as R;\n";
+/// `struct P;`, which its name alone destructures as a pattern, and `struct B {}`, which it does
+/// not.
+const UNIT_STRUCTS: &str = "#[linear]\npub struct P;\n#[linear]\npub struct B {}\nmod m { #[linear] pub struct Q; }\nuse m::Q as R;\n";
 
 #[test]
-fn the_name_of_a_unit_struct_takes_it_apart() {
+fn a_unit_struct_name_pattern_destructures_it() {
     for (at, code) in [
         "fn f(x: P) { let P = x; }",
         "fn f(x: P) { match x { P => {} } }",
@@ -37,16 +38,16 @@ fn the_name_of_a_unit_struct_takes_it_apart() {
     .iter()
     .enumerate()
     {
-        let program = format!("{UNIT}{code}\nfn main() {{}}\n");
-        let said = said_by("check", &format!("unit-{at}"), &program);
-        assert_eq!(said, "OK\n", "{code}");
+        let program = format!("{UNIT_STRUCTS}{code}\nfn main() {{}}\n");
+        let output = run_rsfx("check", &format!("unit-{at}"), &program);
+        assert_eq!(output, "OK\n", "{code}");
     }
 }
 
 #[test]
-fn a_struct_taken_apart_in_a_pattern_leaves_nothing_on_the_other_way() {
+fn a_refutable_destructure_must_leave_no_linear_value_unconsumed() {
     let program = "#[linear]\npub struct T { id: u64 }\n#[linear]\npub struct S(u64);\n";
-    for (at, (code, is_fine)) in [
+    for (at, (code, is_accepted)) in [
         (
             "fn f(x: Option<T>) -> u64 { if let Some(T { id }) = x { id } else { 0 } }",
             true,
@@ -59,7 +60,7 @@ fn a_struct_taken_apart_in_a_pattern_leaves_nothing_on_the_other_way() {
             "fn f(x: Option<S>) -> u64 { match x { Some(S(n)) => n, _ => 0 } }",
             true,
         ),
-        // Another number is still in it.
+        // Values with another number are not destructured.
         (
             "fn f(x: Option<T>) { if let Some(T { id: 0 }) = x {} }",
             false,
@@ -73,19 +74,19 @@ fn a_struct_taken_apart_in_a_pattern_leaves_nothing_on_the_other_way() {
     .enumerate()
     {
         let program = format!("{program}{code}\nfn main() {{}}\n");
-        let said = said_by("check", &format!("way-{at}"), &program);
-        assert_eq!(said == "OK\n", *is_fine, "{code}: {said}");
+        let output = run_rsfx("check", &format!("way-{at}"), &program);
+        assert_eq!(output == "OK\n", *is_accepted, "{code}: {output}");
         assert!(
-            *is_fine || said.contains("error[E0201] main.rsfx:5: "),
-            "{code}: {said}"
+            *is_accepted || output.contains("error[E0201] main.rsfx:5: "),
+            "{code}: {output}"
         );
     }
 }
 
 #[test]
-fn another_name_binds_a_linear_value_and_does_not_take_it_apart() {
+fn a_binding_pattern_does_not_destructure_a_linear_value() {
     for (at, (code, name)) in [
-        // A new variable for Rust, too: a struct with braces is no value.
+        // A new variable in Rust, too: the name of a struct with braces is not a constant.
         ("fn f(x: B) { let B = x; }", "`B: B`"),
         ("fn f(x: P) { let p = x; }", "`p: P`"),
         ("fn f(x: P) { let P @ _ = x; }", "`P: P`"),
@@ -94,21 +95,22 @@ fn another_name_binds_a_linear_value_and_does_not_take_it_apart() {
     .iter()
     .enumerate()
     {
-        let program = format!("{UNIT}{code}\nfn main() {{}}\n");
-        let said = said_by("check", &format!("name-{at}"), &program);
+        let program = format!("{UNIT_STRUCTS}{code}\nfn main() {{}}\n");
+        let output = run_rsfx("check", &format!("name-{at}"), &program);
         assert!(
-            said.starts_with("error[E0201] main.rsfx:7: ") && said.contains(name),
-            "{code}: {said}"
+            output.starts_with("error[E0201] main.rsfx:7: ") && output.contains(name),
+            "{code}: {output}"
         );
     }
 }
 
-/// A linear struct whose field is `Copy`, one with nothing to bind, and one that holds another.
-const TWICE: &str = "#[linear]\npub struct T { id: u64 }\n#[linear]\npub struct G(std::marker::PhantomData<u8>);\npub struct H { g: G }\nfn eat(t: T) -> u64 { let T { id } = t; id }\nfn done(g: G) { let G(_) = g; }\npub trait Go { const N: fn(T) -> u64 = eat; fn go(&self, t: T) -> u64; }\npub struct A;\n#[linear]\npub struct U;\nfn end(u: U) { let U = u; }\n";
+/// A linear struct whose field is `Copy`, one with nothing to bind, and a struct that holds
+/// another.
+const CONSUME_PRELUDE: &str = "#[linear]\npub struct T { id: u64 }\n#[linear]\npub struct G(std::marker::PhantomData<u8>);\npub struct H { g: G }\nfn eat(t: T) -> u64 { let T { id } = t; id }\nfn done(g: G) { let G(_) = g; }\npub trait Go { const N: fn(T) -> u64 = eat; fn go(&self, t: T) -> u64; }\npub struct A;\n#[linear]\npub struct U;\nfn end(u: U) { let U = u; }\n";
 
-/// Rust moves nothing where a pattern binds only what is `Copy`, and would let each of these pass.
+/// Rust moves nothing when a pattern binds only `Copy` values, and would accept each of these.
 #[test]
-fn a_linear_struct_taken_apart_is_used_up() {
+fn destructuring_consumes_a_linear_struct() {
     for (at, code) in [
         "fn f(t: T) -> u64 { let T { id } = t; eat(t) + id }",
         "fn f(t: T) -> u64 { let T { id } = t; let T { id: j } = t; id + j }",
@@ -126,10 +128,10 @@ fn a_linear_struct_taken_apart_is_used_up() {
         "fn f(u: U) { match u { U => end(u) } }",
         "fn f(b: Box<T>) -> u64 { let T { id } = *b; eat(*b) + id }",
         "fn f(t: T) -> u64 { let T { id } = t else { return 0 }; eat(t) + id }",
-        // No statement starts with these.
+        // The `match` or `if let` does not start a statement.
         "fn f(t: T) -> u64 { 1 + match t { T { id } => eat(t) + id } }",
         "fn f(t: T) -> u64 { if false { 0 } else if let T { id } = t { eat(t) + id } else { 1 } }",
-        // Rust that rsfx passes on.
+        // Items that rsfx passes through as plain Rust.
         "impl Go for A { fn go(&self, t: T) -> u64 { let T { id } = t; eat(t) + id } }",
         "pub trait Has { fn has(&self, t: T) -> u64 { let T { id } = t; eat(t) + id } }",
         "#[effect]\npub trait Port { fn port(&self, t: T) -> u64 { let T { id } = t; eat(t) + id } }",
@@ -137,7 +139,7 @@ fn a_linear_struct_taken_apart_is_used_up() {
         "impl Go for A { const N: fn(T) -> u64 = |t| { let T { id } = t; eat(t) + id }; fn go(&self, t: T) -> u64 { eat(t) } }",
         "impl Go for A { const N: fn(T) -> u64 = |t| { let T { id } = t; eat(t) + id }; fn go(&self, t: T) -> u64 with {} { eat(t) } }",
         "fn f() { fn inner(t: T) -> u64 { let T { id } = t; eat(t) + id } }",
-        // The pattern of the struct is inside of another one, or may not match.
+        // The struct pattern is nested in another pattern, or is refutable.
         "fn f(t: T) -> u64 { match t { T { id: 0 } => eat(t), _ => eat(t) } }",
         "fn f(t: (T, u64)) -> u64 { let (T { id }, n) = t; eat(t.0) + id + n }",
         "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(t: Option<T>) -> u64 { let n = match t { Some(T { id }) => id, None => 0 }; u(t) + n }",
@@ -150,38 +152,39 @@ fn a_linear_struct_taken_apart_is_used_up() {
         "pub struct W { t: T }\nfn go(w: Option<W>) -> u64 { w.map_or(0, |w| { let W { t } = w; eat(t) }) }\nfn f(x: Option<W>) -> u64 { let n = match x { Some(W { t: T { id } }) => id, None => 0 }; go(x) + n }",
         "fn f(x: (T, T)) -> u64 { let (T { id }, T { id: j }) = x; eat(x.1) + id + j }",
         "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(t: Option<T>) -> u64 { let n = match t { Some(T { id }) if id > 3 => id, _ => 0 }; u(t) + n }",
-        // A name that is bound inside of a variant.
+        // A binding inside a variant pattern.
         "pub enum K { A(u64), B }\n#[linear]\npub struct S { k: K }\nfn u(s: Option<S>) -> u64 { s.map_or(0, |s| { let S { .. } = s; 1 }) }\nfn f(s: Option<S>) -> u64 { let n = match s { Some(S { k: K::A(n) }) => n, _ => 0 }; u(s) + n }",
-        // Cases that differ only in what they matched.
+        // Alternatives that differ only in the values they match.
         "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(x: Option<T>) -> u64 { let n = match x { Some(T { id: 0 }) | Some(T { id: 1 }) => 1, _ => 0 }; n + u(x) }",
         "#[linear]\npub struct N { id: u64, n: u64 }\nfn u(x: Option<N>) -> u64 { x.map_or(0, |x| { let N { id, n } = x; id + n }) }\nfn f(x: Option<N>) -> u64 { let n = match x { Some(N { id: 0, n }) | Some(N { id: 1, n }) => n, _ => 0 }; n + u(x) }",
-        // An array has as many items as its pattern.
+        // An array has as many elements as its pattern.
         "#[linear]\npub struct S { p: [u64; 2] }\nfn u(x: Option<S>) -> u64 { x.map_or(0, |x| { let S { p } = x; p[0] }) }\nfn f(x: Option<S>) -> u64 { let n = match x { Some(S { p: [a, b] }) => a + b, None => 0 }; n + u(x) }",
-        // The struct by another name.
+        // The struct under a `use` alias.
         "mod m { #[linear] pub struct Q { pub id: u64 } }\nuse m::Q as R;\nfn go(q: R) -> u64 { let R { id } = q; id }\nfn f(q: R) -> u64 { let R { id } = q else { return 0 }; go(q) + id }",
         "mod m { #[linear] pub struct Q { pub id: u64 } }\nuse m::Q as R;\nfn go(q: R) -> u64 { let R { id } = q; id }\nfn f(q: R) -> u64 { let (R { id: 0 } | R { .. }) = q else { return 0 }; go(q) }",
-        // In a loop and a closure, where nobody can tell when the value is let go.
+        // In a loop and an inner block, where the point at which the value is dropped is unknown.
         "fn f(x: Option<T>) -> u64 { let mut n = 0; loop { match x { Some(T { id }) => n += id, None => return n } if n > 9 { return n; } } }",
         "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(x: (T, u64)) -> u64 { let n = { let (T { id }, n) = x; id + n }; eat(x.0) + n }",
-        // A function in the body, with a parameter of the name of a variable around it.
+        // A nested function with a parameter that has the name of a variable of the enclosing
+        // function.
         "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(x: &T) -> u64 { fn g(x: Option<T>) -> u64 { let n = match x { Some(T { id }) => id, None => 0 }; n + u(x) } g(None) + x.id }",
     ]
     .iter()
     .enumerate()
     {
-        let program = format!("{TWICE}{code}\nfn main() {{}}\n");
-        let said = said_by("check", &format!("twice-{at}"), &program);
+        let program = format!("{CONSUME_PRELUDE}{code}\nfn main() {{}}\n");
+        let output = run_rsfx("check", &format!("twice-{at}"), &program);
         assert!(
             ["error[E0382] main.rsfx:1", "error[E0507] main.rsfx:1"]
                 .iter()
-                .any(|start| said.contains(start)),
-            "{code}: {said}"
+                .any(|start| output.contains(start)),
+            "{code}: {output}"
         );
     }
 }
 
 #[test]
-fn a_linear_struct_that_is_used_once_on_each_way_is_fine() {
+fn a_linear_struct_used_once_on_each_path_is_accepted() {
     for (at, code) in [
         "fn f(t: T) -> u64 { let T { ref id } = t; *id }",
         "fn f(t: T) -> u64 { match t { T { ref id } => *id } }",
@@ -194,7 +197,7 @@ fn a_linear_struct_that_is_used_once_on_each_way_is_fine() {
         "fn f(t: T, b: bool) -> u64 { if b { let T { id } = t; id } else { eat(t) } }",
         "fn f(mut t: T) -> u64 { let T { id } = t; t = T { id }; eat(t) }",
         "fn f(t: T) -> u64 { loop { let T { id } = t; return id; } }",
-        // The value is still there where the pattern did not match.
+        // The value is not moved when the pattern does not match.
         "fn f(t: T) -> u64 { match t { T { id: 0 } => 0, _ => eat(t) } }",
         "fn f(t: T) -> u64 { match t { T { id: 0 } => 0, t => eat(t) } }",
         "fn f(t: T) -> u64 { if let T { id: 0 } = t { 0 } else { eat(t) } }",
@@ -202,34 +205,34 @@ fn a_linear_struct_that_is_used_once_on_each_way_is_fine() {
         "fn f(x: Result<T, u64>) -> u64 { match x { Err(n) => n, Ok(T { id }) => id } }",
         "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(x: Option<Option<T>>) -> u64 { match x { Some(n) if match n { Some(T { id }) => id > 3, None => false } => u(n), Some(n) => u(n), None => 0 } }",
         "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(x: Option<Option<T>>) -> u64 { match x { Some(n) if let Some(T { id: 3 }) = n => u(n), Some(n) => u(n), None => 0 } }",
-        // It is only looked at.
+        // The value is only borrowed.
         "impl H { fn f(&self) -> u64 { let G(_) = self.g; 1 } }",
         "fn f(t: &T) -> u64 { let T { id } = t; *id }",
         "impl T { const fn f(self) -> u64 { let T { id } = self; id } }",
         "impl Go for A { fn go(&self, t: T) -> u64 { let T { id } = t; id } }",
-        // Inside of another pattern.
+        // Nested in another pattern.
         "fn f(p: (T, u64)) -> u64 { let (T { id }, _) = p; p.1 + id }",
         "#[linear]\npub struct S { name: String }\nfn f(x: Option<S>) -> usize { match x { Some(S { name }) => name.len(), None => 0 } }",
         "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(x: Option<T>) -> u64 { match x { Some(T { id: 0 }) => 0, t => u(t) } }",
         "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(x: Option<T>) -> u64 { match x { Some(T { id: n @ 1..=5 }) => n, t => u(t) } }",
         "fn f(x: Option<T>) -> u64 {\n    match x {\n        Some(T {\n            id,\n        }) => id,\n        None => 0,\n    }\n}",
-        // A reference that leaves the arm.
+        // A reference that escapes the match arm.
         "fn f(x: Option<T>) -> u64 { let n = match x { Some(T { ref id }) => id, None => &0 }; *n }",
         "fn f(x: Option<T>) -> u64 { let n = { match x { Some(T { ref id }) => id, None => &0 } }; *n }",
         "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(mut x: Option<T>) -> u64 { let n = match x { Some(T { ref mut id }) => { *id += 1; *id } None => 0 }; x = None; n + u(x) }",
         "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(x: Option<T>) -> u64 { match x { Some(T { ref id }) if *id > 0 => *id, t => u(t) } }",
-        // No statement starts with these, or there is none to stand in front of.
+        // The pattern does not start a statement, or there is no statement to insert code before.
         "fn f(x: Option<T>) -> u64 { 1 + match x { Some(T { id }) => id, None => 0 } }",
         "fn f(x: Option<T>) -> u64 { let mut n = 0; while match x { Some(T { id }) => id > 0, None => false } { n += 1; break; } n }",
         "const X: Option<T> = None;\nconst M: u64 = match X { Some(T { id }) => id, None => 0 };\nfn f() -> u64 { M }",
         "fn f(x: Option<T>) -> u64 { let g = || match x { Some(T { id }) => id, None => 0 }; g() }",
-        // Each round has its own value, or there is one round.
+        // Each loop iteration has its own value, or there is only one iteration.
         "fn f(x: Option<T>) -> u64 { loop { match x { Some(T { id }) => return id, None => return 0 } } }",
         "fn f(x: Option<T>) -> u64 { loop { loop { match x { Some(T { id }) => return id, None => return 0 } } } }",
         "fn f(mut x: Option<T>) -> u64 { let mut n = 0; loop { match x { Some(T { id }) => { n += id; x = if n < 3 { Some(T { id: n + 1 }) } else { None }; } None => break } } n }",
         "fn f(mut x: Option<T>) -> u64 { let mut n = 0; while let Some(T { id }) = x && id > 3 { n += id; x = None; } n }",
         "fn f(x: Result<T, T>) -> u64 { match x { Ok(T { id }) | Err(T { id }) => id } }",
-        // What is left as it is.
+        // Patterns that the lowering leaves unchanged.
         "fn f(x: Result<T, u64>) -> u64 { match x { Ok(T { id }) | Err(id) => id } }",
         "fn f(x: Option<T>) -> u64 { match x { Some(whole @ T { id }) => id + eat(whole), None => 0 } }",
         "fn f(x: Option<&T>) -> u64 { match x { Some(&T { id }) => id, None => 0 } }",
@@ -243,13 +246,13 @@ fn a_linear_struct_that_is_used_once_on_each_way_is_fine() {
         "fn f(mut x: Option<T>) -> u64 { match x { Some(T { ref mut id }) => { *id += 1; *id } None => 0 } }",
         "#[linear]\npub struct S { id: u64, name: &'static str }\nfn f(x: Option<S>) -> u64 { match x { Some(S { id, name: \"a\nb\" }) => id, Some(S { id, .. }) => id, None => 0 } }",
         "#[linear]\npub struct S { by: std::borrow::Cow<'static, str> }\nfn f(x: Option<S>) -> usize { match x { Some(S { by: std::borrow::Cow::Borrowed(by) }) => by.len(), Some(S { .. }) => 0, None => 0 } }",
-        // What can fail beside a name, and around one.
+        // Refutable subpatterns beside a binding, and around one.
         "#[linear]\npub struct S { id: u64, name: String }\nfn f(x: Option<S>) -> usize { match x { Some(S { id: 0, name }) => name.len(), Some(S { name, .. }) => name.len(), None => 0 } }",
         "pub enum K { A(u64), B(u64) }\n#[linear]\npub struct S { k: K }\nfn f(x: Option<S>) -> u64 { match x { Some(S { k: K::A(n) }) => n, Some(S { k: K::B(n) }) => n, None => 0 } }",
         "pub enum K { A(u64), B(u64) }\n#[linear]\npub struct S { k: K }\nfn f(x: Option<S>) -> u64 { match x { Some(S { k: K::A(n) | K::B(n) }) => n, None => 0 } }",
         "pub enum K { A(u64) }\n#[linear]\npub struct S { k: K }\nfn f(x: Option<S>) -> u64 { match x { Some(S { k: K::A(n) }) => n, None => 0 } }",
         "#[linear]\npub struct S { k: Option<u64> }\nfn f(x: Option<S>) -> u64 { match x { Some(S { k: Some(n) }) => n, Some(S { k: None }) => 0, None => 0 } }",
-        // No value is of the other variant.
+        // The other variant is uninhabited.
         "#[linear]\npub struct S { k: Result<u64, std::convert::Infallible> }\nfn f(x: Option<S>) -> u64 { match x { Some(S { k: Ok(n) }) => n, None => 0 } }",
         "pub enum Never {}\npub enum K<X> { A(u64), B(X, u64) }\n#[linear]\npub struct S { k: K<(u64, Never)> }\nfn f(x: Option<S>) -> u64 { match x { Some(S { k: K::A(n) }) => n, None => 0 } }",
         // The place may be behind a reference: rsfx does not know its type.
@@ -259,11 +262,11 @@ fn a_linear_struct_that_is_used_once_on_each_way_is_fine() {
         "pub struct W { t: Option<T> }\nfn f<D: std::ops::Deref<Target = W>>(s: D) -> u64 { match s.t { Some(T { id }) => id, None => 0 } }",
         "pub struct W { t: Option<T> }\nfn f(s: impl std::ops::Deref<Target = W>) -> u64 { match s.t { Some(T { id }) => id, None => 0 } }",
         "fn f() { struct I { t: Option<T> } impl I { fn g(&self) -> u64 { match self.t { Some(T { id }) => id, None => 0 } } } }",
-        // A name with a capital that binds.
+        // A capitalized name that is a binding.
         "#[linear]\npub struct S { name: String }\n#[allow(non_snake_case)]\nfn f(x: Option<S>) -> usize { match x { Some(S { name: X }) => X.len(), None => 0 } }",
-        // One struct with two types in it.
+        // One struct with two type arguments.
         "#[linear]\npub struct S<X> { x: X }\nfn f(r: Result<S<u8>, S<u16>>) -> u64 { match r { Ok(S { .. }) | Err(S { .. }) => 1 } }",
-        // A reference that leaves an inner block, a loop, or an arm without a block.
+        // A reference that escapes an inner block, a loop, or a match arm without a block.
         "fn f(x: (T, u64)) -> u64 { let r = { let (T { ref id }, _) = x; id }; *r }",
         "fn f(x: Option<T>) -> u64 { let r = { let Some(T { ref id }) = x else { return 0 }; id }; *r }",
         "fn f(x: Option<T>) -> u64 { let r = loop { match x { Some(T { ref id }) => break id, None => return 0 } }; *r }",
@@ -274,26 +277,26 @@ fn a_linear_struct_that_is_used_once_on_each_way_is_fine() {
     .iter()
     .enumerate()
     {
-        let program = format!("#![deny(warnings)]\n#![allow(dead_code)]\n{TWICE}{code}\nfn main() {{}}\n");
-        let said = said_by("check", &format!("once-{at}"), &program);
-        assert_eq!(said, "OK\n", "{code}");
+        let program = format!("#![deny(warnings)]\n#![allow(dead_code)]\n{CONSUME_PRELUDE}{code}\nfn main() {{}}\n");
+        let output = run_rsfx("check", &format!("once-{at}"), &program);
+        assert_eq!(output, "OK\n", "{code}");
     }
 }
 
-/// What the programs that use a value again start with. Their code starts on line 10.
-const AGAIN: &str = "#[linear]\npub struct T { id: u64 }\n#[linear]\npub struct S { id: u64, name: String }\n#[linear]\npub struct D { id: u64 }\nimpl Drop for D { fn drop(&mut self) {} }\nfn eat(t: T) -> u64 { let T { id } = t; id }\nfn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\n";
+/// The prelude of the programs that use a value again. Their code starts on line 10.
+const REUSE_PRELUDE: &str = "#[linear]\npub struct T { id: u64 }\n#[linear]\npub struct S { id: u64, name: String }\n#[linear]\npub struct D { id: u64 }\nimpl Drop for D { fn drop(&mut self) {} }\nfn eat(t: T) -> u64 { let T { id } = t; id }\nfn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\n";
 
-/// Rust moves nothing here, and a move cannot be written: rsfx refuses the second use itself.
+/// Rust moves nothing here, and no move can be emitted, so rsfx reports the second use itself.
 #[test]
-fn a_use_after_a_pattern_that_cannot_move_is_refused() {
+fn a_use_after_a_non_moving_destructure_is_rejected() {
     for (at, (code, start)) in [
         (
             "fn f(x: Option<T>) -> u64 {\n    let mut n = 0;\n    while let Some(T { id }) = x {\n        n += id;\n        if n > 9 { break; }\n    }\n    n\n}",
-            "main.rsfx:12: linear value `x` in function `f` is used again in the next round of the loop, but the pattern on line 12 took it apart",
+            "main.rsfx:12: linear value `x` in function `f` is used again in the next round of the loop, but the pattern on line 12 destructured it",
         ),
         (
             "fn f(x: Option<T>) -> u64 {\n    let mut n = 0;\n    while let Some(T { id }) = x { n = id; break; }\n    n + u(x)\n}",
-            "main.rsfx:13: linear value `x` in function `f` is used again, but the pattern on line 12 took it apart",
+            "main.rsfx:13: linear value `x` in function `f` is used again, but the pattern on line 12 destructured it",
         ),
         // A guard, a `ref mut`, an or-pattern, and an `enum` with a `Drop`.
         (
@@ -329,7 +332,7 @@ fn a_use_after_a_pattern_that_cannot_move_is_refused() {
             "fn f(x: Option<S>) -> u64 { let mut n = 0; loop { loop { match x { Some(S { id, .. }) => n += id, None => return n } if n > 9 { break; } } if n > 99 { return n; } } }",
             "main.rsfx:10: ",
         ),
-        // What a guard looks at.
+        // Values that a guard borrows.
         (
             "fn f(x: Option<T>) -> u64 { let n = match x { Some(T { ref id }) if *id > 3 => *id, _ => 0 }; n + u(x) }",
             "main.rsfx:10: ",
@@ -342,7 +345,7 @@ fn a_use_after_a_pattern_that_cannot_move_is_refused() {
             "fn f(t: Option<T>) -> u64 { match t { Some(_) if (if let Some(T { id }) = t { id > 1 } else { false }) => 1, _ => u(t) } }",
             "main.rsfx:10: ",
         ),
-        // A `return` in a closure or an `async` block leaves only that.
+        // A `return` in a closure or an `async` block exits only that closure or block.
         (
             "fn f(x: Option<S>) -> (u64, Option<S>) { let g = || { if let Some(S { id, .. }) = x { return id; } 0 }; let n = g(); (n, x) }",
             "main.rsfx:10: ",
@@ -396,93 +399,95 @@ fn a_use_after_a_pattern_that_cannot_move_is_refused() {
             "fn f(mut p: (T, u64)) -> u64 { let mut n = 0; while let (T { id }, _) = p { n = id; break; } (p.0.id, n) = (1, n + 1); n + p.1 }",
             "main.rsfx:10: ",
         ),
-        // Behind a `let`, with and without an `else`.
+        // After a `let`, with and without an `else`.
         (
             "fn f(mut p: (T, u64)) -> u64 { let (T { ref mut id }, _) = p; *id += 1; let k = *id; k + eat(p.0) }",
-            "main.rsfx:10: linear value `p` in function `f` is used again, but the pattern on line 10 took it apart",
+            "main.rsfx:10: linear value `p` in function `f` is used again, but the pattern on line 10 destructured it",
         ),
         (
             "fn f(mut x: Option<T>) -> u64 { let Some(T { ref mut id }) = x else { return 0; }; *id += 1; let k = *id; k + u(x) }",
-            "main.rsfx:10: linear value `x` in function `f` is used again, but the pattern on line 10 took it apart",
+            "main.rsfx:10: linear value `x` in function `f` is used again, but the pattern on line 10 destructured it",
         ),
-        // An assignment takes it apart, also where a place in it is no name.
+        // A destructuring assignment destructures it, also when a place in the pattern is not a
+        // name.
         (
             "fn f(t: T) -> u64 { let n; T { id: n } = t; n + eat(t) }",
-            "main.rsfx:10: linear value `t` in function `f` is used again, but the pattern on line 10 took it apart",
+            "main.rsfx:10: linear value `t` in function `f` is used again, but the pattern on line 10 destructured it",
         ),
         (
             "fn f(p: (T, u64)) -> u64 { let mut a = (0, 0); (T { id: a.0 }, a.1) = p; a.0 + a.1 + eat(p.0) }",
-            "main.rsfx:10: linear value `p` in function `f` is used again, but the pattern on line 10 took it apart",
+            "main.rsfx:10: linear value `p` in function `f` is used again, but the pattern on line 10 destructured it",
         ),
         (
             "fn f(t: T) -> u64 { let mut n; let mut s = 0; loop { T { id: n } = t; s += n; if s > 9 { return s; } } }",
-            "main.rsfx:10: linear value `t` in function `f` is used again in the next round of the loop, but the pattern on line 10 took it apart",
+            "main.rsfx:10: linear value `t` in function `f` is used again in the next round of the loop, but the pattern on line 10 destructured it",
         ),
-        // The guard of an arm took it: a later arm, whatever it does with it, and the arm itself.
+        // A match guard destructured it: any use in a later arm, or in the same arm, is reported.
         (
             "fn f(t: Option<T>) -> u64 {\n    match t {\n        Some(_) if (if let Some(T { id }) = t { id > 5 } else { false }) => 1,\n        Some(T { id }) => id,\n        None => 0,\n    }\n}",
-            "main.rsfx:13: linear value `t` in function `f` is used again, but the pattern on line 12 took it apart",
+            "main.rsfx:13: linear value `t` in function `f` is used again, but the pattern on line 12 destructured it",
         ),
         (
             "fn f(t: Option<T>) -> u64 { match t { Some(_) if (if let Some(T { id }) = t { id > 5 } else { false }) => 1, Some(t) => eat(t), None => 0 } }",
-            "main.rsfx:10: linear value `t` in function `f` is used again, but the pattern on line 10 took it apart",
+            "main.rsfx:10: linear value `t` in function `f` is used again, but the pattern on line 10 destructured it",
         ),
         (
             "fn f(t: Option<T>) -> u64 { match t { Some(_) if (if let Some(T { id }) = t { id > 5 } else { false }) => 1, Some(T { ref id }) => *id, None => 0 } }",
-            "main.rsfx:10: linear value `t` in function `f` is used again, but the pattern on line 10 took it apart",
+            "main.rsfx:10: linear value `t` in function `f` is used again, but the pattern on line 10 destructured it",
         ),
         (
             "fn f(t: Option<T>) -> u64 { match t { Some(_) if let Some(T { id }) = t && id > 5 => id, t => u(t) } }",
-            "main.rsfx:10: linear value `t` in function `f` is used again, but the pattern on line 10 took it apart",
+            "main.rsfx:10: linear value `t` in function `f` is used again, but the pattern on line 10 destructured it",
         ),
         (
             "fn f(t: Option<T>) -> u64 { match t { Some(T { id }) if (if let Some(T { id: k }) = t { k > 5 } else { false }) => id, _ => 0 } }",
-            "main.rsfx:10: linear value `t` in function `f` is used again, but the pattern on line 10 took it apart",
+            "main.rsfx:10: linear value `t` in function `f` is used again, but the pattern on line 10 destructured it",
         ),
-        // A closure or an `async` block that gives a new value may never run.
+        // A closure or an `async` block that assigns a new value may never run.
         (
             "fn f(mut x: Option<T>, k: u64) -> u64 { let mut n = 0; while let Some(T { id }) = x { n = id; break; } { let mut g = || { x = None; }; if k > 9 { g(); } } n + u(x) }",
-            "main.rsfx:10: linear value `x` in function `f` is used again, but the pattern on line 10 took it apart",
+            "main.rsfx:10: linear value `x` in function `f` is used again, but the pattern on line 10 destructured it",
         ),
         (
             "fn f(mut x: Option<T>) -> u64 { let mut n = 0; while let Some(T { id }) = x { n = id; break; } { let g = async { x = None; }; } n + u(x) }",
-            "main.rsfx:10: linear value `x` in function `f` is used again, but the pattern on line 10 took it apart",
+            "main.rsfx:10: linear value `x` in function `f` is used again, but the pattern on line 10 destructured it",
         ),
-        // A loop gives it a new value, but only behind the first use.
+        // A loop assigns it a new value, but only after the first use.
         (
             "fn next(n: u64) -> Option<T> { if n > 0 { Some(T { id: n }) } else { None } } fn f(mut x: Option<T>) -> u64 { let mut n = 0; while let Some(T { id }) = x { n = id; break; } loop { n += u(x); if n > 9 { return n; } x = next(n); } }",
-            "main.rsfx:10: linear value `x` in function `f` is used again, but the pattern on line 10 took it apart",
+            "main.rsfx:10: linear value `x` in function `f` is used again, but the pattern on line 10 destructured it",
         ),
     ]
     .iter()
     .enumerate()
     {
-        let program = format!("{AGAIN}{code}\nfn main() {{}}\n");
-        let said = said_by("check", &format!("again-{at}"), &program);
+        let program = format!("{REUSE_PRELUDE}{code}\nfn main() {{}}\n");
+        let output = run_rsfx("check", &format!("again-{at}"), &program);
         assert!(
-            said.contains(&format!("error[E0206] {start}")),
-            "{code}: {said}"
+            output.contains(&format!("error[E0206] {start}")),
+            "{code}: {output}"
         );
-        assert_eq!(said.matches("E0206").count(), 1, "{code}: {said}");
+        assert_eq!(output.matches("E0206").count(), 1, "{code}: {output}");
     }
 }
 
-/// What is not used a second time: another part, a new value, and what is only looked at.
+/// These do not use a value a second time: a use of another part, of a newly assigned value, and a
+/// borrow.
 #[test]
-fn what_was_not_taken_apart_may_be_used() {
+fn parts_that_were_not_destructured_may_be_used() {
     for (at, code) in [
-        // Another part, and nothing at all.
+        // Another part, and no part at all.
         "#[allow(irrefutable_let_patterns)]\nfn f(p: (T, u64)) -> u64 { let mut n = 0; while let (T { id }, _) = p { n += id; break; } n + p.1 }",
         "#[allow(irrefutable_let_patterns)]\nfn f(p: (T, u64)) -> u64 { let mut n = 0; while let (T { id }, _) = p { n += id; break; } if matches!(p, (_, 3)) { n += 1; } n }",
         "#[allow(irrefutable_let_patterns)]\nfn f(p: (T, u64)) -> u64 { let mut n = 0; while let (T { id }, _) = p { n += id; break; } let _ = p; n }",
         "fn f(t: Option<T>) -> u64 with { Console } { let mut n = 0; while let Some(T { id }) = t { n += id; break; } println!(\"{t}\", t = n); n }",
         "fn f(t: Option<T>) -> u64 with { Console } { let mut n = 0; while let Some(T { id }) = t { n += id; break; } println!(\"{} {}\", n, \"{t}\"); n }",
         "pub enum E { A(T) }\n#[allow(irrefutable_let_patterns, unreachable_patterns)]\nfn f(e: E) -> u64 { let mut n = 0; while let E::A(T { id }) = e { n += id; break; } if matches!(e, E::A(_)) { n += 1; } n }",
-        // A new value.
+        // A newly assigned value.
         "#[allow(irrefutable_let_patterns)]\nfn f(mut p: (T, u64)) -> (u64, (T, u64)) { let mut n = 0; while let (T { id }, _) = p { n += id; break; } p.0 = T { id: 1 }; (n, p) }",
         "fn f(mut x: Option<T>) -> (u64, Option<T>) { let mut n = 0; while let Some(T { id }) = x { n += id; break; } x = None; (n, x) }",
         "fn f(mut x: Option<T>) -> u64 { let mut n = 0; while let Some(T { id }) = x { n += id; x = if n < 3 { Some(T { id: n + 1 }) } else { None }; } n }",
-        // A new value for each place of a pattern on the left of a `=`.
+        // A new value for each place of a destructuring assignment.
         "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(mut x: Option<T>) -> u64 { let mut n = 0; while let Some(T { id }) = x { n += id; break; } (x, n) = (None, n + 1); n + u(x) }",
         "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(mut x: Option<T>) -> u64 { let mut n = 0; while let Some(T { id }) = x { n += id; break; } (x, _) = (None, 1); n + u(x) }",
         "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(mut x: Option<T>) -> u64 { let mut n = 0; while let Some(T { id }) = x { n += id; break; } (.., x) = (1, 2, None); n + u(x) }",
@@ -490,34 +495,34 @@ fn what_was_not_taken_apart_may_be_used() {
         "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(mut x: Option<T>, mut y: Option<T>) -> u64 { let mut n = u(y); while let Some(T { id }) = x { n += id; break; } [x, y] = [None, None]; n + u(x) + u(y) }",
         "pub struct P { a: Option<T>, b: u64 }\nfn mk() -> P { P { a: None, b: 1 } }\nfn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(mut x: Option<T>) -> u64 { let mut n = 0; let k; while let Some(T { id }) = x { n += id; break; } P { a: x, b: k } = mk(); n + k + u(x) }",
         "pub struct P(Option<T>, u64);\nfn mk() -> P { P(None, 1) }\nfn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(mut x: Option<T>) -> u64 { let mut n = 0; let k; while let Some(T { id }) = x { n += id; break; } P(x, k) = mk(); n + k + u(x) }",
-        // What an assignment does not take apart, and what it takes once.
+        // Values that an assignment does not destructure, and ones that it destructures once.
         "fn f(t: T) -> u64 { let n; T { id: n } = t; n }",
         "fn f(p: (T, u64)) -> u64 { let n; (T { id: n }, _) = p; n + p.1 }",
         "#[allow(irrefutable_let_patterns)]\nfn f(p: (T, u64)) -> u64 { let mut n = 0; while let (T { id }, _) = p { n += id; break; } let k; (.., k) = p; n + k }",
-        // The other fields of a struct that only holds a linear one.
+        // The other fields of a struct that only contains a linear one.
         "pub struct W { t: Option<T>, k: u64 }\nfn uw(w: W) -> u64 { let W { t, k } = w; t.map_or(k, eat) }\nfn f(w: W) -> u64 { while let W { t: Some(T { id }), .. } = w { return id + w.k; } uw(w) }",
         "#[linear]\npub struct S { id: u64, name: String }\npub struct W { s: Option<S>, k: u64 }\nfn us(s: Option<S>) -> u64 { s.map_or(0, |s| { let S { id, name } = s; id + name.len() as u64 }) }\nfn uw(w: W) -> u64 { let W { s, k } = w; us(s) + k }\nfn f(w: W) -> u64 { loop { if let W { s: Some(S { id, .. }), .. } = w { return uw(W { s: None, ..w }) + id; } else { return uw(w); } } }",
         "pub struct K { t: T, b: u64 }\nfn uk(k: K) -> u64 { let K { t, b } = k; eat(t) + b }\nfn f(mut k: K) -> u64 { let mut n = 0; while let K { t: T { id }, b: 0..=9 } = k { n += id; k.t = T { id: 1 }; k.b += 5; } n + uk(k) }",
-        // Once, and on the ways on which the pattern did not match.
+        // Used once, and on the control-flow paths where the pattern did not match.
         "fn f(x: Option<T>) -> u64 { let mut n = 0; while let Some(T { id }) = x { n += id; break; } n }",
         "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(mut x: Option<T>) -> u64 { match x { Some(T { ref mut id }) => { *id += 1; *id } _ => u(x) } }",
         "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(x: Option<T>) -> u64 { match x { Some(T { ref id }) if *id > 3 => *id, _ => u(x) } }",
-        // The guard of an arm looks at the value before the pattern of the arm takes it.
+        // A match guard borrows the value before the pattern of its arm moves it.
         "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(t: Option<T>) -> u64 { match t { Some(T { ref id }) if t.is_some() && *id > 3 => *id, _ => u(t) } }",
         "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(t: Option<T>) -> u64 { match t { Some(T { ref id }) if matches!(t, Some(T { id: 3 })) => *id, _ => u(t) } }",
         "#[linear]\npub struct S { id: u64, name: String }\nfn us(s: Option<S>) -> u64 { s.map_or(0, |s| { let S { id, name } = s; id + name.len() as u64 }) }\nfn f(t: Option<S>) -> u64 { match t { Some(S { id, ref name }) if t.is_some() && !name.is_empty() => id, _ => us(t) } }",
         "pub enum E { A(T), B }\nimpl E { fn ok(&self) -> bool { true } }\nimpl Drop for E { fn drop(&mut self) {} }\nfn f(e: E) -> (u64, Option<E>) { match e { E::A(T { id }) if e.ok() => (id, None), _ => (0, Some(e)) } }",
         "#[linear]\npub struct D { id: u64 }\nfn w(x: Result<T, D>) -> u64 { match x { Ok(t) => eat(t), Err(d) => { let D { id } = d; id } } }\nfn f(x: Result<T, D>) -> u64 { match x { Ok(T { id }) | Err(D { id }) if x.is_ok() && id > 1 => id, _ => w(x) } }",
         "#[linear]\npub struct D { id: u64 }\nimpl Drop for D { fn drop(&mut self) {} }\nfn f(t: Option<D>) -> (u64, Option<D>) { loop { return match t { Some(D { id }) if t.is_some() && id > 1 => (id, None), _ => (0, t) }; } }",
-        // The guard takes it for an arm that itself takes nothing, and leaves it on the other way.
+        // The guard destructures it for an arm that binds nothing, and leaves it on the other path.
         "fn f(t: Option<T>) -> u64 { match t { Some(_) if let Some(T { id }) = t => id, Some(t) => eat(t), None => 0 } }",
         "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(t: Option<T>) -> u64 { match t { Some(_) if matches!(t, Some(T { id: 3 })) => u(t), Some(T { id }) => id, None => 0 } }",
-        // A function in a body has its own variables.
+        // A nested function has its own variables.
         "fn f(x: Option<T>) -> u64 { let mut n = 0; while let Some(T { id }) = x { n += id; break; } fn g(x: u64) -> u64 { x + 1 } g(n) }",
         "fn u(t: Option<T>) -> u64 { t.map_or(0, eat) }\nfn f(x: Option<T>) -> u64 { fn g(x: Option<T>) -> u64 { let mut n = 0; while let Some(T { id }) = x { n += id; break; } n } g(None) + u(x) }",
         "macro_rules! m { ($a:ident => $b:expr) => { $a + $b } }\nfn f(t: T) -> u64 { fn g(t: u64) -> u64 { m!(t => 1) } g(1) + eat(t) }",
         "#[effect]\npub trait Clock { fn now(&self) -> u64; }\nfn f(step: impl Fn() -> u64, t: T) -> u64 with { Clock } { fn g(step: fn() -> u64) -> u64 { step() } fn one() -> u64 { 1 } g(one) + step() + eat(t) }",
-        // Only looked at, and used once afterwards.
+        // Only borrowed, then consumed once.
         "fn f(t: T) -> u64 { let three = matches!(t, T { id: 3 }); eat(t) + u64::from(three) }",
         "fn f(v: [T; 1]) -> u64 { let n = match v[0] { T { id } => id }; let [t] = v; eat(t) + n }",
         "pub struct W { t: Option<T> }\nfn f(w: W) -> (u64, W) { let mut n = 0; while let Some(T { id }) = w.t { n += id; break; } (n, w) }",
@@ -526,16 +531,16 @@ fn what_was_not_taken_apart_may_be_used() {
     .iter()
     .enumerate()
     {
-        let program = format!("#![deny(warnings)]\n#![allow(dead_code)]\n{TWICE}{code}\nfn main() {{}}\n");
-        let said = said_by("check", &format!("looked-{at}"), &program);
-        assert_eq!(said, "OK\n", "{code}");
+        let program = format!("#![deny(warnings)]\n#![allow(dead_code)]\n{CONSUME_PRELUDE}{code}\nfn main() {{}}\n");
+        let output = run_rsfx("check", &format!("looked-{at}"), &program);
+        assert_eq!(output, "OK\n", "{code}");
     }
 }
 
-/// A use of another variable of the same name, a new value in its place, and a look alone, use no
-/// value up.
+/// A use of another variable with the same name, an assignment of a new value, and a borrow alone
+/// consume no value.
 #[test]
-fn a_look_at_a_value_does_not_use_it() {
+fn a_borrow_does_not_consume_a_value() {
     for (at, code) in [
         "fn f(t: T) -> u64 { fn g(t: u64) -> u64 { t } g(1) }",
         "fn f(v: Vec<T>) -> u64 { fn g(v: Vec<u64>) -> u64 { assert!(v.is_empty()); 1 } g(Vec::new()) }",
@@ -547,15 +552,15 @@ fn a_look_at_a_value_does_not_use_it() {
     .iter()
     .enumerate()
     {
-        let program = format!("{TWICE}{code}\nfn main() {{}}\n");
-        let said = said_by("check", &format!("look-{at}"), &program);
-        assert!(said.contains("error[E0201]"), "{code}: {said}");
+        let program = format!("{CONSUME_PRELUDE}{code}\nfn main() {{}}\n");
+        let output = run_rsfx("check", &format!("look-{at}"), &program);
+        assert!(output.contains("error[E0201]"), "{code}: {output}");
     }
 }
 
-/// It is let go at the end of the block, as if it still stood where it was.
+/// The value is dropped at the end of the block, as if it had not been destructured.
 #[test]
-fn a_struct_that_is_taken_apart_is_dropped_no_sooner() {
+fn destructuring_does_not_drop_the_value_earlier() {
     let program = r#"use std::cell::Cell;
 #[linear]
 struct Locked<'a> { id: u64, held: &'a Cell<bool> }
@@ -600,15 +605,15 @@ fn main() with { Console } {
 }
 "#;
     assert_eq!(
-        said_by("run", "drop", program),
+        run_rsfx("run", "drop", program),
         "(1, true)\n(2, true) false\n(3, true)\ntrue\n(4, true)\n(5, true)\n(true, false)\n(7, true)\n(9, true)\n(10, true)\n(11, true)\n"
     );
 }
 
 #[test]
-fn what_is_taken_apart_is_moved_in_the_rust_that_is_made() {
+fn a_destructured_value_is_moved_in_the_emitted_rust() {
     let program = "#[linear]\nstruct T { id: u64 }\nstruct P { id: u64 }\nfn f(t: T, p: P) -> u64 {\n    let T { id } = t;\n    let P { id: n } = p;\n    id + n\n}\n";
-    insta::assert_snapshot!(said_by("emit-rust", "emitted", program), @r"
+    insta::assert_snapshot!(run_rsfx("emit-rust", "emitted", program), @r"
     // Generated by rsfx compiler
     #![allow(non_snake_case, clippy::blocks_in_conditions, clippy::borrow_deref_ref)]
     struct T { id: u64 }
@@ -623,9 +628,10 @@ fn what_is_taken_apart_is_moved_in_the_rust_that_is_made() {
     ");
 }
 
-/// What is held is held where the statement is there, and nowhere else.
+/// The variable that holds the value is declared only in the configurations that have the
+/// statement.
 #[test]
-fn what_is_put_in_front_of_a_statement_is_there_when_the_statement_is() {
+fn an_inserted_declaration_follows_the_cfg_of_its_statement() {
     let program = r#"
 #[linear]
 pub struct T { id: u64 }
@@ -648,13 +654,13 @@ fn main() with { Console } {
 }
 "#;
     let n = if cfg!(windows) { 5 } else { 4 };
-    let said = said_by("run", "in-front", program);
-    assert!(said.ends_with(&format!("3 {n}\n")), "{said}");
+    let output = run_rsfx("run", "in-front", program);
+    assert!(output.ends_with(&format!("3 {n}\n")), "{output}");
 }
 
-/// Inside of another pattern, only the way on which it matched moves the value.
+/// For a nested pattern, only the path on which it matched moves the value.
 #[test]
-fn what_an_inner_pattern_takes_apart_is_received_by_it() {
+fn a_nested_destructure_moves_the_value_only_when_it_matches() {
     let program = r#"#[linear]
 struct T { id: u64 }
 fn arm(t: Option<T>) -> u64 {
@@ -682,7 +688,7 @@ fn closure(t: Option<T>) -> u64 {
     g()
 }
 "#;
-    insta::assert_snapshot!(said_by("emit-rust", "received", program), @r"
+    insta::assert_snapshot!(run_rsfx("emit-rust", "received", program), @r"
     // Generated by rsfx compiler
     #![allow(non_snake_case, clippy::blocks_in_conditions, clippy::borrow_deref_ref)]
     struct T { id: u64 }
@@ -719,98 +725,99 @@ fn closure(t: Option<T>) -> u64 {
     ");
 }
 
-/// In an inner block, a `let` holds the value where its variable is declared.
+/// For a `let` in an inner block, the variable that holds the value is declared in front of the
+/// block.
 #[test]
-fn what_an_inner_let_takes_apart_is_held_in_front_of_its_block() {
+fn an_inner_let_declares_the_holding_variable_before_its_block() {
     let program = "#[linear]\nstruct T { id: u64 }\nfn f(t: (T, u64)) -> u64 {\n    let n = { let (T { id }, n) = t; id + n };\n    n\n}\n";
-    let said = said_by("emit-rust", "inner-let", program);
+    let output = run_rsfx("emit-rust", "inner-let", program);
     let line = "    let __rsfx_held21; let n = { let (__rsfx_taken21 @ T { id: _ }, n) = t; __rsfx_held21 = __rsfx_taken21; let T { id } = __rsfx_held21; id + n };";
-    assert!(said.contains(line), "{said}");
+    assert!(output.contains(line), "{output}");
 }
 
-/// It matched already: what binds nothing is not asked again, and there is an `else` only where
-/// rustc wants one.
+/// The pattern has already matched: the second pattern does not test subpatterns that bind nothing,
+/// and has an `else` only where rustc requires one.
 #[test]
-fn what_is_bound_again_cannot_fail_where_it_does_not_have_to() {
+fn the_second_pattern_is_irrefutable_where_possible() {
     let program = "#[linear]\nstruct S { id: u64, k: K }\nenum K { A(u64), B }\nfn f(x: Option<S>) -> u64 {\n    match x { Some(S { id: 0, k: K::A(n) }) => n, Some(S { .. }) => 0, None => 0 }\n}\nfn g(x: Option<S>) -> bool {\n    match x { Some(S { id: 0, k }) => matches!(k, K::B), Some(S { .. }) => false, None => false }\n}\n";
-    let said = said_by("emit-rust", "again", program);
+    let output = run_rsfx("emit-rust", "again", program);
     for line in [
         "let S { id : _ , k : K :: A (n) } = __rsfx_held21 else { unreachable!() }; n }",
         "let S { id : _ , k } = __rsfx_held21; matches!(k, K::B) }",
     ] {
-        assert!(said.contains(line), "{line}: {said}");
+        assert!(output.contains(line), "{line}: {output}");
     }
-    assert!(!said.contains("irrefutable_let_patterns"), "{said}");
+    assert!(!output.contains("irrefutable_let_patterns"), "{output}");
 }
 
 /// A `ref mut` needs a variable that is `mut`, as in Rust.
 #[test]
-fn a_struct_that_is_lent_to_change_stays_in_its_variable() {
+fn a_ref_mut_binding_requires_a_mut_variable() {
     let program = "#[linear]\nstruct T { id: u64 }\nfn f(x: Option<T>) -> u64 {\n    match x { Some(T { ref mut id }) => { *id += 1; *id } None => 0 }\n}\nfn main() {}\n";
-    let said = said_by("check", "lent", program);
-    assert!(said.contains("error[E0596] main.rsfx:4"), "{said}");
+    let output = run_rsfx("check", "lent", program);
+    assert!(output.contains("error[E0596] main.rsfx:4"), "{output}");
 }
 
 #[test]
-fn a_literal_over_two_lines_leaves_the_lines_as_they_are() {
+fn a_multiline_literal_preserves_line_numbers() {
     let program = "#[linear]\nstruct S { id: u64, name: &'static str }\nfn f(x: Option<S>) -> u64 { match x { Some(S { id, name: \"a\nb\" }) => id, Some(S { id, .. }) => id, None => 0 } }\nfn g() -> u64 { \"x\" }\nfn main() {}\n";
-    let said = said_by("check", "lines", program);
-    assert!(said.contains("error[E0308] main.rsfx:5"), "{said}");
+    let output = run_rsfx("check", "lines", program);
+    assert!(output.contains("error[E0308] main.rsfx:5"), "{output}");
 }
 
-/// Two steps that have to be followed by another, as proofs.
+/// Two steps that another step must follow, expressed as proofs.
 const STEPS: &str = include_str!("../examples/proof_pipeline.rsfx");
 
 #[test]
-fn a_ghost_is_a_proof_that_is_used_once() {
-    assert_eq!(said_by("check", "steps", STEPS), "OK\n");
-    let ran = said_by("run", "steps-run", STEPS);
+fn a_ghost_is_a_proof_that_is_consumed_once() {
+    assert_eq!(run_rsfx("check", "steps", STEPS), "OK\n");
+    let run_output = run_rsfx("run", "steps-run", STEPS);
     assert!(
-        ran.starts_with("warning: 1 line(s) without a value\n"),
-        "{ran}"
+        run_output.starts_with("warning: 1 line(s) without a value\n"),
+        "{run_output}"
     );
-    let rust = said_by("emit-rust", "steps-emitted", STEPS);
+    let rust = run_rsfx("emit-rust", "steps-emitted", STEPS);
     assert!(
         !rust.contains("ghost)") && rust.contains("pub struct Checked(());"),
         "{rust}"
     );
 
-    let lost = STEPS.replace("    flush(warnings, found);\n", "");
-    let said = said_by("check", "steps-lost", &lost);
+    let not_consumed = STEPS.replace("    flush(warnings, found);\n", "");
+    let output = run_rsfx("check", "steps-lost", &not_consumed);
     assert!(
-        said.contains("error[E0201]") && said.contains("`found: Unreported`"),
-        "{said}"
+        output.contains("error[E0201]") && output.contains("`found: Unreported`"),
+        "{output}"
     );
 
-    let twice = STEPS.replace(
+    let consumed_twice = STEPS.replace(
         "    flush(warnings, found);\n",
         "    flush(warnings, found);\n    flush(warnings, found);\n",
     );
-    let said = said_by("check", "steps-twice", &twice);
-    assert!(said.starts_with("error[E0382]"), "{said}");
+    let output = run_rsfx("check", "steps-twice", &consumed_twice);
+    assert!(output.starts_with("error[E0382]"), "{output}");
 }
 
 #[test]
-fn a_ghost_may_be_dropped_on_an_error_where_it_says_so() {
-    let code = |mark: &str| {
+fn an_or_error_ghost_may_be_dropped_on_an_error_return() {
+    let code = |attribute: &str| {
         format!(
-            "{mark}\nstruct P;\nfn read(n: u64) -> Result<u64, u64> {{ if n > 1 {{ Err(n) }} else {{ Ok(n) }} }}\nfn f(p: P, n: u64) -> Result<u64, u64> {{ let n = read(n)?; let P = p; Ok(n) }}\nfn main() {{}}\n"
+            "{attribute}\nstruct P;\nfn read(n: u64) -> Result<u64, u64> {{ if n > 1 {{ Err(n) }} else {{ Ok(n) }} }}\nfn f(p: P, n: u64) -> Result<u64, u64> {{ let n = read(n)?; let P = p; Ok(n) }}\nfn main() {{}}\n"
         )
     };
-    let said = said_by("check", "error-kept", &code("#[linear(ghost)]"));
-    assert!(said.starts_with("error[E0201] main.rsfx:4: "), "{said}");
-    let said = said_by(
+    let output = run_rsfx("check", "error-kept", &code("#[linear(ghost)]"));
+    assert!(output.starts_with("error[E0201] main.rsfx:4: "), "{output}");
+    let output = run_rsfx(
         "check",
         "error-dropped",
         &code("#[linear(ghost, or_error)]"),
     );
-    assert_eq!(said, "OK\n");
+    assert_eq!(output, "OK\n");
 }
 
 #[test]
-fn a_ghost_holds_nothing_at_run_time() {
+fn a_ghost_must_be_zero_sized() {
     let start = "use std::marker::PhantomData;\nuse std::marker::PhantomData as Of;\n#[linear(ghost)]\npub struct P;\n#[linear]\npub struct L;\npub struct E;\npub struct H { p: P }\ntype Alias = P;\ntype Lent = &'static P;\n";
-    for (at, held) in [
+    for (at, declaration) in [
         "pub struct G;",
         "pub struct G {}",
         "pub struct G(());",
@@ -821,12 +828,12 @@ fn a_ghost_holds_nothing_at_run_time() {
     .iter()
     .enumerate()
     {
-        let program = format!("{start}#[linear(ghost)]\n{held}\nfn main() {{}}\n");
-        let said = said_by("check", &format!("nothing-{at}"), &program);
-        assert_eq!(said, "OK\n", "{held}");
+        let program = format!("{start}#[linear(ghost)]\n{declaration}\nfn main() {{}}\n");
+        let output = run_rsfx("check", &format!("nothing-{at}"), &program);
+        assert_eq!(output, "OK\n", "{declaration}");
     }
-    // With the line it is said on, behind the 10 lines above and the mark.
-    for (at, (held, line, what)) in [
+    // Each case has the reported line, after the 10 lines of `start` and the attribute.
+    for (at, (declaration, line, reason)) in [
         ("pub struct G { n: u64 }", 12, "holds `u64` in `n`"),
         (
             "pub struct G {\n    p: P,\n    n: u64,\n}",
@@ -841,7 +848,7 @@ fn a_ghost_holds_nothing_at_run_time() {
         ("pub struct G(Lent);", 12, "holds `Lent` in `0`"),
         ("pub struct G(Option<P>);", 12, "holds `Option<P>` in `0`"),
         ("pub struct G(fn() -> P);", 12, "holds `fn() -> P` in `0`"),
-        // None says of itself that it is nothing at run time.
+        // None of these types is itself `#[linear(ghost)]`.
         ("pub struct G(L);", 12, "holds `L` in `0`"),
         ("pub struct G(E);", 12, "holds `E` in `0`"),
         ("pub struct G(H);", 12, "holds `H` in `0`"),
@@ -879,61 +886,91 @@ fn a_ghost_holds_nothing_at_run_time() {
     .iter()
     .enumerate()
     {
-        let program = format!("{start}#[linear(ghost)]\n{held}\nfn main() {{}}\n");
-        let said = said_by("check", &format!("something-{at}"), &program);
+        let program = format!("{start}#[linear(ghost)]\n{declaration}\nfn main() {{}}\n");
+        let output = run_rsfx("check", &format!("something-{at}"), &program);
         assert!(
-            said.starts_with(&format!("error[E0205] main.rsfx:{line}: ghost `G` {what}")),
-            "{held}: {said}"
+            output.starts_with(&format!(
+                "error[E0205] main.rsfx:{line}: ghost `G` {reason}"
+            )),
+            "{declaration}: {output}"
         );
     }
 }
 
 #[test]
-fn a_ghost_that_can_be_made_outside_of_its_module_is_warned_of() {
-    let program = |held: &str| {
+fn a_ghost_constructible_outside_its_module_is_warned() {
+    let program = |declaration: &str| {
         format!(
-            "mod top {{\n#[linear(ghost)]\npub struct Q(());\npub mod a {{\nuse super::*;\n{held}\n}}\n}}\nfn main() {{}}\n"
+            "mod top {{\n#[linear(ghost)]\npub struct Q(());\npub mod a {{\nuse super::*;\n{declaration}\n}}\n}}\nfn main() {{}}\n"
         )
     };
-    let field = "make one of its fields private";
-    let unit = "give it a private field (`struct G(());`)";
-    for (at, (held, line, instead)) in [
-        ("#[linear(ghost)] pub struct G;", 6, unit),
-        ("#[linear(ghost)] pub struct G {}", 6, unit),
-        ("#[linear(ghost)] pub struct G();", 6, unit),
-        ("#[linear(ghost)] pub(crate) struct G;", 6, unit),
-        ("#[linear(ghost)] pub(super) struct G;", 6, unit),
-        ("#[linear(ghost)] pub(in crate::top) struct G;", 6, unit),
-        ("#[linear(ghost)] #[non_exhaustive] pub struct G;", 6, unit),
-        ("#[linear(ghost, or_error)] pub struct G;", 6, unit),
-        ("#[linear(ghost)] pub struct G { pub n: () }", 6, field),
-        ("#[linear(ghost)] pub struct G(pub(crate) ());", 6, field),
+    let private_field_help = "make one of its fields private";
+    let unit_struct_help = "give it a private field (`struct G(());`)";
+    for (at, (declaration, line, help)) in [
+        ("#[linear(ghost)] pub struct G;", 6, unit_struct_help),
+        ("#[linear(ghost)] pub struct G {}", 6, unit_struct_help),
+        ("#[linear(ghost)] pub struct G();", 6, unit_struct_help),
+        ("#[linear(ghost)] pub(crate) struct G;", 6, unit_struct_help),
+        ("#[linear(ghost)] pub(super) struct G;", 6, unit_struct_help),
+        (
+            "#[linear(ghost)] pub(in crate::top) struct G;",
+            6,
+            unit_struct_help,
+        ),
+        (
+            "#[linear(ghost)] #[non_exhaustive] pub struct G;",
+            6,
+            unit_struct_help,
+        ),
+        (
+            "#[linear(ghost, or_error)] pub struct G;",
+            6,
+            unit_struct_help,
+        ),
+        (
+            "#[linear(ghost)] pub struct G { pub n: () }",
+            6,
+            private_field_help,
+        ),
+        (
+            "#[linear(ghost)] pub struct G(pub(crate) ());",
+            6,
+            private_field_help,
+        ),
         (
             "#[linear(ghost)] pub struct G(pub (), pub(super) ());",
             6,
-            field,
+            private_field_help,
         ),
         (
             "#[linear(ghost)] pub struct G<T>(pub std::marker::PhantomData<T>);",
             6,
-            field,
+            private_field_help,
         ),
-        // Who has a `Q` has not taken the step that `G` stands for.
-        ("#[linear(ghost)] pub struct G { pub q: Q }", 6, field),
-        // It is said of the line of the struct, and not of its marks.
-        ("#[linear(ghost)]\n#[must_use]\npub struct G;", 8, unit),
+        // Holding a `Q` does not show that the step that `G` proves was taken.
+        (
+            "#[linear(ghost)] pub struct G { pub q: Q }",
+            6,
+            private_field_help,
+        ),
+        // Reported at the line of the struct, not of its attributes.
+        (
+            "#[linear(ghost)]\n#[must_use]\npub struct G;",
+            8,
+            unit_struct_help,
+        ),
     ]
     .iter()
     .enumerate()
     {
-        let said = said_by("check", &format!("open-{at}"), &program(held));
+        let output = run_rsfx("check", &format!("open-{at}"), &program(declaration));
         let expected = format!(
-            "warning[W0407] main.rsfx:{line}: ghost `G` can be made outside of its module `top::a`, so having one proves nothing: {instead}\nOK\n"
+            "warning[W0407] main.rsfx:{line}: ghost `G` can be constructed outside of its module `top::a`, so a value of it proves nothing: {help}\nOK\n"
         );
-        assert_eq!(said, expected, "{held}");
+        assert_eq!(output, expected, "{declaration}");
     }
 
-    for (at, held) in [
+    for (at, declaration) in [
         "#[linear(ghost)] pub struct G(());",
         "#[linear(ghost)] pub struct G { n: () }",
         "#[linear(ghost)] pub struct G(pub (), ());",
@@ -941,55 +978,57 @@ fn a_ghost_that_can_be_made_outside_of_its_module_is_warned_of() {
         "#[linear(ghost)] pub struct G(pub(in crate::top::a) ());",
         "#[linear(ghost)] struct G;",
         "#[linear(ghost)] pub(self) struct G;",
-        // It may be meant to be made anywhere, and only used up.
+        // A linear struct that is not a ghost may be meant to be constructed anywhere, and only
+        // consumed.
         "#[linear] pub struct G { pub n: u64 }",
     ]
     .iter()
     .enumerate()
     {
-        let said = said_by("check", &format!("closed-{at}"), &program(held));
-        assert_eq!(said, "OK\n", "{held}");
+        let output = run_rsfx("check", &format!("closed-{at}"), &program(declaration));
+        assert_eq!(output, "OK\n", "{declaration}");
     }
 
-    // Every module sees the private fields of what is at the root.
+    // Every module can access the private fields of a struct at the root.
     let root = "#[linear(ghost)]\npub struct G;\nfn main() {}\n";
-    assert_eq!(said_by("check", "open-root", root), "OK\n");
+    assert_eq!(run_rsfx("check", "open-root", root), "OK\n");
 
-    // The one does not hide the other.
+    // Neither diagnostic suppresses the other.
     let holds = program("#[linear(ghost)] pub struct G { pub n: u64 }");
-    let said = said_by("check", "open-holds", &holds);
+    let output = run_rsfx("check", "open-holds", &holds);
     assert!(
-        said.contains("error[E0205] main.rsfx:6: ")
-            && said.contains("warning[W0407] main.rsfx:6: "),
-        "{said}"
+        output.contains("error[E0205] main.rsfx:6: ")
+            && output.contains("warning[W0407] main.rsfx:6: "),
+        "{output}"
     );
 }
 
-/// Where only some of the ways a `#[cfg(..)]` can go have the private field, it is said of the rest.
+/// If only some `#[cfg(..)]` configurations have the private field, the warning names the others.
 #[test]
-fn a_ghost_that_is_open_in_one_way_is_said_to_be_so_there() {
+fn a_ghost_constructible_in_one_configuration_is_reported_for_it() {
     let program =
         "mod a {\n#[linear(ghost)]\npub struct G {\n#[cfg(unix)]\nn: (),\n}\n}\nfn main() {}\n";
-    let said = said_by("check", "open-way", program);
+    let output = run_rsfx("check", "open-way", program);
     assert!(
-        said.starts_with("warning[W0407] main.rsfx:3: ") && said.contains("(where `not(unix)`)"),
-        "{said}"
+        output.starts_with("warning[W0407] main.rsfx:3: ")
+            && output.contains("(where `not(unix)`)"),
+        "{output}"
     );
 }
 
-/// A name alone does not say which struct or trait it is.
+/// A name alone does not identify a struct or a trait.
 #[test]
-fn a_ghost_is_told_from_what_has_its_name_in_another_module() {
+fn a_ghost_is_distinguished_from_same_named_items() {
     let ghost = "mod a { #[linear(ghost)] pub struct Q(()); }\nmod b {\n    pub struct Q(pub u64);\n    #[linear(ghost)] pub struct X(pub Q);\n}\nfn main() {}\n";
-    let said = said_by("check", "own-ghost", ghost);
+    let output = run_rsfx("check", "own-ghost", ghost);
     assert!(
-        said.contains("error[E0205] main.rsfx:4: ghost `X` holds `Q` in `0`"),
-        "{said}"
+        output.contains("error[E0205] main.rsfx:4: ghost `X` holds `Q` in `0`"),
+        "{output}"
     );
 
     let own = "mod m { pub struct PhantomData(pub u64); }\nuse m::PhantomData;\n#[linear(ghost)]\npub struct G(PhantomData);\nfn main() {}\n";
-    let said = said_by("check", "own-phantom", own);
-    assert!(said.starts_with("error[E0205] main.rsfx:4: "), "{said}");
+    let output = run_rsfx("check", "own-phantom", own);
+    assert!(output.starts_with("error[E0205] main.rsfx:4: "), "{output}");
 
     for (name, program) in [
         (
@@ -1009,32 +1048,32 @@ fn a_ghost_is_told_from_what_has_its_name_in_another_module() {
             "#[linear(ghost)]\npub struct G;\nmod m { use super::*; #[linear(ghost)] pub struct H(G); }\nfn main() {}\n",
         ),
     ] {
-        assert_eq!(said_by("check", name, program), "OK\n", "{name}");
+        assert_eq!(run_rsfx("check", name, program), "OK\n", "{name}");
     }
 }
 
 #[test]
-fn a_ghost_struct_is_taken_apart_by_its_name_and_has_no_size() {
+fn a_ghost_unit_struct_is_destructured_by_name_and_is_zero_sized() {
     let program = "#[linear(ghost)]\npub struct Checked;\n#[linear(ghost)]\npub struct WarningsEmitted;\npub fn check(src: &str) -> (Checked, WarningsEmitted) { let _ = src; (Checked, WarningsEmitted) }\npub fn lower(src: &str, proof: Checked) -> String { let Checked = proof; src.to_string() }\npub fn flush_warnings(done: WarningsEmitted) { let WarningsEmitted = done; }\nfn main() with { Console } {\n    let (proof, done) = check(\"a\");\n    flush_warnings(done);\n    println!(\"{} {}\", lower(\"a\", proof), std::mem::size_of::<(Checked, WarningsEmitted)>());\n}\n";
-    assert_eq!(said_by("run", "by-name", program), "a 0\n");
+    assert_eq!(run_rsfx("run", "by-name", program), "a 0\n");
 }
 
 /// A linear struct on the first 2 lines, to implement traits for.
 const PROOF: &str = "#[linear]\npub struct Proof;\n";
 
-/// The body of an `impl Clone`, which `BODY` stands for.
+/// The body of an `impl Clone`, which replaces `BODY`.
 const BODY: &str = "{ fn clone(&self) -> Self { todo!() } }";
 
-/// What is said of an `impl` of `Clone` or `Copy`.
-fn not_implemented(line: usize, of: &str) -> String {
+/// Returns the diagnostic for an `impl` of `Clone` or `Copy`.
+fn clone_or_copy_error(line: usize, trait_name: &str) -> String {
     format!(
-        "error[E0202] main.rsfx:{line}: linear struct `Proof` must not implement `{of}`: its value could be used more than once"
+        "error[E0202] main.rsfx:{line}: linear struct `Proof` must not implement `{trait_name}`: its value could be used more than once"
     )
 }
 
 #[test]
-fn a_linear_struct_is_not_cloned_or_copied_by_an_impl() {
-    for (at, (code, line, of)) in [
+fn an_impl_of_clone_or_copy_for_a_linear_struct_is_rejected() {
+    for (at, (code, line, trait_name)) in [
         ("impl Clone for Proof BODY", 3, "Clone"),
         ("impl Copy for Proof {}", 3, "Copy"),
         ("impl std::clone::Clone for Proof BODY", 3, "Clone"),
@@ -1088,7 +1127,7 @@ fn a_linear_struct_is_not_cloned_or_copied_by_an_impl() {
             3,
             "Clone",
         ),
-        // A glob brings nothing that is private where it leads.
+        // A glob imports nothing that is private in its source module.
         ("mod m { trait Clone {} }\nuse m::*;\nimpl Clone for Proof BODY", 5, "Clone"),
         (
             "mod m { trait Clone {} }\nfn f() {\n    use m::*;\n    impl Clone for Proof BODY\n}",
@@ -1100,13 +1139,13 @@ fn a_linear_struct_is_not_cloned_or_copied_by_an_impl() {
             7,
             "Clone",
         ),
-        // What a `type` stands for may be private where the `type` is not.
+        // The type behind a `type` alias may be private where the alias is not.
         (
             "mod m {\n    #[linear]\n    struct Proof;\n    pub type Alias = Proof;\n}\nuse m::*;\nimpl Clone for Alias BODY",
             9,
             "Clone",
         ),
-        // A block comes before what is around it.
+        // The imports of a block take precedence over those of the enclosing scopes.
         (
             "trait Clone {}\nfn f() {\n    use std::clone::*;\n    impl Clone for Proof BODY\n}",
             6,
@@ -1117,7 +1156,7 @@ fn a_linear_struct_is_not_cloned_or_copied_by_an_impl() {
             7,
             "Clone",
         ),
-        // A module inside of a function sees only what it has itself.
+        // A module inside a function sees only its own items and imports.
         (
             "fn f() {\n    mod m {\n        use super::*;\n        impl Clone for Proof BODY\n    }\n}",
             6,
@@ -1139,35 +1178,38 @@ fn a_linear_struct_is_not_cloned_or_copied_by_an_impl() {
     {
         let code = code.replace("BODY", BODY);
         let program = format!("{PROOF}{code}\nfn main() {{}}\n");
-        let said = said_by("check", &format!("copy-{at}"), &program);
+        let output = run_rsfx("check", &format!("copy-{at}"), &program);
         assert!(
-            said.starts_with(&not_implemented(*line, of)),
-            "{code}: {said}"
+            output.starts_with(&clone_or_copy_error(*line, trait_name)),
+            "{code}: {output}"
         );
     }
 
     let program =
         format!("{PROOF}impl Clone for Proof {BODY}\nimpl Copy for Proof {{}}\nfn main() {{}}\n");
-    let said = said_by("check", "copy-both", &program);
-    for one in [not_implemented(3, "Clone"), not_implemented(4, "Copy")] {
-        assert!(said.contains(&one), "{one}: {said}");
+    let output = run_rsfx("check", "copy-both", &program);
+    for one in [
+        clone_or_copy_error(3, "Clone"),
+        clone_or_copy_error(4, "Copy"),
+    ] {
+        assert!(output.contains(&one), "{one}: {output}");
     }
 
-    for (at, mark) in ["ghost", "or_error", "ghost, or_error"].iter().enumerate() {
+    for (at, args) in ["ghost", "or_error", "ghost, or_error"].iter().enumerate() {
         let program = format!(
-            "#[linear({mark})]\npub struct Proof;\nimpl Clone for Proof {BODY}\nfn main() {{}}\n"
+            "#[linear({args})]\npub struct Proof;\nimpl Clone for Proof {BODY}\nfn main() {{}}\n"
         );
-        let said = said_by("check", &format!("copy-mark-{at}"), &program);
+        let output = run_rsfx("check", &format!("copy-mark-{at}"), &program);
         assert!(
-            said.starts_with(&not_implemented(3, "Clone")),
-            "{mark}: {said}"
+            output.starts_with(&clone_or_copy_error(3, "Clone")),
+            "{args}: {output}"
         );
     }
 }
 
-/// A `derive` names a macro, which a `use` may give another name, and no trait hides.
+/// A `derive` names a macro, which a `use` may rename and no trait shadows.
 #[test]
-fn a_linear_struct_derives_no_clone_by_any_name() {
+fn deriving_clone_or_copy_under_any_name_is_rejected() {
     for (at, (program, line)) in [
         ("use std::clone::Clone as Dup;\n#[linear]\n#[derive(Dup)]\npub struct P;\n", 2),
         (
@@ -1188,14 +1230,14 @@ fn a_linear_struct_derives_no_clone_by_any_name() {
     .enumerate()
     {
         let program = format!("{program}fn main() {{}}\n");
-        let said = said_by("check", &format!("copy-derive-{at}"), &program);
+        let output = run_rsfx("check", &format!("copy-derive-{at}"), &program);
         let start = format!("error[E0202] main.rsfx:{line}: linear struct `P` must not derive");
-        assert!(said.starts_with(&start), "{program}: {said}");
+        assert!(output.starts_with(&start), "{program}: {output}");
     }
 }
 
 #[test]
-fn an_impl_of_a_trait_of_the_program_or_for_another_struct_is_fine() {
+fn impls_of_user_traits_or_for_other_types_are_accepted() {
     for (at, code) in [
         "trait Clone {}\nimpl Clone for Proof {}",
         "fn f() {\n    trait Clone {}\n    impl Clone for Proof {}\n}",
@@ -1214,13 +1256,13 @@ fn an_impl_of_a_trait_of_the_program_or_for_another_struct_is_fine() {
     .enumerate()
     {
         let program = format!("{PROOF}{code}\nfn main() {{}}\n");
-        let said = said_by("check", &format!("copy-own-{at}"), &program);
-        assert_eq!(said, "OK\n", "{code}");
+        let output = run_rsfx("check", &format!("copy-own-{at}"), &program);
+        assert_eq!(output, "OK\n", "{code}");
     }
 }
 
 #[test]
-fn an_impl_drop_for_a_ghost_is_found_by_the_names_where_it_stands() {
+fn an_impl_drop_for_a_ghost_is_resolved_in_its_scope() {
     let ghost = "#[linear(ghost)]\npub struct G;\n";
     for (at, (code, line)) in [
         (
@@ -1249,9 +1291,9 @@ fn an_impl_drop_for_a_ghost_is_found_by_the_names_where_it_stands() {
     .enumerate()
     {
         let program = format!("{ghost}{code}\nfn main() {{}}\n");
-        let said = said_by("check", &format!("drop-found-{at}"), &program);
+        let output = run_rsfx("check", &format!("drop-found-{at}"), &program);
         let start = format!("error[E0205] main.rsfx:{line}: ghost `G` has an `impl Drop`");
-        assert!(said.starts_with(&start), "{code}: {said}");
+        assert!(output.starts_with(&start), "{code}: {output}");
     }
 
     for (at, code) in [
@@ -1263,14 +1305,14 @@ fn an_impl_drop_for_a_ghost_is_found_by_the_names_where_it_stands() {
     .enumerate()
     {
         let program = format!("{ghost}{code}\nfn main() {{}}\n");
-        let said = said_by("check", &format!("drop-own-{at}"), &program);
-        assert_eq!(said, "OK\n", "{code}");
+        let output = run_rsfx("check", &format!("drop-own-{at}"), &program);
+        assert_eq!(output, "OK\n", "{code}");
     }
 }
 
-/// A `use ..::*` brings a `use` only where every glob on the way to it can see that one.
+/// A `use ..::*` imports a `use` only if every glob in the chain to it can see that `use`.
 #[test]
-fn a_glob_brings_a_use_only_where_it_can_be_seen() {
+fn a_glob_imports_a_use_only_where_it_is_visible() {
     let ghost = "#[linear(ghost)]\npub struct G;\nmod a { pub trait Drop {} }\n";
     for (at, (code, line)) in [
         (
@@ -1289,7 +1331,7 @@ fn a_glob_brings_a_use_only_where_it_can_be_seen() {
             "mod m { use super::a::*; }\nfn f() {\n    use m::*;\n    impl Drop for G { fn drop(&mut self) {} }\n}",
             7,
         ),
-        // The first glob on the way cannot see what the last one can.
+        // The first glob in the chain cannot see what the last one can.
         (
             "mod m { mod i { pub(super) use crate::a::Drop; } pub use i::*; }\nuse m::*;\nimpl Drop for G { fn drop(&mut self) {} }",
             6,
@@ -1298,12 +1340,12 @@ fn a_glob_brings_a_use_only_where_it_can_be_seen() {
             "mod m { mod i { pub use crate::a::Drop; } use i::*; }\nuse m::*;\nimpl Drop for G { fn drop(&mut self) {} }",
             6,
         ),
-        // The last glob on the way cannot see what the first one can.
+        // The last glob in the chain cannot see what the first one can.
         (
             "mod m { pub use crate::i::*; }\nmod i { use crate::a::Drop; pub mod c {\n    use crate::m::*;\n    impl Drop for crate::G { fn drop(&mut self) {} }\n} }",
             7,
         ),
-        // The private `use` hides what the glob beside it has by the name.
+        // The private `use` shadows the item of the same name from the glob beside it.
         (
             "mod m { use z::Drop; pub use super::a::*; mod z { pub trait Drop {} } }\nuse m::*;\nimpl Drop for G { fn drop(&mut self) {} }",
             6,
@@ -1313,30 +1355,30 @@ fn a_glob_brings_a_use_only_where_it_can_be_seen() {
     .enumerate()
     {
         let program = format!("{ghost}{code}\nfn main() {{}}\n");
-        let said = said_by("check", &format!("glob-hidden-{at}"), &program);
+        let output = run_rsfx("check", &format!("glob-hidden-{at}"), &program);
         let start = format!("error[E0205] main.rsfx:{line}: ghost `G` has an `impl Drop`");
-        assert!(said.starts_with(&start), "{code}: {said}");
+        assert!(output.starts_with(&start), "{code}: {output}");
     }
 
     for (at, code) in [
         "mod m { pub use super::a::Drop; }\nuse m::*;\nimpl Drop for G {}",
         "mod m { pub(crate) use super::a::Drop; }\nuse m::*;\nimpl Drop for G {}",
         "mod m {\n    use super::a::Drop;\n    mod n {\n        use super::*;\n        impl Drop for crate::G {}\n    }\n}",
-        // `m` is reached first where its `use` cannot be seen, and then where it can.
+        // `m` is reached first where its `use` is not visible, and then where it is.
         "mod r { pub use super::m::*; }\nmod m {\n    use super::a::Drop;\n    mod c {\n        use crate::r::*;\n        use super::*;\n        impl Drop for crate::G {}\n    }\n}",
     ]
     .iter()
     .enumerate()
     {
         let program = format!("{ghost}{code}\nfn main() {{}}\n");
-        let said = said_by("check", &format!("glob-seen-{at}"), &program);
-        assert_eq!(said, "OK\n", "{code}");
+        let output = run_rsfx("check", &format!("glob-seen-{at}"), &program);
+        assert_eq!(output, "OK\n", "{code}");
     }
 
-    // A `use` that cannot be seen hides no function of its name.
+    // A `use` that is not visible does not shadow a function of the same name.
     let program = "mod a { pub mod say {} }\nmod m {\n    use super::a::say;\n    pub fn say() with { Console } { println!(\"said\"); }\n}\nuse m::*;\nfn main() { say(); }\n";
-    let said = said_by("check", "glob-other-namespace", program);
-    assert!(said.starts_with("error[E0101]"), "{said}");
+    let output = run_rsfx("check", "glob-other-namespace", program);
+    assert!(output.starts_with("error[E0101]"), "{output}");
 
     let start =
         "mod a { #[linear] pub struct T; }\nmod m { use super::a::T; }\nmod o { pub struct T; }\n";
@@ -1349,15 +1391,16 @@ fn a_glob_brings_a_use_only_where_it_can_be_seen() {
     .enumerate()
     {
         let program = format!("{start}{code}\nfn main() {{}}\n");
-        let said = said_by("check", &format!("glob-not-linear-{at}"), &program);
-        assert_eq!(said, "OK\n", "{code}");
+        let output = run_rsfx("check", &format!("glob-not-linear-{at}"), &program);
+        assert_eq!(output, "OK\n", "{code}");
     }
 }
 
-/// What a glob cannot see no longer counts once the name it brings is gone from the path: a glob
-/// further in may follow a private `use` of its own module at the same length.
+/// The visibility limit of a glob applies only until the name it imports has been resolved in the
+/// path: an inner glob may then follow a private `use` of its own module, even if the path has the
+/// same length.
 #[test]
-fn a_glob_holds_only_for_the_name_it_brings() {
+fn glob_visibility_applies_only_to_the_imported_name() {
     let run = "mod z { pub fn run() with { Console } { println!(\"said\"); } }\n";
     let inner = "mod m { pub mod x { use crate::z; pub use z::*; } }\n";
     let linear = "mod z { #[linear] pub struct T; }\n";
@@ -1374,25 +1417,25 @@ fn a_glob_holds_only_for_the_name_it_brings() {
     .enumerate()
     {
         let program = format!("{first}{inner}{code}\n");
-        let said = said_by("check", &format!("glob-inner-{at}"), &program);
-        assert!(said.starts_with(start), "{code}: {said}");
+        let output = run_rsfx("check", &format!("glob-inner-{at}"), &program);
+        assert!(output.starts_with(start), "{code}: {output}");
     }
 }
 
-/// Modules that take each other by globs are still followed in a short time: the ways through them
-/// must not grow with each set of globs that there is.
+/// Modules that glob-import each other are still resolved quickly: the number of resolution paths
+/// must not grow with every subset of the globs.
 #[test]
-fn modules_that_take_each_other_by_globs_are_checked() {
+fn mutually_glob_importing_modules_are_checked() {
     let globs: String = (0..20)
         .map(|at| format!("pub use m{at}::*;\nmod m{at} {{ pub(crate) use super::*; }}\n"))
         .collect();
     let program = format!("{globs}pub fn said() {{}}\nfn main() {{ said(); }}\n");
-    assert_eq!(said_by("check", "glob-circle", &program), "OK\n");
+    assert_eq!(run_rsfx("check", "glob-circle", &program), "OK\n");
 }
 
-/// A `use ..::*` inside of a function brings no private `use` either, for what a call may mean.
+/// When a call is resolved, a `use ..::*` inside a function imports no private `use` either.
 #[test]
-fn a_glob_in_a_function_calls_no_private_use() {
+fn a_glob_in_a_function_does_not_call_through_a_private_use() {
     let rest = "mod m { use crate::z::run; }\n";
     for (at, (z, o, attribute)) in [
         (
@@ -1412,7 +1455,7 @@ fn a_glob_in_a_function_calls_no_private_use() {
         let program = format!(
             "mod z {{ {z} }}\nmod o {{ {o} }}\n{rest}{attribute}fn f() {{ use m::*; use o::*; run(); }}\nfn main() {{ f(); }}\n"
         );
-        let said = said_by("check", &format!("glob-call-{at}"), &program);
-        assert_eq!(said, "OK\n", "{program}");
+        let output = run_rsfx("check", &format!("glob-call-{at}"), &program);
+        assert_eq!(output, "OK\n", "{program}");
     }
 }

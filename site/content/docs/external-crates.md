@@ -20,7 +20,7 @@ rsfx --manifest-path path/to/Cargo.toml test path/to/lib.rsfx
 
 ## Filtering tests on existing crates
 
-When running `rsfx test` against a crate with many modules or properties, use `--only <substring>` to focus on matching properties:
+When running `rsfx test` against a crate with many modules or properties, use `--only <substring>` to run only the matching properties:
 
 ```sh
 rsfx --manifest-path path/to/Cargo.toml test path/to/lib.rsfx --only my_property

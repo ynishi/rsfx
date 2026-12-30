@@ -35,12 +35,12 @@ use crate::domain::ast::{Attr, Diagnostic, Program};
 use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::{ReasonAttr, parse_reason_attr};
-use crate::domain::leaving::{Leaves, leaves};
+use crate::domain::leaving::{MacroExit, macro_exit};
 use crate::domain::no_alloc::ProgramReturns;
 use crate::domain::opt_out::{self, OptOut, OptOutRule};
 use crate::domain::rule_scope::{RuleScope, any_function};
 use crate::domain::symbols::{Placed, Symbols, Ty};
-use crate::domain::types::{self, Reading, Returns};
+use crate::domain::types::{self, BodyTypes, ReturnTypes};
 
 /// `#[allow_swallow = "..."]`, the opt-out of `#[no_swallow]`.
 const ALLOW_SWALLOW: OptOutRule = OptOutRule {
@@ -117,17 +117,17 @@ pub fn check_no_swallow(program: &Program, symbols: &Symbols, diagnostics: &mut 
     }
 }
 
-/// Scan a single function or method body for silent `Result` error-swallowing patterns.
+/// Scans a single function or method body for silent `Result` error-swallowing patterns.
 pub fn scan_swallows(
     placed: &Placed<'_>,
     symbols: &Symbols,
-    returns: &dyn Returns,
+    returns: &dyn ReturnTypes,
 ) -> Vec<SwallowHit> {
     let func = &*placed.func;
     let Ok(body) = parse_body(&func.body, func.body_span.line) else {
         return Vec::new();
     };
-    let reading = types::read_placed(placed, &types::uses_in(func), symbols, returns);
+    let reading = types::infer_types(placed, &types::uses_in(func), symbols, returns);
     let mut scanner = SwallowScanner {
         first_line: func.body_span.line,
         reading,
@@ -141,7 +141,7 @@ fn check_fn(
     placed: &Placed<'_>,
     in_scope: bool,
     symbols: &Symbols,
-    returns: &dyn Returns,
+    returns: &dyn ReturnTypes,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let func = &*placed.func;
@@ -176,7 +176,7 @@ fn check_fn(
 
 struct SwallowScanner {
     first_line: usize,
-    reading: Reading,
+    reading: BodyTypes,
     hits: Vec<SwallowHit>,
 }
 
@@ -482,18 +482,18 @@ fn expr_is_err_value(expr: &syn::Expr) -> bool {
     }
 }
 
-/// Where control can go from a piece of an `Err` arm body.
+/// The control-flow paths out of a part of an `Err` arm body.
 ///
-/// The outcomes are kept apart because one body can have several: in
+/// The outcomes are tracked separately because one body can have several: in
 /// `loop { if done { break; } panic!() }` one path panics and another leaves the loop, and only
-/// the enclosing `loop` can tell that the second one falls through.
+/// the enclosing `loop` determines that the second one falls through.
 #[derive(Debug, Default)]
 struct ArmFlow {
     /// A path reaches the code that follows.
     falls_through: bool,
     /// A path returns a non-`Err` fallback value (e.g. `return 0`).
     returns_non_err: bool,
-    /// Labels of the `break`s whose target is not found yet (`None`: the innermost loop).
+    /// Labels of the `break`s whose target is not resolved yet (`None`: the innermost loop).
     breaks: Vec<Option<String>>,
 }
 
@@ -527,7 +527,7 @@ impl ArmFlow {
     }
 
     /// Resolves the `break`s that `is_target` accepts: they reach the code after the target.
-    fn land_breaks(mut self, is_target: impl Fn(Option<&str>) -> bool) -> Self {
+    fn resolve_breaks(mut self, is_target: impl Fn(Option<&str>) -> bool) -> Self {
         let before = self.breaks.len();
         self.breaks.retain(|label| !is_target(label.as_deref()));
         self.falls_through |= self.breaks.len() < before;
@@ -545,22 +545,22 @@ fn label_name(label: Option<&syn::Label>) -> Option<String> {
     label.map(|l| l.name.ident.to_string())
 }
 
-/// An arm that gives back an error has not dropped it, so a macro that does is as good here as one
-/// that panics.
+/// An arm that returns an error has not discarded it, so a macro that returns an error counts the
+/// same as one that panics.
 fn macro_flow(mac: &syn::Macro) -> ArmFlow {
-    match leaves(mac) {
-        Leaves::Panics | Leaves::ReturnsError => ArmFlow::diverges(),
-        Leaves::MayReturnError | Leaves::GoesOn => ArmFlow::next(),
+    match macro_exit(mac) {
+        MacroExit::Panics | MacroExit::ReturnsError => ArmFlow::diverges(),
+        MacroExit::MayReturnError | MacroExit::Continues => ArmFlow::next(),
     }
 }
 
-/// The flow of a loop body, with the `break`s that leave this loop resolved.
+/// The control flow of a loop body, with the `break`s that exit this loop resolved.
 fn loop_body_flow(body: &syn::Block, label: Option<&syn::Label>) -> ArmFlow {
     let own = label_name(label);
     let mut flow = block_flow(body, false);
-    // The end of the body goes back to the start of the loop, not past it.
+    // The end of the body jumps back to the start of the loop, not past it.
     flow.falls_through = false;
-    flow.land_breaks(|target| target.is_none() || target == own.as_deref())
+    flow.resolve_breaks(|target| target.is_none() || target == own.as_deref())
 }
 
 /// `allow_tail_err`: `expr` is in a position whose value is the value of the arm, where a plain
@@ -584,7 +584,7 @@ fn expr_flow(expr: &syn::Expr, allow_tail_err: bool) -> ArmFlow {
         syn::Expr::Block(eb) => {
             let own = label_name(eb.label.as_ref());
             block_flow(&eb.block, allow_tail_err)
-                .land_breaks(|target| target.is_some() && target == own.as_deref())
+                .resolve_breaks(|target| target.is_some() && target == own.as_deref())
         }
         syn::Expr::If(ei) => {
             let else_flow = ei
@@ -764,7 +764,7 @@ mod strict {
     }
 
     #[test]
-    fn an_err_arm_that_leaves_by_a_macro_has_not_dropped_the_error() {
+    fn an_err_arm_that_diverges_by_a_macro_has_not_discarded_the_error() {
         let src = r#"
 fn may_fail() -> Result<i32, String> { Ok(1) }
 

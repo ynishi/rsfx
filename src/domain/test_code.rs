@@ -1,28 +1,28 @@
-//! The code that is there for `cargo test` alone. `rsfx test` needs it only where it holds
-//! something to try: it may read files, or stand on crates that are there for tests.
+//! The code that is compiled for `cargo test` only. `rsfx test` needs it only where it has
+//! something to test: it may read files, or depend on dev-dependencies.
 
 use crate::domain::ast::{Attr, FnDecl, Item, Program};
 use crate::domain::cfg::{Atom, Pred, attrs_of, outer};
 
-/// The program without the test code that holds nothing to try, and nothing to try with.
+/// Returns the program without the test code that has no property to test and no mock.
 pub fn without_tests(program: &Program) -> Program {
     let mut items = Vec::new();
-    // What a mock stands on stands beside it.
+    // A mock may depend on the test items next to it, so they are kept.
     let has_mock = program.mocks.iter().any(|mock| !mock.cfg.is_empty());
-    let stays = |item: &Item| match item {
-        Item::ModInline { .. } => holds_something_to_try(item),
+    let is_kept = |item: &Item| match item {
+        Item::ModInline { .. } => has_testable_item(item),
         Item::Function(func) if func.attrs.iter().any(Attr::is_test) => false,
         _ => has_mock,
     };
     for item in program
         .items
         .iter()
-        .filter(|item| !is_test(item) || stays(item))
+        .filter(|item| !is_test(item) || is_kept(item))
     {
         let mut item = item.clone();
         if let Item::ModInline { attrs, program, .. } = &mut item {
             let item_attrs = attrs.clone();
-            // One that is there for tests stays as it is.
+            // A test module is kept as it is.
             if !is_test_module(&item_attrs) {
                 *program = without_tests(program);
             }
@@ -33,32 +33,32 @@ pub fn without_tests(program: &Program) -> Program {
         file: program.file.clone(),
         items,
         mocks: program.mocks.clone(),
-        taken: program.taken.clone(),
+        shadowed_effects: program.shadowed_effects.clone(),
     }
 }
 
 fn is_test_module(attrs: &str) -> bool {
-    are_test(&outer(attrs))
+    is_cfg_test(&outer(attrs))
 }
 
-/// Whether its test code holds a property, a function that says what it ensures or covers, or a
+/// Whether the test code has a property, a function with an `ensures` or a `covers` contract, or a
 /// mock.
-pub fn tests_hold_something_to_try(program: &Program) -> bool {
+pub fn has_testable_test_code(program: &Program) -> bool {
     program.mocks.iter().any(|mock| !mock.cfg.is_empty())
         || program.items.iter().any(|item| match item {
-            _ if is_test(item) => holds_something_to_try(item),
-            Item::ModInline { program, .. } => tests_hold_something_to_try(program),
+            _ if is_test(item) => has_testable_item(item),
+            Item::ModInline { program, .. } => has_testable_test_code(program),
             _ => false,
         })
 }
 
-fn holds_something_to_try(item: &Item) -> bool {
-    let is_tried = |func: &FnDecl| func.attrs.iter().any(Attr::is_property) || func.is_tried();
+fn has_testable_item(item: &Item) -> bool {
+    let is_tested = |func: &FnDecl| func.attrs.iter().any(Attr::is_property) || func.is_tested();
     match item {
-        Item::Function(func) => is_tried(func),
-        Item::ImplBlock(block) => block.methods.iter().any(is_tried),
+        Item::Function(func) => is_tested(func),
+        Item::ImplBlock(block) => block.methods.iter().any(is_tested),
         Item::ModInline { program, .. } => {
-            !program.mocks.is_empty() || program.items.iter().any(holds_something_to_try)
+            !program.mocks.is_empty() || program.items.iter().any(has_testable_item)
         }
         _ => false,
     }
@@ -66,25 +66,25 @@ fn holds_something_to_try(item: &Item) -> bool {
 
 fn is_test(item: &Item) -> bool {
     match item {
-        Item::ModInline { attrs, .. } | Item::ModDecl { attrs, .. } => are_test(&outer(attrs)),
-        Item::Function(func) => are_test(&outer(&func.attr_text())),
+        Item::ModInline { attrs, .. } | Item::ModDecl { attrs, .. } => is_cfg_test(&outer(attrs)),
+        Item::Function(func) => is_cfg_test(&outer(&func.attr_text())),
         Item::ImplBlock(block) => {
             let head = syn::parse_str::<syn::ItemImpl>(&format!("{} {{}}", block.header));
-            head.is_ok_and(|head| are_test(&head.attrs))
+            head.is_ok_and(|head| is_cfg_test(&head.attrs))
         }
         Item::RawRust { text, .. } => {
-            // One that cannot be read is an error of rustc.
+            // rustc reports text that does not parse.
             let items = syn::parse_file(text)
                 .map(|file| file.items)
                 .unwrap_or_default();
-            !items.is_empty() && items.iter().all(|item| are_test(&attrs_of(item)))
+            !items.is_empty() && items.iter().all(|item| is_cfg_test(&attrs_of(item)))
         }
         _ => false,
     }
 }
 
-/// Whether what has these attributes is there for tests alone.
-fn are_test(attrs: &[syn::Attribute]) -> bool {
+/// Whether an item with these attributes is compiled for tests only.
+fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| attr.path().is_ident("test"))
         || Pred::of(attrs).needs(&Atom::new("test", None))
 }

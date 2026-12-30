@@ -1,5 +1,5 @@
-//! What stands for the parameters of generic code where `rsfx test` tries it: a type of the
-//! standard library that is all its bounds ask for, and `'static` for every lifetime.
+//! The instantiation of generic code that `rsfx test` tests: for each type parameter a type of
+//! the standard library that satisfies its bounds, and `'static` for every lifetime.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,24 +9,26 @@ use syn::visit_mut::{self, VisitMut};
 use crate::domain::lower::renamed;
 
 #[derive(Clone, Default)]
-pub struct Fitted {
+pub struct Instantiation {
     types: BTreeMap<String, syn::Type>,
     consts: BTreeMap<String, syn::Expr>,
-    /// The lifetimes that a value outlives the call by: those of an `impl`.
+    /// The lifetimes that outlive the call: those of an `impl`.
     lifetimes: BTreeSet<String>,
     /// `::<u64, _>`
-    pub given: String,
+    pub turbofish: String,
 }
 
-impl Fitted {
-    /// `Err` with why there is none for some parameter.
+impl Instantiation {
+    /// `Err` with why some parameter cannot be instantiated.
     pub fn of(generics: &syn::Generics) -> Result<Self, String> {
-        let mut fitted = Self::default();
-        let mut given = Vec::new();
+        let mut instantiation = Self::default();
+        let mut turbofish_args = Vec::new();
         for param in &generics.params {
             match param {
                 syn::GenericParam::Lifetime(param) => {
-                    fitted.lifetimes.insert(param.lifetime.ident.to_string());
+                    instantiation
+                        .lifetimes
+                        .insert(param.lifetime.ident.to_string());
                 }
                 syn::GenericParam::Const(param) => {
                     let is_bool =
@@ -36,26 +38,28 @@ impl Fitted {
                     } else {
                         syn::parse_quote!(3)
                     };
-                    given.push(value.to_token_stream().to_string());
-                    fitted.consts.insert(param.ident.to_string(), value);
+                    turbofish_args.push(value.to_token_stream().to_string());
+                    instantiation.consts.insert(param.ident.to_string(), value);
                 }
                 syn::GenericParam::Type(param) => {
                     let name = param.ident.to_string();
                     let ty = type_for(&bounds_on(generics, param)).map_err(|bound| {
-                        format!("it is generic, and there is no type to try as `{name}: {bound}`")
+                        format!(
+                            "it is generic, and `rsfx test` has no concrete type for `{name}: {bound}`"
+                        )
                     })?;
-                    given.push(match &ty {
-                        // Its type has no name.
+                    turbofish_args.push(match &ty {
+                        // The type cannot be named.
                         syn::Type::ImplTrait(_) => "_".to_string(),
                         ty => ty.to_token_stream().to_string(),
                     });
-                    fitted.types.insert(name, ty);
+                    instantiation.types.insert(name, ty);
                 }
             }
         }
-        // One may ask for what another stands for: `F: Fn(&T) -> bool`.
-        let others = fitted.clone();
-        for (_, ty) in fitted
+        // A bound may refer to another parameter: `F: Fn(&T) -> bool`.
+        let others = instantiation.clone();
+        for (_, ty) in instantiation
             .types
             .iter_mut()
             .filter(|(_, ty)| matches!(ty, syn::Type::ImplTrait(_)))
@@ -64,31 +68,32 @@ impl Fitted {
             others
                 .types
                 .retain(|_, ty| !matches!(ty, syn::Type::ImplTrait(_)));
-            Fit(&others).visit_type_mut(ty);
+            Instantiate(&others).visit_type_mut(ty);
         }
-        if !given.is_empty() {
-            fitted.given = format!("::<{}>", given.join(", "));
+        if !turbofish_args.is_empty() {
+            instantiation.turbofish = format!("::<{}>", turbofish_args.join(", "));
         }
-        Ok(fitted)
+        Ok(instantiation)
     }
 
-    /// The same for an `impl`, whose type is written out: a function has none.
+    /// Like [`of`](Self::of), for an `impl`. Its type is written out, so a function type, which
+    /// cannot be named, is an error.
     pub fn of_impl(generics: &syn::Generics) -> Result<Self, String> {
-        let fitted = Self::of(generics)?;
-        let function = fitted
+        let instantiation = Self::of(generics)?;
+        let function = instantiation
             .types
             .iter()
             .find(|(_, ty)| matches!(ty, syn::Type::ImplTrait(_)));
         match function {
             Some((name, _)) => Err(format!(
-                "it is generic, and `{name}` is a function, whose type has no name"
+                "it is generic, and `{name}` is bound by a function trait, whose type cannot be named"
             )),
-            None => Ok(fitted),
+            None => Ok(instantiation),
         }
     }
 
-    /// Other names for types.
-    pub fn names(names: impl IntoIterator<Item = (String, syn::Ident)>) -> Self {
+    /// An instantiation that renames types.
+    pub fn renaming(names: impl IntoIterator<Item = (String, syn::Ident)>) -> Self {
         let types = names
             .into_iter()
             .map(|(from, to)| (from, syn::parse_quote!(#to)));
@@ -98,46 +103,46 @@ impl Fitted {
         }
     }
 
-    /// With those of an inner scope.
+    /// Combined with the instantiation of an inner scope.
     pub fn and(&self, inner: &Self) -> Self {
         let mut all = self.clone();
         all.types.extend(inner.types.clone());
         all.consts.extend(inner.consts.clone());
-        all.given = inner.given.clone();
+        all.turbofish = inner.turbofish.clone();
         all
     }
 
-    /// A type that is held: every lifetime in it is `'static`.
-    pub fn held(&self, ty: &syn::Type) -> syn::Type {
+    /// Instantiates a type whose value is stored: every lifetime in it becomes `'static`.
+    pub fn instantiate(&self, ty: &syn::Type) -> syn::Type {
         let mut ty = ty.clone();
-        Fit(self).visit_type_mut(&mut ty);
+        Instantiate(self).visit_type_mut(&mut ty);
         ty
     }
 
-    /// The type of an argument: what is lent there is lent for the call.
-    pub fn taken(&self, ty: &syn::Type) -> syn::Type {
+    /// Instantiates a parameter type: a reference in it lives for the call only.
+    pub fn instantiate_param(&self, ty: &syn::Type) -> syn::Type {
         match ty {
-            syn::Type::Paren(inner) => self.taken(&inner.elem),
-            syn::Type::Group(inner) => self.taken(&inner.elem),
-            syn::Type::Reference(lent) if !self.outlives(lent) => {
-                let mut lent = lent.clone();
-                lent.lifetime = None;
-                Fit(self).visit_type_mut(&mut lent.elem);
-                syn::Type::Reference(lent)
+            syn::Type::Paren(inner) => self.instantiate_param(&inner.elem),
+            syn::Type::Group(inner) => self.instantiate_param(&inner.elem),
+            syn::Type::Reference(reference) if !self.outlives(reference) => {
+                let mut reference = reference.clone();
+                reference.lifetime = None;
+                Instantiate(self).visit_type_mut(&mut reference.elem);
+                syn::Type::Reference(reference)
             }
-            _ => self.held(ty),
+            _ => self.instantiate(ty),
         }
     }
 
-    fn outlives(&self, lent: &syn::TypeReference) -> bool {
-        let name = lent
+    fn outlives(&self, reference: &syn::TypeReference) -> bool {
+        let name = reference
             .lifetime
             .as_ref()
             .map(|lifetime| lifetime.ident.to_string());
         name.is_some_and(|name| name == "static" || self.lifetimes.contains(&name))
     }
 
-    /// An expression that may speak of the parameters.
+    /// Substitutes the parameters in an expression.
     pub fn expr(&self, text: &str) -> String {
         let types = self
             .types
@@ -155,7 +160,7 @@ impl Fitted {
     }
 }
 
-/// The bounds on a parameter, where it stands and in the `where`.
+/// The bounds on a parameter, both inline and in the `where` clause.
 pub fn bounds_on(generics: &syn::Generics, param: &syn::TypeParam) -> Vec<syn::TypeParamBound> {
     let mut all: Vec<syn::TypeParamBound> = param.bounds.iter().cloned().collect();
     for predicate in generics
@@ -172,7 +177,7 @@ pub fn bounds_on(generics: &syn::Generics, param: &syn::TypeParam) -> Vec<syn::T
     all
 }
 
-/// A type that is all of this; `Err` with the first bound none is known for.
+/// A type that satisfies all the bounds; `Err` with the first bound for which none is known.
 pub fn type_for(bounds: &[syn::TypeParamBound]) -> Result<syn::Type, String> {
     let mut only: Option<syn::Type> = None;
     for bound in bounds {
@@ -234,9 +239,9 @@ fn is_trait(bound: &syn::TypeParamBound, name: &str) -> bool {
         .is_some_and(|last| last.ident == name)
 }
 
-struct Fit<'a>(&'a Fitted);
+struct Instantiate<'a>(&'a Instantiation);
 
-impl Fit<'_> {
+impl Instantiate<'_> {
     fn constant(&self, path: &syn::Path) -> Option<syn::Expr> {
         path.get_ident()
             .and_then(|name| self.0.consts.get(&name.to_string()))
@@ -244,7 +249,7 @@ impl Fit<'_> {
     }
 }
 
-impl VisitMut for Fit<'_> {
+impl VisitMut for Instantiate<'_> {
     fn visit_type_mut(&mut self, ty: &mut syn::Type) {
         if let syn::Type::Path(path) = ty
             && path.qself.is_none()
@@ -254,8 +259,8 @@ impl VisitMut for Fit<'_> {
             *ty = to.clone();
             return;
         }
-        if let syn::Type::Reference(lent) = ty {
-            lent.lifetime = Some(syn::parse_quote!('static));
+        if let syn::Type::Reference(reference) = ty {
+            reference.lifetime = Some(syn::parse_quote!('static));
         }
         visit_mut::visit_type_mut(self, ty);
     }
@@ -282,16 +287,16 @@ impl VisitMut for Fit<'_> {
         *of = syn::parse_quote!('static);
     }
 
-    /// What a function takes is lent to it for the call alone.
+    /// A reference parameter of a function type lives for the call only.
     fn visit_parenthesized_generic_arguments_mut(
         &mut self,
         args: &mut syn::ParenthesizedGenericArguments,
     ) {
         for input in &mut args.inputs {
-            *input = self.0.taken(input);
+            *input = self.0.instantiate_param(input);
         }
         if let syn::ReturnType::Type(_, ty) = &mut args.output {
-            // One that lends from what it takes cannot be made.
+            // A return type that borrows from the parameters cannot be generated.
             if !matches!(&**ty, syn::Type::Reference(_)) {
                 self.visit_type_mut(ty);
             }

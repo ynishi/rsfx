@@ -20,7 +20,7 @@ impl Span {
     }
 }
 
-/// A doc comment as it is written (`///`, `//!`, `/** */` or `/*! */`), which may take several
+/// The source text of a doc comment (`///`, `//!`, `/** */` or `/*! */`), which may span several
 /// lines, and the line it starts on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocComment {
@@ -28,45 +28,47 @@ pub struct DocComment {
     pub span: Span,
 }
 
-/// An outer attribute (`#[must_use]`) as it is written, and the line it starts on.
+/// The source text of an outer attribute (`#[must_use]`), and the line it starts on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attr {
     pub text: String,
     pub span: Span,
-    /// Written as `#![...]` at the start of a function body.
+    /// Whether it is an inner attribute (`#![...]`) at the start of a function body.
     pub is_inner: bool,
 }
 
 impl Attr {
-    /// `#[property]`, with options or without: `rsfx test` tries the function.
+    /// Whether it is `#[property]`, with or without options: `rsfx test` tests the function.
     pub fn is_property(&self) -> bool {
         !self.is_inner && self.text.trim().starts_with("#[property")
     }
 
-    /// `#[no_alloc]`: what it marks allocates nothing on the heap.
+    /// Whether it is `#[no_alloc]`: the annotated item allocates nothing on the heap.
     pub fn is_no_alloc(&self) -> bool {
         !self.is_inner && self.text.trim() == "#[no_alloc]"
     }
 
-    /// `#[no_swallow]`: silent error-discarding patterns on `Result` are rejected statically.
+    /// Whether it is `#[no_swallow]`: patterns that silently discard the error of a `Result` are
+    /// rejected statically.
     pub fn is_no_swallow(&self) -> bool {
         !self.is_inner && self.text.trim() == "#[no_swallow]"
     }
 
-    /// `#[no_wildcard_match]`: a catch-all `match` arm that hides variants of an enum of the
-    /// program is rejected statically.
+    /// Whether it is `#[no_wildcard_match]`: a catch-all `match` arm that hides variants of an enum
+    /// of the program is rejected statically.
     pub fn is_no_wildcard_match(&self) -> bool {
         !self.is_inner && self.text.trim() == "#[no_wildcard_match]"
     }
 
-    /// `#[test]`: the function is there for `cargo test`.
+    /// Whether it is `#[test]`: the function is a test for `cargo test`.
     pub fn is_test(&self) -> bool {
         self.text.trim() == "#[test]"
     }
 }
 
-/// The names of the values of an enum, for reading and for writing. The first name of a value is
-/// the one it is written with. A value that is not in the table does not compile.
+/// Generates `from_name` and `name` for an enum from a table of names. The first name of a variant
+/// is its canonical spelling; the other names are accepted when parsing. A variant missing from the
+/// table is a compile error.
 macro_rules! names {
     (
         $of:ident { $($value:ident => $name:literal $(| $also:literal)*,)* }
@@ -101,11 +103,11 @@ names! {
         Async => "Async",
         Blocking => "Blocking",
         Alloc => "Alloc",
-    } or Custom and Given
+    } or Custom and Implicit
 }
 
 names! {
-    Given {
+    ImplicitEffect {
         Env => "Env",
         Process => "Process",
         Thread => "Thread",
@@ -115,11 +117,11 @@ names! {
     }
 }
 
-/// An effect that is not built in, but that rsfx itself says something has: a call of the standard
-/// library, the use of a shared `static`, a foreign function. It is an [`Effect::Given`], which no
-/// effect of the program stands for, whatever its name is.
+/// An effect that is not built in, but that rsfx itself assigns to code: a call of the standard
+/// library, the use of a shared `static`, a foreign function. It is an [`Effect::Implicit`], which is
+/// distinct from every effect of the program, even one with the same name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Given {
+pub enum ImplicitEffect {
     Env,
     Process,
     Thread,
@@ -128,9 +130,9 @@ pub enum Given {
     Ffi,
 }
 
-impl Given {
+impl ImplicitEffect {
     /// See [`Effect::is_external_io`]. `Random` and `Static` read and write nothing outside of the
-    /// program. What is behind an `Ffi` is not known, and may as well be a pure function.
+    /// program. The behaviour of an `Ffi` function is unknown; it may be a pure function.
     fn is_external_io(self) -> bool {
         match self {
             Self::Env | Self::Process | Self::Thread => true,
@@ -139,18 +141,18 @@ impl Given {
     }
 }
 
-impl From<Given> for Effect {
-    fn from(given: Given) -> Self {
-        Self::Given(given)
+impl From<ImplicitEffect> for Effect {
+    fn from(implicit: ImplicitEffect) -> Self {
+        Self::Implicit(implicit)
     }
 }
 
 /// First-class effect tracked in function signatures (`with { Console, FS, ... }`).
 ///
-/// An effect of rsfx (a built-in one, or a [`Given`]) and one of the program are two, also where
-/// they have one name: with an `#[effect] trait Clock`, the calls on that trait do not let a
-/// function read the clock of the standard library.
-/// [`effect_names`](crate::domain::effect_names) says which of them a written name stands for.
+/// An effect of rsfx (a built-in one, or an [`ImplicitEffect`]) and an effect of the program are distinct,
+/// even when they have the same name: with an `#[effect] trait Clock`, declaring that effect does
+/// not allow a function to read the clock of the standard library.
+/// [`effect_names`](crate::domain::effect_names) resolves a written name to one of them.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Effect {
     Console,
@@ -161,26 +163,27 @@ pub enum Effect {
     Async,
     Blocking,
     Alloc,
-    Given(Given),
-    /// One of the program: an `#[effect]` it declares, a type parameter of a function, or a name
-    /// that is not settled yet.
+    Implicit(ImplicitEffect),
+    /// An effect of the program: an `#[effect]` it declares, a type parameter of a function, or a
+    /// name that is not resolved yet.
     Custom(String),
 }
 
 impl Effect {
-    /// The built-in effect of this name, or else a custom one. This reads what is written: the
-    /// name of a [`Given`] stays custom, too, as an alias of that name comes before it.
+    /// Returns the built-in effect of this name, or else a custom one. This parses the written name
+    /// only: the name of an [`ImplicitEffect`] is also returned as custom, because an alias of that name
+    /// takes precedence.
     pub fn parse(name: &str) -> Self {
         Self::from_name(name).unwrap_or_else(|| Self::Custom(name.to_string()))
     }
 
-    /// The effect of rsfx that has this name, built in or a [`Given`].
+    /// Returns the effect of rsfx that has this name, built-in or an [`ImplicitEffect`].
     pub fn of_rsfx(name: &str) -> Option<Self> {
-        Self::from_name(name).or_else(|| Given::from_name(name).map(Self::from))
+        Self::from_name(name).or_else(|| ImplicitEffect::from_name(name).map(Self::from))
     }
 
-    /// Whether it is this built-in effect, or one of the program that has its name: a rule that
-    /// forbids something holds for both.
+    /// Whether it is this built-in effect, or an effect of the program that has its name: a rule
+    /// that forbids the built-in effect applies to both.
     pub fn has_name_of(&self, built_in: &Effect) -> bool {
         match self {
             Self::Custom(name) => Self::from_name(name).as_ref() == Some(built_in),
@@ -192,16 +195,16 @@ impl Effect {
             | Self::Async
             | Self::Blocking
             | Self::Alloc
-            | Self::Given(_) => self == built_in,
+            | Self::Implicit(_) => self == built_in,
         }
     }
 
-    /// Whether it is known to reach outside of the program, which a transaction (`STM`) cannot
-    /// take back. One of the program says what the effect of rsfx of its name does.
+    /// Whether it is known to perform external I/O, which a transaction (`STM`) cannot roll back.
+    /// An effect of the program is classified like the effect of rsfx with the same name.
     pub fn is_external_io(&self) -> bool {
         match self {
             Self::Console | Self::Fs | Self::Net | Self::Blocking => true,
-            Self::Given(given) => given.is_external_io(),
+            Self::Implicit(implicit) => implicit.is_external_io(),
             Self::Custom(name) => Self::of_rsfx(name).is_some_and(|of| of.is_external_io()),
             Self::Clock | Self::Stm | Self::Async | Self::Alloc => false,
         }
@@ -211,7 +214,7 @@ impl Effect {
         format!("__eff_{self}")
     }
 
-    /// One number for each variant, the built-in ones in the order of their table.
+    /// Returns a distinct number for each variant, the built-in ones in the order of their table.
     fn variant(&self) -> usize {
         match self {
             Self::Console => 0,
@@ -222,15 +225,15 @@ impl Effect {
             Self::Async => 5,
             Self::Blocking => 6,
             Self::Alloc => 7,
-            Self::Given(_) => 8,
+            Self::Implicit(_) => 8,
             Self::Custom(_) => 9,
         }
     }
 }
 
-/// By the built-in effect whose name it has (the others come behind all of these), then by name,
-/// and then by whose it is. A set of effects is in this order, and so are the capabilities of a
-/// function: whether a name is of the program does not move it.
+/// Orders by the built-in effect whose name it has (all other effects sort after these), then by
+/// name, and then by variant. Sets of effects and the capabilities of a function use this order, so
+/// an effect of the program sorts next to the built-in effect of the same name.
 impl Ord for Effect {
     fn cmp(&self, other: &Self) -> Ordering {
         let key = |effect: &Self| {
@@ -280,8 +283,8 @@ pub struct EffectSpec {
 }
 
 impl EffectSpec {
-    /// What is written beside the name. `None`: a plain name. `[*]` is the same as no grade, and
-    /// is no mark.
+    /// Returns the modifiers written on the name, or `None` for a plain name. `[*]` is the same as
+    /// no grade, and is not a modifier.
     pub fn marks(&self) -> Option<Marks> {
         let grade = match self.grade {
             EffectGrade::Exact(n) => Some(Mark::Grade(n)),
@@ -297,7 +300,7 @@ impl EffectSpec {
     }
 }
 
-/// What is written beside the name of an effect.
+/// A modifier written on the name of an effect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mark {
     /// `mut Name`.
@@ -318,8 +321,8 @@ impl fmt::Display for Mark {
     }
 }
 
-/// The marks of one entry: at least one, `mut` first, then the grade, then the transition, in
-/// whatever order the last two are written.
+/// The modifiers of one entry: at least one, ordered as `mut`, then grade, then transition,
+/// regardless of the order in which the last two are written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Marks {
     first: Mark,
@@ -327,7 +330,7 @@ pub struct Marks {
 }
 
 impl Marks {
-    /// The marks, in that order.
+    /// Iterates over the modifiers, in that order.
     pub fn iter(&self) -> impl Iterator<Item = &Mark> {
         std::iter::once(&self.first).chain(&self.more)
     }
@@ -409,100 +412,101 @@ impl EffectSet {
 pub struct EffectAliasDecl {
     pub name: String,
     pub effects: EffectSet,
-    /// The names in it that are refused, each with its [`Why`].
+    /// The names in it that are rejected, each with its [`Why`].
     pub unresolved: Vec<UnresolvedEffect>,
-    /// The names in it that are written with a path and stand for an alias.
+    /// The names in it that are written with a path and resolve to an alias.
     pub alias_uses: Vec<AliasUse>,
     pub span: Span,
 }
 
-/// A name in a `with` or in an alias that is written with a path (`with crate::low::A`) and stands
-/// for an alias: [`deps`](crate::domain::deps) holds the path to `#[deps(..)]`.
+/// A name in a `with` or in an alias that is written with a path (`with crate::low::A`) and
+/// resolves to an alias: [`deps`](crate::domain::deps) checks the path against `#[deps(..)]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AliasUse {
     /// The name as it is written.
     pub written: String,
-    /// The module that declares the alias it stands for.
+    /// The module that declares the alias it resolves to.
     pub module: String,
 }
 
-/// A name in a `with`, an `#[allow_effects(..)]` or an alias that stands for no effect and no one
-/// alias, or is an alias written with a mark, as [`effect_names`](crate::domain::effect_names)
-/// settled it.
+/// A name in a `with`, an `#[allow_effects(..)]` or an alias that
+/// [`effect_names`](crate::domain::effect_names) rejected: it resolves to no effect and to no
+/// single alias, or it is an alias written with a modifier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnresolvedEffect {
     pub name: String,
     pub why: Why,
 }
 
-/// Why a name is refused: it gave no effect, or is an alias written with a mark.
+/// Why a name is rejected: it does not resolve, or it is an alias written with a modifier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Why {
     /// No effect and no alias has this name.
     Unknown,
-    /// Aliases of more than one module have it: their paths, sorted.
+    /// Aliases in more than one module have this name: their module paths, sorted.
     Ambiguous(Vec<String>),
-    /// One module declares the alias more than once, and not the same each time.
-    Twice(String),
-    /// The alias this name stands in is a part of what the name stands for.
+    /// One module declares the alias more than once, with different definitions.
+    Duplicate(String),
+    /// The name leads back to the alias whose body contains it.
     Circular,
-    /// `with Store`, where `Store` is an effect: what to write in the braces instead.
+    /// `with Store`, where `Store` is an effect: the name to write in the braces instead.
     NotAnAlias(String),
-    /// `with { ports::Store }`, where `Store` is an effect: it is written without its path.
+    /// `with { ports::Store }`, where `Store` is an effect: an effect is written without its path.
     PathToEffect(String),
-    /// A type parameter of the `impl` or the trait: only one of the function can be an effect.
+    /// A type parameter of the enclosing `impl` or trait: only a type parameter of the function can
+    /// be an effect.
     ParamOfBlock,
     /// `with { Store<u64> }`.
     TypeArguments,
     /// `with { Io[1] }`, where `Io` is an alias.
     Marked(Marks),
-    /// Said at another place: at the alias, or at a module that could not be read.
-    SaidElsewhere,
+    /// Already reported at another place: at the alias, or at a module that could not be read.
+    ReportedElsewhere,
 }
 
 impl Why {
-    /// What is wrong with `name`, to stand behind that something names it. `None`: it is said at
-    /// another place.
-    pub fn said(&self, name: &str) -> Option<String> {
+    /// Returns the problem with `name` as a clause that follows "... names `name`". `None`: it is
+    /// reported at another place.
+    pub fn message(&self, name: &str) -> Option<String> {
         let short = name.rsplit_once("::").map_or(name, |(_, short)| short);
         Some(match self {
             Self::Unknown => format!(
-                "which is no effect and no alias: declare it with `#[effect]`, or as `type {short} = {{ .. }};`"
+                "which is not a declared effect or alias: declare it with `#[effect]`, or as `type {short} = {{ .. }};`"
             ),
             Self::Ambiguous(modules) => {
                 let listed: Vec<String> = modules.iter().map(|path| format!("`{path}`")).collect();
                 let listed = listed.join(", ");
                 let one = modules.first().map_or("", String::as_str);
-                format!("which is an alias of {listed}: write its path, such as `{one}::{short}`")
+                format!("which is an ambiguous alias, declared in {listed}: write its path, such as `{one}::{short}`")
             }
-            Self::Twice(path) => format!(
-                "which is declared more than once, as `{path}`, and not the same each time: keep one of them"
+            Self::Duplicate(path) => format!(
+                "which has conflicting definitions as `{path}`: keep one of them"
             ),
             Self::Circular => {
-                "which is an alias that leads back to the one it stands in: take it out of one of them"
+                "which is a cyclic alias reference: remove it from one of the aliases"
                     .to_string()
             }
             Self::NotAnAlias(written) => {
-                format!("which is an effect, and no alias: write it as `with {{ {written} }}`")
+                format!("which is an effect, not an alias: write it as `with {{ {written} }}`")
             }
             Self::PathToEffect(effect) => format!(
-                "which is an effect: write it as `{effect}`, without its path (`use` brings it here)"
+                "which is an effect: write it as `{effect}` without its path (import it with `use`)"
             ),
             Self::ParamOfBlock => {
-                "which is a type parameter of the `impl` or trait it is in: only one of the function can be an effect"
+                "which is a type parameter of the enclosing `impl` or trait: only a type parameter of the function can be an effect"
                     .to_string()
             }
             Self::TypeArguments => {
-                "which has type arguments: neither an effect nor an alias takes any".to_string()
+                "which has type arguments: effects and aliases take none".to_string()
             }
             Self::Marked(marks) => {
                 let listed: Vec<String> = marks.iter().map(|mark| format!("`{mark}`")).collect();
                 let listed = listed.join(", ");
                 format!(
-                    "which is an alias, and an alias takes no mark ({listed}): leave it out here, and write it at the effects in `type {short} = {{ .. }};`"
+                    "which is an alias, and an alias takes no modifiers ({listed}): remove them here, and write them on the effects in `type {short} = {{ .. }};`"
                 )
             }
-            Self::SaidElsewhere => return None,
+            Self::ReportedElsewhere => return None,
         })
     }
 }
@@ -513,13 +517,13 @@ pub struct Contract {
     pub kind: ContractKind,
     pub expr: String,
     pub span: Span,
-    /// Told of the whole program at once, by [`old::resolve`](crate::domain::old::resolve).
+    /// Filled in for the whole program at once, by [`old::resolve`](crate::domain::old::resolve).
     #[serde(skip)]
     pub olds: Olds,
 }
 
 impl Contract {
-    /// Its values from before the call, in the order they stand. One that is misused has none.
+    /// Returns its `old(..)` values, in source order. A contract with a misused `old(..)` has none.
     pub fn before(&self) -> &[Old] {
         match &self.olds {
             Olds::Before(all) => all,
@@ -527,29 +531,30 @@ impl Contract {
         }
     }
 
-    /// The expression for who asks what it speaks of, and not when: an `old(..)` is there as what is
-    /// in it. The word is blank, and a comma behind what is in it (which would make a tuple of it), so
-    /// that all the rest stands where it stood.
-    pub fn read_through(&self) -> Cow<'_, str> {
+    /// Returns the expression for a caller that needs only which values it refers to, not when they
+    /// are evaluated: each `old(x)` reads as `(x)`. The word `old` and a trailing comma in the
+    /// parentheses (which would make a tuple) are replaced by blanks, so that all other text keeps
+    /// its position.
+    pub fn expr_without_old(&self) -> Cow<'_, str> {
         let mut text = Cow::Borrowed(self.expr.as_str());
         for old in self.before() {
             let word = old.whole.start..old.whole.start + Old::WORD.len();
-            let behind = old.inner.end..old.whole.end;
+            let after_inner = old.inner.end..old.whole.end;
             let text = text.to_mut();
             text.replace_range(word, &" ".repeat(Old::WORD.len()));
-            let without = text[behind.clone()].replace(',', " ");
-            text.replace_range(behind, &without);
+            let without = text[after_inner.clone()].replace(',', " ");
+            text.replace_range(after_inner, &without);
         }
         text
     }
 }
 
-/// What the `old(..)`s of a contract stand for.
+/// The result of resolving the `old(..)`s of a contract.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Olds {
-    /// Each a value from before the call, in the order they stand. Of most contracts there is none.
+    /// Each is a value from before the call, in source order. Most contracts have none.
     Before(Vec<Old>),
-    /// One cannot stand for such a value.
+    /// One of them cannot denote such a value.
     Misused(Misused),
 }
 
@@ -559,11 +564,11 @@ impl Default for Olds {
     }
 }
 
-/// An `old(..)`: where it stands in the text of its contract, and what is in its parentheses.
+/// An `old(..)`: its range in the text of its contract, and the range of its argument.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Old {
     pub whole: Range<usize>,
-    /// From behind the `(` to the end of the expression: a comma behind that is not in it.
+    /// From after the `(` to the end of the expression, excluding a trailing comma.
     pub inner: Range<usize>,
 }
 
@@ -571,18 +576,18 @@ impl Old {
     pub const WORD: &'static str = "old";
 }
 
-/// Why an `old(..)` cannot stand for a value from before the call.
+/// Why an `old(..)` cannot denote a value from before the call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Misused {
     InRequires,
-    /// It speaks of `result`.
+    /// It refers to `result`.
     OfResult,
     InAnother,
-    /// Not one expression is in its parentheses.
+    /// Its parentheses do not contain exactly one expression.
     NotOne,
-    /// It speaks of this name, which the contract itself binds outside of it.
+    /// It refers to this name, which the contract itself binds outside of it.
     OfBound(String),
-    /// It stands among the arguments of this macro, which cannot be read.
+    /// It is among the arguments of this macro, which cannot be parsed.
     InMacro(String),
 }
 
@@ -590,14 +595,14 @@ pub enum Misused {
 pub enum ContractKind {
     Requires,
     Ensures,
-    /// No promise to who calls it: what `rsfx test` has to come to at least once.
+    /// Not a guarantee to the caller: a condition that `rsfx test` has to cover at least once.
     Covers,
 }
 
 impl ContractKind {
     pub const ALL: [Self; 3] = [Self::Requires, Self::Ensures, Self::Covers];
 
-    /// The word a clause of this kind starts with.
+    /// Returns the keyword that starts a clause of this kind.
     pub fn word(self) -> &'static str {
         match self {
             Self::Requires => "requires",
@@ -615,15 +620,16 @@ pub struct EffectMethod {
     pub takes_mut: bool,
     pub return_type: Option<String>,
     pub transition: Option<StateTransition>,
-    /// What its handlers are given beside their arguments (`with { .. }`).
+    /// The effects its handlers receive in addition to their arguments (`with { .. }`).
     pub effects: EffectSet,
-    /// The names of its `with` clauses without braces, until they are settled.
+    /// The names of its `with` clauses without braces, until they are resolved.
     pub effect_aliases: Vec<String>,
-    /// The names of its `with` that are refused, each with its [`Why`].
+    /// The names of its `with` that are rejected, each with its [`Why`].
     pub unresolved: Vec<UnresolvedEffect>,
-    /// The names of its `with` that are written with a path and stand for an alias.
+    /// The names of its `with` that are written with a path and resolve to an alias.
     pub alias_uses: Vec<AliasUse>,
-    /// Where in `raw_trait` the capabilities go: the `)` of its parameters.
+    /// The offset in `raw_trait` where the capability parameters are inserted: the `)` of its
+    /// parameters.
     pub params_end: usize,
     /// Whether this method declared an explicit `with` clause.
     pub declares: bool,
@@ -638,17 +644,17 @@ pub struct EffectTraitDecl {
     pub docs: Vec<DocComment>,
     pub effect: Effect,
     pub name: String,
-    /// The trait as Rust, with blanks in place of what only rsfx reads.
+    /// The trait as Rust, with rsfx-specific syntax replaced by blanks.
     pub raw_trait: String,
     pub methods: Vec<EffectMethod>,
-    /// The lines of `raw_trait` (the first is 0) that start with the blanks a mark of rsfx left,
-    /// and the empty lines that follow one it left empty.
+    /// The lines of `raw_trait` (the first is 0) that start with blanks left by a removed rsfx
+    /// attribute, and the empty lines that follow a line it left empty.
     pub blanked: BTreeSet<usize>,
     pub span: Span,
 }
 
-/// A struct rsfx knows more of: a linear resource (`#[linear] struct Name { ... }`), or one that
-/// holds ports (`#[effect] struct Name { ... }`).
+/// A struct with an rsfx attribute: a linear resource (`#[linear] struct Name { ... }`), or a
+/// struct that holds ports (`#[effect] struct Name { ... }`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructDecl {
     pub docs: Vec<DocComment>,
@@ -659,25 +665,26 @@ pub struct StructDecl {
     pub span: Span,
 }
 
-/// What a `#[linear(..)]` says of its struct, beside that each value is used once.
+/// The options of a `#[linear(..)]` attribute. Each value of the struct is consumed exactly once
+/// with any options.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LinearMark {
-    /// `or_error`: a proof, which may be dropped where the function leaves by an error.
+    /// `or_error`: a proof token, which may be dropped where the function exits with an error.
     pub or_error: bool,
     /// `ghost`: a value of it holds nothing at run time (see [`ghost`](crate::domain::ghost)).
     pub ghost: bool,
 }
 
 impl EffectMethod {
-    /// The names of its type parameters.
+    /// Returns the names of its type parameters.
     pub fn type_params(&self) -> Vec<String> {
         type_params_in(&self.generics)
     }
 }
 
-/// The names of the type parameters in a `<..>`.
+/// Returns the names of the type parameters in a `<..>`.
 fn type_params_in(generics: &str) -> Vec<String> {
-    // One that cannot be read is said by rustc.
+    // rustc reports generics that cannot be parsed.
     syn::parse_str::<syn::Generics>(generics)
         .map(|generics| param_names(&generics))
         .unwrap_or_default()
@@ -688,39 +695,40 @@ pub fn param_names(generics: &syn::Generics) -> Vec<String> {
     params.map(|param| param.ident.to_string()).collect()
 }
 
-/// Who may name an item, as it is written.
+/// The visibility of an item, as it is written.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Visibility {
     #[default]
     Private,
     /// `pub`
     Public,
-    /// `pub(..)`, with what stands behind the `pub`: `(crate)`, `(in crate::a)`.
-    Limited(String),
+    /// `pub(..)`, with the text after `pub`: `(crate)`, `(in crate::a)`.
+    Restricted(String),
 }
 
 impl Visibility {
-    /// Whether it says `pub`: `pub(crate)`, `pub(super)` and `pub(self)` count as public, too.
+    /// Whether it is written with `pub`: `pub(crate)`, `pub(super)` and `pub(self)` also count as
+    /// public.
     pub fn is_public(&self) -> bool {
         match self {
             Self::Private => false,
-            Self::Public | Self::Limited(_) => true,
+            Self::Public | Self::Restricted(_) => true,
         }
     }
 }
 
-/// The text of the head, with a space behind it, or nothing.
+/// Writes the visibility as in a function signature, followed by a space, or nothing.
 impl fmt::Display for Visibility {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Private => Ok(()),
             Self::Public => f.write_str("pub "),
-            Self::Limited(limit) => write!(f, "pub{limit} "),
+            Self::Restricted(limit) => write!(f, "pub{limit} "),
         }
     }
 }
 
-/// The words between the visibility of a function and its `fn`.
+/// The qualifiers between the visibility of a function and its `fn`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Qualifiers {
     pub is_const: bool,
@@ -728,7 +736,7 @@ pub struct Qualifiers {
     pub is_unsafe: bool,
 }
 
-/// The words in the order Rust takes them, each with a space behind it.
+/// Writes the qualifiers in the order Rust requires, each followed by a space.
 impl fmt::Display for Qualifiers {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let words = [
@@ -749,10 +757,11 @@ impl fmt::Display for Qualifiers {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FnDecl {
     pub docs: Vec<DocComment>,
-    /// The inner doc comments at the start of the body, which has blanks in their place.
+    /// The inner doc comments at the start of the body; `body` has blanks in their place.
     pub inner_docs: Vec<DocComment>,
-    /// Its attributes (`#[must_use]`, ...), passed through to Rust. Behind the outer ones are the
-    /// inner ones of the body, which has blanks in their place, as outer ones.
+    /// Its attributes (`#[must_use]`, ...), passed through to Rust. The outer attributes are
+    /// followed by the inner attributes of the body, converted to outer ones; `body` has blanks in
+    /// their place.
     pub attrs: Vec<Attr>,
     pub visibility: Visibility,
     pub qualifiers: Qualifiers,
@@ -761,38 +770,38 @@ pub struct FnDecl {
     pub params: String,
     pub return_type: Option<String>,
     pub effects: EffectSet,
-    /// Whether it has a `with`: without one, the ports among its parameters say its effects.
+    /// Whether it has a `with`: without one, the ports among its parameters determine its effects.
     pub declares: bool,
-    /// The names of its `with` clauses without braces, until they are settled.
+    /// The names of its `with` clauses without braces, until they are resolved.
     pub effect_aliases: Vec<String>,
-    /// The names of its `with` that are refused, each with its [`Why`].
+    /// The names of its `with` that are rejected, each with its [`Why`].
     pub unresolved: Vec<UnresolvedEffect>,
-    /// The names of its `with` that are written with a path and stand for an alias.
+    /// The names of its `with` that are written with a path and resolve to an alias.
     pub alias_uses: Vec<AliasUse>,
     pub contracts: Vec<Contract>,
     pub body: String,
     /// The line the `(` of the parameters is on.
     pub params_span: Span,
-    /// The line the type behind the `->` starts on (that of the head, where there is none).
+    /// The line the type after the `->` starts on (the line of `head_span` if there is no `->`).
     pub return_span: Span,
-    /// The line of a `where` that stands apart from the type that is returned: with no type before
-    /// it, or behind a clause of the head. `None` also where the `where` is read as part of the
-    /// type, whose lines it then has.
+    /// The line of a `where` that is separate from the return type: one with no type before it, or
+    /// one after a clause of the signature. It is also `None` when the `where` is parsed as part of
+    /// the return type, whose lines then include it.
     pub where_span: Option<Span>,
-    /// The line the body's `{` is on (a header may take several lines).
+    /// The line the body's `{` is on (a signature may span several lines).
     pub body_span: Span,
-    /// The line the head starts on, behind the attributes.
+    /// The line the signature starts on, after the attributes.
     pub head_span: Span,
-    /// The line of the first attribute, or of the head; its doc comments stand before it.
+    /// The line of the first attribute, or of the signature; its doc comments precede it.
     pub span: Span,
 }
 
 /// `impl Type { ... }` whose methods may declare effects and contracts, or an
-/// `impl Trait for Type { ... }` that uses what only rsfx reads.
+/// `impl Trait for Type { ... }` that uses rsfx-specific syntax.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImplBlock {
     pub docs: Vec<DocComment>,
-    /// The inner doc comments that stand before the members.
+    /// The inner doc comments before the members.
     pub inner_docs: Vec<DocComment>,
     pub header: String,
     pub methods: Vec<FnDecl>,
@@ -805,17 +814,17 @@ pub struct ImplBlock {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawMember {
     pub docs: Vec<DocComment>,
-    /// One member as it is written, or all those that a macro makes in its place.
+    /// One member as it is written, or all the members a macro call at this place expands to.
     pub text: String,
-    /// The name of the macro of the program that makes it, as [`Item::RawRust`] has it.
-    pub made_by: Option<String>,
+    /// The name of the program macro it was expanded from, as in [`Item::RawRust`].
+    pub expanded_from: Option<String>,
     pub span: Span,
 }
 
-/// A field that `#[seal_fields(..)]` names: `ast::Attr::text`.
+/// A field that `#[seal_fields(..)]` names, such as `ast::Attr::text`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealedField {
-    /// The path of its struct, as seen from inside of the module.
+    /// The path of its struct, relative to the module.
     pub of: Vec<String>,
     pub field: String,
 }
@@ -825,7 +834,7 @@ pub struct SealedField {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModuleContract {
     pub allow_effects: Option<EffectSet>,
-    /// The names of `#[allow_effects(..)]` that are refused, each with its [`Why`].
+    /// The names of `#[allow_effects(..)]` that are rejected, each with its [`Why`].
     pub unresolved: Vec<UnresolvedEffect>,
     pub allowed_deps: Option<BTreeSet<String>>,
     pub owns: Option<BTreeSet<String>>,
@@ -833,7 +842,7 @@ pub struct ModuleContract {
     pub no_alloc: bool,
     pub no_swallow: bool,
     pub no_wildcard_match: bool,
-    /// What each `#[seal_fields(..)]` names, or what is wrong with it.
+    /// For each `#[seal_fields(..)]`, the fields it names, or the parse error.
     pub seal_fields: Vec<Result<Vec<SealedField>, String>>,
 }
 
@@ -846,7 +855,7 @@ pub enum Item {
         visibility: Visibility,
         name: String,
         contract: ModuleContract,
-        /// Why the file it names was not read, where it was looked for.
+        /// If the file of the module was searched for and not read, the reason.
         missing: Option<String>,
         span: Span,
     },
@@ -870,14 +879,14 @@ pub enum Item {
         text: String,
         /// As in [`EffectTraitDecl`], for the lines of `text`.
         blanked: BTreeSet<usize>,
-        /// The name of the macro of the program whose call it stands in the place of: the
-        /// outermost one. Only [`expanded`](crate::domain::macros::expanded) makes such an item.
-        made_by: Option<String>,
+        /// The name of the outermost program macro it was expanded from. Only
+        /// [`expanded`](crate::domain::macros::expanded) creates items with this set.
+        expanded_from: Option<String>,
         span: Span,
     },
 }
 
-/// `#[mock(Store, Clock)]` on a type: `rsfx test` makes values of it to handle these effects.
+/// `#[mock(Store, Clock)]` on a type: `rsfx test` generates values of it to handle these effects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MockDecl {
     pub ty: String,
@@ -887,19 +896,19 @@ pub struct MockDecl {
     pub span: Span,
 }
 
-/// What a `#[mock(..)]` names.
+/// The argument of a `#[mock(..)]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MockOf {
     /// `#[mock]` or `#[mock()]`.
     Nothing,
-    /// At least one: no name at all is `Nothing`.
+    /// At least one name: an empty list is `Nothing`.
     Effects(Vec<String>),
-    /// It cannot be read: what is wrong with it.
+    /// It cannot be parsed: the error.
     Malformed(String),
 }
 
 impl MockOf {
-    /// The names of `Effects`, and nothing of the other two.
+    /// Returns the names of `Effects`, and an empty slice for the other variants.
     pub fn effects(&self) -> &[String] {
         match self {
             Self::Effects(names) => names,
@@ -911,40 +920,40 @@ impl MockOf {
 /// Parsed `.rsfx` compilation unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Program {
-    /// The file it was read from (`None`: the one of the module it stands in).
+    /// The file it was read from (`None`: the file of the enclosing module).
     pub file: Option<String>,
     pub items: Vec<Item>,
-    /// The types marked `#[mock(..)]`. The mark itself is taken out of the text of the item.
+    /// The types annotated with `#[mock(..)]`. The attribute itself is removed from the text of the
+    /// item.
     pub mocks: Vec<MockDecl>,
-    /// The effects of rsfx whose name an `#[effect]` of the program has, each with that name, as
-    /// [`effect_names`](crate::domain::effect_names) found them in the whole program. The root
-    /// alone holds them: the program of a module has none.
-    pub taken: BTreeMap<Effect, String>,
+    /// The effects of rsfx whose name is shared by an `#[effect]` of the program, each with that
+    /// name, as [`effect_names`](crate::domain::effect_names) found them in the whole program. Only
+    /// the root records them: the `Program` of a nested module has none.
+    pub shadowed_effects: BTreeMap<Effect, String>,
 }
 
 impl FnDecl {
-    /// Its attributes as one text, one behind the other, for who reads them as Rust.
+    /// Returns its attributes joined by newlines, for a caller that parses them as Rust.
     pub fn attr_text(&self) -> String {
         let texts: Vec<&str> = self.attrs.iter().map(|attr| attr.text.as_str()).collect();
         texts.join("\n")
     }
 
-    /// The names of its type parameters.
+    /// Returns the names of its type parameters.
     pub fn type_params(&self) -> Vec<String> {
         type_params_in(&self.generics)
     }
 
-    /// What it promises, or asks of who calls it.
-    pub fn promises(&self) -> impl Iterator<Item = &Contract> {
+    /// Iterates over its `requires` and `ensures` contracts.
+    pub fn requires_and_ensures(&self) -> impl Iterator<Item = &Contract> {
         self.contracts.iter().filter(|one| match one.kind {
             ContractKind::Requires | ContractKind::Ensures => true,
             ContractKind::Covers => false,
         })
     }
 
-    /// Whether `rsfx test` tries it also where it is no `#[property]`: it says something of what
-    /// it does.
-    pub fn is_tried(&self) -> bool {
+    /// Whether `rsfx test` tests it even without `#[property]`: it has an `ensures` or a `covers`.
+    pub fn is_tested(&self) -> bool {
         self.contracts.iter().any(|one| match one.kind {
             ContractKind::Ensures | ContractKind::Covers => true,
             ContractKind::Requires => false,
@@ -974,28 +983,28 @@ pub struct Diagnostic {
     pub severity: Severity,
     pub code: Code,
     pub message: String,
-    /// The `.rsfx` file the line is in (`None`: the program was not read from one).
+    /// The `.rsfx` file of the line (`None`: the program was not read from a file).
     pub file: Option<String>,
     pub line: usize,
     pub about: About,
 }
 
-/// What a diagnostic is about: whether it holds of a program that says it only in some of the ways
-/// its `#[cfg(..)]`s can go.
+/// The subject of a diagnostic. It determines whether a diagnostic that occurs in only some
+/// `#[cfg(..)]` configurations applies to the program.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum About {
-    /// What the code does: what is wrong in one way is wrong.
+    /// The behaviour of the code: an error in one configuration is an error.
     #[default]
     Code,
-    /// A name that leads to nothing, in what rsfx alone reads. It is misspelled where it does so
-    /// in every way.
+    /// An unresolved name in rsfx-specific syntax. It is misspelled only if it is unresolved in
+    /// every configuration.
     Name,
-    /// Something that is not needed. It is, if one way needs it.
-    Need,
+    /// Something unnecessary. It is necessary if one configuration needs it.
+    Unused,
 }
 
 impl Diagnostic {
-    /// One of rsfx: its code says how grave it is.
+    /// Creates a diagnostic with a code of rsfx, which determines the severity.
     pub fn new(code: RsfxCode, message: impl Into<String>, line: usize) -> Self {
         Self {
             severity: code.severity(),
@@ -1007,7 +1016,7 @@ impl Diagnostic {
         }
     }
 
-    /// An error with a code that is not one of rsfx (see [`Code::Other`]).
+    /// Creates an error with a foreign code (see [`Code::Other`]).
     pub fn other(code: impl Into<String>, message: impl Into<String>, line: usize) -> Self {
         Self {
             severity: Severity::Error,
@@ -1050,8 +1059,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_visibility_is_written_as_it_was_and_says_whether_it_is_public() {
-        let limited = |limit: &str| Visibility::Limited(limit.to_string());
+    fn a_visibility_round_trips_and_reports_whether_it_is_public() {
+        let limited = |limit: &str| Visibility::Restricted(limit.to_string());
         for (visibility, written, is_public) in [
             (Visibility::Public, "pub ", true),
             (limited("(crate)"), "pub(crate) ", true),
@@ -1064,7 +1073,7 @@ mod tests {
     }
 
     #[test]
-    fn qualifiers_are_written_in_the_order_rust_takes_them() {
+    fn qualifiers_are_written_in_the_order_rust_requires() {
         for (is_const, is_async, is_unsafe, written) in [
             (false, false, false, ""),
             (true, false, false, "const "),
@@ -1085,7 +1094,7 @@ mod tests {
     }
 
     #[test]
-    fn an_effect_is_read_by_the_name_it_is_written_with() {
+    fn an_effect_is_parsed_from_the_name_it_is_written_with() {
         for name in [
             "Console", "FS", "Clock", "Net", "STM", "Async", "Blocking", "Alloc",
         ] {
@@ -1098,13 +1107,13 @@ mod tests {
         assert_eq!(Effect::parse("Mine").to_string(), "Mine");
     }
 
-    const GIVEN: [(Given, &str, bool); 6] = [
-        (Given::Env, "Env", true),
-        (Given::Process, "Process", true),
-        (Given::Thread, "Thread", true),
-        (Given::Random, "Random", false),
-        (Given::Static, "Static", false),
-        (Given::Ffi, "Ffi", false),
+    const IMPLICIT: [(ImplicitEffect, &str, bool); 6] = [
+        (ImplicitEffect::Env, "Env", true),
+        (ImplicitEffect::Process, "Process", true),
+        (ImplicitEffect::Thread, "Thread", true),
+        (ImplicitEffect::Random, "Random", false),
+        (ImplicitEffect::Static, "Static", false),
+        (ImplicitEffect::Ffi, "Ffi", false),
     ];
 
     const BUILT_IN: [&str; 8] = [
@@ -1112,24 +1121,24 @@ mod tests {
     ];
 
     #[test]
-    fn what_rsfx_gives_is_no_effect_of_the_program() {
-        for (given, name, is_external_io) in GIVEN {
-            let effect = Effect::from(given);
-            assert_eq!(effect, Effect::Given(given));
+    fn an_effect_assigned_by_rsfx_differs_from_an_effect_of_the_program() {
+        for (implicit, name, is_external_io) in IMPLICIT {
+            let effect = Effect::from(implicit);
+            assert_eq!(effect, Effect::Implicit(implicit));
             assert_eq!(effect.to_string(), name);
-            // What is written stays of the program until its names are settled.
+            // A written name is an effect of the program until names are resolved.
             assert_eq!(Effect::parse(name), Effect::Custom(name.to_string()));
             assert_eq!(Effect::of_rsfx(name), Some(effect.clone()));
             assert_ne!(effect, Effect::Custom(name.to_string()));
             assert_eq!(effect.is_external_io(), is_external_io, "{name}");
-            // One of the program of that name says the same.
+            // An effect of the program with that name is classified the same way.
             let own = Effect::Custom(name.to_string());
             assert_eq!(own.is_external_io(), is_external_io, "{name}");
         }
     }
 
     #[test]
-    fn an_effect_of_the_program_has_the_name_of_a_built_in_one_and_is_another() {
+    fn an_effect_of_the_program_differs_from_a_built_in_one_of_the_same_name() {
         for name in BUILT_IN {
             let built_in = Effect::parse(name);
             let own = Effect::Custom(name.to_string());
@@ -1144,7 +1153,7 @@ mod tests {
     }
 
     #[test]
-    fn effects_are_in_the_order_of_their_names_and_equal_only_to_themselves() {
+    fn effects_are_ordered_by_name_and_equal_only_to_themselves() {
         let own = |name: &str| Effect::Custom(name.to_string());
         let ordered = [
             Effect::Console,
@@ -1160,7 +1169,7 @@ mod tests {
             Effect::Blocking,
             Effect::Alloc,
             own("Audit"),
-            Effect::from(Given::Env),
+            Effect::from(ImplicitEffect::Env),
             own("Env"),
             own("Mine"),
         ];

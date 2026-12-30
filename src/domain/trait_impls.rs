@@ -1,19 +1,20 @@
-//! Each `impl` of `Drop`, `Clone` or `Copy` for a `#[linear]` struct, wherever it stands: in a
-//! module, inside of a function or a constant, or among the members of another `impl`. What it
-//! means is said by who asks: [`effect_check`](crate::domain::effect_check) of `Clone` and `Copy`
-//! ([`E0202`](crate::domain::code::RsfxCode::E0202)), [`ghost`](crate::domain::ghost) of `Drop`
-//! ([`E0205`](crate::domain::code::RsfxCode::E0205)).
+//! Finds each `impl` of `Drop`, `Clone` or `Copy` for a `#[linear]` struct, wherever it is: in a
+//! module, inside a function or a constant, or among the members of another `impl`. The callers
+//! report it: [`effect_check`](crate::domain::effect_check) reports `Clone` and `Copy`
+//! ([`E0202`](crate::domain::code::RsfxCode::E0202)), and [`ghost`](crate::domain::ghost) reports
+//! `Drop` ([`E0205`](crate::domain::code::RsfxCode::E0205)).
 //!
 //! ```text
 //! impl Trait for Type
-//!        |        +---- the blocks around, then the module ---> a `#[linear]` struct
-//!        +------------- the blocks around, then the module ---> a trait of Rust, not one of its own
+//!        |        +---- enclosing blocks, then the module ---> a `#[linear]` struct
+//!        +------------- enclosing blocks, then the module ---> a standard library trait, not one
+//!                                                             that the program declares
 //! ```
 //!
-//! Not seen are:
+//! Not found are:
 //!
-//! - an `impl` that a `macro_rules!` writes;
-//! - an `impl` for a `type` that stands for its own parameter, as `Id<Proof>` with
+//! - an `impl` that a `macro_rules!` expands to;
+//! - an `impl` for a `type` alias that resolves to its own parameter, as `Id<Proof>` with
 //!   `type Id<T> = T;`.
 
 use std::collections::{BTreeSet, HashMap};
@@ -22,9 +23,9 @@ use syn::visit::Visit;
 
 use crate::domain::ast::{FnDecl, Item, LinearMark, Program};
 use crate::domain::body::parse_body;
-use crate::domain::symbols::{Imports, MOST_STEPS, Symbols, TypeAt, names_of, submodule};
+use crate::domain::symbols::{Imports, MAX_STEPS, Symbols, TypeAt, names_of, submodule};
 
-/// A trait of the standard library that says what may become of a value.
+/// A standard library trait that affects whether a value is duplicated or dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StdTrait {
     Drop,
@@ -35,7 +36,7 @@ pub enum StdTrait {
 impl StdTrait {
     const ALL: [Self; 3] = [Self::Drop, Self::Clone, Self::Copy];
 
-    /// Every module has the trait by this name.
+    /// The name by which every module has the trait in scope.
     pub fn name(self) -> &'static str {
         match self {
             Self::Drop => "Drop",
@@ -44,8 +45,8 @@ impl StdTrait {
         }
     }
 
-    /// The module of `std` and `core` it is in.
-    fn home(self) -> &'static str {
+    /// The module of `std` and `core` that declares it.
+    fn std_module(self) -> &'static str {
         match self {
             Self::Drop => "ops",
             Self::Clone => "clone",
@@ -53,8 +54,8 @@ impl StdTrait {
         }
     }
 
-    /// Whether it makes a second value of a first.
-    pub fn makes_a_second(self) -> bool {
+    /// Whether it duplicates a value.
+    pub fn duplicates_value(self) -> bool {
         match self {
             Self::Clone | Self::Copy => true,
             Self::Drop => false,
@@ -73,22 +74,22 @@ pub struct TraitImpl {
     /// The struct.
     pub name: String,
     pub mark: LinearMark,
-    /// That of the `impl`.
+    /// The line of the `impl`.
     pub line: usize,
     pub file: Option<String>,
 }
 
-/// Each `impl` of one of these traits for a `#[linear]` struct, wherever it stands.
+/// Returns each `impl` of one of these traits for a `#[linear]` struct, wherever it is.
 pub fn impls_for_linear(program: &Program, symbols: &Symbols) -> Vec<TraitImpl> {
     let mut found = Vec::new();
     if symbols.has_marked() {
-        walk(program, "", symbols, &mut found);
+        collect_impls(program, "", symbols, &mut found);
     }
     found
 }
 
-/// The trait whose `derive` a path names. It names a macro, which no trait of the program hides:
-/// it is one by its last name, or where a `use` leads from it to the trait of Rust.
+/// The trait whose derive macro a path names. A trait of the program does not shadow a macro, so
+/// the path names it if its last segment does, or if a `use` resolves it to the standard trait.
 pub fn derived(path: &syn::Path, module: &str, symbols: &Symbols) -> Option<StdTrait> {
     let names = names_of(path);
     let by_name = names.last().and_then(|last| StdTrait::by_name(last));
@@ -98,20 +99,20 @@ pub fn derived(path: &syn::Path, module: &str, symbols: &Symbols) -> Option<StdT
     })
 }
 
-/// The trait a path into `std` or `core` leads to.
+/// The trait that a path into `std` or `core` names.
 fn of_std(path: &[String]) -> Option<StdTrait> {
     let (root, inside) = path.split_first()?;
     if !matches!(root.as_str(), "std" | "core") {
         return None;
     }
     match inside {
-        [home, name] => StdTrait::by_name(name).filter(|of| of.home() == home),
+        [parent, name] => StdTrait::by_name(name).filter(|of| of.std_module() == parent),
         [prelude, _, name] if prelude == "prelude" => StdTrait::by_name(name),
         _ => None,
     }
 }
 
-fn walk(program: &Program, module: &str, symbols: &Symbols, found: &mut Vec<TraitImpl>) {
+fn collect_impls(program: &Program, module: &str, symbols: &Symbols, found: &mut Vec<TraitImpl>) {
     let impls = |first: usize| Impls {
         first,
         module: module.to_string(),
@@ -136,15 +137,15 @@ fn walk(program: &Program, module: &str, symbols: &Symbols, found: &mut Vec<Trai
                 }
             }
             Item::ModInline { name, program, .. } => {
-                walk(program, &submodule(module, name), symbols, found);
+                collect_impls(program, &submodule(module, name), symbols, found);
             }
             _ => {}
         }
     }
 }
 
-/// What a block, or a module inside of a function, declares. The names of a block come before
-/// those of the blocks around it and of the module.
+/// The declarations of a block, or of a module nested in a function. The names of a block shadow
+/// those of the enclosing blocks and of the module.
 #[derive(Default)]
 struct Scope {
     uses: Imports,
@@ -180,33 +181,33 @@ impl Scope {
     }
 }
 
-/// Where a path leads from where an `impl` stands.
-enum Place<'a> {
-    /// To a `type` of a block, whose own names are asked from the first so many scopes.
+/// The resolution of a path at the location of an `impl`.
+enum Resolution<'a> {
+    /// A `type` alias declared in a block; its target is resolved in that many outermost scopes.
     Alias(&'a syn::Type, usize),
-    /// To what else a block declares.
+    /// Another item declared in a block.
     Block,
-    /// Out of the blocks: this path, asked from the module; with the path of the `use ..::*` of
-    /// a block that brings it in, if one does.
+    /// Not declared in the blocks: this path, to be resolved in the module; with the path of the
+    /// `use ..::*` of a block that imports it, if one does.
     Module(Option<&'a [String]>, Vec<String>),
 }
 
-/// Looks for the `impl`s in a piece of code.
+/// The visitor that finds the `impl`s in a piece of code.
 struct Impls<'a> {
-    /// The line the text starts on.
+    /// The line that the text starts on.
     first: usize,
-    /// A module inside of a function has a name here that no program can write: `Symbols` does
-    /// not know what is in it, and must not take it for another.
+    /// A module nested in a function gets a name that no program can write: `Symbols` does not
+    /// know its contents, and must not confuse it with another module.
     module: String,
     file: Option<&'a str>,
     symbols: &'a Symbols,
-    /// Those of the blocks around, the innermost last.
+    /// The scopes of the enclosing blocks, the innermost last.
     scopes: Vec<Scope>,
     found: Vec<TraitImpl>,
 }
 
 impl Impls<'_> {
-    // What cannot be read is said by the check of its code.
+    // Code that does not parse is reported by the check of that code.
     fn in_text(mut self, text: &str) -> Vec<TraitImpl> {
         if let Ok(file) = syn::parse_str::<syn::File>(text) {
             self.visit_file(&file);
@@ -221,25 +222,25 @@ impl Impls<'_> {
         self.found
     }
 
-    /// Where a path leads, asked from the innermost of the first `blocks` scopes outwards. All of
-    /// a block, also what a `use ..::*` of it brings, comes before the blocks around it.
-    fn place_of(&self, path: &syn::Path, blocks: usize) -> Place<'_> {
+    /// Resolves a path, from the innermost of the outermost `blocks` scopes outwards. Everything in
+    /// a block, including its glob imports, shadows the enclosing blocks.
+    fn resolve(&self, path: &syn::Path, blocks: usize) -> Resolution<'_> {
         let mut names = names_of(path);
         for (at, scope) in self.scopes.iter().enumerate().take(blocks).rev() {
             let used = names.first().and_then(|first| scope.uses.names.get(first));
             if let Some(target) = used {
                 names.splice(..1, target.iter().cloned());
             }
-            // What a `use` of the block leads to may be declared in it.
+            // The target of a `use` in the block may be declared in the same block.
             if let [name] = names.as_slice() {
                 if let Some(target) = scope.aliases.get(name) {
-                    return Place::Alias(target, at + 1);
+                    return Resolution::Alias(target, at + 1);
                 }
                 if scope.declared.contains(name) {
-                    return Place::Block;
+                    return Resolution::Block;
                 }
             }
-            // Such a path is of the module, whatever the blocks have.
+            // Such a path starts at the module, whatever the blocks declare.
             let first = names.first().map(String::as_str);
             if matches!(first, Some("crate" | "self" | "super")) {
                 break;
@@ -248,24 +249,25 @@ impl Impls<'_> {
                 continue;
             }
             let mut globs = scope.uses.globs.iter();
-            if let Some(glob) = globs.find(|glob| self.is_there(glob, &names)) {
-                return Place::Module(Some(glob), names);
+            if let Some(glob) = globs.find(|glob| self.glob_provides(glob, &names)) {
+                return Resolution::Module(Some(glob), names);
             }
         }
-        Place::Module(None, names)
+        Resolution::Module(None, names)
     }
 
-    /// Whether `use glob::*;` brings in the path as something that is known.
-    fn is_there(&self, glob: &[String], names: &[String]) -> bool {
+    /// Whether the path resolves to a known item through `use glob::*;`.
+    fn glob_provides(&self, glob: &[String], names: &[String]) -> bool {
         self.symbols.is_own(names, &self.module, Some(glob)) || {
             let found = self.symbols.expand_glob(glob, names, &self.module);
             found.iter().any(|found| of_std(&found.path).is_some())
         }
     }
 
-    /// The trait an `impl` names. One of the program is not meant, by whatever name.
-    fn trait_at(&self, path: &syn::Path) -> Option<StdTrait> {
-        let Place::Module(glob, names) = self.place_of(path, self.scopes.len()) else {
+    /// The standard trait that an `impl` names. A trait declared by the program never counts,
+    /// whatever its name.
+    fn std_trait(&self, path: &syn::Path) -> Option<StdTrait> {
+        let Resolution::Module(glob, names) = self.resolve(path, self.scopes.len()) else {
             return None;
         };
         if self.symbols.is_own(&names, &self.module, glob) {
@@ -284,25 +286,25 @@ impl Impls<'_> {
         })
     }
 
-    /// The `#[linear]` struct a type is, asked as [`Self::place_of`] does. `steps` ends a circle
-    /// of `type`s.
-    fn linear_at(
+    /// The `#[linear]` struct that a type names, resolved as by [`Self::resolve`]. `steps` bounds a
+    /// cycle of `type` aliases.
+    fn linear_struct(
         &self,
         ty: &syn::Type,
         blocks: usize,
         steps: usize,
     ) -> Option<(String, LinearMark)> {
         let path = match ty {
-            syn::Type::Paren(inner) => return self.linear_at(&inner.elem, blocks, steps),
+            syn::Type::Paren(inner) => return self.linear_struct(&inner.elem, blocks, steps),
             syn::Type::Path(path) if path.qself.is_none() => &path.path,
             _ => return None,
         };
-        let (glob, names) = match self.place_of(path, blocks) {
-            Place::Alias(target, blocks) => {
-                return self.linear_at(target, blocks, steps.checked_sub(1)?);
+        let (glob, names) = match self.resolve(path, blocks) {
+            Resolution::Alias(target, blocks) => {
+                return self.linear_struct(target, blocks, steps.checked_sub(1)?);
             }
-            Place::Block => return None,
-            Place::Module(glob, names) => (glob, names),
+            Resolution::Block => return None,
+            Resolution::Module(glob, names) => (glob, names),
         };
         match self.symbols.type_at(&names, &self.module, glob) {
             TypeAt::Linear(name, mark) => Some((name, mark)),
@@ -322,8 +324,8 @@ impl<'ast> Visit<'ast> for Impls<'_> {
         self.scopes.pop();
     }
 
-    /// A module inside of a function sees nothing of the blocks around it, and `super` is the
-    /// module the function is in.
+    /// A module nested in a function sees none of the enclosing blocks, and its `super` is the
+    /// module of the function.
     fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
         let Some((_, items)) = &item.content else {
             return;
@@ -338,9 +340,9 @@ impl<'ast> Visit<'ast> for Impls<'_> {
 
     fn visit_item_impl(&mut self, block: &'ast syn::ItemImpl) {
         if let Some((_, path, _)) = &block.trait_
-            && let Some(of) = self.trait_at(path)
+            && let Some(of) = self.std_trait(path)
             && let Some((name, mark)) =
-                self.linear_at(&block.self_ty, self.scopes.len(), MOST_STEPS)
+                self.linear_struct(&block.self_ty, self.scopes.len(), MAX_STEPS)
         {
             self.found.push(TraitImpl {
                 of,
