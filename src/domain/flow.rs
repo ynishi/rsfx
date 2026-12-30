@@ -4603,9 +4603,16 @@ impl Walk<'_> {
         let line = self.line(mac.path.span());
         // A longer path names a macro in a module, not a macro of the body.
         let local = self.local_macros.get(&name).filter(|_| path.len() == 1);
+        let (args, scopes) = (&mac.tokens, &self.scopes);
+        let is_variable = |name: &str| self.root(name).is_some();
         let own = match local {
-            Some(rules) => Some(self.symbols.hidden_in_rules(rules.clone(), &self.scopes)),
-            None => self.symbols.hidden_in_macro(&path, &self.scopes),
+            Some(rules) => Some(
+                self.symbols
+                    .hidden_in_rules(rules, args, scopes, &is_variable),
+            ),
+            None => self
+                .symbols
+                .hidden_in_macro(&path, args, scopes, &is_variable),
         };
         if let Some(hidden) = own {
             self.hidden(&name, hidden, line);

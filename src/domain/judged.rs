@@ -6,7 +6,8 @@
 //! ```
 //!
 //! Each configuration is checked as a separate program. An error in one of them is an error, and
-//! the diagnostic names the condition.
+//! the diagnostic names the condition. In each, the macro calls are expanded and the
+//! `#[cfg(..)]`s of the expansions evaluated ([`Configured::of`]).
 //!
 //! A configuration that is probably invalid (see [`SuspectedError`]) is checked, too. An error that only
 //! such a configuration has is a warning, which states the doubt: fix it if the configuration is
@@ -28,7 +29,7 @@ use std::fmt;
 use serde::Serialize;
 
 use crate::domain::ast::{About, Diagnostic, Program, Severity};
-use crate::domain::cfg::CfgSet;
+use crate::domain::cfg::{Atom, CfgSet, KnownCfg};
 use crate::domain::cfg_doubt::{AllNames, unresolved_name};
 use crate::domain::cfg_strip::{RemovedLines, strip};
 use crate::domain::cfg_ways::{
@@ -38,6 +39,7 @@ use crate::domain::cfg_ways::{
 use crate::domain::changes::{Changes, PieceEdits, PieceId, edits_of, merged};
 use crate::domain::code::RsfxCode;
 use crate::domain::effect_check::{check_with, effects_declared_twice};
+use crate::domain::macros::{Configured, GatedCode};
 use crate::domain::symbols::Symbols;
 
 /// If there are at most this many configurations, all of them are checked.
@@ -144,22 +146,28 @@ pub fn doubt_note(doubt: &SuspectedError, there: &str) -> String {
 pub struct UnresolvedNames<'a> {
     program: &'a Program,
     package: &'a Package,
+    /// [`Configurations::options`].
+    options: BTreeSet<Atom>,
     all_names: OnceCell<AllNames>,
 }
 
 impl<'a> UnresolvedNames<'a> {
-    pub fn new(program: &'a Program, package: &'a Package) -> Self {
+    pub fn new(program: &'a Program, package: &'a Package, options: BTreeSet<Atom>) -> Self {
         Self {
             program,
             package,
+            options,
             all_names: OnceCell::new(),
         }
     }
 
-    /// The first unresolved name in `stripped`, which is one configuration of the program.
-    pub fn of(&self, stripped: &Program) -> Option<SuspectedError> {
-        let all_names = self.all_names.get_or_init(|| AllNames::of(self.program));
-        unresolved_name(stripped, all_names, self.package.crates.as_ref())
+    /// The first unresolved name in `stripped`, which is the program in the configuration `on`.
+    pub fn of(&self, stripped: &Program, on: &CfgSet) -> Option<SuspectedError> {
+        let all_names = || AllNames::of(&Configured::of(self.program, None));
+        let all_names = self.all_names.get_or_init(all_names);
+        let cfg = KnownCfg::among(on.clone(), self.options.clone());
+        let configured = Configured::of(stripped, Some(&cfg));
+        unresolved_name(&configured, all_names, self.package.crates.as_ref())
     }
 }
 
@@ -186,14 +194,22 @@ pub fn in_turn(
     all.into_iter().map(check).collect()
 }
 
-/// Every `#[cfg(..)]` has the same value in all of `on`.
-fn check_configuration(program: &Program, on: Vec<CfgSet>) -> Checked {
+/// Every `#[cfg(..)]` has the same value in all of `on`. `options` is [`Configurations::options`].
+fn check_configuration(program: &Program, on: Vec<CfgSet>, options: &BTreeSet<Atom>) -> Checked {
     let first = on.first().cloned().unwrap_or_default();
     let (stripped, removed) = strip(program, &first);
-    let symbols = Symbols::of(&stripped);
+    let cfg = KnownCfg::among(first.clone(), options.clone());
+    let (diagnostics, edits) = {
+        let configured = Configured::of(&stripped, Some(&cfg));
+        let symbols = Symbols::of(&configured);
+        (
+            check_with(&configured, &symbols),
+            edits_of(program, &stripped, Some(&first), &symbols),
+        )
+    };
     Checked {
-        diagnostics: check_with(&stripped, &symbols),
-        edits: edits_of(program, &stripped, Some(&first), &symbols),
+        diagnostics,
+        edits,
         doubt: OnceCell::new(),
         on,
         program: stripped,
@@ -204,10 +220,11 @@ fn check_configuration(program: &Program, on: Vec<CfgSet>) -> Checked {
 /// Checks every configuration of a program. If two declarations define one effect, only that is
 /// reported: other diagnostics about conflated effects would be unreliable.
 pub fn judge(program: &Program, package: &Package, check_all: CheckAll<'_>) -> CheckResult {
+    let whole = Configured::of(program, None);
     let as_written = |diagnostics: Option<Vec<Diagnostic>>| {
-        let symbols = Symbols::of(program);
+        let symbols = Symbols::of(&whole);
         CheckResult {
-            diagnostics: diagnostics.unwrap_or_else(|| check_with(program, &symbols)),
+            diagnostics: diagnostics.unwrap_or_else(|| check_with(&whole, &symbols)),
             changes: Changes::of(program, &symbols),
             coverage: Coverage {
                 configurations: 1,
@@ -219,7 +236,7 @@ pub fn judge(program: &Program, package: &Package, check_all: CheckAll<'_>) -> C
     if !duplicates.is_empty() {
         return as_written(Some(duplicates));
     }
-    let Some(chosen) = configurations(program, package, MOST) else {
+    let Some(chosen) = configurations(&whole, package, MOST) else {
         return as_written(None);
     };
     if chosen.all.is_empty() {
@@ -244,7 +261,8 @@ pub fn judge(program: &Program, package: &Package, check_all: CheckAll<'_>) -> C
         .into_iter()
         .map(|Configuration { on, doubt }| (on, doubt));
     let (all, doubts): (Vec<Vec<CfgSet>>, Vec<Option<SuspectedError>>) = all.unzip();
-    let checked = check_all(all, &|on| check_configuration(program, on));
+    let options = chosen.options;
+    let checked = check_all(all, &|on| check_configuration(program, on, &options));
     for (config, doubt) in checked.iter().zip(doubts) {
         if doubt.is_some() {
             let _ = config.doubt.set(doubt);
@@ -252,8 +270,9 @@ pub fn judge(program: &Program, package: &Package, check_all: CheckAll<'_>) -> C
     }
     let merge = Merge {
         program,
+        gated: &whole.gated,
         checked,
-        unresolved: UnresolvedNames::new(program, package),
+        unresolved: UnresolvedNames::new(program, package, options),
         is_exhaustive: coverage.part.as_ref().is_none_or(|part| part.every_three),
     };
     let mut diagnostics = merge.diagnostics();
@@ -293,6 +312,9 @@ fn no_valid_configuration(chosen: &Configurations) -> Diagnostic {
 /// The checked configurations of a program, to be merged.
 struct Merge<'a> {
     program: &'a Program,
+    /// The code with a `#[cfg(..)]` in the expansions of macros. All of it is on the line of a call,
+    /// so [`RemovedLines`] cannot tell which of it a configuration removes.
+    gated: &'a [GatedCode],
     checked: Vec<Checked>,
     unresolved: UnresolvedNames<'a>,
     /// Whether code that no checked configuration contains is known to be in no configuration.
@@ -302,10 +324,11 @@ struct Merge<'a> {
 impl Merge<'_> {
     /// Why a configuration is probably invalid.
     fn doubt(&self, config: &Checked) -> Option<SuspectedError> {
-        config
-            .doubt
-            .get_or_init(|| self.unresolved.of(&config.program))
-            .clone()
+        let unresolved = || {
+            let on = config.on.first().cloned().unwrap_or_default();
+            self.unresolved.of(&config.program, &on)
+        };
+        config.doubt.get_or_init(unresolved).clone()
     }
 
     /// The condition that distinguishes `these` configurations from `those`.
@@ -370,23 +393,37 @@ impl Merge<'_> {
                     .iter()
                     .all(|config| config.removed.contains_range(lines))
         });
-        let mut out: Vec<Diagnostic> = Vec::new();
-        for lines in never {
-            let message = match self.is_exhaustive {
-                true => {
-                    "no target known to rustc, with any setting of the other `#[cfg(..)]` predicates, gives a valid configuration with this code: it is not checked"
-                }
-                false => {
-                    "found no valid `#[cfg(..)]` configuration with this code: it is not checked"
-                }
-            };
+        let message = match self.is_exhaustive {
+            true => {
+                "no target known to rustc, with any setting of the other `#[cfg(..)]` predicates, gives a valid configuration with this code: it is not checked"
+            }
+            false => "found no valid `#[cfg(..)]` configuration with this code: it is not checked",
+        };
+        let written = never.map(|lines| {
             let warning = Diagnostic::new(RsfxCode::W0406, message, lines.first);
-            let warning = warning.in_file(lines.file.as_deref());
+            warning.in_file(lines.file.as_deref())
+        });
+        let expanded = self.gated.iter().filter(|code| self.is_unreachable(code));
+        let expanded = expanded.map(|code| {
+            let mut warning = Diagnostic::new(RsfxCode::W0406, message, code.line);
+            warning.name_macro(Some(&code.expanded_from));
+            warning.in_file(code.file.as_deref())
+        });
+        let mut out: Vec<Diagnostic> = Vec::new();
+        for warning in written.chain(expanded) {
             if !out.contains(&warning) {
                 out.push(warning);
             }
         }
         out
+    }
+
+    /// Whether some configuration contains the macro call, and none contains this code of its
+    /// expansion.
+    fn is_unreachable(&self, code: &GatedCode) -> bool {
+        let on = || self.checked.iter().flat_map(|config| &config.on);
+        let mut calls = on().filter(|on| code.enclosing.holds(on)).peekable();
+        calls.peek().is_some() && !calls.any(|on| code.pred.holds(on))
     }
 
     fn changes(&self, coverage: &mut Coverage) -> (Changes, Vec<Diagnostic>) {

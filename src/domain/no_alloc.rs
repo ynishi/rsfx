@@ -13,23 +13,20 @@ use proc_macro2::{Delimiter, TokenStream, TokenTree};
 
 use crate::domain::ast::{Attr, ContractKind, Diagnostic, Effect, Program};
 use crate::domain::code::RsfxCode;
-use crate::domain::macros::expanded;
 use crate::domain::rule_scope::RuleScope;
 use crate::domain::symbols::{
-    ARRAY, Found, Imports, Placed, Receiver, SLICE, Symbols, Ty, params_of,
+    ARRAY, Found, Imports, Placed, Receiver, SLICE, Symbols, Ty, idents_of, params_of,
 };
 use crate::domain::types::{ReturnTypes, infer_types};
 
+/// Checks an expanded program.
 pub fn check_no_alloc(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
-    let scope_of =
-        |program: &Program| RuleScope::of(program, |module| module.no_alloc, Attr::is_no_alloc);
-    if scope_of(program).is_empty() {
+    // A `mod` expanded from a macro inherits the `#[no_alloc]` of the enclosing module.
+    let scope = RuleScope::of(program, |module| module.no_alloc, Attr::is_no_alloc);
+    if scope.is_empty() {
         return;
     }
-    let expansion = expanded(program);
-    // A `mod` expanded from a macro inherits the `#[no_alloc]` of the enclosing module.
-    let scope = scope_of(&expansion.program);
-    let (code, _) = symbols.code_of(&expansion.program);
+    let (code, _) = symbols.code_of(program);
     let returns = ProgramReturns::new(code, symbols);
     let marked: Vec<bool> = returns
         .iter_placed()
@@ -213,7 +210,9 @@ impl Bodies<'_> {
         let file = self.symbols.file_of(&placed.module);
         let mut report = |problem: String, line: usize| {
             let message = format!("function `{}` is marked `#[no_alloc]` {problem}", func.name);
-            diagnostics.push(Diagnostic::new(RsfxCode::E0404, message, line).in_file(file));
+            let mut diagnostic = Diagnostic::new(RsfxCode::E0404, message, line).in_file(file);
+            diagnostic.name_macro(placed.expanded_from.as_deref());
+            diagnostics.push(diagnostic);
         };
         if let Some(alloc) = self.declared_alloc(placed) {
             report(format!("but declares `{alloc}` effect"), func.span.line);
@@ -328,7 +327,7 @@ impl Bodies<'_> {
             names,
             bounds,
             receivers,
-            macros: BTreeSet::new(),
+            macros: BTreeMap::new(),
             facts: Facts::default(),
         };
         scan.tokens(tokens, Lines::From(func.body_span.line));
@@ -447,8 +446,9 @@ struct Scan<'a> {
     bounds: HashMap<String, Ty>,
     /// The types of the method receivers, keyed by the position of the method name.
     receivers: BTreeMap<usize, Ty>,
-    /// The paths of the macros of the program that are being analyzed.
-    macros: BTreeSet<Vec<String>>,
+    /// The paths of the macros of the program that are being analyzed, each with whether that is by
+    /// their rules, and not by the expansion of the call.
+    macros: BTreeMap<Vec<String>, bool>,
     facts: Facts,
 }
 
@@ -502,7 +502,11 @@ impl Scan<'_> {
             return;
         }
         if is_punct(tokens.get(end), '!') && !is_punct(tokens.get(end + 1), '=') {
-            self.macro_call(path, last, line);
+            let args = match tokens.get(end + 1) {
+                Some(TokenTree::Group(args)) => args.stream(),
+                _ => TokenStream::new(),
+            };
+            self.macro_call(path, last, &args, line);
             return;
         }
         // `fn name(..)` in a body is not a call.
@@ -604,27 +608,48 @@ impl Scan<'_> {
     }
 
     /// Analyzes what a macro call does. Its arguments are analyzed with the rest of the tokens.
-    fn macro_call(&mut self, path: &[String], name: &str, line: usize) {
-        if let Some(tokens) = self.bodies.symbols.macro_rules(path, self.module) {
-            if self.macros.insert(path.to_vec()) {
+    fn macro_call(&mut self, path: &[String], name: &str, args: &TokenStream, line: usize) {
+        let symbols = self.bodies.symbols;
+        if let Some(rules) = symbols.macro_rules(path, self.module) {
+            // Its expansion, if that depends on the configuration, or else all its rules. A
+            // recursive call in an expansion is not expanded again: the rules cover it.
+            let before = self.macros.get(path).copied();
+            let expansion = match before {
+                None => symbols.configured_call(rules, args),
+                Some(_) => None,
+            };
+            let is_rules = expansion.is_none();
+            if before != Some(true) {
+                self.macros.insert(path.to_vec(), is_rules);
+                // The names of this body are in scope only in the arguments.
+                let mut names = BTreeSet::new();
+                if !is_rules {
+                    let mut given = Vec::new();
+                    idents_of(args.clone(), &mut given);
+                    names.extend(given.into_iter().filter(|name| self.names.contains(name)));
+                }
+                let tokens = expansion.unwrap_or_else(|| rules.clone());
                 let mut inside = Scan {
                     bodies: self.bodies,
                     // Names in the expansion are resolved where the macro is called.
                     module: self.module,
                     owner: None,
                     uses: Imports::default(),
-                    names: BTreeSet::new(),
+                    names,
                     bounds: HashMap::new(),
                     receivers: BTreeMap::new(),
                     macros: self.macros.clone(),
                     facts: Facts::default(),
                 };
-                inside.tokens(tokens.clone(), Lines::At(line));
+                inside.tokens(tokens, Lines::At(line));
                 let facts = inside.facts;
                 self.facts.allocates.extend(facts.allocates);
                 self.facts.calls.extend(facts.calls);
-                // Removed so that each call is analyzed; a recursive call inside it is skipped.
-                self.macros.remove(path);
+                // Restored so that each call is analyzed; a recursive call inside it is skipped.
+                match before {
+                    Some(is_rules) => self.macros.insert(path.to_vec(), is_rules),
+                    None => self.macros.remove(path),
+                };
             }
         } else if matches!(name, "vec" | "format") {
             self.facts.allocates.push((format!("{name}!"), line));

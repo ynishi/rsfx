@@ -33,13 +33,14 @@ use quote::ToTokens;
 use crate::domain::ast::{
     Attr, Contract, ContractKind, Effect, EffectTraitDecl, FnDecl, Item, Program,
 };
-use crate::domain::cfg;
+use crate::domain::cfg::{self, KnownCfg};
 use crate::domain::changes::Changes;
 use crate::domain::contract_check::{
     ContractSubstance, Verdict, body_has_assertion, classify_contract, verdict_of,
 };
 use crate::domain::fitted::Instantiation;
 use crate::domain::lower::{CoversIn, LoweredRust, checking_name, cover_id, lower_with, renamed};
+use crate::domain::macros::Configured;
 use crate::domain::own_types::{OwnTypes, ParamGen};
 use crate::domain::reach::{Site, Sites, marked};
 use crate::domain::symbols::{Open, Placed, Symbols, head_of, submodule};
@@ -127,10 +128,11 @@ pub struct LeftOut {
 }
 
 impl LeftOut {
-    /// The properties and mocks of `whole` that are not in `there`.
-    pub fn of(whole: &Program, there: &Program) -> Self {
-        let [mut all, there] = [whole, there].map(|program| {
-            let symbols = Symbols::of(program);
+    /// The properties and mocks of `whole` that are not in `there`, which is the program in the
+    /// configuration `cfg`.
+    pub fn of(whole: &Program, there: &Program, cfg: Option<&KnownCfg>) -> Self {
+        let [mut all, there] = [(whole, None), (there, cfg)].map(|(program, cfg)| {
+            let symbols = Symbols::of(&Configured::of(program, cfg));
             let mut all = Self::default();
             all.collect(program, "", &symbols);
             all
@@ -174,21 +176,23 @@ fn name_of(placed: &Placed<'_>) -> String {
 
 /// Lower an `.rsfx` program into a deterministic PBT runner binary with SplitMix64 PRNG,
 /// `requires` filtering, shrinking, and automatic `Clock`/`Draw` mocks. `program` is the
-/// configuration that the runner is compiled for; `left_out` holds the properties and
+/// configuration `cfg` that the runner is compiled for; `left_out` holds the properties and
 /// mocks that only other configurations have.
 pub fn lower_to_pbt(
     program: &Program,
+    cfg: Option<&KnownCfg>,
     left_out: &LeftOut,
     asked: &TestOptions,
 ) -> Result<LoweredPbt> {
     let (program, sites) = &marked(program);
-    let symbols = Symbols::of(program);
+    let configured = Configured::of(program, cfg);
+    let symbols = Symbols::of(&configured);
     let changes = Changes::of(program, &symbols);
     let mut walk = Walk {
         sites,
         left_out,
         symbols: &symbols,
-        own: OwnTypes::of(program, &symbols),
+        own: OwnTypes::of(&configured, &symbols),
         needed: BTreeSet::new(),
         asked,
         mocked: mocked_effects(program),
@@ -228,7 +232,7 @@ pub fn lower_to_pbt(
         .map(|(name, why)| format!("({name:?}, {why:?}.to_string()), "))
         .collect();
 
-    let base = lower_with(program, &changes, CoversIn::Counted, &at_end);
+    let base = lower_with(program, &symbols, &changes, CoversIn::Counted, &at_end);
     // Rename any user `fn main(` so the PBT runner provides the executable entry point.
     let base_renamed = base.code.replace("fn main(", "fn __rsfx_user_main(");
 
@@ -1101,7 +1105,8 @@ fn monotonic(a: u64, b: u64) -> u64
 }
 "#;
         let program = parse_program(src).unwrap();
-        let lowered = lower_to_pbt(&program, &LeftOut::default(), &TestOptions::default()).unwrap();
+        let (left_out, asked) = (LeftOut::default(), TestOptions::default());
+        let lowered = lower_to_pbt(&program, None, &left_out, &asked).unwrap();
         assert_eq!(lowered.properties, vec!["monotonic"]);
         assert!(lowered.code.contains("struct __RsfxSimClock"));
         assert!(

@@ -93,7 +93,7 @@ pub fn parse_allow_wildcard_match(attr: &Attr) -> Option<ReasonAttr> {
 
 /// Enforce `#[no_wildcard_match]` ([`E0410`](crate::domain::code::RsfxCode::E0410)) and validate
 /// `#[allow_wildcard_match]` ([`E0411`](crate::domain::code::RsfxCode::E0411),
-/// [`W0404`](crate::domain::code::RsfxCode::W0404)) across the program.
+/// [`W0404`](crate::domain::code::RsfxCode::W0404)) across the program, which is given expanded.
 pub fn check_no_wildcard_match(
     program: &Program,
     symbols: &Symbols,
@@ -146,17 +146,13 @@ fn check_fn(
     }
 
     for hit in hits.into_iter().flatten() {
-        diagnostics.push(
-            Diagnostic::new(
-                RsfxCode::E0410,
-                format!(
-                    "function `{}` is in a `#[no_wildcard_match]` scope and hides {} behind a catch-all arm",
-                    func.name, hit.hidden
-                ),
-                hit.line,
-            )
-            .in_file(file),
+        let message = format!(
+            "function `{}` is in a `#[no_wildcard_match]` scope and hides {} behind a catch-all arm",
+            func.name, hit.hidden
         );
+        let mut diagnostic = Diagnostic::new(RsfxCode::E0410, message, hit.line).in_file(file);
+        diagnostic.name_macro(placed.expanded_from.as_deref());
+        diagnostics.push(diagnostic);
     }
 }
 

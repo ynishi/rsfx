@@ -136,6 +136,8 @@ rsfx_codes! {
     W0406,
     /// A `#[linear(ghost)]` struct can be constructed outside of its module, so it proves nothing.
     W0407,
+    /// A call of a macro of the program is not expanded, so what it generates is not checked.
+    W0408,
 }
 
 impl RsfxCode {

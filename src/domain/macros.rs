@@ -1,14 +1,37 @@
 //! Expansion of the program's own `macro_rules!` into items: `id!(Key);` may expand to a type and
 //! its `impl`s.
 //!
-//! [`expanded`] returns the program with each call replaced by its expansion, and the [`Macros`]
-//! of the program. [`Symbols::of`](crate::domain::symbols::Symbols::of) reads its names from the
-//! expanded program. The effect check, `#[no_alloc]`, the proofs
-//! ([`verus_lower`](crate::domain::verus_lower)) and the value generators of `rsfx test`
-//! ([`own_types`](crate::domain::own_types)) analyze the expanded code too.
+//! [`Configured::of`] returns the program in one configuration, both as written and with each call
+//! replaced by its expansion, and the [`Macros`] of the program. It is the only place where a
+//! program is expanded:
+//!
+//! ```text
+//! Configured --> written    `#[deps(..)]` and `#[seal_fields(..)]`, which read a macro where it is
+//!            |              defined
+//!            --> expanded   the names of the program (`Symbols::of`), every other rule, the proofs
+//!            |              (`verus_lower`), the value generators of `rsfx test` (`own_types`)
+//!            --> unexpanded the warning W0408
+//! ```
 //!
 //! A call is expanded in item position in a module, and in member position in an `impl`, a `trait`
-//! or an `extern` block.
+//! or an `extern` block. The expansion of a call in a function body is only read for effects and
+//! allocations ([`Macros::configured_call`]).
+//!
+//! ## `#[cfg(..)]`
+//!
+//! A `#[cfg(..)]` in an expansion is evaluated as in written code. The predicates may be assembled
+//! from the arguments of a call (`#[cfg(feature = $f)]`), so they are known only after the
+//! expansion:
+//!
+//! ```text
+//! no configuration given --> nothing is removed, and a call is expanded once for each definition
+//!                            of the macro that a `#[cfg(..)]` may select. This is the program of
+//!                            which `cfg_ways` enumerates the configurations
+//! a configuration        --> each expansion is stripped before it is processed further
+//! ```
+//!
+//! An option that the enumeration did not find is unknown, and code that depends on it is kept
+//! ([`KnownCfg`]).
 //!
 //! ## Name resolution
 //!
@@ -36,30 +59,39 @@
 //! ## What is not expanded
 //!
 //! A call nested deeper than `MAX_DEPTH`, as in a recursive macro, stays unexpanded. If one call
-//! written in the program leads to more than `MAX_CALLS` calls, none of it is expanded.
+//! written in the program leads to more than `MAX_CALLS` calls, none of it is expanded. The others
+//! are listed in [`NotExpanded`].
+//!
+//! [`W0408`](crate::domain::code::RsfxCode::W0408) reports such a call, once for each call written
+//! in the program: write out what it generates, or simplify the macro. It is reported only if the
+//! scope or the path of the call determines the macro. A name that only equals that of a macro
+//! elsewhere in the program may be a macro of another crate.
 //!
 //! ## Differences from rustc
 //!
 //! * A macro that a `use` renames (`use a::say as shout;`) is not found by the new name.
 //! * If a module redefines a macro after a function, a call in the body of that function resolves
 //!   to the later definition.
-//! * A `#[cfg(..)]` inside an expansion is not evaluated: every item it gates is treated as
-//!   present. Put the attribute on the call.
 //! * Macro hygiene is not implemented: a local of the rule and an identifier passed in by the call
 //!   are the same name here if they are spelled alike (`h!(t)` for a rule that has a `let t`). A
 //!   correct program may be rejected for it. Rename the local in the rule.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
 use std::ops::Range;
 
 use proc_macro2::{Delimiter, Group, Ident, Literal, TokenStream, TokenTree};
-use quote::ToTokens;
+use quote::{ToTokens, quote};
 use syn::parse::{Parse, ParseStream, Parser};
 use syn::spanned::Spanned;
 
 use crate::domain::ast::{
-    EffectTraitDecl, Item, ModuleContract, Program, RawMember, Span, Visibility,
+    EffectTraitDecl, Item, MemberExpansion, ModuleContract, Program, RawMember, Span, Visibility,
+};
+use crate::domain::cfg::{KnownCfg, Pred, attrs_of, text_of};
+use crate::domain::cfg_strip::{
+    in_part, nested, of_item, of_module, preds_in_statements, strip_statements, strip_tokens,
 };
 use crate::domain::symbols::{module_at, names_of, submodule};
 
@@ -81,98 +113,290 @@ pub fn is_quote(name: &str) -> bool {
     )
 }
 
-/// The result of [`expanded`].
-pub struct Expanded<'a> {
-    /// The program with each macro call replaced by the items it expands to.
-    pub program: Cow<'a, Program>,
+/// A program in one configuration, as written and with its macro calls expanded.
+pub struct Configured<'a> {
+    /// The program, with its macro calls as written.
+    pub written: &'a Program,
+    /// The program with each macro call replaced by the items it expands to. A call that cannot be
+    /// expanded stays. Expanded code is attributed to the line of the call.
+    pub expanded: Cow<'a, Program>,
     /// The macros of the program, to resolve a call in a function body.
     pub macros: Macros,
+    /// The calls of macros of the program that are not expanded, at most one for each call written
+    /// in the program.
+    pub unexpanded: Vec<Unexpanded>,
+    /// The code of the expansions that has a `#[cfg(..)]`. Collected only if no configuration was
+    /// given.
+    pub gated: Vec<GatedCode>,
+}
+
+/// A macro call that is not expanded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unexpanded {
+    pub name: String,
+    /// The macro of the call written in the program, if this call is in its expansion.
+    pub expanded_from: Option<String>,
+    pub why: NotExpanded,
+    pub file: Option<String>,
+    /// The line of the call written in the program.
+    pub span: Span,
+}
+
+/// Why a macro call is not expanded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotExpanded {
+    /// It is nested deeper than `MAX_DEPTH`.
+    Depth,
+    /// It leads to more than `MAX_CALLS` calls.
+    Calls,
+    /// None of the rules of the macro matches it.
+    NoRule,
+    /// The macro, or its expansion, has syntax that cannot be parsed here.
+    Syntax,
+    /// Its macro was found only in the last of `MAX_ROUNDS` passes.
+    Rounds,
+}
+
+impl fmt::Display for NotExpanded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Depth => write!(f, "macro calls are nested more than {MAX_DEPTH} deep"),
+            Self::Calls => write!(f, "it leads to more than {MAX_CALLS} macro calls"),
+            Self::NoRule => f.write_str("no rule of the macro matches it"),
+            Self::Syntax => f.write_str("the macro uses syntax that rsfx does not support"),
+            Self::Rounds => write!(
+                f,
+                "its macro is defined through more than {MAX_ROUNDS} levels of macros that define macros"
+            ),
+        }
+    }
+}
+
+/// Code of an expansion that has a `#[cfg(..)]` of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatedCode {
+    /// The predicate of the call, combined with the enclosing ones.
+    pub enclosing: Pred,
+    /// The predicate of the code inside the expansion.
+    pub pred: Pred,
+    /// The macro of the call written in the program, and the file and line of that call.
+    pub expanded_from: String,
+    pub file: Option<String>,
+    pub line: usize,
 }
 
 /// The `macro_rules!` of a program, and the one each name resolves to in each module.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Macros {
-    /// The rules of each name in scope at the end of each module.
-    at_end: HashMap<String, BTreeMap<String, TokenStream>>,
-    /// Every definition of each name, with its module, in program order.
-    all: BTreeMap<String, Vec<(String, TokenStream)>>,
+    /// The macro of each name in scope at the end of each module.
+    at_end: HashMap<String, BTreeMap<String, MacroDef>>,
+    /// Every definition of each name, in program order.
+    all: BTreeMap<String, Vec<MacroDef>>,
+    /// The configuration of the program, if one was given.
+    cfg: Option<KnownCfg>,
 }
 
 /// A `macro_rules!`, from the source or from an expansion, with its module.
+#[derive(Clone)]
 struct MacroDef {
     module: String,
     name: String,
     rules: TokenStream,
+    /// Its `#[cfg(..)]`s, with the enclosing ones. Trivially true if a configuration was given.
+    cfg: Pred,
+}
+
+/// What the path of a macro call resolves to. The definitions are listed from the last to the
+/// first: the last one is used, unless a `#[cfg(..)]` removes it.
+enum Lookup<'a> {
+    /// The scope or the path of the call determines the macro.
+    Found(Vec<&'a MacroDef>),
+    /// Only the name is the same: the call may be of a macro of another crate.
+    Guess(Vec<&'a MacroDef>),
+    Missing,
 }
 
 impl Macros {
-    fn new(at_end: HashMap<String, BTreeMap<String, TokenStream>>, found: Vec<MacroDef>) -> Self {
-        let mut all: BTreeMap<String, Vec<(String, TokenStream)>> = BTreeMap::new();
+    fn new(
+        at_end: HashMap<String, BTreeMap<String, MacroDef>>,
+        found: Vec<MacroDef>,
+        cfg: Option<&KnownCfg>,
+    ) -> Self {
+        let mut all: BTreeMap<String, Vec<MacroDef>> = BTreeMap::new();
         for one in found {
-            all.entry(one.name)
-                .or_default()
-                .push((one.module, one.rules));
+            all.entry(one.name.clone()).or_default().push(one);
         }
-        Self { at_end, all }
+        Self {
+            at_end,
+            all,
+            cfg: cfg.cloned(),
+        }
     }
 
     /// Returns the rules of the macro that `path` resolves to in a function body of `module`
     /// (`None`: the program defines no macro of its last name). `$crate` is written as `crate`.
     pub fn rules(&self, path: &[String], module: &str) -> Option<&TokenStream> {
-        self.look_up(path, module, |name| self.at_end.get(module)?.get(name))
+        let at_end = |name: &str| self.at_end.get(module).and_then(|names| names.get(name));
+        match self.look_up(path, module, |name| at_end(name).into_iter().collect()) {
+            Lookup::Found(all) | Lookup::Guess(all) => all.into_iter().next().map(|one| &one.rules),
+            Lookup::Missing => None,
+        }
     }
 
-    /// Like [`Self::rules`], where `in_scope` looks up a name in the textual scope of the call.
+    /// Resolves the path of a call in `module`, where `in_scope` looks up a name in the textual
+    /// scope of the call.
     fn look_up<'a>(
         &'a self,
         path: &[String],
         module: &str,
-        in_scope: impl FnOnce(&str) -> Option<&'a TokenStream>,
-    ) -> Option<&'a TokenStream> {
-        let (name, modules) = path.split_last()?;
+        in_scope: impl FnOnce(&str) -> Vec<&'a MacroDef>,
+    ) -> Lookup<'a> {
+        let Some((name, modules)) = path.split_last() else {
+            return Lookup::Missing;
+        };
         let found = match modules.first() {
             None => in_scope(name),
             Some(first) => {
                 let target = module_at(modules, module);
-                let in_target = self.last(name, |of| of == target);
-                match first.as_str() {
-                    "crate" | "self" | "super" => in_target,
-                    _ => in_target.or_else(|| {
-                        let suffix = format!("::{}", modules.join("::"));
-                        self.last(name, |of| format!("::{of}").ends_with(&suffix))
-                    }),
+                let in_target = self.defined(name, |of| of == target);
+                let is_exact = matches!(first.as_str(), "crate" | "self" | "super");
+                if is_exact || !in_target.is_empty() {
+                    in_target
+                } else {
+                    let suffix = format!("::{}", modules.join("::"));
+                    self.defined(name, |of| format!("::{of}").ends_with(&suffix))
                 }
             }
         };
-        found.or_else(|| self.last(name, |_| true))
+        if !found.is_empty() {
+            return Lookup::Found(found);
+        }
+        let guess = self.defined(name, |_| true);
+        match guess.is_empty() {
+            true => Lookup::Missing,
+            false => Lookup::Guess(guess),
+        }
     }
 
-    /// Returns the last macro named `name` among the modules that `accepts` accepts.
-    fn last(&self, name: &str, accepts: impl Fn(&str) -> bool) -> Option<&TokenStream> {
-        let mut all = self.all.get(name)?.iter().rev();
-        let found = all.find(|(module, _)| accepts(module));
-        found.map(|(_, rules)| rules)
+    /// Returns the macros named `name` of the modules that `accepts` accepts, the last one first.
+    fn defined(&self, name: &str, accepts: impl Fn(&str) -> bool) -> Vec<&MacroDef> {
+        let all = self.all.get(name).into_iter().flatten().rev();
+        all.filter(|one| accepts(&one.module)).collect()
+    }
+
+    /// The code that a call in a function body of a macro with these `rules` expands to, without
+    /// what its `#[cfg(..)]`s remove. `None`: no configuration was given, or the expansion has no
+    /// `#[cfg(..)]` or does not parse as statements. The rules themselves are analyzed then.
+    pub fn configured_call(&self, rules: &TokenStream, args: &TokenStream) -> Option<TokenStream> {
+        let cfg = self.cfg.as_ref()?;
+        if !mentions_cfg(rules) && !mentions_cfg(args) {
+            return None;
+        }
+        let tokens = expand(rules.clone(), args.clone()).ok()?;
+        strip_statements(&tokens, cfg)
+    }
+
+    /// The predicates that [`Self::configured_call`] may evaluate for a call in a function body and
+    /// for the calls in its expansion. `local` are the macros defined in the body. Every macro of
+    /// the name counts: a predicate too many only adds a configuration.
+    pub fn cfgs_in_call(&self, call: &syn::Macro, local: &[(String, TokenStream)]) -> Vec<Pred> {
+        let mut preds = Vec::new();
+        if self.all.is_empty() && local.is_empty() {
+            return preds;
+        }
+        let mut seen = BTreeSet::new();
+        let mut left = vec![(name_of(call), call.tokens.clone(), 0)];
+        while let Some((name, args, depth)) = left.pop() {
+            let is_new = seen.insert((name.clone(), args.to_string()));
+            if !is_new || depth >= MAX_DEPTH || seen.len() > MAX_CALLS {
+                continue;
+            }
+            let mut add_calls = |code: TokenStream| {
+                let mut calls = Vec::new();
+                calls_in(code, &mut calls);
+                left.extend(
+                    calls
+                        .into_iter()
+                        .map(|(name, args)| (name, args, depth + 1)),
+                );
+            };
+            add_calls(args.clone());
+            let of_body = local.iter().filter(|(of, _)| *of == name);
+            let of_body = of_body.map(|(_, rules)| rules);
+            let of_program = self.all.get(&name).into_iter().flatten();
+            for rules in of_body.chain(of_program.map(|one| &one.rules)) {
+                let may_have_cfg = mentions_cfg(rules) || mentions_cfg(&args);
+                let expansion = may_have_cfg
+                    .then(|| expand(rules.clone(), args.clone()).ok())
+                    .flatten();
+                let mut found = expansion
+                    .as_ref()
+                    .map_or_else(Vec::new, preds_in_statements);
+                add_calls(match expansion {
+                    Some(tokens) if !found.is_empty() => tokens,
+                    _ => rules.clone(),
+                });
+                preds.append(&mut found);
+            }
+        }
+        preds
     }
 }
 
-/// Collects the macros defined in the source, before any call is expanded.
-fn collect_source_macros(program: &Program, module: &str, found: &mut Vec<MacroDef>) {
-    for item in &program.items {
-        match item {
-            Item::ModInline { name, program, .. } => {
-                collect_source_macros(program, &submodule(module, name), found);
-            }
-            Item::RawRust { text, .. } => {
-                let items = items_in(text);
-                found.extend(items.iter().filter_map(|item| macro_def(item, module)));
+/// Whether a `cfg` is among the tokens.
+fn mentions_cfg(tokens: &TokenStream) -> bool {
+    tokens.clone().into_iter().any(|token| match token {
+        TokenTree::Group(group) => mentions_cfg(&group.stream()),
+        TokenTree::Ident(name) => name == "cfg",
+        _ => false,
+    })
+}
+
+/// Collects the macro calls among some tokens: the last segment of the path and the arguments of
+/// each.
+fn calls_in(tokens: TokenStream, calls: &mut Vec<(String, TokenStream)>) {
+    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    for (at, token) in tokens.iter().enumerate() {
+        match token {
+            TokenTree::Group(group) => calls_in(group.stream(), calls),
+            TokenTree::Ident(name) if is_punct(tokens.get(at + 1), '!') => {
+                if let Some(TokenTree::Group(args)) = tokens.get(at + 2) {
+                    calls.push((name.to_string(), args.stream()));
+                }
             }
             _ => {}
         }
     }
 }
 
-/// Returns the macro that an item defines, if it is a `macro_rules!`.
-fn macro_def(item: &syn::Item, module: &str) -> Option<MacroDef> {
+/// Collects the macros defined in the source, before any call is expanded. `enclosing` is the
+/// predicate of the module (`None`: a configuration was given).
+fn collect_source_macros(
+    program: &Program,
+    module: &str,
+    enclosing: Option<&Pred>,
+    found: &mut Vec<MacroDef>,
+) {
+    let enclosing = enclosing.map(|outer| outer.and(&of_module(program)));
+    for item in &program.items {
+        match item {
+            Item::ModInline { name, program, .. } => {
+                let own = enclosing.as_ref().map(|outer| outer.and(&of_item(item)));
+                collect_source_macros(program, &submodule(module, name), own.as_ref(), found);
+            }
+            Item::RawRust { text, .. } => {
+                let items = items_in(text);
+                let defs = items.iter();
+                found.extend(defs.filter_map(|item| macro_def(item, module, enclosing.as_ref())));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Returns the macro that an item defines, if it is a `macro_rules!`. `enclosing` is as for
+/// [`collect_source_macros`].
+fn macro_def(item: &syn::Item, module: &str, enclosing: Option<&Pred>) -> Option<MacroDef> {
     let syn::Item::Macro(item) = item else {
         return None;
     };
@@ -180,7 +404,29 @@ fn macro_def(item: &syn::Item, module: &str) -> Option<MacroDef> {
         module: module.to_string(),
         name: item.ident.as_ref()?.to_string(),
         rules: item.mac.tokens.clone(),
+        cfg: enclosing.map_or_else(always, |outer| outer.and(&Pred::of(&item.attrs))),
     })
+}
+
+/// The predicate that holds in every configuration.
+fn always() -> Pred {
+    Pred::All(Vec::new())
+}
+
+/// The definitions that a call under the predicate `gate` may resolve to, each with the predicate
+/// under which it does: its own `#[cfg(..)]`, and that of no later definition.
+fn alternatives(definitions: &[&MacroDef], gate: &Pred) -> Vec<(Pred, TokenStream)> {
+    let mut no_later = always();
+    let mut all = Vec::new();
+    for one in definitions {
+        let own = one.cfg.beyond(gate);
+        all.push((no_later.and(&own), one.rules.clone()));
+        if own.is_none() {
+            break;
+        }
+        no_later = no_later.and(&Pred::Not(Box::new(own)));
+    }
+    all
 }
 
 /// Parses the items of raw Rust that may contain a macro. The check of the code reports a parse
@@ -193,90 +439,199 @@ fn items_in(text: &str) -> Vec<syn::Item> {
     parsed.map(|file| file.items).unwrap_or_default()
 }
 
-/// Returns the program with its macro calls expanded, and its macros. A call that cannot be
-/// expanded stays. Expanded code is attributed to the line of the call.
-pub fn expanded(program: &Program) -> Expanded<'_> {
-    let mut known = Vec::new();
-    collect_source_macros(program, "", &mut known);
-    if known.is_empty() {
-        return Expanded {
-            program: Cow::Borrowed(program),
-            macros: Macros::default(),
-        };
-    }
-    let mut round = 1;
-    loop {
-        let count = known.len();
-        let mut walk = Walk {
-            names: Vec::new(),
-            known: Macros::new(HashMap::new(), known),
-            found: Vec::new(),
-            ends: Vec::new(),
-            calls: 0,
-        };
-        let result = walk.program(program, "");
-        walk.leave(String::new(), 0, "");
-        // If a macro defined another one, a call that precedes it was expanded without that one.
-        if walk.found.len() <= count || round == MAX_ROUNDS {
-            return Expanded {
-                program: Cow::Owned(result),
-                macros: Macros::new(walk.ends.into_iter().collect(), walk.found),
+impl<'a> Configured<'a> {
+    /// Expands the macro calls of a program. `program` is already
+    /// [stripped](crate::domain::cfg_strip::strip) for the configuration `cfg`. Without `cfg`, the
+    /// result has the code of every configuration.
+    pub fn of(program: &'a Program, cfg: Option<&KnownCfg>) -> Self {
+        let mut known = Vec::new();
+        let enclosing = cfg.is_none().then(always);
+        collect_source_macros(program, "", enclosing.as_ref(), &mut known);
+        if known.is_empty() {
+            return Self {
+                written: program,
+                expanded: Cow::Borrowed(program),
+                macros: Macros::new(HashMap::new(), known, cfg),
+                unexpanded: Vec::new(),
+                gated: Vec::new(),
             };
         }
-        known = walk.found;
-        round += 1;
+        let mut round = 1;
+        loop {
+            let count = known.len();
+            let mut walk = Walk {
+                cfg,
+                names: Vec::new(),
+                known: Macros::new(HashMap::new(), known, cfg),
+                found: Vec::new(),
+                ends: Vec::new(),
+                gate: always(),
+                file: None,
+                written: WrittenCall::default(),
+                unexpanded: Vec::new(),
+                unresolved: Vec::new(),
+                gated: Vec::new(),
+            };
+            let result = walk.program(program, "");
+            walk.leave(String::new(), 0, "");
+            // If a macro defined another one, a call that precedes it was expanded without that one.
+            let is_complete = walk.found.len() <= count;
+            if is_complete || round == MAX_ROUNDS {
+                let macros = Macros::new(walk.ends.into_iter().collect(), walk.found, cfg);
+                let mut unexpanded = walk.unexpanded;
+                let late = walk.unresolved.into_iter().filter(|_| !is_complete);
+                for call in late {
+                    let found = macros.look_up(&call.path, &call.module, |_| Vec::new());
+                    let call = call.unexpanded;
+                    let is_reported = unexpanded
+                        .iter()
+                        .any(|one| (&one.file, one.span) == (&call.file, call.span));
+                    if matches!(found, Lookup::Found(_)) && !is_reported {
+                        unexpanded.push(call);
+                    }
+                }
+                return Self {
+                    written: program,
+                    expanded: Cow::Owned(result),
+                    macros,
+                    unexpanded,
+                    gated: walk.gated,
+                };
+            }
+            known = walk.found;
+            round += 1;
+        }
     }
 }
 
 /// Traverses a program in source order, which is how rustc scopes `macro_rules!` textually.
-struct Walk {
+struct Walk<'c> {
+    /// The configuration of the program, if one was given.
+    cfg: Option<&'c KnownCfg>,
     /// The macros in textual scope: a later one shadows an earlier one of the same name.
-    names: Vec<(String, TokenStream)>,
+    names: Vec<MacroDef>,
     /// The macros known before this pass.
     known: Macros,
     /// The definitions found so far, in the source and in expansions.
     found: Vec<MacroDef>,
     /// The names in scope at the end of each module traversed so far.
-    ends: Vec<(String, BTreeMap<String, TokenStream>)>,
-    /// The number of calls expanded for the current call written in the program.
-    calls: usize,
+    ends: Vec<(String, BTreeMap<String, MacroDef>)>,
+    /// The `#[cfg(..)]`s that enclose the current code. Trivially true if a configuration was
+    /// given.
+    gate: Pred,
+    /// The file of the current module.
+    file: Option<String>,
+    written: WrittenCall,
+    /// The results, as in [`Configured`].
+    unexpanded: Vec<Unexpanded>,
+    gated: Vec<GatedCode>,
+    unresolved: Vec<UnresolvedCall>,
 }
+
+/// The current call written in the program, whose expansion may contain other calls.
+#[derive(Default)]
+struct WrittenCall {
+    name: String,
+    line: usize,
+    /// The number of calls expanded for it.
+    calls: usize,
+    /// Whether its scope or path determines its macro ([`Lookup::Found`]).
+    is_certain: bool,
+    /// The first of these calls that is not expanded.
+    unexpanded: Option<Unexpanded>,
+}
+
+/// A call by a path that does not lead to a macro known in this pass.
+struct UnresolvedCall {
+    path: Vec<String>,
+    module: String,
+    unexpanded: Unexpanded,
+}
+
+/// A macro call, with its attributes.
+#[derive(Clone, Copy)]
+struct Call<'a> {
+    attrs: &'a [syn::Attribute],
+    mac: &'a syn::Macro,
+}
+
+/// The text that completes some items or members into items.
+type Around = (&'static str, &'static str);
 
 /// A member of an `impl`, a `trait` or an `extern` block.
 trait Member: Parse + ToTokens {
+    /// The block that such a member is in.
+    const AROUND: Around;
+
     /// Returns the macro call, if this member is one (`None`: it is an ordinary member).
-    fn call(&self) -> Option<&syn::Macro>;
+    fn call(&self) -> Option<Call<'_>>;
 }
 
 impl Member for syn::ImplItem {
-    fn call(&self) -> Option<&syn::Macro> {
+    const AROUND: Around = ("impl T {", "}");
+
+    fn call(&self) -> Option<Call<'_>> {
         match self {
-            Self::Macro(item) => Some(&item.mac),
+            Self::Macro(item) => Some(Call {
+                attrs: &item.attrs,
+                mac: &item.mac,
+            }),
             _ => None,
         }
     }
 }
 
 impl Member for syn::TraitItem {
-    fn call(&self) -> Option<&syn::Macro> {
+    const AROUND: Around = ("trait T {", "}");
+
+    fn call(&self) -> Option<Call<'_>> {
         match self {
-            Self::Macro(item) => Some(&item.mac),
+            Self::Macro(item) => Some(Call {
+                attrs: &item.attrs,
+                mac: &item.mac,
+            }),
             _ => None,
         }
     }
 }
 
 impl Member for syn::ForeignItem {
-    fn call(&self) -> Option<&syn::Macro> {
+    const AROUND: Around = ("unsafe extern \"C\" {", "}");
+
+    fn call(&self) -> Option<Call<'_>> {
         match self {
-            Self::Macro(item) => Some(&item.mac),
+            Self::Macro(item) => Some(Call {
+                attrs: &item.attrs,
+                mac: &item.mac,
+            }),
             _ => None,
         }
     }
 }
 
-/// A byte range of a text, and its replacement.
-type Edit = (Range<usize>, String);
+/// The replacement of a macro call among the members of a block.
+struct Edit {
+    range: Range<usize>,
+    replacement: String,
+    /// The name of the macro.
+    name: String,
+}
+
+/// The positions of the replacements in the edited text. The edits are in the order of the text.
+fn positions(edits: &[Edit]) -> Vec<MemberExpansion> {
+    let (mut added, mut removed) = (0, 0);
+    let mut all = Vec::new();
+    for edit in edits {
+        let start = edit.range.start + added - removed;
+        all.push(MemberExpansion {
+            range: start..start + edit.replacement.len(),
+            name: edit.name.clone(),
+        });
+        added += edit.replacement.len();
+        removed += edit.range.len();
+    }
+    all
+}
 
 /// The call site that an expansion is attributed to.
 #[derive(Clone, Copy)]
@@ -287,61 +642,21 @@ struct CallSite<'a> {
     span: Span,
 }
 
-impl Walk {
+impl Walk<'_> {
     fn program(&mut self, program: &Program, module: &str) -> Program {
+        let file = self.file.clone();
+        if program.file.is_some() {
+            self.file.clone_from(&program.file);
+        }
+        let gate = self.enter(|| of_module(program));
         let mut items = Vec::new();
         for item in &program.items {
-            match item {
-                Item::ModInline {
-                    docs,
-                    attrs,
-                    visibility,
-                    name,
-                    contract,
-                    program,
-                    span,
-                } => {
-                    let inner = submodule(module, name);
-                    let mark = self.names.len();
-                    let program = self.program(program, &inner);
-                    self.leave(inner, mark, attrs);
-                    items.push(Item::ModInline {
-                        docs: docs.clone(),
-                        attrs: attrs.clone(),
-                        visibility: visibility.clone(),
-                        name: name.clone(),
-                        contract: contract.clone(),
-                        program,
-                        span: *span,
-                    });
-                }
-                Item::RawRust { text, span, .. } => {
-                    let read = items_in(text);
-                    if let [syn::Item::Macro(call)] = read.as_slice()
-                        && let Some(mut expansion) = self.expand_item_call(call, module, *span)
-                    {
-                        items.append(&mut expansion);
-                        continue;
-                    }
-                    read.iter().for_each(|one| self.define(one, module));
-                    let mut item = item.clone();
-                    if let Item::RawRust { text, .. } = &mut item {
-                        self.expand_in_blocks(text, &read, module);
-                    }
-                    items.push(item);
-                }
-                Item::ImplBlock(block) => {
-                    let mut block = block.clone();
-                    let members = block.raw_items.into_iter();
-                    block.raw_items = members.map(|one| self.member(one, module)).collect();
-                    items.push(Item::ImplBlock(block));
-                }
-                Item::EffectTrait(decl) => {
-                    items.push(Item::EffectTrait(self.effect_trait(decl.clone(), module)));
-                }
-                _ => items.push(item.clone()),
-            }
+            let gate = self.enter(|| of_item(item));
+            self.item(item, module, &mut items);
+            self.gate = gate;
         }
+        self.gate = gate;
+        self.file = file;
         Program {
             file: program.file.clone(),
             items,
@@ -350,10 +665,80 @@ impl Walk {
         }
     }
 
+    /// Adds an item of the program to `items`, with its calls expanded.
+    fn item(&mut self, item: &Item, module: &str, items: &mut Vec<Item>) {
+        match item {
+            Item::ModInline {
+                docs,
+                attrs,
+                visibility,
+                name,
+                contract,
+                program,
+                span,
+            } => {
+                let inner = submodule(module, name);
+                let mark = self.names.len();
+                let program = self.program(program, &inner);
+                self.leave(inner, mark, attrs);
+                items.push(Item::ModInline {
+                    docs: docs.clone(),
+                    attrs: attrs.clone(),
+                    visibility: visibility.clone(),
+                    name: name.clone(),
+                    contract: contract.clone(),
+                    program,
+                    span: *span,
+                });
+            }
+            Item::RawRust { text, span, .. } => {
+                let read = items_in(text);
+                if let [syn::Item::Macro(call)] = read.as_slice()
+                    && let Some(mut expansion) = self.expand_item_call(call, module, *span)
+                {
+                    items.append(&mut expansion);
+                    return;
+                }
+                read.iter().for_each(|one| self.define(one, module));
+                let mut item = item.clone();
+                if let Item::RawRust {
+                    text, members_from, ..
+                } = &mut item
+                {
+                    let edits = self.expand_in_blocks(text, &read, module, *span);
+                    *members_from = positions(&edits);
+                }
+                items.push(item);
+            }
+            Item::ImplBlock(block) => {
+                let mut block = block.clone();
+                let members = block.raw_items.into_iter();
+                block.raw_items = members.map(|one| self.member(one, module)).collect();
+                items.push(Item::ImplBlock(block));
+            }
+            Item::EffectTrait(decl) => {
+                items.push(Item::EffectTrait(self.effect_trait(decl.clone(), module)));
+            }
+            _ => items.push(item.clone()),
+        }
+    }
+
+    /// Adds the predicate of the code that is processed next to those that enclose it. Returns the
+    /// value of `gate` to restore after that code. If a configuration was given, the predicate
+    /// holds in it, and is not evaluated.
+    fn enter(&mut self, pred: impl FnOnce() -> Pred) -> Pred {
+        let outer = self.gate.clone();
+        if self.cfg.is_none() {
+            self.gate = outer.and(&pred());
+        }
+        outer
+    }
+
     /// Records the names in scope at the end of a module. The macros it defined go out of scope,
     /// unless it is a `#[macro_use] mod`.
     fn leave(&mut self, module: String, mark: usize, attrs: &str) {
-        let names = self.names.iter().cloned().collect();
+        let names = self.names.iter();
+        let names = names.map(|one| (one.name.clone(), one.clone())).collect();
         self.ends.push((module, names));
         if !is_macro_use(attrs) {
             self.names.truncate(mark);
@@ -362,50 +747,179 @@ impl Walk {
 
     /// Adds the macro that an item defines, if it is a `macro_rules!`.
     fn define(&mut self, item: &syn::Item, module: &str) {
-        if let Some(one) = macro_def(item, module) {
-            self.names.push((one.name.clone(), one.rules.clone()));
+        let enclosing = self.cfg.is_none().then_some(&self.gate);
+        if let Some(one) = macro_def(item, module, enclosing) {
+            self.names.push(one.clone());
             self.found.push(one);
         }
     }
 
-    /// Runs the expansion of a call written in the program. If it leads to too many calls, it is
-    /// rejected, and everything recorded during it is discarded.
+    /// Runs the expansion of a call written in the program, on this line. If it leads to too many
+    /// calls, it is rejected, and everything recorded during it is discarded.
     fn expand_outermost<T>(
         &mut self,
+        call: &syn::Macro,
+        line: usize,
         expand_call: impl FnOnce(&mut Self) -> Option<T>,
     ) -> Option<T> {
         let (names, found, ends) = (self.names.len(), self.found.len(), self.ends.len());
-        self.calls = 0;
-        let result = expand_call(self).filter(|_| self.calls <= MAX_CALLS);
+        let gated = self.gated.len();
+        self.written = WrittenCall {
+            name: name_of(call),
+            line,
+            ..WrittenCall::default()
+        };
+        let result = expand_call(self).filter(|_| self.written.calls <= MAX_CALLS);
         if result.is_none() {
             self.names.truncate(names);
             self.found.truncate(found);
             self.ends.truncate(ends);
+            self.gated.truncate(gated);
+        }
+        if self.written.calls > MAX_CALLS && self.written.is_certain {
+            self.written.unexpanded = Some(self.describe(call, 0, NotExpanded::Calls));
+        }
+        self.unexpanded.extend(self.written.unexpanded.take());
+        result
+    }
+
+    /// Describes a call in the expansion of the current written call, or that call itself, which
+    /// has the `depth` 0.
+    fn describe(&self, call: &syn::Macro, depth: usize, why: NotExpanded) -> Unexpanded {
+        Unexpanded {
+            name: name_of(call),
+            expanded_from: (depth > 0).then(|| self.written.name.clone()),
+            why,
+            file: self.file.clone(),
+            span: Span::new(self.written.line),
+        }
+    }
+
+    /// Resolves a call and applies the rules of its macro (`None`: it calls no macro of the
+    /// program, or cannot be expanded). If a configuration was given, there is one expansion.
+    /// Otherwise, there is one for each definition that a `#[cfg(..)]` may select, with its
+    /// predicate.
+    fn expansions(
+        &mut self,
+        call: &syn::Macro,
+        module: &str,
+        depth: usize,
+    ) -> Option<(bool, Vec<(Pred, TokenStream)>)> {
+        let path = names_of(&call.path);
+        let in_scope = |name: &str| {
+            let names = self.names.iter().rev();
+            names.filter(|one| one.name == name).collect()
+        };
+        let (is_found, rules) = match self.known.look_up(&path, module, in_scope) {
+            Lookup::Found(all) => (true, alternatives(&all, &self.gate)),
+            Lookup::Guess(all) => (false, alternatives(&all, &self.gate)),
+            Lookup::Missing => (false, Vec::new()),
+        };
+        if depth == 0 {
+            self.written.is_certain = is_found;
+        }
+        if !is_found && path.len() > 1 {
+            let unexpanded = self.describe(call, depth, NotExpanded::Rounds);
+            self.unresolved.push(UnresolvedCall {
+                path,
+                module: module.to_string(),
+                unexpanded,
+            });
+        }
+        if rules.is_empty() {
+            return None;
+        }
+        // Nothing is certain about what the expansion of another macro would contain.
+        let is_certain = is_found && self.written.is_certain;
+        if depth >= MAX_DEPTH {
+            self.fail(call, depth, is_certain, NotExpanded::Depth);
+            return None;
+        }
+        self.written.calls += 1;
+        if self.written.calls > MAX_CALLS {
+            return None;
+        }
+        let mut all = Vec::new();
+        for (pred, rules) in rules {
+            match expand(rules, call.tokens.clone()) {
+                Ok(tokens) => all.push((pred, tokens)),
+                Err(why) => self.fail(call, depth, is_certain, why),
+            }
+        }
+        Some((is_certain, all))
+    }
+
+    /// Records that a call is not expanded, if it is the first one for the current written call and
+    /// it certainly calls a macro of the program.
+    fn fail(&mut self, call: &syn::Macro, depth: usize, is_certain: bool, why: NotExpanded) {
+        if is_certain && self.written.unexpanded.is_none() {
+            self.written.unexpanded = Some(self.describe(call, depth, why));
+        }
+    }
+
+    /// Expands a call into items or members, and evaluates their `#[cfg(..)]`s. If no configuration
+    /// was given, they get the `#[cfg(..)]`s of the call and of the macro instead. `None` is as for
+    /// [`Self::expansions`].
+    fn expand_call<T: Parse + ToTokens>(
+        &mut self,
+        call: Call<'_>,
+        around: Around,
+        module: &str,
+        depth: usize,
+    ) -> Option<Vec<T>> {
+        let gate = self.enter(|| Pred::of(call.attrs));
+        let result = self.expand_here(call, around, module, depth);
+        self.gate = gate;
+        result
+    }
+
+    /// The same as [`Self::expand_call`], where `gate` includes the predicate of the call.
+    fn expand_here<T: Parse + ToTokens>(
+        &mut self,
+        call: Call<'_>,
+        around: Around,
+        module: &str,
+        depth: usize,
+    ) -> Option<Vec<T>> {
+        let (is_certain, expansions) = self.expansions(call.mac, module, depth)?;
+        let mut result = None;
+        for (pred, tokens) in expansions {
+            let (tokens, cfgs) = match self.cfg {
+                Some(cfg) => (strip_tokens(tokens, around, cfg), String::new()),
+                None => {
+                    self.collect_gated(&tokens, around, &pred);
+                    (tokens, text_of(call.attrs) + &pred.attr_text())
+                }
+            };
+            match parse_all::<T>.parse2(tokens) {
+                Ok(parsed) => {
+                    let parsed = parsed.into_iter().map(|one| with_cfgs(one, &cfgs));
+                    result.get_or_insert_with(Vec::new).extend(parsed);
+                }
+                Err(_) => self.fail(call.mac, depth, is_certain, NotExpanded::Syntax),
+            }
         }
         result
     }
 
-    /// Expands a call (`None`: it calls no macro of the program, or cannot be expanded).
-    fn expansion(&mut self, call: &syn::Macro, module: &str, depth: usize) -> Option<TokenStream> {
-        if depth >= MAX_DEPTH {
-            return None;
+    /// Records the code with a `#[cfg(..)]` in an expansion, which the predicate `pred` selects.
+    fn collect_gated(&mut self, tokens: &TokenStream, around: Around, pred: &Pred) {
+        let text = tokens.to_string();
+        for (range, own, all) in nested(&in_part(around.0, &text, around.1)) {
+            // A `compile_error!` is meant to be in no configuration.
+            if own.has_atoms() && !text[range.clone()].contains("compile_error") {
+                self.gated.push(GatedCode {
+                    enclosing: self.gate.and(pred),
+                    pred: all,
+                    expanded_from: self.written.name.clone(),
+                    file: self.file.clone(),
+                    line: self.written.line,
+                });
+            }
         }
-        let in_scope = |name: &str| {
-            let mut names = self.names.iter().rev();
-            names.find(|(of, _)| of == name).map(|(_, rules)| rules)
-        };
-        let rules = self
-            .known
-            .look_up(&names_of(&call.path), module, in_scope)?;
-        let rules = rules.clone();
-        self.calls += 1;
-        if self.calls > MAX_CALLS {
-            return None;
-        }
-        expand(rules, call.tokens.clone())
     }
 
-    /// Expands a call in item position into items, as [`Walk::expansion`].
+    /// Expands a call in item position into items, as [`Self::expand_call`].
     fn expand_items(
         &mut self,
         call: &syn::ItemMacro,
@@ -415,8 +929,11 @@ impl Walk {
         if call.ident.is_some() {
             return None;
         }
-        let tokens = self.expansion(&call.mac, module, depth)?;
-        Some(syn::parse2::<syn::File>(tokens).ok()?.items)
+        let call = Call {
+            attrs: &call.attrs,
+            mac: &call.mac,
+        };
+        self.expand_call(call, ("", ""), module, depth)
     }
 
     /// Expands a call written in item position in a module into the items of the program.
@@ -432,7 +949,7 @@ impl Walk {
             outermost: &outermost,
             span,
         };
-        self.expand_outermost(|walk| {
+        self.expand_outermost(&call.mac, span.line, |walk| {
             let expansion = walk.expand_items(call, module, 0)?;
             let mut items = Vec::new();
             walk.add_expansion(expansion, site, 1, &mut items);
@@ -440,22 +957,14 @@ impl Walk {
         })
     }
 
-    /// Expands a call in member position into members, as [`Walk::expansion`].
+    /// Expands a call in member position into members, as [`Self::expand_call`].
     fn expand_members<T: Member>(
         &mut self,
-        call: &syn::Macro,
+        call: Call<'_>,
         module: &str,
         depth: usize,
     ) -> Option<Vec<T>> {
-        let tokens = self.expansion(call, module, depth)?;
-        let all = |input: ParseStream<'_>| -> syn::Result<Vec<T>> {
-            let mut all = Vec::new();
-            while !input.is_empty() {
-                all.push(input.parse::<T>()?);
-            }
-            Ok(all)
-        };
-        let expansion = all.parse2(tokens).ok()?;
+        let expansion = self.expand_call(call, T::AROUND, module, depth)?;
         Some(self.members(expansion, module, depth + 1))
     }
 
@@ -496,8 +1005,13 @@ impl Walk {
         let Ok(call) = syn::parse_str::<syn::ImplItemMacro>(&member.text) else {
             return member;
         };
-        let expansion = self
-            .expand_outermost(|walk| walk.expand_members::<syn::ImplItem>(&call.mac, module, 0));
+        let written = Call {
+            attrs: &call.attrs,
+            mac: &call.mac,
+        };
+        let expansion = self.expand_outermost(&call.mac, member.span.line, |walk| {
+            walk.expand_members::<syn::ImplItem>(written, module, 0)
+        });
         match expansion {
             Some(members) => RawMember {
                 docs: Vec::new(),
@@ -510,31 +1024,34 @@ impl Walk {
     }
 
     /// Replaces the calls among the members of the blocks in a text with their expansions. The
-    /// text after each call stays on its line.
+    /// text after each call stays on its line. The text starts at `span`.
     fn expand_in_blocks(
         &mut self,
         text: &mut String,
         items: &[syn::Item],
         module: &str,
+        span: Span,
     ) -> Vec<Edit> {
         let mut edits = Vec::new();
         for item in items {
+            let gate = self.enter(|| Pred::of(&attrs_of(item)));
             match item {
                 syn::Item::Impl(block) => {
-                    self.expand_in_block(&block.items, text, module, &mut edits);
+                    self.expand_in_block(&block.items, text, module, span, &mut edits);
                 }
                 syn::Item::Trait(decl) => {
-                    self.expand_in_block(&decl.items, text, module, &mut edits)
+                    self.expand_in_block(&decl.items, text, module, span, &mut edits);
                 }
                 syn::Item::ForeignMod(block) => {
-                    self.expand_in_block(&block.items, text, module, &mut edits);
+                    self.expand_in_block(&block.items, text, module, span, &mut edits);
                 }
                 _ => {}
             }
+            self.gate = gate;
         }
         // Apply the last edit first, so that the ranges of the others stay valid.
-        for (at, replacement) in edits.iter().rev() {
-            text.replace_range(at.clone(), replacement);
+        for edit in edits.iter().rev() {
+            text.replace_range(edit.range.clone(), &edit.replacement);
         }
         edits
     }
@@ -544,15 +1061,23 @@ impl Walk {
         members: &[T],
         text: &str,
         module: &str,
+        span: Span,
         edits: &mut Vec<Edit>,
     ) {
         for member in members {
             let Some(call) = member.call() else { continue };
-            let expansion = self.expand_outermost(|walk| walk.expand_members::<T>(call, module, 0));
+            let line = span.line + member.span().start().line - 1;
+            let expansion = self.expand_outermost(call.mac, line, |walk| {
+                walk.expand_members::<T>(call, module, 0)
+            });
             if let Some(expansion) = expansion {
-                let at = member.span().byte_range();
-                let breaks = text[at.clone()].matches('\n').count();
-                edits.push((at, one_line_text(&expansion) + &"\n".repeat(breaks)));
+                let range = member.span().byte_range();
+                let breaks = text[range.clone()].matches('\n').count();
+                edits.push(Edit {
+                    range,
+                    replacement: one_line_text(&expansion) + &"\n".repeat(breaks),
+                    name: name_of(call.mac),
+                });
             }
         }
     }
@@ -560,11 +1085,12 @@ impl Walk {
     /// Expands the calls among the members of the trait of an effect.
     fn effect_trait(&mut self, mut decl: EffectTraitDecl, module: &str) -> EffectTraitDecl {
         let read = items_in(&decl.raw_trait);
-        let edits = self.expand_in_blocks(&mut decl.raw_trait, &read, module);
+        let edits = self.expand_in_blocks(&mut decl.raw_trait, &read, module, decl.span);
+        decl.members_from = positions(&edits);
         let moved = |at: usize| {
-            let before = edits.iter().filter(|(range, _)| range.end <= at);
-            before.fold(at, |at, (range, replacement)| {
-                at + replacement.len() - range.len()
+            let before = edits.iter().filter(|edit| edit.range.end <= at);
+            before.fold(at, |at, edit| {
+                at + edit.replacement.len() - edit.range.len()
             })
         };
         for method in &mut decl.methods {
@@ -600,6 +1126,12 @@ impl Walk {
         items: &mut Vec<Item>,
     ) {
         for item in expansion {
+            // The calls in its block and the macros in its module are under its `#[cfg(..)]`s.
+            // `expand_items` and `define` read those of a macro call or definition.
+            let gate = self.enter(|| match &item {
+                syn::Item::Macro(_) => always(),
+                item => Pred::of(&attrs_of(item)),
+            });
             match item {
                 syn::Item::Mod(syn::ItemMod {
                     attrs,
@@ -611,15 +1143,14 @@ impl Walk {
                     push_raw_rust(std::mem::take(rest), site, items);
                     let name = ident.to_string();
                     let module = submodule(site.module, &name);
-                    let attrs = outer_text(&attrs);
-                    let mark = self.names.len();
-                    let mut within = Vec::new();
                     let inside = CallSite {
                         module: &module,
                         outermost: site.outermost,
                         span: site.span,
                     };
-                    self.add_expansion(inner, inside, depth, &mut within);
+                    let mark = self.names.len();
+                    let within = self.expanded_module(&attrs, inner, inside, depth);
+                    let attrs = outer_text(&attrs);
                     self.leave(module, mark, &attrs);
                     items.push(Item::ModInline {
                         docs: Vec::new(),
@@ -650,7 +1181,55 @@ impl Walk {
                     .expand_member_calls(item, site.module, depth)
                     .to_tokens(rest),
             }
+            self.gate = gate;
         }
+    }
+
+    /// Returns the items of an expanded `mod` with these attributes. A `#![cfg(..)]` is evaluated;
+    /// if no configuration was given, it becomes the first item, as in a parsed module.
+    fn expanded_module(
+        &mut self,
+        attrs: &[syn::Attribute],
+        inner: Vec<syn::Item>,
+        site: CallSite<'_>,
+        depth: usize,
+    ) -> Vec<Item> {
+        let inner_cfgs = attrs.iter().filter(|attr| {
+            matches!(attr.style, syn::AttrStyle::Inner(_)) && attr.path().is_ident("cfg")
+        });
+        let inner_cfgs: Vec<syn::Attribute> = inner_cfgs.cloned().collect();
+        let pred = Pred::of(&inner_cfgs);
+        let mut items = Vec::new();
+        match self.cfg {
+            Some(cfg) if cfg.excludes(&pred) => return items,
+            Some(_) => {}
+            None => items.extend(inner_cfgs.iter().map(|attr| {
+                let text = format!("#![{}]", on_one_line(attr.meta.to_token_stream()));
+                raw_rust(text, site)
+            })),
+        }
+        let gate = self.enter(|| pred);
+        self.add_expansion(inner, site, depth, &mut items);
+        self.gate = gate;
+        items
+    }
+}
+
+/// Parses items, or members of a block, up to the end of the input.
+fn parse_all<T: Parse>(input: ParseStream<'_>) -> syn::Result<Vec<T>> {
+    let mut all = Vec::new();
+    while !input.is_empty() {
+        all.push(input.parse::<T>()?);
+    }
+    Ok(all)
+}
+
+/// Adds these `#[cfg(..)]`s to an item or a member.
+fn with_cfgs<T: Parse + ToTokens>(one: T, cfgs: &str) -> T {
+    // They were written from parsed predicates.
+    match cfgs.parse::<TokenStream>() {
+        Ok(cfgs) if !cfgs.is_empty() => syn::parse2(quote!(#cfgs #one)).unwrap_or(one),
+        _ => one,
     }
 }
 
@@ -671,13 +1250,18 @@ fn push_raw_rust(tokens: TokenStream, site: CallSite<'_>, items: &mut Vec<Item>)
     if tokens.is_empty() {
         return;
     }
-    items.push(Item::RawRust {
+    items.push(raw_rust(on_one_line(tokens).to_string(), site));
+}
+
+fn raw_rust(text: String, site: CallSite<'_>) -> Item {
+    Item::RawRust {
         docs: Vec::new(),
-        text: on_one_line(tokens).to_string(),
+        text,
         blanked: BTreeSet::new(),
         expanded_from: Some(site.outermost.to_string()),
+        members_from: Vec::new(),
         span: site.span,
-    });
+    }
 }
 
 /// Returns the tokens without line breaks: a literal that contains one is written with `\n`, which
@@ -724,7 +1308,8 @@ fn is_macro_use(attrs: &str) -> bool {
     read.is_ok_and(|all| all.iter().any(|attr| attr.path().is_ident("macro_use")))
 }
 
-fn visibility_of(vis: &syn::Visibility) -> Visibility {
+/// The visibility of an item of raw Rust.
+pub fn visibility_of(vis: &syn::Visibility) -> Visibility {
     match vis {
         syn::Visibility::Inherited => Visibility::Private,
         syn::Visibility::Public(_) => Visibility::Public,
@@ -737,9 +1322,10 @@ fn visibility_of(vis: &syn::Visibility) -> Visibility {
 
 /// Expands `input` with the rules of a `macro_rules!`: the first rule whose matcher matches all of
 /// it is used.
-fn expand(rules: TokenStream, input: TokenStream) -> Option<TokenStream> {
+fn expand(rules: TokenStream, input: TokenStream) -> Result<TokenStream, NotExpanded> {
     let rules: Vec<TokenTree> = rules.into_iter().collect();
     let input: Vec<TokenTree> = input.into_iter().collect();
+    let mut why = NotExpanded::NoRule;
     for rule in rules.split(|token| is_punct(Some(token), ';')) {
         let [
             TokenTree::Group(matcher),
@@ -754,11 +1340,27 @@ fn expand(rules: TokenStream, input: TokenStream) -> Option<TokenStream> {
             continue;
         }
         let mut bindings = Bindings::new();
-        if match_parts(&parts(matcher.stream())?, &input, &mut bindings) == Some(input.len()) {
-            return transcribe(&parts(transcriber.stream())?, &bindings);
+        let matcher = parts(matcher.stream()).ok_or(NotExpanded::Syntax)?;
+        if match_parts(&matcher, &input, &mut bindings) == Some(input.len()) {
+            let transcriber = parts(transcriber.stream());
+            let tokens = transcriber.and_then(|parts| transcribe(&parts, &bindings));
+            return tokens.ok_or(NotExpanded::Syntax);
+        }
+        if has_unknown_kind(&matcher) {
+            why = NotExpanded::Syntax;
         }
     }
-    None
+    Err(why)
+}
+
+/// Whether a matcher has a metavariable whose fragment specifier is not one of [`is_kind`], such as
+/// `$e:expr_2021`: in a matcher, each has a specifier.
+fn has_unknown_kind(matcher: &[Part]) -> bool {
+    matcher.iter().any(|part| match part {
+        Part::Token(_) => false,
+        Part::Name(_, kind) => kind.is_empty(),
+        Part::Group(_, inner) | Part::Repeat { inner, .. } => has_unknown_kind(inner),
+    })
 }
 
 /// A piece of the matcher or the transcriber of a rule.
@@ -1048,6 +1650,7 @@ fn transcribe(parts: &[Part], bindings: &Bindings) -> Option<TokenStream> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::cfg::Atom;
     use crate::domain::parser::parse_program;
 
     fn rules_of(macros: &Macros, path: &str, module: &str) -> Option<String> {
@@ -1090,7 +1693,7 @@ mod tests {
              outer!();\n",
         )
         .unwrap();
-        let macros = expanded(&program).macros;
+        let macros = Configured::of(&program, None).macros;
         let is = |name: &str, module: &str, of: &str| {
             let rules = rules_of(&macros, name, module).unwrap_or_default();
             assert!(rules.contains(of), "{name} in `{module}`: {rules}");
@@ -1122,7 +1725,7 @@ mod tests {
              mod last { macro_rules! m { () => { struct Last; }; } }\n",
         )
         .unwrap();
-        let macros = expanded(&program).macros;
+        let macros = Configured::of(&program, None).macros;
         for (path, module, of) in [
             ("m", "b", "B"),
             ("crate::m", "b", "Root"),
@@ -1157,7 +1760,7 @@ mod tests {
              }\n",
         )
         .unwrap();
-        let result = expanded(&program).program;
+        let result = Configured::of(&program, None).expanded;
         let Item::ModInline { program: b, .. } = &result.items[0] else {
             panic!("{result:?}");
         };
@@ -1171,7 +1774,7 @@ mod tests {
              m!(A B C D E F G H I J);\n",
         )
         .unwrap();
-        let result = expanded(&program).program;
+        let result = Configured::of(&program, None).expanded;
         let (text, by) = raw_rust(&result).last().copied().unwrap();
         assert_eq!(by, Some("m"));
         assert!(text.contains("struct H ;"), "{text}");
@@ -1196,22 +1799,219 @@ mod tests {
             .unwrap()
         };
         let program = of(6);
-        let Expanded {
-            program: result,
+        let Configured {
+            expanded: result,
             macros,
-        } = expanded(&program);
+            unexpanded,
+            ..
+        } = Configured::of(&program, None);
         // The program is unchanged, and nothing found during the expansion is kept.
         assert_eq!(*result, program);
         assert_eq!(rules_of(&macros, "inside", ""), None);
         assert_eq!(macros.at_end.len(), 1);
+        assert_eq!(reasons(&unexpanded), [("all", NotExpanded::Calls, 7)]);
 
         let program = of(2);
-        let Expanded {
-            program: result,
+        let Configured {
+            expanded: result,
             macros,
-        } = expanded(&program);
+            unexpanded,
+            ..
+        } = Configured::of(&program, None);
         assert!(result.items.len() > program.items.len());
         assert!(rules_of(&macros, "inside", "").is_some());
+        assert_eq!(reasons(&unexpanded), [("m", NotExpanded::Depth, 7)]);
+    }
+
+    /// The name, the reason and the line of each call that is not expanded.
+    fn reasons(all: &[Unexpanded]) -> Vec<(&str, NotExpanded, usize)> {
+        let all = all.iter();
+        all.map(|one| (one.name.as_str(), one.why, one.span.line))
+            .collect()
+    }
+
+    #[test]
+    fn a_call_that_is_not_expanded_is_listed_with_the_reason() {
+        for (text, expected) in [
+            (
+                "macro_rules! m { (one) => {}; }\nm!(two);\n",
+                vec![("m", NotExpanded::NoRule, 2)],
+            ),
+            (
+                "macro_rules! m { ($e:expr_2021) => {}; }\nm!(1);\n",
+                vec![("m", NotExpanded::Syntax, 2)],
+            ),
+            (
+                "macro_rules! m { () => { ${count(x)} }; }\nm!();\n",
+                vec![("m", NotExpanded::Syntax, 2)],
+            ),
+            (
+                "macro_rules! m { (one) => {}; }\ntrait T {\n    m!(two);\n}\n",
+                vec![("m", NotExpanded::NoRule, 3)],
+            ),
+            // Two calls in the expansion of one written call.
+            (
+                "macro_rules! m { (one) => {}; }\nmacro_rules! outer { () => { m!(two); m!(three); }; }\nouter!();\n",
+                vec![("m", NotExpanded::NoRule, 3)],
+            ),
+            // A path determines the macro, too.
+            (
+                "mod a { macro_rules! m { (one) => {}; } }\ncrate::a::m!(two);\n",
+                vec![("m", NotExpanded::NoRule, 2)],
+            ),
+            // The macro of the other module is not in scope: this may be one of another crate.
+            (
+                "mod a { macro_rules! m { (one) => {}; } }\nm!(two);\n",
+                Vec::new(),
+            ),
+            ("macro_rules! m { () => {}; }\nother!();\n", Vec::new()),
+        ] {
+            let program = parse_program(text).unwrap();
+            let unexpanded = Configured::of(&program, None).unexpanded;
+            assert_eq!(reasons(&unexpanded), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_macro_found_only_in_the_last_pass_is_a_reason() {
+        // Each module calls the macro that the expansion in the next module defines.
+        let of = |modules: usize| {
+            let mut content = "struct End;".to_string();
+            for at in 1..=modules {
+                content = format!("macro_rules! d{at} {{ () => {{ {content} }}; }}");
+            }
+            let calls = (1..modules).map(|at| {
+                let next = at + 1;
+                format!("mod a{at} {{ crate::a{next}::d{next}!(); }}\n")
+            });
+            let calls: String = calls.collect();
+            parse_program(&format!("{calls}mod a{modules} {{ {content} }}\n")).unwrap()
+        };
+        let program = of(4);
+        assert!(Configured::of(&program, None).unexpanded.is_empty());
+        let program = of(14);
+        let unexpanded = Configured::of(&program, None).unexpanded;
+        let reasons: Vec<NotExpanded> = unexpanded.iter().map(|one| one.why).collect();
+        assert_eq!(reasons, [NotExpanded::Rounds]);
+    }
+
+    fn known(on: &[&str], all: &[&str]) -> KnownCfg {
+        let atoms = |all: &[&str]| -> Vec<Atom> {
+            let all = all.iter();
+            all.map(|name| Atom::new(name, None)).collect()
+        };
+        KnownCfg::among(
+            atoms(on).into_iter().collect(),
+            atoms(all).into_iter().collect(),
+        )
+    }
+
+    #[test]
+    fn an_expansion_is_stripped_at_every_depth() {
+        let program = parse_program(
+            "macro_rules! inner { () => { struct Inner; }; }\n\
+             macro_rules! m { ($(#[$a:meta])* $n:ident) => {\n\
+             $(#[$a])* struct $n;\n\
+             #[cfg(a)] inner!();\n\
+             #[cfg(not(a))] mod off {}\n\
+             mod gone { #![cfg(not(a))] struct Gone; }\n\
+             impl T { #[cfg(a)] fn on() { #[cfg(not(a))] off(); on(); } #[cfg(not(a))] fn off() {} }\n\
+             #[cfg(unknown)] struct Unknown;\n\
+             }; }\n\
+             m!(#[cfg(not(a))] Passed);\n",
+        )
+        .unwrap();
+        let cfg = known(&["a"], &["a"]);
+        let result = Configured::of(&program, Some(&cfg));
+        let text: Vec<&str> = raw_rust(&result.expanded)
+            .into_iter()
+            .filter(|(_, by)| by.is_some())
+            .map(|(text, _)| text)
+            .collect();
+        let text = text.join(" ");
+        for (part, is_there) in [
+            ("struct Passed", false),
+            ("struct Inner", true),
+            ("fn on", true),
+            ("off ()", false),
+            // It is not known whether the option is set.
+            ("struct Unknown", true),
+        ] {
+            assert_eq!(text.contains(part), is_there, "{part}: {text}");
+        }
+        let modules: Vec<(&str, usize)> = result
+            .expanded
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::ModInline { name, program, .. } => Some((name.as_str(), program.items.len())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(modules, [("gone", 0)]);
+        assert!(result.gated.is_empty());
+    }
+
+    #[test]
+    fn without_a_configuration_a_call_is_expanded_by_each_definition_with_its_cfg() {
+        let program = parse_program(
+            "macro_rules! m { () => { struct Zero; }; }\n\
+             #[cfg(a)] macro_rules! m { () => { struct One; }; }\n\
+             #[cfg(b)] macro_rules! m { () => { #[cfg(c)] struct Two; }; }\n\
+             #[cfg(d)] m!();\n",
+        )
+        .unwrap();
+        let result = Configured::of(&program, None);
+        let expanded = raw_rust(&result.expanded);
+        let mut texts: Vec<String> = Vec::new();
+        for (text, _) in expanded.into_iter().filter(|(_, by)| by.is_some()) {
+            texts.push(text.replace(' ', ""));
+        }
+        let text = texts.concat();
+        for part in [
+            "#[cfg(d)]#[cfg(all(b))]#[cfg(c)]structTwo;",
+            "#[cfg(d)]#[cfg(all(not(all(b)),a))]structOne;",
+            "#[cfg(d)]#[cfg(all(not(all(b)),not(all(a))))]structZero;",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        let [gated] = result.gated.as_slice() else {
+            panic!("{:?}", result.gated);
+        };
+        assert_eq!((gated.expanded_from.as_str(), gated.line), ("m", 4));
+        assert_eq!(gated.pred.to_string(), "all(c)");
+        assert_eq!(gated.enclosing.to_string(), "all(d, b)");
+    }
+
+    #[test]
+    fn a_call_in_a_body_is_stripped_only_if_its_expansion_has_a_cfg() {
+        let program = parse_program(
+            "macro_rules! m { ($a:meta) => { #[$a] { off(); } on(); }; }\n\
+             macro_rules! plain { () => { on() }; }\n",
+        )
+        .unwrap();
+        let cfg = known(&[], &["a"]);
+        let macros = Configured::of(&program, Some(&cfg)).macros;
+        let call = |name: &str, args: &str| {
+            let rules = macros.rules(&[name.to_string()], "")?;
+            macros.configured_call(rules, &args.parse().unwrap())
+        };
+        let text = call("m", "cfg(a)").unwrap().to_string();
+        assert!(text.contains("on") && !text.contains("off"), "{text}");
+        let text = call("m", "cfg(not(a))").unwrap().to_string();
+        assert!(text.contains("on") && text.contains("off"), "{text}");
+        assert!(call("plain", "").is_none());
+        // Every configuration at once.
+        let macros = Configured::of(&program, None).macros;
+        let rules = macros.rules(&["m".to_string()], "").unwrap();
+        let args = "cfg(a)".parse().unwrap();
+        assert!(macros.configured_call(rules, &args).is_none());
+        let call: syn::Macro = syn::parse_str("m!(cfg(a))").unwrap();
+        let mut atoms = BTreeSet::new();
+        for pred in macros.cfgs_in_call(&call, &[]) {
+            pred.atoms(&mut atoms);
+        }
+        assert_eq!(atoms, BTreeSet::from([Atom::new("a", None)]));
     }
 
     #[test]
@@ -1233,7 +2033,7 @@ mod tests {
              impl T { two!(f g); other::three!(h); }\n",
         )
         .unwrap();
-        let result = expanded(&program).program;
+        let result = Configured::of(&program, None).expanded;
         let passed = raw_rust(&result);
         let texts: Vec<(&str, Option<&str>)> = passed[passed.len() - 3..].to_vec();
         assert_eq!(
@@ -1283,7 +2083,7 @@ mod tests {
              }\n",
         )
         .unwrap();
-        let result = expanded(&program).program;
+        let result = Configured::of(&program, None).expanded;
         let decl = result.items.iter().find_map(|item| match item {
             Item::EffectTrait(decl) => Some(decl),
             _ => None,
@@ -1310,7 +2110,7 @@ mod tests {
              m!();\n",
         )
         .unwrap();
-        let result = expanded(&program).program;
+        let result = Configured::of(&program, None).expanded;
         let texts: Vec<&str> = raw_rust(&result)
             .into_iter()
             .filter(|(_, by)| by.is_some())
@@ -1327,7 +2127,7 @@ mod tests {
              outer!();\n",
         )
         .unwrap();
-        let result = expanded(&program).program;
+        let result = Configured::of(&program, None).expanded;
         let found = result.items.iter().find_map(|item| match item {
             Item::ModInline {
                 name,
@@ -1361,7 +2161,7 @@ mod tests {
              text!();\n",
         )
         .unwrap();
-        let result = expanded(&program).program;
+        let result = Configured::of(&program, None).expanded;
         let passed = raw_rust(&result);
         let (text, _) = passed.last().copied().unwrap();
         assert!(!text.contains('\n'), "{text}");
@@ -1399,8 +2199,8 @@ mod tests {
     }
 
     fn expand_str(rules: &str, input: &str) -> Option<String> {
-        let tokens = expand(rules.parse().unwrap(), input.parse().unwrap())?;
-        Some(tokens.to_string())
+        let tokens = expand(rules.parse().unwrap(), input.parse().unwrap());
+        tokens.ok().map(|tokens| tokens.to_string())
     }
 
     fn assert_expands(rules: &str, input: &str, want: &str) {

@@ -8,13 +8,14 @@ use crate::domain::ast::{
     About, ContractKind, Diagnostic, Effect, EffectSet, EffectTraitDecl, Item, Mark, Misused,
     MockOf, Olds, Program, StateTransition, StructDecl, UnresolvedEffect,
 };
+use crate::domain::cfg::KnownCfg;
 use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::{ContractSubstance, VacuousReason, classify_contract};
 use crate::domain::deps::check_deps;
 use crate::domain::flow::analyze;
 use crate::domain::ghost::check_ghosts;
 use crate::domain::lower::{CoversIn, body_in_closure, checked_after};
-use crate::domain::macros::expanded;
+use crate::domain::macros::{Configured, Unexpanded};
 use crate::domain::module_contract::{check_module_contracts, check_port_params, effect_ceilings};
 use crate::domain::no_alloc::check_no_alloc;
 use crate::domain::no_swallow::check_no_swallow;
@@ -34,18 +35,28 @@ use crate::domain::trait_impls::{StdTrait, TraitImpl, derived, impls_for_linear}
 /// `requires false` and `covers false`, those that reference no parameter, `self`, `const` generic,
 /// or `result`, and a `covers` that references only the verdict of a `#[property]`).
 ///
-/// If [`effects_declared_twice`] reports anything, only those diagnostics are returned.
-pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
+/// If [`effects_declared_twice`] reports anything, only those diagnostics are returned. `program` is
+/// already stripped for the configuration `cfg`, if there is one ([`Configured::of`]).
+pub fn check_effects_in(program: &Program, cfg: Option<&KnownCfg>) -> Vec<Diagnostic> {
     // Other diagnostics are unreliable when two effects are confused with each other.
     let conflicts = effects_declared_twice(program);
     if !conflicts.is_empty() {
         return conflicts;
     }
-    check_with(program, &Symbols::of(program))
+    let configured = Configured::of(program, cfg);
+    check_with(&configured, &Symbols::of(&configured))
 }
 
-/// Runs the checks of [`check_effects`] on a program without conflicting effect declarations.
-pub fn check_with(program: &Program, symbols: &Symbols) -> Vec<Diagnostic> {
+/// Checks a program without a configuration.
+#[cfg(test)]
+pub fn check_effects(program: &Program) -> Vec<Diagnostic> {
+    check_effects_in(program, None)
+}
+
+/// Runs the checks of [`check_effects_in`] on a program without conflicting effect declarations.
+pub fn check_with(configured: &Configured<'_>, symbols: &Symbols) -> Vec<Diagnostic> {
+    // The expansion of a program macro is checked as code written at the place of the call.
+    let program = &*configured.expanded;
     let mut diagnostics = Vec::new();
     let impls = impls_for_linear(program, symbols);
     check_linear_not_copied(program, symbols, &impls, &mut diagnostics);
@@ -53,18 +64,17 @@ pub fn check_with(program: &Program, symbols: &Symbols) -> Vec<Diagnostic> {
     check_declared_names(program, None, &mut diagnostics);
     check_mocks(program, None, symbols, &mut diagnostics);
     check_module_contracts(program, symbols, &mut diagnostics);
-    check_deps(program, symbols, &mut diagnostics);
+    // These two read a macro as code of the module that defines it.
+    check_deps(configured.written, symbols, &mut diagnostics);
     check_no_alloc(program, symbols, &mut diagnostics);
     check_no_swallow(program, symbols, &mut diagnostics);
     check_no_wildcard_match(program, symbols, &mut diagnostics);
-    check_seal_fields(program, symbols, &mut diagnostics);
+    check_seal_fields(configured.written, symbols, &mut diagnostics);
     check_port_structs(program, None, symbols, &mut diagnostics);
-    // The expansion of a program macro is checked as code written at the place of the call.
-    let expansion = expanded(program);
-    let (all_code, unreadable) = symbols.code_of(&expansion.program);
+    let (all_code, unreadable) = symbols.code_of(program);
     diagnostics.extend(unreadable);
 
-    let ceilings = effect_ceilings(&expansion.program);
+    let ceilings = effect_ceilings(program);
     for placed in all_code {
         let func = &*placed.func;
         let file = symbols.file_of(&placed.module);
@@ -139,11 +149,7 @@ pub fn check_with(program: &Program, symbols: &Symbols) -> Vec<Diagnostic> {
         }
         for diagnostic in &mut diagnostics[from..] {
             diagnostic.file = file.map(str::to_string);
-            if let Some(name) = &placed.expanded_from {
-                diagnostic
-                    .message
-                    .push_str(&format!(" (in the expansion of `{name}!`)"));
-            }
+            diagnostic.name_macro(placed.expanded_from.as_deref());
             if placed.is_contract && diagnostic.code == RsfxCode::E0101 {
                 diagnostic.message.push_str(
                     "; a contract may refer to the arguments and `result` only, and may use no effect",
@@ -152,7 +158,20 @@ pub fn check_with(program: &Program, symbols: &Symbols) -> Vec<Diagnostic> {
         }
     }
 
+    diagnostics.extend(configured.unexpanded.iter().map(not_expanded));
     diagnostics
+}
+
+/// Warns ([`W0408`](crate::domain::code::RsfxCode::W0408)) about a macro call that is not expanded.
+fn not_expanded(call: &Unexpanded) -> Diagnostic {
+    let message = format!(
+        "the call of `{}!` is not expanded, because {}: the code that it generates is not checked",
+        call.name, call.why
+    );
+    let diagnostic = Diagnostic::new(RsfxCode::W0408, message, call.span.line);
+    let mut diagnostic = diagnostic.in_file(call.file.as_deref());
+    diagnostic.name_macro(call.expanded_from.as_deref());
+    diagnostic
 }
 
 /// Reports two different `#[effect]` declarations with the same name
@@ -170,7 +189,7 @@ pub fn check_with(program: &Program, symbols: &Symbols) -> Vec<Diagnostic> {
 /// selects one.
 pub fn effects_declared_twice(program: &Program) -> Vec<Diagnostic> {
     // Only for the types of two operations of one name, which few programs have.
-    let symbols = LazyCell::new(|| Symbols::of(program));
+    let symbols = LazyCell::new(|| Symbols::of(&Configured::of(program, None)));
     let mut all = Vec::new();
     declared_effects(program, "", None, &mut all);
     let mut firsts: BTreeMap<Effect, &DeclaredEffect<'_>> = BTreeMap::new();
@@ -570,7 +589,9 @@ fn check_linear_not_copied(
             one.of.name()
         );
         let diagnostic = Diagnostic::new(RsfxCode::E0202, message, one.line);
-        diagnostics.push(diagnostic.in_file(one.file.as_deref()));
+        let mut diagnostic = diagnostic.in_file(one.file.as_deref());
+        diagnostic.name_macro(one.expanded_from.as_deref());
+        diagnostics.push(diagnostic);
     }
 }
 

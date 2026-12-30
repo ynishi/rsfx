@@ -79,6 +79,40 @@ impl FromIterator<Atom> for CfgSet {
     }
 }
 
+/// The configuration in which the `#[cfg(..)]`s of a macro expansion are evaluated.
+#[derive(Debug, Clone)]
+pub struct KnownCfg {
+    on: CfgSet,
+    /// The options whose value `on` tells (`None`: every option).
+    known: Option<BTreeSet<Atom>>,
+}
+
+impl KnownCfg {
+    /// Every option that is not in `on` is unset.
+    pub fn complete(on: CfgSet) -> Self {
+        Self { on, known: None }
+    }
+
+    /// Of the options in `known`, those that are not in `on` are unset. The value of any other
+    /// option is unknown.
+    pub fn among(on: CfgSet, known: BTreeSet<Atom>) -> Self {
+        Self {
+            on,
+            known: Some(known),
+        }
+    }
+
+    /// Whether the predicate is known to be false. Code whose predicate is unknown is kept, so that
+    /// it is checked.
+    pub fn excludes(&self, pred: &Pred) -> bool {
+        let value = |atom: &Atom| match &self.known {
+            Some(known) if !known.contains(atom) => None,
+            _ => Some(self.on.has(atom)),
+        };
+        pred.eval(&value) == Some(false)
+    }
+}
+
 /// A `#[cfg(..)]` predicate.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Pred {
@@ -112,6 +146,29 @@ impl Pred {
             one => vec![one.clone()],
         };
         Self::All([parts(self), parts(other)].concat())
+    }
+
+    /// The conjunction of the operands of this conjunction that are not operands of `other`: what
+    /// it requires where `other` already holds.
+    pub fn beyond(&self, other: &Self) -> Self {
+        let known = other.conjuncts();
+        let rest = self.conjuncts().iter().filter(|one| !known.contains(one));
+        Self::All(rest.cloned().collect())
+    }
+
+    fn conjuncts(&self) -> &[Self] {
+        match self {
+            Self::All(all) => all,
+            one => std::slice::from_ref(one),
+        }
+    }
+
+    /// The predicate as an attribute, or nothing if it is trivially true.
+    pub fn attr_text(&self) -> String {
+        match self.is_none() {
+            true => String::new(),
+            false => format!("#[cfg({self})] "),
+        }
     }
 
     /// Whether the predicate is trivially true: it holds in every configuration.
@@ -171,6 +228,24 @@ impl Pred {
                 out.insert(atom.clone());
             }
         }
+    }
+}
+
+/// Writes the predicate as in a `#[cfg(..)]`.
+impl fmt::Display for Pred {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (word, all) = match self {
+            Self::All(all) => ("all", all.as_slice()),
+            Self::Any(all) => ("any", all.as_slice()),
+            Self::Not(one) => ("not", std::slice::from_ref(&**one)),
+            Self::Is(atom) => return write!(f, "{atom}"),
+        };
+        write!(f, "{word}(")?;
+        for (at, one) in all.iter().enumerate() {
+            let comma = if at > 0 { ", " } else { "" };
+            write!(f, "{comma}{one}")?;
+        }
+        f.write_str(")")
     }
 }
 
@@ -271,6 +346,50 @@ mod tests {
         assert!(holds("true", &[]) && !holds("false", &[]));
         assert!(syn::parse_str::<Pred>("not(unix, windows)").is_err());
         assert!(syn::parse_str::<Pred>("some(unix)").is_err());
+    }
+
+    #[test]
+    fn a_predicate_is_written_as_it_is_parsed() {
+        for text in [
+            "unix",
+            "feature = \"a\"",
+            "all()",
+            "any()",
+            "not(all(unix, feature = \"a\"))",
+            "any(not(unix), all(test, windows))",
+        ] {
+            assert_eq!(pred(text).to_string(), text);
+        }
+        assert_eq!(pred("all()").attr_text(), "");
+        assert_eq!(pred("unix").attr_text(), "#[cfg(unix)] ");
+    }
+
+    #[test]
+    fn code_is_excluded_only_by_a_predicate_that_is_known_to_be_false() {
+        let known = |all: &[&str]| on(all).iter().cloned().collect();
+        let among = KnownCfg::among(on(&["unix"]), known(&["unix", "windows"]));
+        for (text, is_excluded) in [
+            ("unix", false),
+            ("windows", true),
+            ("any()", true),
+            // The value of `test` is unknown.
+            ("test", false),
+            ("not(test)", false),
+            ("all(test, windows)", true),
+            ("any(test, windows)", false),
+        ] {
+            assert_eq!(among.excludes(&pred(text)), is_excluded, "{text}");
+        }
+        let complete = KnownCfg::complete(on(&["unix"]));
+        assert!(complete.excludes(&pred("test")) && !complete.excludes(&pred("not(test)")));
+    }
+
+    #[test]
+    fn a_predicate_requires_only_what_the_enclosing_one_does_not() {
+        let beyond = |one: &str, other: &str| pred(one).beyond(&pred(other));
+        assert!(beyond("all(unix)", "all(unix, test)").is_none());
+        assert_eq!(beyond("all(unix, test)", "all(unix)"), pred("all(test)"));
+        assert_eq!(beyond("all(unix)", "all()"), pred("all(unix)"));
     }
 
     #[test]

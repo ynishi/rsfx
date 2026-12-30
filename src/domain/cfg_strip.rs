@@ -13,12 +13,16 @@
 //!
 //! `#[cfg(..)]` is processed wherever rustc removes code: on an item, a statement, a member of an
 //! `impl` or a trait, a field, a variant, an arm, a parameter, an element of a list, and as
-//! `#![cfg(..)]` at the start of a module. `cfg_attr(..)`, `cfg!(..)`, and macro invocations are
-//! not processed: the code that depends on them is treated as present.
+//! `#![cfg(..)]` at the start of a module. `cfg_attr(..)` and `cfg!(..)` are not processed: the code
+//! that depends on them is treated as present. Neither are the tokens of a macro invocation. The
+//! expansion of a macro of the program is processed when it is expanded
+//! ([`macros`](crate::domain::macros)), with [`strip_tokens`] and [`strip_statements`]. Its code is
+//! on the line of the call, so what is removed from it is not among the [`RemovedLines`].
 
 use std::collections::BTreeSet;
 use std::ops::Range;
 
+use proc_macro2::TokenStream;
 use quote::ToTokens;
 use syn::parse::Parser;
 use syn::spanned::Spanned;
@@ -26,7 +30,7 @@ use syn::visit::{self, Visit};
 
 use crate::domain::ast::{Diagnostic, FnDecl, ImplBlock, Item, Program, Span};
 use crate::domain::body::parse_body;
-use crate::domain::cfg::{CfgSet, Pred, attrs_of};
+use crate::domain::cfg::{CfgSet, KnownCfg, Pred, attrs_of};
 use crate::domain::symbols::foreign_item;
 
 /// The ranges of a text that have a `#[cfg(..)]`, each with its predicate.
@@ -127,6 +131,69 @@ pub fn in_part(before: &str, text: &str, behind: &str) -> CfgRanges {
         .filter(|(range, _)| range.start >= start && range.end <= end)
         .map(|(range, pred)| (range.start - start..range.end - start, pred))
         .collect()
+}
+
+/// Each range with its own predicate, and with that predicate combined with those of the ranges that
+/// enclose it.
+pub fn nested(cfg_ranges: &CfgRanges) -> impl Iterator<Item = (&Range<usize>, &Pred, Pred)> {
+    cfg_ranges.iter().map(move |(range, own)| {
+        let enclosing = cfg_ranges
+            .iter()
+            .filter(|(other, _)| other.start <= range.start && range.end <= other.end);
+        let all = enclosing.fold(Pred::All(Vec::new()), |all, (_, pred)| all.and(pred));
+        (range, own, all)
+    })
+}
+
+/// The text with blanks in place of the ranges that `cfg` excludes (`None`: it excludes none).
+fn without_excluded(text: &str, cfg_ranges: &CfgRanges, cfg: &KnownCfg) -> Option<String> {
+    let mut excluded = cfg_ranges
+        .iter()
+        .filter(|(_, pred)| cfg.excludes(pred))
+        .peekable();
+    excluded.peek()?;
+    let mut out = text.as_bytes().to_vec();
+    for (range, _) in excluded {
+        out[range.clone()].fill(b' ');
+    }
+    // A range starts and ends on a character boundary.
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Removes from the expansion of a macro the code that `cfg` excludes. `before` and `behind`
+/// complete the expansion into items.
+pub fn strip_tokens(
+    tokens: TokenStream,
+    (before, behind): (&str, &str),
+    cfg: &KnownCfg,
+) -> TokenStream {
+    let text = tokens.to_string();
+    let stripped = without_excluded(&text, &in_part(before, &text, behind), cfg);
+    let stripped = stripped.and_then(|text| text.parse().ok());
+    stripped.unwrap_or(tokens)
+}
+
+/// The same as [`strip_tokens`], for the expansion of a call in a function body, as a block.
+/// `None`: it has no `#[cfg(..)]`, or does not parse as statements.
+pub fn strip_statements(tokens: &TokenStream, cfg: &KnownCfg) -> Option<TokenStream> {
+    let text = block_text(tokens);
+    let cfg_ranges = in_body(&text);
+    if cfg_ranges.is_empty() {
+        return None;
+    }
+    let stripped = without_excluded(&text, &cfg_ranges, cfg);
+    stripped.unwrap_or(text).parse().ok()
+}
+
+/// The predicates in the expansion of a call in a function body, each combined with the enclosing
+/// ones: those that [`strip_statements`] evaluates.
+pub fn preds_in_statements(tokens: &TokenStream) -> Vec<Pred> {
+    let cfg_ranges = in_body(&block_text(tokens));
+    nested(&cfg_ranges).map(|(_, _, pred)| pred).collect()
+}
+
+fn block_text(tokens: &TokenStream) -> String {
+    format!("{{ {tokens} }}")
 }
 
 /// The ranges in a member of an `impl` that is not a method.
@@ -436,6 +503,7 @@ impl Stripper<'_> {
                     text: String::new(),
                     blanked: BTreeSet::new(),
                     expanded_from: None,
+                    members_from: Vec::new(),
                     span: Span::new(1),
                 };
             }
@@ -665,8 +733,8 @@ mod tests {
     /// The generated Rust of a program, without the rsfx constructs.
     fn lowered(program: &Program) -> String {
         use crate::domain::lower::lower_to_rust;
-        use crate::domain::{changes::Changes, symbols::Symbols};
-        let changes = Changes::of(program, &Symbols::of(program));
+        use crate::domain::{changes::Changes, macros::Configured, symbols::Symbols};
+        let changes = Changes::of(program, &Symbols::of(&Configured::of(program, None)));
         lower_to_rust(program, &changes).code
     }
 

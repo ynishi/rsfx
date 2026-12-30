@@ -1062,6 +1062,420 @@ fn property_input_can_be_a_macro_generated_type_but_not_one_in_a_generated_mod()
     assert!(ok && output.contains("PASS same"), "{output}");
 }
 
+/// A rule about functions, in the module `app`.
+struct FunctionRule {
+    code: &'static str,
+    /// The attribute of `app`, and what precedes it.
+    before: &'static str,
+    /// The items of `app` that the functions use.
+    items: &'static str,
+    violating: &'static str,
+    conforming: &'static str,
+    /// Whether it applies to a method without a visibility: one of a trait `impl`, and a default
+    /// method of a trait.
+    in_trait_impl: bool,
+    in_trait: bool,
+}
+
+const FUNCTION_RULES: [FunctionRule; 4] = [
+    FunctionRule {
+        code: "E0403",
+        before: "#[require_contracts]\n",
+        items: "",
+        violating: "pub fn one(n: u32) -> u32 { n }",
+        conforming: "fn one(n: u32) -> u32 { n }",
+        in_trait_impl: false,
+        in_trait: false,
+    },
+    FunctionRule {
+        code: "E0405",
+        before: "#[owns(Order, Item)]\nmod order { pub struct Order { pub items: Vec<Item> } pub struct Item { pub n: u32 } }\n",
+        items: "",
+        violating: "pub fn one() -> crate::order::Item { crate::order::Item { n: 1 } }",
+        conforming: "pub fn one(item: crate::order::Item) -> u32 { item.n }",
+        in_trait_impl: true,
+        in_trait: false,
+    },
+    FunctionRule {
+        code: "E0408",
+        before: "#[no_swallow]\n",
+        items: "",
+        violating: "pub fn one(r: Result<u32, String>) -> u32 { r.unwrap_or(0) }",
+        conforming: "pub fn one(r: Result<u32, String>) -> Result<u32, String> { r }",
+        in_trait_impl: true,
+        in_trait: true,
+    },
+    FunctionRule {
+        code: "E0410",
+        before: "#[no_wildcard_match]\n",
+        items: "pub enum E { A, B, C }",
+        violating: "pub fn one(e: E) -> u32 { match e { E::A => 1, _ => 0 } }",
+        conforming: "pub fn one(e: E) -> u32 { match e { E::A => 1, E::B | E::C => 0 } }",
+        in_trait_impl: true,
+        in_trait: true,
+    },
+];
+
+impl FunctionRule {
+    /// A program for each place where a macro can generate `func`, whose attributes are `attrs`. The
+    /// line of the call is marked.
+    fn programs(&self, attrs: &str, func: &str) -> Vec<(&'static str, String)> {
+        let method = func.trim_start_matches("pub ");
+        let signature = method.split(" {").next().unwrap();
+        let declared = format!("pub trait Q {{ {attrs} {signature}; }}");
+        let mut places = vec![
+            ("fn", "", format!("{attrs} {func}"), "m!(); // SAID"),
+            (
+                "mod",
+                "",
+                format!("pub mod inner {{ use super::*; {attrs} {func} }}"),
+                "m!(); // SAID",
+            ),
+            (
+                "impl",
+                "",
+                format!("impl S {{ {attrs} {func} }}"),
+                "m!(); // SAID",
+            ),
+            (
+                "impl-member",
+                "",
+                format!("{attrs} {func}"),
+                "impl S {\nm!(); // SAID\n}",
+            ),
+        ];
+        if self.in_trait_impl {
+            places.push((
+                "trait-impl",
+                &declared,
+                format!("impl Q for S {{ {attrs} {method} }}"),
+                "m!(); // SAID",
+            ));
+            places.push((
+                "trait-impl-member",
+                &declared,
+                format!("{attrs} {method}"),
+                "impl Q for S {\nm!(); // SAID\n}",
+            ));
+        }
+        if self.in_trait {
+            places.push((
+                "trait-member",
+                "",
+                format!("{attrs} {method}"),
+                "pub trait R {\nm!(); // SAID\n}",
+            ));
+        }
+        let programs = places.into_iter().map(|(place, declared, rules, call)| {
+            let src = format!(
+                "{}mod app {{\n{}\npub struct S;\n{declared}\nmacro_rules! m {{ () => {{ {rules} }}; }}\n{call}\n}}\nfn main() {{}}\n",
+                self.before, self.items
+            );
+            (place, src)
+        });
+        programs.collect()
+    }
+}
+
+#[test]
+fn function_rules_apply_to_what_a_macro_generates() {
+    for rule in &FUNCTION_RULES {
+        let code = rule.code;
+        for (place, src) in rule.programs("", rule.violating) {
+            let output = assert_errors_at(&format!("rule-{code}-{place}"), &src, code);
+            assert!(
+                output.contains("(in the expansion of `m!`)"),
+                "{code} {place}: {output}"
+            );
+            assert_eq!(
+                output.contains("write the function outside the macro"),
+                code == "E0403",
+                "{code} {place}: {output}"
+            );
+        }
+        for (place, src) in rule.programs("", rule.conforming) {
+            accepted(&format!("rule-{code}-{place}-conforming"), &src);
+        }
+        for (place, src) in rule.programs("#[cfg(any())]", rule.violating) {
+            accepted(&format!("rule-{code}-{place}-not-compiled"), &src);
+        }
+    }
+}
+
+#[test]
+fn requirements_on_the_impls_of_a_linear_struct_apply_to_what_a_macro_generates() {
+    for (code, structure, violating, conforming) in [
+        (
+            "E0202",
+            "#[linear]\nstruct T { n: u32 }",
+            "impl Clone for T { fn clone(&self) -> Self { T { n: self.n } } }",
+            "impl T { fn n(&self) -> u32 { self.n } }",
+        ),
+        (
+            "E0205",
+            "#[linear(ghost)]\nstruct T(());",
+            "impl Drop for T { fn drop(&mut self) {} }",
+            "impl T { fn look(&self) {} }",
+        ),
+    ] {
+        let programs = |attrs: &str, block: &str| {
+            [
+                ("impl", format!("{attrs} {block}")),
+                ("mod", format!("mod inner {{ use super::T; {attrs} {block} }}")),
+            ]
+            .map(|(place, rules)| {
+                let src = format!(
+                    "{structure}\nmacro_rules! m {{ () => {{ {rules} }}; }}\nm!(); // SAID\nfn main() {{}}\n"
+                );
+                (place, src)
+            })
+        };
+        for (place, src) in programs("", violating) {
+            let output = assert_errors_at(&format!("linear-{code}-{place}"), &src, code);
+            assert!(
+                output.contains("(in the expansion of `m!`)"),
+                "{code} {place}: {output}"
+            );
+        }
+        for (place, src) in programs("", conforming) {
+            accepted(&format!("linear-{code}-{place}-conforming"), &src);
+        }
+        for (place, src) in programs("#[cfg(any())]", violating) {
+            accepted(&format!("linear-{code}-{place}-not-compiled"), &src);
+        }
+    }
+}
+
+#[test]
+fn owned_entities_may_come_from_a_macro() {
+    accepted(
+        "owns-made-structs",
+        r#"
+#[owns(Order, Item)]
+mod order {
+    macro_rules! make { () => { pub struct Order { pub items: Vec<Item> } pub struct Item { pub n: u32 } }; }
+    make!();
+}
+fn main() {}
+"#,
+    );
+    assert_errors_at(
+        "owns-written",
+        r#"
+#[owns(Order, Item)]
+mod order { pub struct Order { pub items: Vec<Item> } pub struct Item { pub n: u32 } }
+fn one() -> order::Item { order::Item { n: 1 } } // SAID
+fn main() {}
+"#,
+        "E0405",
+    );
+    // The value of a `const` and the default method of a trait are not checked.
+    accepted(
+        "owns-const",
+        r#"
+#[owns(Order, Item)]
+mod order { pub struct Order { pub items: Vec<Item> } pub struct Item { pub n: u32 } }
+pub const ONE: order::Item = order::Item { n: 1 };
+pub trait Make { fn one() -> order::Item { order::Item { n: 1 } } }
+fn main() {}
+"#,
+    );
+}
+
+#[test]
+fn deps_reports_a_path_in_a_macro_once() {
+    assert_errors_at(
+        "deps-once",
+        r#"
+mod low { pub fn f() -> u32 { 1 } }
+#[deps()]
+mod app { macro_rules! make { () => { pub fn one() -> u32 { crate::low::f() } }; } make!(); } // SAID
+fn main() {}
+"#,
+        "E0402",
+    );
+}
+
+/// An effect that no function here declares.
+const LATE: &str = "let _ = std::time::Instant::now();";
+
+#[test]
+fn code_of_an_expansion_under_a_false_cfg_is_not_checked() {
+    let item = "fn a() -> u32 { let _ = std::time::Instant::now(); 1 }";
+    for (name, src) in [
+        (
+            "off-fn",
+            format!("macro_rules! m {{ () => {{ #[cfg(any())] {item} }}; }}\nm!();\n"),
+        ),
+        (
+            "off-statement",
+            format!(
+                "macro_rules! m {{ () => {{ fn a() -> u32 {{ #[cfg(any())] {LATE} 1 }} }}; }}\nm!();\n"
+            ),
+        ),
+        (
+            "off-member",
+            format!(
+                "struct S;\nmacro_rules! m {{ () => {{ #[cfg(any())] {item} }}; }}\nimpl S {{ m!(); }}\n"
+            ),
+        ),
+        (
+            "off-attribute-argument",
+            format!(
+                "macro_rules! m {{ ($(#[$m:meta])* $n:ident) => {{ $(#[$m])* fn $n() -> u32 {{ {LATE} 1 }} }}; }}\nm!(#[cfg(any())] a);\n"
+            ),
+        ),
+        (
+            "off-predicate-argument",
+            format!(
+                "macro_rules! m {{ ($m:meta, $n:ident) => {{ #[cfg($m)] fn $n() -> u32 {{ {LATE} 1 }} }}; }}\nm!(any(), a);\n"
+            ),
+        ),
+        (
+            "off-whole-attribute-argument",
+            format!(
+                "macro_rules! m {{ ($m:meta, $n:ident) => {{ #[$m] fn $n() -> u32 {{ {LATE} 1 }} }}; }}\nm!(cfg(any()), a);\n"
+            ),
+        ),
+        (
+            "off-in-body-call",
+            format!(
+                "macro_rules! say {{ () => {{ #[cfg(any())] {{ {LATE} }} }}; }}\nfn f() {{ say!(); }}\n"
+            ),
+        ),
+    ] {
+        accepted(name, &format!("{src}fn main() {{}}\n"));
+    }
+}
+
+#[test]
+fn a_cfg_built_from_the_arguments_of_a_call_is_a_configuration() {
+    assert_errors_at(
+        "on-feature",
+        &format!(
+            "#[cfg(unix)] fn z() {{}}\nmacro_rules! gated {{ ($f:literal, $n:ident) => {{ #[cfg(feature = $f)] fn $n() -> u32 {{ {LATE} 1 }} }}; }}\ngated!(\"a\", now); // SAID\nfn main() {{}}\n"
+        ),
+        "E0101",
+    );
+    assert_errors_at(
+        "on-whole-attribute",
+        &format!(
+            "macro_rules! m {{ ($m:meta, $n:ident) => {{ #[$m] fn $n() -> u32 {{ {LATE} 1 }} }}; }}\nm!(cfg(unix), a); // SAID\nfn main() {{}}\n"
+        ),
+        "E0101",
+    );
+}
+
+#[test]
+fn an_error_in_one_configuration_of_an_expansion_names_the_condition() {
+    let pair = format!(
+        "#[cfg(unix)] fn a() -> u32 {{ 1 }} #[cfg(not(unix))] fn a() -> u32 {{ {LATE} 1 }}"
+    );
+    let in_expansion =
+        format!("macro_rules! m {{ () => {{ {pair} }}; }}\nm!(); // SAID\nfn main() {{}}\n");
+    let on_definition = format!(
+        "#[cfg(unix)] macro_rules! m {{ () => {{ fn a() -> u32 {{ 1 }} }}; }}\n\
+         #[cfg(not(unix))] macro_rules! m {{ () => {{ fn a() -> u32 {{ {LATE} 1 }} }}; }}\n\
+         m!(); // SAID\nfn main() {{}}\n"
+    );
+    for (name, src) in [
+        ("pair-in-expansion", in_expansion),
+        ("pair-of-definitions", on_definition),
+    ] {
+        let output = assert_errors_at(name, &src, "E0101");
+        assert!(
+            output.contains("(in the expansion of `m!`) (where `not(unix)`)"),
+            "{name}: {output}"
+        );
+    }
+}
+
+#[test]
+fn a_generated_compile_error_excludes_its_configurations() {
+    let (ok, output) = check(
+        "made-compile-error",
+        &format!(
+            "macro_rules! only_unix {{ () => {{ #[cfg(not(unix))] compile_error!(\"unix only\"); }}; }}\nonly_unix!();\n#[cfg(not(unix))] fn a() -> u32 {{ {LATE} 1 }}\nfn main() {{}}\n"
+        ),
+    );
+    assert!(ok && !output.contains("E0101"), "{output}");
+}
+
+#[test]
+fn code_of_an_expansion_in_no_configuration_is_reported_once_at_the_call() {
+    let (ok, output) = check(
+        "never-compiled",
+        "macro_rules! m { () => { #[cfg(all(unix, not(unix)))] fn a() {} #[cfg(all(unix, not(unix)))] fn b() {} fn c() {} }; }\nm!();\nfn main() {}\n",
+    );
+    assert!(ok, "{output}");
+    assert_eq!(output.matches("warning[W0406]").count(), 1, "{output}");
+    assert!(
+        output.contains("warning[W0406] main.rsfx:2:")
+            && output.contains("(in the expansion of `m!`)"),
+        "{output}"
+    );
+}
+
+#[test]
+fn an_error_in_every_kind_of_member_names_the_macro() {
+    let output = assert_errors_at(
+        "members-named",
+        r#"
+struct S;
+macro_rules! make { ($n:ident) => { fn $n(&self) -> u32 { let _ = std::time::Instant::now(); 1 } }; }
+trait Q { fn a(&self) -> u32; }
+impl Q for S {
+    make!(a); // SAID
+}
+trait R {
+    make!(b); // SAID
+}
+impl S {
+    make!(c); // SAID
+}
+fn main() {}
+"#,
+        "E0101",
+    );
+    let named = output.matches("(in the expansion of `make!`)").count();
+    assert_eq!(named, 3, "{output}");
+}
+
+#[test]
+fn unexpandable_macro_call_of_the_program_is_one_warning() {
+    let unsupported = "macro_rules! make { ($e:expr_2021) => { static mut N: u32 = $e; }; }\nmake!(1);\nfn f() -> u32 with {} { unsafe { N } }\n";
+    let deep = "macro_rules! deep { () => { static mut N: u32 = 1; }; ($h:tt $($t:tt)*) => { deep!($($t)*); }; }\ndeep!(a a a a a a a a a a a a);\nfn f() -> u32 with {} { unsafe { N } }\n";
+    let member = "struct S;\nmacro_rules! make { ($e:expr_2021) => { fn n() -> u32 { $e } }; }\nimpl S { make!(1); }\n";
+    let configurations = "#[cfg(unix)] fn a() {}\n#[cfg(windows)] fn b() {}\n";
+    for (name, src) in [
+        ("warned-syntax", unsupported),
+        ("warned-depth", deep),
+        ("warned-member", member),
+    ] {
+        for (kind, rest) in [("", ""), ("-configurations", configurations)] {
+            let name = format!("{name}{kind}");
+            let (ok, output) = check(&name, &format!("{src}{rest}fn main() {{}}\n"));
+            assert!(ok, "{name}: {output}");
+            let warnings = output.matches("warning[W0408]").count();
+            assert_eq!(warnings, 1, "{name}: {output}");
+        }
+    }
+}
+
+#[test]
+fn macro_that_may_be_of_another_crate_is_no_warning() {
+    // `thread_local!` is that of `std` here, although the module `t` has a macro of that name.
+    let (ok, output) = check(
+        "not-warned",
+        r#"
+mod t { macro_rules! thread_local { (own) => { pub fn x() {} }; } thread_local!(own); }
+thread_local! { static N: u32 = 1; }
+fn main() { t::x(); }
+"#,
+    );
+    assert!(ok && !output.contains("W0408"), "{output}");
+}
+
 #[test]
 fn unexpandable_macro_call_is_left_unexpanded() {
     let output = assert_errors_at(

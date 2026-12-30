@@ -672,6 +672,7 @@ impl<'a> Parser<'a> {
             raw_trait,
             methods,
             blanked,
+            members_from: Vec::new(),
             span: Span::new(trait_line),
         })
     }
@@ -1483,6 +1484,7 @@ fn raw_item(docs: Vec<DocComment>, text: String, line: usize) -> Item {
         text,
         blanked: BTreeSet::new(),
         expanded_from: None,
+        members_from: Vec::new(),
         span: Span::new(line),
     }
 }

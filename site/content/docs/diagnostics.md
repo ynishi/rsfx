@@ -102,3 +102,4 @@ See [Module Rules](../module-rules/) and [Contracts & Testing](../contracts-and-
 | `W0405` | A field has the same name as a sealed field, and the type it belongs to is unknown. | Annotate the type: `let x: Type = ..`. |
 | `W0406` | Code is not part of the program in any configuration that was found. | Fix its `#[cfg(..)]`, or remove the code. |
 | `W0407` | A `#[linear(ghost)]` struct can be constructed outside of its module, so it proves nothing. | Give it a private field. |
+| `W0408` | A call of a macro of the program is not expanded, so what it generates is not checked. | Write out what it generates, or simplify the macro. |

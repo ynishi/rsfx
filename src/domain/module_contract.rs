@@ -30,6 +30,9 @@ const NO_CONTRACT: OptOutRule = OptOutRule {
 /// - [`W0402`](crate::domain::code::RsfxCode::W0402): outside `#[require_contracts]`, private,
 ///   redundant with a substantive contract, or duplicated
 ///
+/// The program is given expanded. Checked are the functions and the methods that rsfx parses, and
+/// those that a macro of the program expands to, except the default methods of a trait.
+///
 /// [`deps`](crate::domain::deps) checks `#[deps(..)]`.
 pub fn check_module_contracts(
     program: &Program,
@@ -46,6 +49,12 @@ pub fn check_module_contracts(
         diagnostics,
     );
 
+    let (code, _) = symbols.code_of(program);
+    let mut expanded: BTreeMap<&str, Vec<&Placed<'_>>> = BTreeMap::new();
+    for placed in code.iter().filter(|placed| is_expanded_function(placed)) {
+        expanded.entry(&placed.module).or_default().push(placed);
+    }
+
     let root_file = program.file.as_deref();
     walk_module(
         program,
@@ -54,9 +63,19 @@ pub fn check_module_contracts(
         None,
         false,
         &owned_children,
+        &expanded,
         symbols,
         diagnostics,
     );
+}
+
+/// Whether it is a function or a method that a macro of the program expands to. As in written code,
+/// a default method of a trait and the value of a `const` or a `static` are not checked.
+fn is_expanded_function(placed: &Placed<'_>) -> bool {
+    placed.expanded_from.is_some()
+        && !placed.nameless
+        && !placed.is_contract
+        && !placed.in_trait_decl
 }
 
 /// Validate `#[owns(...)]` ownership graphs (DAG + unique root) and register non-root child types.
@@ -153,35 +172,28 @@ fn extract_ownership_edges(
             Item::LinearStruct(decl, _) => decl.raw_struct.as_str(),
             _ => continue,
         };
-        let Ok(parsed) = syn::parse_str::<syn::Item>(raw) else {
+        // The expansion of a macro may be several items.
+        let Ok(parsed) = syn::parse_str::<syn::File>(raw) else {
             continue;
         };
-        match parsed {
-            syn::Item::Struct(s) => {
-                let owner = s.ident.to_string();
-                if !owns.contains(&owner) {
-                    continue;
+        for item in parsed.items {
+            let (owner, fields) = match item {
+                syn::Item::Struct(s) => (s.ident, vec![s.fields]),
+                syn::Item::Enum(e) => {
+                    let variants = e.variants.into_iter();
+                    (e.ident, variants.map(|variant| variant.fields).collect())
                 }
-                let mut targets = BTreeSet::new();
-                for field in s.fields {
-                    collect_owned_type_refs(&field.ty, owns, &mut targets);
-                }
-                edges.entry(owner).or_default().extend(targets);
+                _ => continue,
+            };
+            let owner = owner.to_string();
+            if !owns.contains(&owner) {
+                continue;
             }
-            syn::Item::Enum(e) => {
-                let owner = e.ident.to_string();
-                if !owns.contains(&owner) {
-                    continue;
-                }
-                let mut targets = BTreeSet::new();
-                for variant in e.variants {
-                    for field in variant.fields {
-                        collect_owned_type_refs(&field.ty, owns, &mut targets);
-                    }
-                }
-                edges.entry(owner).or_default().extend(targets);
+            let mut targets = BTreeSet::new();
+            for field in fields.iter().flatten() {
+                collect_owned_type_refs(&field.ty, owns, &mut targets);
             }
-            _ => {}
+            edges.entry(owner).or_default().extend(targets);
         }
     }
     edges
@@ -275,6 +287,7 @@ fn walk_module(
     effect_ceiling: Option<&EffectSet>,
     require_contracts: bool,
     owned_children: &BTreeMap<String, String>,
+    expanded: &BTreeMap<&str, Vec<&Placed<'_>>>,
     symbols: &Symbols,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -311,6 +324,7 @@ fn walk_module(
                     next_ceiling.as_ref().or(effect_ceiling),
                     next_req,
                     owned_children,
+                    expanded,
                     symbols,
                     diagnostics,
                 );
@@ -344,6 +358,29 @@ fn walk_module(
                 }
             }
             _ => {}
+        }
+    }
+
+    for placed in expanded.get(mod_path).into_iter().flatten() {
+        let from = diagnostics.len();
+        check_fn_against_module_contract(
+            &placed.func,
+            mod_name,
+            mod_path,
+            file,
+            effect_ceiling,
+            require_contracts,
+            owned_children,
+            symbols,
+            diagnostics,
+        );
+        for diagnostic in &mut diagnostics[from..] {
+            diagnostic.name_macro(placed.expanded_from.as_deref());
+            if diagnostic.code == RsfxCode::E0403 {
+                diagnostic.message.push_str(
+                    "; a macro cannot generate a contract, so write the function outside the macro",
+                );
+            }
         }
     }
 }

@@ -25,7 +25,7 @@ use crate::domain::ast::{
 };
 use crate::domain::body::parse_body;
 use crate::domain::flow::read;
-use crate::domain::macros::expanded;
+use crate::domain::macros::Configured;
 use crate::domain::no_alloc::uses_and_names;
 use crate::domain::std_effects::is_prelude;
 use crate::domain::symbols::{
@@ -76,11 +76,10 @@ impl std::fmt::Display for Uncovered {
 }
 
 /// Lowers the functions with contracts; each is either covered or listed as uncovered.
-pub fn lower_to_verus(program: &Program, refused: &Refused) -> LoweredVerus {
+pub fn lower_to_verus(configured: &Configured<'_>, refused: &Refused) -> LoweredVerus {
+    let symbols = Symbols::of(configured);
     // A needed type may come from a macro expansion.
-    let symbols = Symbols::of(program);
-    let expansion = expanded(program);
-    let program = &*expansion.program;
+    let program = &*configured.expanded;
     let mut scope = Scope {
         symbols: &symbols,
         items: HashMap::new(),
@@ -1712,7 +1711,8 @@ mod tests {
     use crate::domain::parser::parse_program;
 
     fn lowered(src: &str) -> LoweredVerus {
-        lower_to_verus(&parse_program(src).unwrap(), &Refused::default())
+        let program = parse_program(src).unwrap();
+        lower_to_verus(&Configured::of(&program, None), &Refused::default())
     }
 
     #[test]
