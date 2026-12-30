@@ -41,5 +41,6 @@ pub mod symbols;
 pub mod targets;
 pub mod test_code;
 pub mod trait_impls;
+pub mod type_decls;
 pub mod types;
 pub mod verus_lower;
