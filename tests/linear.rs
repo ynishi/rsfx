@@ -1052,6 +1052,238 @@ fn a_ghost_is_distinguished_from_same_named_items() {
     }
 }
 
+/// The program of one case below: `{G}` is the ghost, `{STD}` the `use` of the standard
+/// `PhantomData`, and `{OWN}` a `PhantomData` of the program.
+fn phantom_program(body: &str) -> String {
+    let body = body
+        .replace("{G}", "#[linear(ghost)] pub struct G<T>(PhantomData<T>);")
+        .replace("{STD}", "use std::marker::PhantomData;")
+        .replace("{OWN}", "pub struct PhantomData<T>(pub T);");
+    format!("{body}\nfn main() {{}}\n")
+}
+
+#[test]
+fn a_ghost_may_hold_the_standard_phantom_data_that_a_glob_imports() {
+    for (name, body) in [
+        ("issue", "mod p { {STD} pub mod s { use super::*; {G} } }"),
+        (
+            "named-super",
+            "mod p { {STD} pub mod s { use super::PhantomData; {G} } }",
+        ),
+        (
+            "pub-use-parent",
+            "mod p { pub {STD} pub mod s { use super::*; {G} } }",
+        ),
+        (
+            "sibling-pub-use",
+            "mod a { pub {STD} } mod b { use crate::a::*; {G} }",
+        ),
+        (
+            "core-path",
+            "mod p { use core::marker::PhantomData; mod s { use super::*; {G} } }",
+        ),
+        ("root-use", "{STD} mod s { use super::*; {G} }"),
+        ("crate-glob", "{STD} mod p { mod s { use crate::*; {G} } }"),
+        (
+            "two-levels",
+            "mod q { {STD} mod p { use super::*; mod s { use super::*; {G} } } }",
+        ),
+        (
+            "three-levels",
+            "mod r { {STD} mod q { use super::*; mod p { use super::*; mod s { use super::*; {G} } } } }",
+        ),
+        ("std-glob-direct", "mod s { use std::marker::*; {G} }"),
+        (
+            "std-glob-parent",
+            "mod p { use std::marker::*; mod s { use super::*; {G} } }",
+        ),
+        (
+            "std-glob-two-levels",
+            "mod q { use std::marker::*; mod p { use super::*; mod s { use super::*; {G} } } }",
+        ),
+        // The first candidate of the standard library need not be its `PhantomData`.
+        (
+            "other-std-glob-first",
+            "mod p { {STD} mod s { use std::fmt::*; use super::*; {G} } }",
+        ),
+        (
+            "two-std-globs",
+            "mod s { use std::fmt::*; use std::marker::*; {G} }",
+        ),
+        (
+            "renamed",
+            "mod p { use std::marker::PhantomData as Of; mod s { use super::*; #[linear(ghost)] pub struct G<T>(Of<T>); } }",
+        ),
+        (
+            "module-by-glob",
+            "mod p { use std::marker; mod s { use super::*; #[linear(ghost)] pub struct G<T>(marker::PhantomData<T>); } }",
+        ),
+        (
+            "std-star",
+            "mod s { use std::*; #[linear(ghost)] pub struct G<T>(marker::PhantomData<T>); }",
+        ),
+        (
+            "alias-in-parent",
+            "mod p { type Of<T> = std::marker::PhantomData<T>; mod s { use super::*; #[linear(ghost)] pub struct G<T>(Of<T>); } }",
+        ),
+        (
+            "alias-of-glob",
+            "mod p { {STD} mod q { use super::*; pub type Of<T> = PhantomData<T>; } mod s { use super::q::*; #[linear(ghost)] pub struct G<T>(Of<T>); } }",
+        ),
+        // A glob does not import a type of the program that is not visible to it.
+        (
+            "own-private-elsewhere",
+            "mod a { struct PhantomData<T>(T); } mod s { use crate::a::*; use std::marker::*; {G} }",
+        ),
+        (
+            "own-private-elsewhere-named",
+            "mod a { struct PhantomData<T>(T); } mod p { {STD} mod s { use crate::a::*; use super::*; {G} } }",
+        ),
+        (
+            "glob-cannot-see-own",
+            "mod q { struct PhantomData<T>(T); pub mod s { use crate::b::*; {G} } } mod b { pub use crate::q::*; pub use std::marker::*; }",
+        ),
+        (
+            "glob-cannot-see-own-other-order",
+            "mod q { struct PhantomData<T>(T); pub mod s { use crate::b::*; {G} } } mod b { pub use std::marker::*; pub use crate::q::*; }",
+        ),
+        (
+            "own-ghost-by-glob-after-std",
+            "mod p { #[linear(ghost)] pub struct D(()); mod s { use std::marker::*; use super::*; #[linear(ghost)] pub struct G(D); } }",
+        ),
+        (
+            "own-function-same-name",
+            "mod p { {STD} mod s { use super::*; #[allow(non_snake_case)] fn PhantomData() {} {G} } }",
+        ),
+        // A private function does not shadow the type that a glob of its module imports.
+        (
+            "own-private-function-elsewhere",
+            "mod a { #[allow(non_snake_case)] fn PhantomData() {} pub use std::marker::*; } mod s { use crate::a::*; {G} }",
+        ),
+        // A `use` names what a glob imports: one of its candidates is the standard type.
+        (
+            "named-by-std-globs",
+            "mod p { use std::fmt::*; use std::marker::*; mod s { use super::PhantomData; {G} } }",
+        ),
+        (
+            "named-in-module-by-glob",
+            "mod p { use std::marker; mod s { use super::*; use marker::PhantomData; {G} } }",
+        ),
+        (
+            "named-on-two-ways",
+            "mod q { pub {STD} } mod r { pub use std::fmt::*; pub use crate::q::*; } mod b { pub use crate::q::PhantomData; } mod c { pub use crate::r::PhantomData; } mod s { use crate::b::*; use crate::c::*; {G} }",
+        ),
+        (
+            "alias-other-param",
+            "{STD} type A<T> = PhantomData<T>; #[linear(ghost)] struct G(A<u64>);",
+        ),
+    ] {
+        let program = phantom_program(body);
+        let output = run_rsfx("check", &format!("phantom-{name}"), &program);
+        assert_eq!(output, "OK\n", "{name}");
+    }
+}
+
+#[test]
+fn a_ghost_may_not_hold_a_type_that_is_only_called_phantom_data() {
+    for (name, body) in [
+        (
+            "own-by-super",
+            "mod p { {OWN} pub mod s { use super::*; {G} } }",
+        ),
+        (
+            "own-by-sibling",
+            "mod a { {OWN} } mod s { use crate::a::*; {G} }",
+        ),
+        (
+            "own-by-reexport",
+            "mod a { {OWN} } mod p { use crate::a::PhantomData; mod s { use super::*; {G} } }",
+        ),
+        (
+            "own-by-reexport-and-std-glob",
+            "mod a { {OWN} } mod p { use crate::a::PhantomData; use std::marker::*; mod s { use super::*; {G} } }",
+        ),
+        (
+            "own-here-std-parent",
+            "mod p { {STD} mod s { use super::*; {OWN} {G} } }",
+        ),
+        (
+            "own-here-std-glob",
+            "mod s { use std::marker::*; {OWN} {G} }",
+        ),
+        (
+            "own-parent-std-glob-there",
+            "mod p { use std::marker::*; {OWN} mod s { use super::*; {G} } }",
+        ),
+        (
+            "own-parent-other-std-glob-here",
+            "mod p { {OWN} mod s { use std::fmt::*; use super::*; {G} } }",
+        ),
+        (
+            "alias-to-data",
+            "mod p { type PhantomData<T> = Vec<T>; mod s { use super::*; {G} } }",
+        ),
+        (
+            "alias-to-data-std-glob",
+            "mod p { use std::marker::*; type PhantomData<T> = Vec<T>; mod s { use super::*; {G} } }",
+        ),
+        (
+            "other-std-as-phantom",
+            "mod p { use std::vec::Vec as PhantomData; mod s { use super::*; {G} } }",
+        ),
+        (
+            "macro-own-here",
+            "macro_rules! own { () => { {OWN} }; } mod p { {STD} mod s { use super::*; own!(); {G} } }",
+        ),
+        // A private type shadows what the globs of its module import, also for other modules.
+        (
+            "own-private-shadows-std-glob",
+            "mod a { struct PhantomData<T>(T); pub use std::marker::*; } mod b { pub use std::vec::Vec as PhantomData; } mod s { use crate::a::*; use crate::b::*; {G} }",
+        ),
+        (
+            "own-private-shadows-ghost-glob",
+            "mod g { #[linear(ghost)] pub struct D(()); } mod a { struct D(u64); pub use crate::g::*; } mod b { pub struct D(pub u64); } mod s { use crate::a::*; use crate::b::*; #[linear(ghost)] pub struct G(D); }",
+        ),
+        // Of two globs that import the name, some versions of rustc take the other type.
+        (
+            "other-by-glob-before-std-glob",
+            "mod b { pub use std::vec::Vec as PhantomData; } mod s { use crate::b::*; use std::marker::*; {G} }",
+        ),
+        (
+            "other-by-glob-after-std-glob",
+            "mod b { pub use std::vec::Vec as PhantomData; } mod s { use std::marker::*; use crate::b::*; {G} }",
+        ),
+        // The target of these aliases is their type parameter, and no item of that name.
+        (
+            "alias-param-paren",
+            "#[linear(ghost)] struct D(()); #[allow(unused_parens)] type A<D> = (D); #[linear(ghost)] struct G(A<u64>);",
+        ),
+        (
+            "alias-param-paren-std",
+            "{STD} #[allow(unused_parens)] type A<PhantomData> = (PhantomData); #[linear(ghost)] struct G(A<u64>);",
+        ),
+        (
+            "alias-param",
+            "{STD} type A<PhantomData> = PhantomData; #[linear(ghost)] struct G(A<u64>);",
+        ),
+        (
+            "alias-param-by-glob",
+            "{STD} mod s { use super::*; type A<PhantomData> = PhantomData; #[linear(ghost)] pub struct G(A<u64>); }",
+        ),
+        (
+            "alias-param-ghost",
+            "#[linear(ghost)] struct D(()); type A<D> = D; #[linear(ghost)] struct G(A<u64>);",
+        ),
+    ] {
+        let program = phantom_program(body);
+        let output = run_rsfx("check", &format!("phantom-{name}"), &program);
+        assert!(
+            output.contains("error[E0205] main.rsfx:") && output.contains("ghost `G` holds"),
+            "{name}: {output}"
+        );
+    }
+}
+
 #[test]
 fn a_ghost_unit_struct_is_destructured_by_name_and_is_zero_sized() {
     let program = "#[linear(ghost)]\npub struct Checked;\n#[linear(ghost)]\npub struct WarningsEmitted;\npub fn check(src: &str) -> (Checked, WarningsEmitted) { let _ = src; (Checked, WarningsEmitted) }\npub fn lower(src: &str, proof: Checked) -> String { let Checked = proof; src.to_string() }\npub fn flush_warnings(done: WarningsEmitted) { let WarningsEmitted = done; }\nfn main() with { Console } {\n    let (proof, done) = check(\"a\");\n    flush_warnings(done);\n    println!(\"{} {}\", lower(\"a\", proof), std::mem::size_of::<(Checked, WarningsEmitted)>());\n}\n";
@@ -1251,6 +1483,9 @@ fn impls_of_user_traits_or_for_other_types_are_accepted() {
         "fn f() {\n    union Proof { a: u8 }\n    impl Clone for Proof { fn clone(&self) -> Self { Proof { a: 0 } } }\n}",
         "mod m {\n    use super::*;\n    pub union Proof { a: u8 }\n    impl Clone for Proof { fn clone(&self) -> Self { Proof { a: 0 } } }\n}",
         "fn f() {\n    mod m {\n        pub struct Proof;\n        impl Clone for Proof { fn clone(&self) -> Self { Proof } }\n    }\n}",
+        // The target of the alias is its type parameter, and not the linear struct.
+        "struct W;\ntype A<Proof> = Proof;\nimpl Clone for A<W> { fn clone(&self) -> Self { W } }",
+        "struct W;\nfn f() {\n    type A<Proof> = Proof;\n    impl Clone for A<W> { fn clone(&self) -> Self { W } }\n}",
     ]
     .iter()
     .enumerate()
@@ -1285,6 +1520,11 @@ fn an_impl_drop_for_a_ghost_is_resolved_in_its_scope() {
         (
             "mod m { trait Drop {} }\nuse m::*;\nimpl Drop for G { fn drop(&mut self) {} }",
             5,
+        ),
+        // The module of the `impl` can see the trait, and the glob in `b` cannot.
+        (
+            "mod b { pub use crate::q::*; }\nmod q {\n    trait Drop {}\n    pub mod s {\n        use crate::b::*;\n        impl Drop for crate::G { fn drop(&mut self) {} }\n    }\n}",
+            8,
         ),
     ]
     .iter()

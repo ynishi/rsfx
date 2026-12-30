@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
@@ -494,6 +494,8 @@ pub struct Symbols {
     modules: BTreeMap<String, Option<String>>,
     /// `type Name = Target;`, by module and name.
     aliases: HashMap<(String, String), Ty>,
+    /// The aliases whose target is one of their own type parameters (`type Same<T> = T;`).
+    param_aliases: HashSet<(String, String)>,
     /// The `macro_rules!` of the program.
     macros: Macros,
     /// The type of each `static`, by module and name, until every alias is known (`None`: a
@@ -646,15 +648,26 @@ impl Imports {
 pub struct Found {
     pub module: String,
     pub path: Vec<String>,
+    /// The `use`s that name it on the way, each by its module and the name it has there. The globs
+    /// after such a `use` give several candidates, and one of them is what the `use` names.
+    pub named_by: Vec<(String, String)>,
+    /// The innermost module that contains every glob that imports the first name of the path
+    /// (`None`: no glob does). An item is imported only if it is visible there.
+    pub imported_in: Option<String>,
+}
+
+impl Found {
     /// Whether an explicit `use` names it on the way, and not only a glob that may import it.
-    pub by_use: bool,
+    pub fn by_use(&self) -> bool {
+        !self.named_by.is_empty()
+    }
 }
 
 /// The classification of a type, as far as the check of `#[linear]` structs needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeAt {
-    /// A type of the standard library, by its path in it (`marker::PhantomData`).
-    Std(String),
+    /// `PhantomData` of the standard library.
+    PhantomData,
     /// A `#[linear]` struct with this name and mark.
     Linear(String, LinearMark),
     /// `()`.
@@ -1136,6 +1149,9 @@ impl Symbols {
                         );
                     }
                     let key = (module.to_string(), item.ident.to_string());
+                    if is_param_alias(&item) {
+                        self.param_aliases.insert(key.clone());
+                    }
                     self.seen_in.insert(key.clone(), seen_in(&item.vis, module));
                     self.aliases.insert(key, Ty::of(&item.ty));
                 }
@@ -1411,8 +1427,11 @@ impl Symbols {
     }
 
     /// What the path of a type resolves to, through `use` and `type`: of the candidates, the first
-    /// that the program declares. `glob`: the path of the `use ..::*`, written in `module`, that
-    /// imports the path.
+    /// that the program declares, and if there is none, `PhantomData` of the standard library if
+    /// one of them is its path and no `use` gives the name to something else. The name alone does
+    /// not make a type `PhantomData`. An alias for one of its own type parameters
+    /// (`type Same<T> = T;`) is [`TypeAt::Other`]: the argument is not put in. `glob`: the path of
+    /// the `use ..::*`, written in `module`, that imports the path.
     pub fn type_at(&self, path: &[String], module: &str, mut glob: Option<&[String]>) -> TypeAt {
         let mut path = path.to_vec();
         let mut module = module.to_string();
@@ -1421,15 +1440,15 @@ impl Symbols {
             let glob = glob.take();
             // Stop at a `type`: its target may be private where the `type` is not.
             let found = self.resolve(glob, &path, &module, true);
-            let Some(first) = found.first() else { break };
-            let is_std = first.path.first().is_some_and(|first| is_std(first));
-            if let [_, inside @ ..] = first.path.as_slice()
-                && is_std
-            {
-                return TypeAt::Std(inside.join("::"));
+            let Some(own) = self.own_among(&found) else {
+                if is_phantom_data_among(&found) {
+                    return TypeAt::PhantomData;
+                }
+                break;
+            };
+            if self.param_aliases.contains(&own) {
+                break;
             }
-            let own = self.own_among(&found, &module, glob.is_some());
-            let Some(own) = own else { break };
             let Some(target) = self.aliases.get(&own) else {
                 return match self.marked.get(&own) {
                     Some(mark) => TypeAt::Linear(own.1, *mark),
@@ -1455,21 +1474,24 @@ impl Symbols {
     /// `module`. `glob`: the path of the `use ..::*`, written in `module`, that imports the path.
     pub fn is_own(&self, path: &[String], module: &str, glob: Option<&[String]>) -> bool {
         let found = self.resolve(glob, path, module, true);
-        self.own_among(&found, module, glob.is_some()).is_some()
+        self.own_among(&found).is_some()
     }
 
     /// The first of these candidates where the program declares a type or a trait, by module and
-    /// name. A `use ..::*` imports only what is visible from `module`. The first candidate does not
-    /// come from a glob, unless `by_glob`: if it is not visible, rustc reports it.
-    fn own_among(&self, found: &[Found], module: &str, by_glob: bool) -> Option<(String, String)> {
-        found.iter().enumerate().find_map(|(at, found)| {
+    /// name. A `use ..::*` imports only what is visible where it is written
+    /// ([`Found::imported_in`]). Without one, the path or a `use` names the declaration: if it is
+    /// not visible, rustc reports it.
+    fn own_among(&self, found: &[Found]) -> Option<(String, String)> {
+        found.iter().find_map(|found| {
             let [name] = found.path.as_slice() else {
                 return None;
             };
             let key = (found.module.clone(), name.clone());
             let outer = self.seen_in.get(&key)?;
-            let is_named = at == 0 && !by_glob;
-            (is_named || is_within(module, outer)).then_some(key)
+            let imported_in = found.imported_in.as_deref();
+            imported_in
+                .is_none_or(|module| is_within(module, outer))
+                .then_some(key)
         })
     }
 
@@ -1844,7 +1866,7 @@ impl Symbols {
                 };
                 if is_in(namespace) {
                     Presence::Declared
-                } else if one.by_use && !is_in(namespace.other()) {
+                } else if one.by_use() && !is_in(namespace.other()) {
                     Presence::Named
                 } else {
                     Presence::Absent
@@ -1866,7 +1888,7 @@ impl Symbols {
                 {
                     Presence::Absent
                 }
-                None if one.by_use => Presence::Named,
+                None if one.by_use() => Presence::Named,
                 None => Presence::Possible,
             },
         }
@@ -2144,12 +2166,21 @@ impl Symbols {
         {
             *first = known;
         }
+        // The lookup of a type or a trait. `reach` also stops at a `type`, but for any name.
+        let is_type = state.to_alias && state.query.is_none();
+        // For a type, each `use` that names it needs all of its candidates.
+        let named_by = if is_type {
+            state.named_by.clone()
+        } else {
+            Vec::new()
+        };
         // A visit through other globs may see more here.
         let key = (
             module.to_string(),
             path.clone(),
             state.globs.clone(),
             state.query.as_ref().and_then(|query| query.outside.clone()),
+            named_by,
         );
         if !visited.insert(key) {
             return;
@@ -2158,11 +2189,14 @@ impl Symbols {
             steps: state.steps + 1,
             ..state
         };
-        let by_use = state.by_use;
+        // `next` changes below, and `here` describes the path as it arrived.
+        let globs = next.globs.clone();
+        let named_by = next.named_by.clone();
         let here = |path: Vec<String>| Found {
             module: module.to_string(),
+            imported_in: globs.get(&path.len()).cloned(),
             path,
-            by_use,
+            named_by: named_by.clone(),
         };
         let Some((first, rest)) = path.split_first() else {
             return;
@@ -2247,10 +2281,14 @@ impl Symbols {
                 }
             }
             let whole: Vec<String> = one.path.iter().chain(rest).cloned().collect();
+            // For a longer path, the `use` names the scope in which the last name is looked up.
+            if rest.is_empty() {
+                next.named_by.push((module.to_string(), first.clone()));
+            }
             if next.query.is_none() && one.path.first() == Some(first) {
                 found.push(match rest {
                     [] => Found {
-                        by_use: true,
+                        named_by: next.named_by,
                         ..here(whole)
                     },
                     _ => here(path),
@@ -2263,8 +2301,6 @@ impl Symbols {
             next = Resolution {
                 len: whole.len(),
                 glob_guesses: 0,
-                // For a longer path, the `use` names the scope in which the last name is looked up.
-                by_use: by_use || rest.is_empty(),
                 ..next
             };
             // Beyond an outside module, a `use` that names what a glob imported proves that it is
@@ -2289,10 +2325,18 @@ impl Symbols {
         if next.glob_guesses > 1 && !is_std {
             return;
         }
+        // A type or a trait of the module shadows what its globs import by that name, also where it
+        // is not visible itself. An item in the value namespace does not.
+        let own = (module.to_string(), first.clone());
+        let is_own_hidden = is_type
+            && self
+                .seen_in
+                .get(&own)
+                .is_some_and(|seen_in| !next.can_see(seen_in, path.len()));
         let whole = path.clone();
         *reached = self.reach_at(module, &path, &next);
         found.push(here(path));
-        if is_std || is_hidden || *reached != Reach::Unknown {
+        if is_std || is_hidden || is_own_hidden || *reached != Reach::Unknown {
             return;
         }
         for glob in imports.into_iter().flat_map(|imports| &imports.globs) {
@@ -3110,7 +3154,7 @@ impl Symbols {
     pub fn is_called(&self, name: &str, module: &str) -> bool {
         let found = self.expand(&[name.to_string()], module);
         found.iter().any(|found| match found.path.as_slice() {
-            _ if found.by_use => true,
+            _ if found.by_use() => true,
             [name] => {
                 let is_function = |sig: &FnSig| {
                     sig.owner.is_none() && sig.module == found.module && sig.name == *name
@@ -3589,9 +3633,15 @@ fn read_items(text: &str) -> syn::Result<Vec<syn::Item>> {
 /// length keeps the number of search states small.
 type GlobsOnPath = BTreeMap<usize, String>;
 
-/// A state that [`Symbols::resolve_step`] has visited: module, path, the globs along the path, and
-/// the value of [`ReachQuery::outside`].
-type Visited = (String, Vec<String>, GlobsOnPath, Option<(String, bool)>);
+/// A state that [`Symbols::resolve_step`] has visited: module, path, the globs along the path, the
+/// value of [`ReachQuery::outside`], and for a type [`Found::named_by`].
+type Visited = (
+    String,
+    Vec<String>,
+    GlobsOnPath,
+    Option<(String, bool)>,
+    Vec<(String, String)>,
+);
 
 /// The query of [`Symbols::reach`] during resolution, with what is known so far.
 #[derive(Clone)]
@@ -3631,8 +3681,8 @@ struct Resolution<'h> {
     glob_guesses: usize,
     /// Whether resolution stops at a type alias.
     to_alias: bool,
-    /// [`Found::by_use`].
-    by_use: bool,
+    /// [`Found::named_by`].
+    named_by: Vec<(String, String)>,
     /// The globs along the path.
     globs: GlobsOnPath,
 }
@@ -3739,6 +3789,46 @@ pub fn parent(module: &str) -> &str {
 
 pub fn is_std(name: &str) -> bool {
     matches!(name, "std" | "core" | "alloc")
+}
+
+/// Whether the target of a `type` is one of its own type parameters: `type Same<T> = T;`.
+pub fn is_param_alias(item: &syn::ItemType) -> bool {
+    let mut target = &*item.ty;
+    while let syn::Type::Paren(syn::TypeParen { elem, .. })
+    | syn::Type::Group(syn::TypeGroup { elem, .. }) = target
+    {
+        target = elem;
+    }
+    let syn::Type::Path(target) = target else {
+        return false;
+    };
+    let mut params = item.generics.type_params();
+    target.qself.is_none() && params.any(|param| target.path.is_ident(&param.ident))
+}
+
+/// Whether one of these candidates is `PhantomData` of the standard library, and every `use` that
+/// names one of them may name it. If a `use` names something else, such as
+/// `use std::vec::Vec as PhantomData;`, two globs import the name, and some versions of rustc accept
+/// that and take the other type.
+fn is_phantom_data_among(found: &[Found]) -> bool {
+    let is_std = |one: &Found| is_phantom_data(&one.path);
+    let may_name_it = |by: &(String, String)| {
+        found
+            .iter()
+            .any(|one| is_std(one) && one.named_by.contains(by))
+    };
+    found.iter().any(is_std) && found.iter().flat_map(|one| &one.named_by).all(may_name_it)
+}
+
+/// Whether a path is that of `PhantomData` in the standard library.
+fn is_phantom_data(path: &[String]) -> bool {
+    matches!(
+        path,
+        [root, module, name]
+            if matches!(root.as_str(), "std" | "core")
+                && module == "marker"
+                && name == "PhantomData"
+    )
 }
 
 pub fn is_console_macro(name: &str) -> bool {

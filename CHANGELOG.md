@@ -46,6 +46,7 @@ and this project adheres to
 - When two modules each define a `macro_rules!` with the same name, a call now resolves to the one in its own module, and `crate::a::say!()` to the one in `a`. Previously, the last definition in the program was used for both (#80).
 - Code that a macro generates under a `#[cfg(..)]` that does not hold is no longer checked as if it were compiled, and `#[owns(..)]` now finds an entity that a macro generates (it was `E0406`) (#85).
 - Code in the arguments of a macro call that a `#[cfg(..)]` excludes is no longer checked as if it were compiled: `println!("{}", { #[cfg(windows)] tick(); 1 })` needs the effect of `tick` on windows only. This applies in the body of a function, of a method and of a default method of a trait, and in the value of a `const` or a `static`. It does not apply to a macro of another crate, whose arguments are still checked in full: move the `#[cfg(..)]` out of the arguments (#92).
+- A `#[linear(ghost)]` struct may hold a `PhantomData` of the standard library that a `use ..::*` imports, from another module of the program or from `std::marker`. It was rejected (`E0205`). A field whose type is an alias for its own type parameter (`type Same<T> = T;`) is now rejected also where the parameter has the name of a ghost or of `PhantomData`, and an `impl Clone` or `impl Copy` for such an alias is no longer rejected (`E0202`) where the parameter has the name of a `#[linear]` struct (#71).
 
 ## [0.3.0] - 2026-12-29
 

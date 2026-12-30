@@ -21,7 +21,9 @@ use syn::visit::Visit;
 
 use crate::domain::ast::{FnDecl, Item, LinearMark, MemberExpansion, Program};
 use crate::domain::body::parse_body;
-use crate::domain::symbols::{Imports, MAX_STEPS, Symbols, TypeAt, macro_at, names_of, submodule};
+use crate::domain::symbols::{
+    Imports, MAX_STEPS, Symbols, TypeAt, is_param_alias, macro_at, names_of, submodule,
+};
 
 /// A standard library trait that affects whether a value is duplicated or dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,7 +172,8 @@ struct Scope {
     uses: Imports,
     /// `type Name = ..;`
     aliases: HashMap<String, syn::Type>,
-    /// Its structs, enums, unions and traits.
+    /// Its structs, enums, unions and traits, and the aliases for one of their own type parameters
+    /// (`type Same<T> = T;`): the target of those is no item.
     declared: BTreeSet<String>,
 }
 
@@ -183,6 +186,7 @@ impl Scope {
                     scope.uses.add(&item.tree, &mut Vec::new());
                     continue;
                 }
+                syn::Item::Type(item) if is_param_alias(item) => &item.ident,
                 syn::Item::Type(item) => {
                     let target = (*item.ty).clone();
                     scope.aliases.insert(item.ident.to_string(), target);
@@ -331,7 +335,7 @@ impl Impls<'_> {
         };
         match self.symbols.type_at(&names, &self.module, glob) {
             TypeAt::Linear(name, mark) => Some((name, mark)),
-            TypeAt::Std(_) | TypeAt::Unit | TypeAt::Other => None,
+            TypeAt::PhantomData | TypeAt::Unit | TypeAt::Other => None,
         }
     }
 }
