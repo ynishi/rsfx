@@ -14,10 +14,13 @@ and this project adheres to
 - A module inside of one with `#[deps(..)]` is held to that list also where it has one of its own, which could allow more until now. A program that was accepted may be refused (`E0402`), and the message names the module that has the list: "not listed in `#[deps(...)]` of `app`". Add the entry there, or put the module outside of that one. Modules inside of one module still need no entry in its list to use one another (#76).
 - A `safe fn` of an `extern` block asks for `Ffi` where it is called, and a `safe static` or an `unsafe static` for `Static` where it is used, as those without the word do. A program that was accepted may be refused (`E0101`): declare `with { Ffi }` or `with { Static }`. In a contract, in the value of a `const` or a `static`, and in the `drop` of an `impl Drop` there is no `with` that allows it, so take the call out of there. `#[deps(..)]` sees the types in the head of such an item, too (`E0402`) (#70).
 - Under `#[deps(..)]`, a struct with a mark of `rsfx` or the head of an `impl` that `rsfx` cannot read is `E0001` (#74).
+- What a `macro_rules!` of the program makes is seen as if it were written where the call stands, in a module and among the members of an `impl`, a trait or an `extern` block. A program that was accepted may be refused: a function that reads a `static mut`, calls a foreign function or uses a `std::time` that a macro made is `E0101` without the effect, and so is a function that a macro makes and that has one; code that allocates under `#[no_alloc]` is `E0404`. The message is at the line of the call and names the macro: "(in what `declare!` makes)". A macro cannot write a `with`, so write a function that has an effect outside of it. A `#[cfg(..)]` inside of what is made is taken to hold, so put it on the call. Where the rules give a local the name of a variable that the call hands in, the two are taken for one: give the local of the rules another name. The page "Effects & Capabilities" of the documentation lists what is not followed (#80).
 
 ### Fixed
 
 - `#[deps(..)]` no longer takes the text of a path in a string for a use of the module (#74).
+- A handler (`impl Clock for ..`) and a `use` of an effect that a `macro_rules!` of the program makes are known, where they were refused (#80).
+- Of two `macro_rules!` with one name in two modules, a call means the one of its own module, and `crate::a::say!()` the one of `a`, where the last of the program was taken for both (#80).
 
 ## [0.3.0] - 2026-12-29
 
