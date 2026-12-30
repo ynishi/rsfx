@@ -1,0 +1,4 @@
+// refused: E0101
+unsafe extern "C" { safe static environ: usize; }
+fn read() -> usize with {} { environ }
+fn main() {}

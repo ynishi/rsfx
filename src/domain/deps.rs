@@ -66,7 +66,7 @@ use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
 use crate::domain::flow::{Matches, macro_args, matches_args};
 use crate::domain::macros::is_quote;
-use crate::domain::symbols::{Imports, Last, Reach, Symbols, bare, submodule};
+use crate::domain::symbols::{Imports, Last, Reach, Symbols, bare, foreign_item, submodule};
 
 /// Enforce `#[deps(..)]` across the program.
 pub fn check_deps(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
@@ -767,6 +767,14 @@ impl<'ast> Visit<'ast> for Walk<'_> {
         if item.leading_colon.is_none() {
             self.use_tree(&item.tree);
         }
+    }
+
+    fn visit_foreign_item(&mut self, item: &'ast syn::ForeignItem) {
+        syn::visit::visit_foreign_item(self, &foreign_item(item));
+    }
+
+    fn visit_foreign_item_fn(&mut self, item: &'ast syn::ForeignItemFn) {
+        self.function(&item.sig, None);
     }
 
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {

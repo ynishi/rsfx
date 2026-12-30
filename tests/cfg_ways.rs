@@ -187,6 +187,48 @@ fn what_is_wrong_only_where_a_name_is_missing_is_a_warning() {
 }
 
 #[test]
+fn a_safe_fn_that_another_way_has_is_missing_as_one_without_safe() {
+    let of = |name: &str, item: &str, call: &str| {
+        let text = format!(
+            "#[cfg(unix)]\nunsafe extern \"C\" {{ {item} }}\npub fn f() with {{ Ffi }} {{\n{call};\n#[cfg(not(unix))]\nlet _ = std::time::SystemTime::now();\n}}"
+        );
+        let (ok, said, _) = emitted(name, &text);
+        assert!(ok, "{item}: {said:?}");
+        said
+    };
+    let safe = of("foreign-safe", "pub safe fn far();", "far()");
+    assert_eq!(
+        safe,
+        of("foreign-plain", "pub fn far();", "unsafe { far() }")
+    );
+    assert!(
+        safe.len() == 1 && safe[0].starts_with("warning[E0101]"),
+        "{safe:?}"
+    );
+}
+
+#[test]
+fn a_type_that_goes_with_its_argument_of_a_safe_fn_is_not_missing() {
+    for (name, item) in [
+        ("foreign-argument", "pub fn go(#[cfg(unix)] t: T);"),
+        (
+            "foreign-argument-safe",
+            "pub safe fn go(#[cfg(unix)] t: T);",
+        ),
+    ] {
+        let text = format!(
+            "#[cfg(unix)]\n#[repr(C)]\npub struct T(i32);\nunsafe extern \"C\" {{ {item} }}\npub fn f() with {{}} {{\n#[cfg(not(unix))]\nlet _ = std::time::SystemTime::now();\n}}"
+        );
+        let (ok, said, _) = emitted(name, &text);
+        assert!(!ok, "{item}: {said:?}");
+        assert!(
+            said.iter().any(|line| line.starts_with("error[E0101]")),
+            "{item}: {said:?}"
+        );
+    }
+}
+
+#[test]
 fn a_way_with_one_name_twice_is_left_out_and_said() {
     let own = "pub mod fake { pub struct Instant { pub n: u64 } impl Instant { pub fn now() -> Self { Instant { n: 1 } } } }\n";
     let uses = both_orders(
