@@ -20,8 +20,25 @@ use domain::cfg_ways::Package;
 use domain::judged::{CheckResult, judge};
 use domain::{effect_names, old, parser};
 
-/// Checks a program in one file, one configuration after the other.
+/// Checks a program in a thread of its own. `proc_macro2` keeps the positions of every text that a
+/// thread has parsed, so in one thread, a benchmark would depend on those that ran before it. The
+/// command checks one program.
 fn check(source: &str) -> CheckResult {
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().stack_size(STACK);
+        let checked = thread.spawn_scoped(scope, || check_in_thread(source));
+        checked
+            .expect("a thread starts")
+            .join()
+            .expect("the check does not panic")
+    })
+}
+
+/// The size of the stack of the main thread on Linux.
+const STACK: usize = 8 << 20;
+
+/// Checks a program in one file, one configuration after the other.
+fn check_in_thread(source: &str) -> CheckResult {
     let mut program = parser::read_source(source).expect("the program of a benchmark parses");
     effect_names::resolve(&mut program);
     old::resolve(&mut program);
