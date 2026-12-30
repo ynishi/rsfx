@@ -42,7 +42,6 @@ use syn::visit::Visit;
 
 use crate::domain::ast::{ContractKind, FnDecl, Item, Misused, Old, Olds, Program};
 use crate::domain::flow::{Matches, macro_args, matches_args, names_shown};
-use crate::domain::macros::expanded;
 use crate::domain::symbols::{Symbols, foreign_item, params_of, submodule};
 use crate::domain::verus_lower::names;
 
@@ -52,7 +51,7 @@ pub fn resolve(program: &mut Program) {
     if !has_word(program) {
         return;
     }
-    let symbols = Symbols::of(&expanded(program, &Symbols::of(program)));
+    let symbols = Symbols::of(program);
     resolve_in(program, "", &symbols);
 }
 

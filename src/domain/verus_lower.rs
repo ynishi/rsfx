@@ -77,8 +77,9 @@ impl std::fmt::Display for Uncovered {
 /// The functions with contracts, each covered or said to be not.
 pub fn lower_to_verus(program: &Program, refused: &Refused) -> LoweredVerus {
     // A macro may make the types that are needed.
-    let program = &expanded(program, &Symbols::of(program));
     let symbols = Symbols::of(program);
+    let made = expanded(program);
+    let program = &*made.program;
     let mut scope = Scope {
         symbols: &symbols,
         items: HashMap::new(),

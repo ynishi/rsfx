@@ -847,6 +847,7 @@ impl<'a> Parser<'a> {
                 raw_items.push(RawMember {
                     docs: member_docs,
                     text,
+                    made_by: None,
                     span: Span::new(m_line),
                 });
             }
@@ -1473,6 +1474,7 @@ fn raw_item(docs: Vec<DocComment>, text: String, line: usize) -> Item {
         docs,
         text,
         blanked: BTreeSet::new(),
+        made_by: None,
         span: Span::new(line),
     }
 }

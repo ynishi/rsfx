@@ -47,10 +47,6 @@
 //! start with `::`, or with the name of an `extern crate self as me;`; and what only a macro of
 //! another crate makes.
 //!
-//! The names that a macro of the program makes are not known either. Where `make!(f);` makes a
-//! function `f`, and `use super::*;` brings an `f` that the root has from another module, `f()` is
-//! taken for the latter. A `use` that names what it brings, in place of the `*`, mends that.
-//!
 //! ## Fix
 //!
 //! Go through a module that is listed, or list the module the message names. Where the list that

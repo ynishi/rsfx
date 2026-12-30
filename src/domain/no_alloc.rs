@@ -21,14 +21,15 @@ use crate::domain::symbols::{
 use crate::domain::types::{Returns, read_placed};
 
 pub fn check_no_alloc(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
-    let scope = RuleScope::of(program, |module| module.no_alloc, Attr::is_no_alloc);
-    if scope.is_empty() {
+    let scope_of =
+        |program: &Program| RuleScope::of(program, |module| module.no_alloc, Attr::is_no_alloc);
+    if scope_of(program).is_empty() {
         return;
     }
-    // What macros make is read here only: the other checks say where they cannot follow one.
-    let program = &expanded(program, symbols);
-    let symbols = &Symbols::of(program);
-    let (code, _) = symbols.code_of(program);
+    let made = expanded(program);
+    // A `mod` that a macro makes is inside of what is said of the one around it.
+    let scope = scope_of(&made.program);
+    let (code, _) = symbols.code_of(&made.program);
     let returns = ProgramReturns::new(code, symbols);
     let marked: Vec<bool> = returns
         .iter_placed()
@@ -442,8 +443,8 @@ struct Scan<'a> {
     bounds: HashMap<String, Ty>,
     /// What methods are called on, by the place of the method's name.
     receivers: BTreeMap<usize, Ty>,
-    /// The macros of the program that were read already.
-    macros: BTreeSet<String>,
+    /// The paths of the macros of the program that were read already.
+    macros: BTreeSet<Vec<String>>,
     facts: Facts,
 }
 
@@ -497,7 +498,7 @@ impl Scan<'_> {
             return;
         }
         if is_punct(tokens.get(end), '!') && !is_punct(tokens.get(end + 1), '=') {
-            self.macro_call(last, line);
+            self.macro_call(path, last, line);
             return;
         }
         // `fn name(..)` in a body is no call.
@@ -599,12 +600,13 @@ impl Scan<'_> {
     }
 
     /// Its arguments are read with the rest; here is what it does with them.
-    fn macro_call(&mut self, name: &str, line: usize) {
-        if let Some((module, tokens)) = self.bodies.symbols.macro_rules(name) {
-            if self.macros.insert(name.to_string()) {
+    fn macro_call(&mut self, path: &[String], name: &str, line: usize) {
+        if let Some(tokens) = self.bodies.symbols.macro_rules(path, self.module) {
+            if self.macros.insert(path.to_vec()) {
                 let mut inside = Scan {
                     bodies: self.bodies,
-                    module,
+                    // What it names is named where it is called.
+                    module: self.module,
                     owner: None,
                     uses: Imports::default(),
                     names: BTreeSet::new(),
@@ -618,7 +620,7 @@ impl Scan<'_> {
                 self.facts.allocates.extend(facts.allocates);
                 self.facts.calls.extend(facts.calls);
                 // Once for each call of it, and once inside itself.
-                self.macros.remove(name);
+                self.macros.remove(path);
             }
         } else if matches!(name, "vec" | "format") {
             self.facts.allocates.push((format!("{name}!"), line));

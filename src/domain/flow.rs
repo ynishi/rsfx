@@ -4527,16 +4527,14 @@ impl Walk<'_> {
     }
 
     fn macro_call(&mut self, mac: &syn::Macro) -> Option<Ty> {
-        let name = mac
-            .path
-            .segments
-            .last()
-            .map(|s| s.ident.to_string())
-            .unwrap_or_default();
+        let path = names_of(&mac.path);
+        let name = path.last().cloned().unwrap_or_default();
         let line = self.line(mac.path.span());
-        let own = match self.local_macros.get(&name) {
+        // A longer path leads to a module, and not to a macro of the body.
+        let local = self.local_macros.get(&name).filter(|_| path.len() == 1);
+        let own = match local {
             Some(tokens) => Some(self.symbols.hidden_in(tokens.clone(), self.module)),
-            None => self.symbols.hidden_in_macro(&name),
+            None => self.symbols.hidden_in_macro(&path, self.module),
         };
         if let Some(hidden) = own {
             self.hidden(&name, hidden, line);

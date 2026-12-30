@@ -20,6 +20,7 @@ use crate::domain::ast::{
 use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
 use crate::domain::effect_names::declared_as;
+use crate::domain::macros::{Expanded, Macros, expanded};
 use crate::domain::std_effects::{
     is_cell, outside_effect, static_effect, std_effect, std_method_effect,
 };
@@ -465,11 +466,11 @@ pub struct Symbols {
     modules: BTreeMap<String, Option<String>>,
     /// `type Name = Target;`, by module and name.
     aliases: HashMap<(String, String), Ty>,
-    /// `macro_rules!`, with the module it is in.
-    macros: HashMap<String, (String, TokenStream)>,
+    /// The `macro_rules!` of the program.
+    macros: Macros,
     /// The type of each `static`, by module and name, until every alias is known (`None`: it may
-    /// be changed, whatever it is).
-    written_statics: HashMap<(String, String), Option<Ty>>,
+    /// be changed, whatever it is). One name may have more than one, under a `#[cfg(..)]`.
+    written_statics: Vec<((String, String), Option<Ty>)>,
     /// The `static`s and `const`s, by module and name, with whether they are state that changes.
     statics: HashMap<(String, String), bool>,
     /// Where the paths asked for so far lead, by module and path, and by how many of its last
@@ -644,6 +645,9 @@ pub struct Placed<'a> {
     pub is_contract: bool,
     /// Where its body starts in the Rust it was found in, which rsfx passes on.
     pub raw_at: Option<usize>,
+    /// The macro of the program that makes it, as [`Item::RawRust`] and
+    /// [`RawMember`](crate::domain::ast::RawMember) have it.
+    pub made_by: Option<String>,
 }
 
 impl Placed<'_> {
@@ -709,6 +713,7 @@ impl<'a> Placed<'a> {
             nameless: false,
             is_contract: false,
             raw_at: None,
+            made_by: None,
         }
     }
 }
@@ -716,6 +721,15 @@ impl<'a> Placed<'a> {
 impl Symbols {
     /// The methods of an `impl` that rsfx lowers.
     pub fn methods_of<'a>(&self, block: &'a ImplBlock, module: &str) -> Vec<Placed<'a>> {
+        let methods = block.methods.iter();
+        let mut methods: Vec<Placed<'a>> =
+            methods.map(|func| Placed::function(func, module)).collect();
+        self.stand_in(block, module, &mut methods);
+        methods
+    }
+
+    /// Say of what stands in an `impl` what the head of the block says of it.
+    fn stand_in(&self, block: &ImplBlock, module: &str, code: &mut [Placed<'_>]) {
         let header = syn::parse_str::<syn::ItemImpl>(&format!("{} {{}}", block.header)).ok();
         let owner = header.as_ref().map(|header| Ty::of(&header.self_ty));
         let owner_home = owner
@@ -727,24 +741,23 @@ impl Symbols {
         let trait_name = of_trait.and_then(|(_, path, _)| names_of(path).pop());
         let of_trait = of_trait.is_some();
         let bounds = header.map_or_else(HashMap::new, |header| bounds_of(&header.generics));
-        block
-            .methods
-            .iter()
-            .map(|func| Placed {
-                owner: owner.clone(),
-                owner_home: owner_home.clone(),
-                bounds: bounds.clone(),
-                handles: handles.cloned(),
-                of_trait,
-                trait_name: trait_name.clone(),
-                ..Placed::function(func, module)
-            })
-            .collect()
+        for placed in code {
+            placed.owner.clone_from(&owner);
+            placed.owner_home.clone_from(&owner_home);
+            placed.bounds.clone_from(&bounds);
+            placed.handles = handles.cloned();
+            placed.of_trait = of_trait;
+            placed.trait_name.clone_from(&trait_name);
+        }
     }
 
+    /// The names of the program, with those of what its macros make ([`expanded`]).
     pub fn of(program: &Program) -> Self {
+        let Expanded { program, macros } = expanded(program);
+        let program = &*program;
         let mut symbols = Self {
             taken: program.taken.clone(),
+            macros,
             ..Self::default()
         };
         symbols.collect_names(program, "", None);
@@ -1012,7 +1025,7 @@ impl Symbols {
                                 let seen_in = seen_in(&item.vis, module);
                                 self.note_item(module, name.clone(), seen_in);
                                 let key = (module.to_string(), name);
-                                self.written_statics.insert(key, None);
+                                self.written_statics.push((key, None));
                             }
                             _ => {}
                         }
@@ -1039,24 +1052,19 @@ impl Symbols {
                 }
                 syn::Item::Const(item) => {
                     let key = (module.to_string(), item.ident.to_string());
-                    self.statics.insert(key, false);
+                    // A `static` of the name that is state stays so.
+                    self.statics.entry(key).or_insert(false);
                 }
                 syn::Item::Static(item) => {
                     let key = (module.to_string(), item.ident.to_string());
-                    self.written_statics.insert(key, static_type(&item));
+                    self.written_statics.push((key, static_type(&item)));
                 }
                 syn::Item::Macro(item) => {
                     for item in thread_locals(&item.mac) {
                         let name = item.ident.to_string();
                         self.note_item(module, name.clone(), seen_in(&item.vis, module));
                         let key = (module.to_string(), name);
-                        self.written_statics.insert(key, static_type(&item));
-                    }
-                    if let Some(name) = &item.ident {
-                        self.macros.insert(
-                            name.to_string(),
-                            (module.to_string(), item.mac.tokens.clone()),
-                        );
+                        self.written_statics.push((key, static_type(&item)));
                     }
                 }
                 _ => {}
@@ -1562,7 +1570,8 @@ impl Symbols {
         self.ops = ops;
         for ((module, name), ty) in std::mem::take(&mut self.written_statics) {
             let changes = self.is_state(ty, &module);
-            self.statics.insert((module, name), changes);
+            // Of two with one name, either one that is state makes the name so.
+            *self.statics.entry((module, name)).or_default() |= changes;
         }
     }
 
@@ -2157,18 +2166,38 @@ impl Symbols {
                 Item::ImplBlock(block) => {
                     code.extend(self.methods_of(block, module));
                     for member in &block.raw_items {
+                        let start = code.len();
                         let text = format!("impl T {{ {} }}", member.text);
                         self.collect_raw_code(&text, member.span.line, module, code, unreadable);
+                        // What a macro makes stands where the methods do, and in a handler as one
+                        // of its. So does a call that is not followed: it may make methods.
+                        if member.made_by.is_some()
+                            || syn::parse_str::<syn::ImplItemMacro>(&member.text).is_ok()
+                        {
+                            self.stand_in(block, module, &mut code[start..]);
+                        }
+                        for placed in &mut code[start..] {
+                            placed.made_by.clone_from(&member.made_by);
+                        }
                     }
                 }
-                Item::RawRust { text, span, .. } => {
+                Item::RawRust {
+                    text,
+                    span,
+                    made_by,
+                    ..
+                } => {
                     self.collect_raw_code(text, span.line, module, code, unreadable);
+                    for placed in &mut code[from..] {
+                        placed.made_by.clone_from(made_by);
+                    }
                 }
                 Item::EffectTrait(decl) => {
                     let line = decl.span.line;
                     let start = code.len();
                     self.collect_raw_code(&decl.raw_trait, line, module, code, unreadable);
-                    for placed in &mut code[start..] {
+                    // What has no name, such as a call of a macro, is no operation.
+                    for placed in code[start..].iter_mut().filter(|placed| !placed.nameless) {
                         if let Some(method) = decl.methods.iter().find(|m| {
                             m.declares && m.body_range.is_some() && m.name == placed.func.name
                         }) {
@@ -2242,6 +2271,9 @@ impl Symbols {
                         let mut placed = match item {
                             syn::ImplItem::Fn(item) => raw.method(&item.sig, &item.block),
                             syn::ImplItem::Const(item) => raw.value(&item.ident, &item.expr),
+                            syn::ImplItem::Macro(item) if self.is_own_macro(&item.mac, module) => {
+                                raw.value(&item.mac.path, item)
+                            }
                             _ => continue,
                         };
                         placed.owner = Some(owner.clone());
@@ -2267,6 +2299,9 @@ impl Symbols {
                                 Some((_, value)) => raw.value(&item.ident, value),
                                 None => continue,
                             },
+                            syn::TraitItem::Macro(item) if self.is_own_macro(&item.mac, module) => {
+                                raw.value(&item.mac.path, item)
+                            }
                             _ => continue,
                         };
                         placed.owner = Some(name.clone());
@@ -2611,7 +2646,7 @@ impl Symbols {
             &mut unreadable,
         );
         for mut placed in code {
-            if placed.func.name == method.name {
+            if !placed.nameless && placed.func.name == method.name {
                 placed.take_with_of(method);
                 return Some(placed);
             }
@@ -2682,26 +2717,32 @@ impl Symbols {
         hidden
     }
 
-    /// The same of a `macro_rules!` of the program (`None`: it has none of that name).
-    pub fn hidden_in_macro(&self, name: &str) -> Option<Hidden> {
-        let (module, tokens) = self.macros.get(name)?;
+    /// The same of a `macro_rules!` of the program that `path` names in `module` (`None`: it has
+    /// none of that name). Its names are read from there, as rustc reads them.
+    pub fn hidden_in_macro(&self, path: &[String], module: &str) -> Option<Hidden> {
+        let tokens = self.macro_rules(path, module)?;
         let mut hidden = Hidden::default();
-        let mut seen = BTreeSet::from([name.to_string()]);
+        let mut seen = BTreeSet::from([path.to_vec()]);
         self.scan(tokens.clone(), module, &mut seen, &mut hidden);
         Some(hidden)
     }
 
-    /// A `macro_rules!` of the program, with the module it is in.
-    pub fn macro_rules(&self, name: &str) -> Option<(&str, &TokenStream)> {
-        let (module, tokens) = self.macros.get(name)?;
-        Some((module, tokens))
+    /// The rules of the macro that `path` names in `module` ([`Macros::rules`]).
+    pub fn macro_rules(&self, path: &[String], module: &str) -> Option<&TokenStream> {
+        self.macros.rules(path, module)
     }
 
+    /// Whether it is a call of a `macro_rules!` of the program.
+    fn is_own_macro(&self, call: &syn::Macro, module: &str) -> bool {
+        self.macro_rules(&names_of(&call.path), module).is_some()
+    }
+
+    /// `seen` holds the paths of the macros that were read already.
     fn scan(
         &self,
         tokens: TokenStream,
         module: &str,
-        seen: &mut BTreeSet<String>,
+        seen: &mut BTreeSet<Vec<String>>,
         hidden: &mut Hidden,
     ) {
         let tokens: Vec<TokenTree> = tokens.into_iter().collect();
@@ -2745,8 +2786,8 @@ impl Symbols {
             } else if punct(at, '!') && !punct(at + 1, '=') {
                 if is_console_macro(&last) {
                     hidden.effects.insert(Effect::Console);
-                } else if seen.insert(last.clone())
-                    && let Some((module, tokens)) = self.macros.get(&last)
+                } else if let Some(tokens) = self.macro_rules(&path, module)
+                    && seen.insert(path)
                 {
                     self.scan(tokens.clone(), module, seen, hidden);
                 }
@@ -3124,6 +3165,7 @@ impl RawCode<'_> {
             nameless: true,
             is_contract: false,
             raw_at: None,
+            made_by: None,
         }
     }
 
@@ -3434,18 +3476,20 @@ pub fn seen_in(vis: &syn::Visibility, module: &str) -> String {
     match vis {
         syn::Visibility::Public(_) => String::new(),
         syn::Visibility::Inherited => module.to_string(),
-        syn::Visibility::Restricted(within) => {
-            let names = names_of(&within.path);
-            names
-                .iter()
-                .fold(module.to_string(), |at, name| match name.as_str() {
-                    "crate" => String::new(),
-                    "self" => at,
-                    "super" => parent(&at).to_string(),
-                    name => submodule(&at, name),
-                })
-        }
+        syn::Visibility::Restricted(within) => module_at(&names_of(&within.path), module),
     }
+}
+
+/// The module that names of modules lead to from `module`, by themselves: no `use` is followed.
+pub fn module_at(names: &[String], module: &str) -> String {
+    names
+        .iter()
+        .fold(module.to_string(), |at, name| match name.as_str() {
+            "crate" => String::new(),
+            "self" => at,
+            "super" => parent(&at).to_string(),
+            name => submodule(&at, name),
+        })
 }
 
 /// A name without an `r#` that it does not need: `r#low` is `low`, and `r#match` is no `match`.
@@ -3672,6 +3716,31 @@ mod tests {
             assert_eq!(read(written), expected, "{written}");
         }
         assert_eq!(read("safe fn f() {}"), None);
+    }
+
+    #[test]
+    fn a_call_among_members_is_looked_at_where_its_macro_is_of_the_program() {
+        // What a program is made of before a macro is followed: each call is one value.
+        let values = |src: &str| -> Vec<(String, Option<String>)> {
+            let program = parse_program(src).unwrap();
+            let symbols = Symbols::of(&program);
+            let (code, _) = symbols.code_of(&program);
+            let values = code.into_iter().filter(|placed| placed.nameless);
+            values
+                .map(|placed| (placed.func.name.clone(), placed.owner))
+                .collect()
+        };
+        let m = "macro_rules! m { () => { fn f() {} }; }\nstruct S;\ntrait T {}\n";
+        for (block, owner) in [
+            ("impl S { NAME!(); }", "S"),
+            ("impl T for S { NAME!(); }", "S"),
+            ("trait U { NAME!(); }", "U"),
+        ] {
+            let of = |name: &str| values(&format!("{m}{}", block.replace("NAME", name)));
+            assert_eq!(of("m"), [("m".to_string(), Some(owner.to_string()))]);
+            // Nothing is known of what one of another crate makes.
+            assert!(of("other::made").is_empty(), "{block}");
+        }
     }
 
     const PROGRAM: &str = r#"

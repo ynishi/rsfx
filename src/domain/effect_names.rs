@@ -1274,13 +1274,11 @@ mod tests {
     #[test]
     fn the_programs_made_from_a_program_keep_the_names_it_has_taken() {
         use crate::domain::macros::expanded;
-        use crate::domain::symbols::Symbols;
         use crate::domain::test_code::without_tests;
 
         let program = parse_program(&under("Clock", "")).unwrap();
         assert!(!program.taken.is_empty());
-        let symbols = Symbols::of(&program);
-        assert_eq!(expanded(&program, &symbols).taken, program.taken);
+        assert_eq!(expanded(&program).program.taken, program.taken);
         assert_eq!(without_tests(&program).taken, program.taken);
     }
 }

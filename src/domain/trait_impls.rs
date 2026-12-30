@@ -12,7 +12,7 @@
 //!
 //! Not seen are:
 //!
-//! - an `impl` that a `macro_rules!` writes: to expand a macro is the work of rustc;
+//! - an `impl` that a `macro_rules!` writes;
 //! - an `impl` for a `type` that stands for its own parameter, as `Id<Proof>` with
 //!   `type Id<T> = T;`.
 
