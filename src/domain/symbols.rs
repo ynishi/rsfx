@@ -30,7 +30,7 @@ use crate::domain::std_effects::{
 use crate::domain::types::{COLLECTED, ITERATOR, ReturnTypes, is_container, is_primitive};
 
 /// The module a type was declared in, as far as it is known. Two types may have the same name.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub enum Home {
     #[default]
     Unknown,
@@ -41,6 +41,9 @@ pub enum Home {
     Bound(Vec<String>),
     /// In this module of the program, under this name.
     Own { module: String, name: String },
+    /// In a function body: the name of a type or a trait, and the position of its declaration there.
+    /// A body may declare several of one name, each in a block of its own.
+    Body { name: String, at: usize },
     /// In another crate.
     Outside,
 }
@@ -132,10 +135,15 @@ impl Ty {
         Self::named(UNKNOWN)
     }
 
-    /// A type declared in a function body. Which one is not recorded, but it is no type of a module
-    /// or of the standard library, whatever its name.
+    /// A type declared in a function body: no type of a module or of the standard library, whatever
+    /// its name. Its `home` is [`Home::Body`] if it is known which one it is.
     pub fn local() -> Self {
         Self::named(LOCAL)
+    }
+
+    /// Whether it is a type declared in a function body ([`Self::local`]).
+    pub fn is_local(&self) -> bool {
+        self.name == LOCAL
     }
 
     pub fn is_tuple(&self) -> bool {
@@ -701,6 +709,9 @@ pub struct Placed<'a> {
     pub of_trait: bool,
     /// The name of that trait.
     pub trait_name: Option<String>,
+    /// Whether a type may have it that no `impl` around it names: a default method of a trait, or
+    /// a member of an `impl<T> Trait for T`.
+    pub is_provided: bool,
     /// Whether rsfx lowers it.
     pub lowered: bool,
     /// An initializer or a contract: it has no name a call could use.
@@ -776,6 +787,7 @@ impl<'a> Placed<'a> {
             handles: None,
             of_trait: false,
             trait_name: None,
+            is_provided: false,
             lowered: true,
             nameless: false,
             is_contract: false,
@@ -808,6 +820,7 @@ impl Symbols {
         let handles = of_trait.and_then(|(_, path, _)| self.effect_named(&names_of(path), module));
         let trait_name = of_trait.and_then(|(_, path, _)| names_of(path).pop());
         let of_trait = of_trait.is_some();
+        let is_provided = header.as_ref().is_some_and(is_for_any_type);
         let bounds = header.map_or_else(HashMap::new, |header| bounds_of(&header.generics));
         for placed in code {
             placed.owner.clone_from(&owner);
@@ -816,6 +829,7 @@ impl Symbols {
             placed.handles = handles.cloned();
             placed.of_trait = of_trait;
             placed.trait_name.clone_from(&trait_name);
+            placed.is_provided = is_provided;
         }
     }
 
@@ -2466,6 +2480,7 @@ impl Symbols {
                         placed.of_trait = block.trait_.is_some();
                         let of_trait = block.trait_.as_ref();
                         placed.trait_name = of_trait.and_then(|(_, path, _)| names_of(path).pop());
+                        placed.is_provided = is_for_any_type(block);
                         code.push(placed);
                     }
                 }
@@ -2495,6 +2510,7 @@ impl Symbols {
                             name: name.clone(),
                         };
                         placed.handles = handles.cloned();
+                        placed.is_provided = true;
                         code.push(placed);
                     }
                 }
@@ -3026,11 +3042,6 @@ impl Symbols {
         self.macros.code_of_call(call)
     }
 
-    /// Whether a call in a body may lead to a `cfg` ([`Macros::may_reach_cfg`]).
-    pub fn may_reach_cfg(&self, call: &BodyCall<'_>) -> bool {
-        self.macros.may_reach_cfg(call)
-    }
-
     fn scan(
         &self,
         tokens: TokenStream,
@@ -3472,6 +3483,7 @@ impl<'t> RawCode<'t> {
             handles: None,
             of_trait: false,
             trait_name: None,
+            is_provided: false,
             lowered: false,
             nameless: true,
             is_contract: false,
@@ -3883,8 +3895,15 @@ pub fn names_of_expr(path: &syn::ExprPath) -> Vec<String> {
     names
 }
 
+/// Whether it is an `impl<T> Trait for T`, or for a reference to `T`.
+pub fn is_for_any_type(block: &syn::ItemImpl) -> bool {
+    let owner = Ty::of(&block.self_ty).name;
+    let mut params = block.generics.type_params();
+    block.trait_.is_some() && params.any(|param| param.ident == owner)
+}
+
 /// The trait bounding each type parameter, inline or in the `where` clause.
-fn bounds_of(generics: &syn::Generics) -> HashMap<String, Ty> {
+pub fn bounds_of(generics: &syn::Generics) -> HashMap<String, Ty> {
     let mut bounds = HashMap::new();
     // A parameter may have bounds inline and in the `where` clause.
     let mut add = |name: String, ty: Ty| {

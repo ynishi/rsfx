@@ -147,6 +147,8 @@ enum Decl {
 /// A type or a trait that a scope declares.
 #[derive(Debug, Clone, Default)]
 struct TypeDecl {
+    /// [`Home::Body`] (`Unknown`: it is an alias of a type that has no path).
+    home: Home,
     /// The types of its fields, of those of all variants for an `enum`.
     fields: Vec<Ty>,
     /// The variants of an `enum`, each with whether its name is a value as well.
@@ -154,7 +156,22 @@ struct TypeDecl {
 }
 
 impl TypeDecl {
-    fn of<'f>(generics: &syn::Generics, fields: impl IntoIterator<Item = &'f syn::Field>) -> Self {
+    /// A type or a trait of this name, without what is in it.
+    fn named(name: &syn::Ident) -> Self {
+        Self {
+            home: Home::Body {
+                name: name.to_string(),
+                at: name.span().byte_range().start,
+            },
+            ..Self::default()
+        }
+    }
+
+    fn of<'f>(
+        name: &syn::Ident,
+        generics: &syn::Generics,
+        fields: impl IntoIterator<Item = &'f syn::Field>,
+    ) -> Self {
         let params: Vec<String> = generics
             .type_params()
             .map(|param| param.ident.to_string())
@@ -164,7 +181,7 @@ impl TypeDecl {
             fields: fields
                 .map(|field| without_params(Ty::full(&field.ty), &params))
                 .collect(),
-            variants: BTreeMap::new(),
+            ..Self::named(name)
         }
     }
 
@@ -262,6 +279,16 @@ impl BlockScope {
         scope
     }
 
+    /// Whether it has no effect on any path.
+    fn is_empty(&self) -> bool {
+        !self.is_module
+            && self.values.is_empty()
+            && self.types.is_empty()
+            && self.uses.names.is_empty()
+            && self.uses.globs.is_empty()
+            && self.aliases.is_empty()
+    }
+
     /// Records what an item declares.
     fn add(&mut self, item: &Item) {
         let opaque = || Decl::Type(Rc::default());
@@ -281,7 +308,11 @@ impl BlockScope {
                 declare(&mut self.values, &item.ident, Decl::Const, &item.vis);
             }
             Item::Struct(item) => {
-                let decl = Decl::Type(Rc::new(TypeDecl::of(&item.generics, &item.fields)));
+                let decl = Decl::Type(Rc::new(TypeDecl::of(
+                    &item.ident,
+                    &item.generics,
+                    &item.fields,
+                )));
                 // `struct Name;` and `struct Name(..);` are values as well.
                 if !matches!(item.fields, syn::Fields::Named(_)) {
                     declare(&mut self.values, &item.ident, decl.clone(), &item.vis);
@@ -290,17 +321,20 @@ impl BlockScope {
             }
             Item::Enum(item) => {
                 let fields = item.variants.iter().flat_map(|variant| &variant.fields);
-                let mut decl = TypeDecl::of(&item.generics, fields);
+                let mut decl = TypeDecl::of(&item.ident, &item.generics, fields);
                 decl.variants = item.variants.iter().map(variant_of).collect();
                 let decl = Decl::Type(Rc::new(decl));
                 declare(&mut self.types, &item.ident, decl, &item.vis);
             }
             Item::Union(item) => {
-                let decl = TypeDecl::of(&item.generics, &item.fields.named);
+                let decl = TypeDecl::of(&item.ident, &item.generics, &item.fields.named);
                 let decl = Decl::Type(Rc::new(decl));
                 declare(&mut self.types, &item.ident, decl, &item.vis);
             }
-            Item::Trait(item) => declare(&mut self.types, &item.ident, opaque(), &item.vis),
+            Item::Trait(item) => {
+                let decl = Decl::Type(Rc::new(TypeDecl::named(&item.ident)));
+                declare(&mut self.types, &item.ident, decl, &item.vis);
+            }
             Item::TraitAlias(item) => declare(&mut self.types, &item.ident, opaque(), &item.vis),
             Item::Type(item) => self.add_alias(item),
             Item::Mod(item) => {
@@ -488,6 +522,21 @@ enum TypeHead {
     Outside(Ty),
 }
 
+/// The items and `use`s of a block, or of a `mod` in a body, for a caller that enters it with
+/// [`Scopes::enter`] when it no longer has the syntax tree at hand.
+#[derive(Debug, Clone)]
+pub struct BlockItems(Rc<BlockScope>);
+
+impl BlockItems {
+    pub fn of_block(block: &syn::Block) -> Self {
+        Self(Rc::new(BlockScope::of_block(block)))
+    }
+
+    pub fn of_module(items: &[Item]) -> Self {
+        Self(Rc::new(BlockScope::of_module(items)))
+    }
+}
+
 /// The scopes that enclose the current place in the body of a function of `module`, the innermost
 /// last.
 pub struct Scopes<'a> {
@@ -511,20 +560,35 @@ impl<'a> Scopes<'a> {
 
     /// Enters a block, around which `bound` variables are bound.
     pub fn enter_block(&mut self, block: &syn::Block, bound: usize) {
-        self.enter(BlockScope::of_block(block), bound);
+        self.enter(&BlockItems::of_block(block), bound);
     }
 
     /// Enters a `mod` in a body, around which `bound` variables are bound: none of them is in scope
     /// in it.
     pub fn enter_module(&mut self, items: &[Item], bound: usize) {
-        self.enter(BlockScope::of_module(items), bound);
+        self.enter(&BlockItems::of_module(items), bound);
     }
 
-    fn enter(&mut self, scope: BlockScope, bound: usize) {
+    /// Enters the block or the `mod` that has these items, around which `bound` variables are
+    /// bound.
+    pub fn enter(&mut self, items: &BlockItems, bound: usize) {
         self.frames.push(Frame {
-            scope: Rc::new(scope),
+            scope: Rc::clone(&items.0),
             bound,
         });
+    }
+
+    /// What resolves the names here: the scopes that declare or import anything, by their address,
+    /// each once, where it is the innermost. Equal lists resolve every path alike.
+    pub fn marks(&self) -> Vec<usize> {
+        let mut marks = Vec::new();
+        for frame in self.frames.iter().rev() {
+            let mark = Rc::as_ptr(&frame.scope).addr();
+            if !frame.scope.is_empty() && !marks.contains(&mark) {
+                marks.push(mark);
+            }
+        }
+        marks
     }
 
     /// Leaves the innermost scope.
@@ -982,8 +1046,12 @@ impl<'a> Scopes<'a> {
             .collect();
         let by_ref = ty.by_ref;
         let mut resolved = match self.type_head(chain, ty, owner) {
-            TypeHead::Local(..) => {
-                let local = Ty::local();
+            TypeHead::Local(decl, _) => {
+                let home = match decl {
+                    Decl::Type(decl) => decl.home.clone(),
+                    _ => Home::Unknown,
+                };
+                let local = Ty::local().at(home);
                 return if by_ref { local.referenced() } else { local };
             }
             TypeHead::Outside(ty) => ty,

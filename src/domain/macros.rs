@@ -85,7 +85,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::ops::Range;
 
-use proc_macro2::{Delimiter, Group, Ident, Literal, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Group, Ident, Literal, Punct, Spacing, TokenStream, TokenTree};
 use quote::{ToTokens, quote};
 use syn::parse::{Parse, ParseStream, Parser};
 use syn::spanned::Spanned;
@@ -303,12 +303,6 @@ impl Macros {
         walk.definitions(call.path).into_iter().next()
     }
 
-    /// Whether a `cfg` is in a call in a function body, or in the rules of a macro that it may lead
-    /// to.
-    pub fn may_reach_cfg(&self, call: &BodyCall<'_>) -> bool {
-        BodyWalk::new(self, call.module, call.local, false).may_reach_cfg(call.path, call.args)
-    }
-
     /// The code that a call in a function body generates, without what its `#[cfg(..)]`s remove.
     /// `None`: all the rules of its macro are to be read instead, because
     ///
@@ -423,7 +417,7 @@ impl<'a> BodyWalk<'a> {
         }
     }
 
-    /// [`Macros::may_reach_cfg`]
+    /// Whether a `cfg` is in a call, or in the rules of a macro that it may lead to.
     fn may_reach_cfg(&self, path: &[String], args: &TokenStream) -> bool {
         let mut named = NamedPaths::default();
         let mut followed = BTreeSet::from([path.to_vec()]);
@@ -1622,13 +1616,34 @@ fn expand(rules: TokenStream, input: TokenStream) -> Result<TokenStream, NotExpa
         if match_parts(&matcher, &input, &mut bindings) == Some(input.len()) {
             let transcriber = parts(transcriber.stream());
             let tokens = transcriber.and_then(|parts| transcribe(&parts, &bindings));
-            return tokens.ok_or(NotExpanded::Syntax);
+            return tokens.map(without_comments).ok_or(NotExpanded::Syntax);
         }
         if has_unknown_kind(&matcher) {
             why = NotExpanded::Syntax;
         }
     }
     Err(why)
+}
+
+/// The tokens, of which none start a comment when they are written as text: in `$a /$b`, with `*p`
+/// for `$b`, the `/` and the `*` would.
+fn without_comments(tokens: TokenStream) -> TokenStream {
+    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    let separate = |(at, token): (usize, &TokenTree)| match token {
+        TokenTree::Group(group) => {
+            let inside = without_comments(group.stream());
+            let mut own = Group::new(group.delimiter(), inside);
+            own.set_span(group.span());
+            TokenTree::Group(own)
+        }
+        TokenTree::Punct(slash) if slash.as_char() == '/' && !is_punct(tokens.get(at + 1), '=') => {
+            let mut own = Punct::new('/', Spacing::Alone);
+            own.set_span(slash.span());
+            TokenTree::Punct(own)
+        }
+        token => token.clone(),
+    };
+    tokens.iter().enumerate().map(separate).collect()
 }
 
 /// Whether a matcher has a metavariable whose fragment specifier is not one of [`is_kind`], such as
