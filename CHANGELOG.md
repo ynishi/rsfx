@@ -15,10 +15,13 @@ and this project adheres to
 - A module nested in one with `#[deps(..)]` must now satisfy that list even when it has its own list, which could previously allow more. A program that was accepted may now be rejected (`E0402`), and the message names the module that has the list: "not listed in `#[deps(...)]` of `app`". Add the entry there, or move the module out of that one. Modules nested in the same module still need no entry in its list to use one another (#76).
 - Calling a `safe fn` of an `extern` block now requires `Ffi`, and using a `safe static` or an `unsafe static` requires `Static`, as for items without `safe` or `unsafe`. A program that was accepted may now be rejected (`E0101`): declare `with { Ffi }` or `with { Static }`. A contract, the value of a `const` or a `static`, and the `drop` of an `impl Drop` have no `with` clause that could allow it, so remove the call there. `#[deps(..)]` now also checks the types in the signature of such an item (`E0402`) (#70).
 - Under `#[deps(..)]`, a struct with an `rsfx` attribute or an `impl` header that `rsfx` cannot parse is `E0001` (#74).
+- A call to a `macro_rules!` of the program is now checked as if its expansion were written at the call site, both in a module and among the members of an `impl`, a trait, or an `extern` block. A program that was accepted may now be rejected. A function that reads a `static mut`, calls a foreign function, or uses a `std::time` item that a macro declared is `E0101` unless it declares the effect, as is a macro-generated function that performs an effect. Code that allocates under `#[no_alloc]` is `E0404`. The message has the line of the call and names the macro: "(in the expansion of `declare!`)". A macro cannot generate a `with` clause, so write a function that performs an effect outside the macro. A `#[cfg(..)]` inside an expansion is assumed to hold, so put it on the call. When a macro declares a local variable with the same name as a variable passed to the call, `rsfx` treats the two as one: rename the local variable in the macro. The page "Effects & Capabilities" of the documentation lists the calls that are not expanded (#80).
 
 ### Fixed
 
 - `#[deps(..)]` no longer treats a path inside a string literal as a use of the module (#74).
+- A handler (`impl Clock for ..`) and a `use` of an effect are now recognized when a `macro_rules!` of the program generates them; they were rejected before (#80).
+- When two modules each define a `macro_rules!` with the same name, a call now resolves to the one in its own module, and `crate::a::say!()` to the one in `a`. Previously, the last definition in the program was used for both (#80).
 
 ## [0.3.0] - 2026-12-29
 

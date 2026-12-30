@@ -835,6 +835,61 @@ fn main() {}
 }
 
 #[test]
+fn each_macro_call_among_members_is_expanded_in_place() {
+    assert_errors_at(
+        "in-trait-two-calls",
+        r#"
+macro_rules! m { ($n:ident) => { fn $n() -> u32 { 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 } }; }
+trait Say {
+    m!(one);
+    m!(two);
+    fn loud() {
+        println!("x"); // SAID
+    }
+    m!(three);
+}
+fn main() {}
+"#,
+        "E0101",
+    );
+}
+
+#[test]
+fn an_error_in_a_macro_generated_method_names_the_macro() {
+    let output = assert_errors_at(
+        "in-impl-named",
+        r#"
+struct S;
+macro_rules! m { () => { fn say() { println!("x"); } }; }
+impl S {
+    m!(); // SAID
+    fn n(&self) -> u32 ensures result == 1 { 1 }
+}
+fn main() {}
+"#,
+        "E0101",
+    );
+    assert!(output.contains(" (in the expansion of `m!`)"), "{output}");
+}
+
+#[test]
+fn a_path_does_not_resolve_to_a_macro_defined_in_the_body() {
+    assert_errors_at(
+        "path-over-local",
+        r#"
+mod a { macro_rules! say { () => { println!("x") }; } pub(crate) use say; }
+fn f() with {} {
+    macro_rules! say { () => { () }; }
+    say!();
+    crate::a::say!(); // SAID
+}
+fn main() {}
+"#,
+        "E0101",
+    );
+}
+
+#[test]
 fn macro_generated_members_are_checked_for_no_alloc_and_ffi() {
     assert_errors_at(
         "in-impl-allocates",
