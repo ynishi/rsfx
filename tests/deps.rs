@@ -1278,6 +1278,28 @@ fn what_a_foreign_fn_names_its_arguments_holds_in_it_alone() {
 }
 
 #[test]
+fn a_name_that_a_macro_makes_is_of_the_module_that_calls_it() {
+    check(
+        "made-name",
+        r#"
+mod low { pub fn f() {} }
+
+use low::f;
+
+#[deps()]
+mod app {
+    use super::*;
+    macro_rules! make { ($n:ident) => { fn $n() {} }; }
+    make!(f);
+    pub fn a() { f(); }
+}
+
+fn main() {}
+"#,
+    );
+}
+
+#[test]
 fn a_safe_fn_is_seen_where_its_visibility_says() {
     // Here `rustc` has its own say on a name that cannot be seen: only `E0402` is asked about.
     for (name, vis, said_at) in [

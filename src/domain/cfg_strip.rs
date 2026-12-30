@@ -424,6 +424,7 @@ impl Stripper<'_> {
                     docs: Vec::new(),
                     text: String::new(),
                     blanked: BTreeSet::new(),
+                    made_by: None,
                     span: Span::new(1),
                 };
             }

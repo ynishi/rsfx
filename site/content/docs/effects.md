@@ -34,7 +34,32 @@ fn distance(n: i32) -> i32 with { Ffi } { abs(n) }
 fn variables() -> usize with { Static } { environ }
 ```
 
-No effect is asked for by the items of an `extern` block that stands in the body of a function, or that a macro makes.
+No effect is asked for by the items of an `extern` block that stands in the body of a function.
+
+## What a macro makes
+
+What a `macro_rules!` of the program makes in a module is seen as if it were written where the call stands: the effects of its functions and `impl`s are asked for, and its `static`s, `extern` blocks, `use`s, types and modules are known by their names. A message about it is at the line of the call and names the macro. The same holds for a call that stands among the members of an `impl`, a trait or an `extern` block; there, only a message about an `impl` without a trait is sure to name the macro.
+
+```rust
+macro_rules! counter {
+    ($name:ident) => {
+        static $name: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    };
+}
+
+counter!(HITS);
+
+// With `with {}`, this is `E0101`.
+fn hit() -> u64 with { Static } {
+    HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+}
+```
+
+A macro cannot write a `with`, so a function that has an effect is written outside of it. A handler (`impl Clock for ..`) can be made by a macro.
+
+The items of a call that `rsfx` cannot expand are not seen: a macro of another crate, one whose rules use what `rsfx` does not follow, such as `${count(..)}`, calls that go more than 8 macros deep, as of one that calls itself, and a call that leads to more than 10000 calls, itself included. A macro that a `use` gives another name (`use a::say as shout;`) is not found by that name. No `#[cfg(..)]` inside of what is made is looked at, and all of it is taken to be there, so put the `#[cfg(..)]` on the call.
+
+Not held to are `#[require_contracts]`, `#[owns]`, `#[no_swallow]` and `#[no_wildcard_match]`, and what is asked of the `impl`s of a `#[linear]` struct: write out what these are for. `rsfx test` cannot make values of a type in a `mod` that a macro makes: write out that `mod`.
 
 ## `impl` methods and higher-order closures
 

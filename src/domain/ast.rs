@@ -805,7 +805,10 @@ pub struct ImplBlock {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawMember {
     pub docs: Vec<DocComment>,
+    /// One member as it is written, or all those that a macro makes in its place.
     pub text: String,
+    /// The name of the macro of the program that makes it, as [`Item::RawRust`] has it.
+    pub made_by: Option<String>,
     pub span: Span,
 }
 
@@ -867,6 +870,9 @@ pub enum Item {
         text: String,
         /// As in [`EffectTraitDecl`], for the lines of `text`.
         blanked: BTreeSet<usize>,
+        /// The name of the macro of the program whose call it stands in the place of: the
+        /// outermost one. Only [`expanded`](crate::domain::macros::expanded) makes such an item.
+        made_by: Option<String>,
         span: Span,
     },
 }

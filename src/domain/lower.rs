@@ -262,6 +262,7 @@ fn lower_items(
                 text,
                 blanked,
                 span,
+                ..
             } => {
                 lower_docs(docs, out, span_map, out_line);
                 let text = apply_edits(text, &changes.at(above, Part::Whole));

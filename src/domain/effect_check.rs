@@ -14,6 +14,7 @@ use crate::domain::deps::check_deps;
 use crate::domain::flow::analyze;
 use crate::domain::ghost::check_ghosts;
 use crate::domain::lower::{CoversIn, body_in_closure, checked_after};
+use crate::domain::macros::expanded;
 use crate::domain::module_contract::{check_handed_ports, check_module_contracts, effect_ceilings};
 use crate::domain::no_alloc::check_no_alloc;
 use crate::domain::no_swallow::check_no_swallow;
@@ -58,10 +59,12 @@ pub fn check_with(program: &Program, symbols: &Symbols) -> Vec<Diagnostic> {
     check_no_wildcard_match(program, symbols, &mut diagnostics);
     check_seal_fields(program, symbols, &mut diagnostics);
     check_port_structs(program, None, symbols, &mut diagnostics);
-    let (all_code, unreadable) = symbols.code_of(program);
+    // What a macro of the program makes is looked at as what is written where its call stands.
+    let made = expanded(program);
+    let (all_code, unreadable) = symbols.code_of(&made.program);
     diagnostics.extend(unreadable);
 
-    let ceilings = effect_ceilings(program);
+    let ceilings = effect_ceilings(&made.program);
     for placed in all_code {
         let func = &*placed.func;
         let file = symbols.file_of(&placed.module);
@@ -134,6 +137,10 @@ pub fn check_with(program: &Program, symbols: &Symbols) -> Vec<Diagnostic> {
         }
         for said in &mut diagnostics[from..] {
             said.file = file.map(str::to_string);
+            if let Some(name) = &placed.made_by {
+                said.message
+                    .push_str(&format!(" (in what `{name}!` makes)"));
+            }
             if placed.is_contract && said.code == RsfxCode::E0101 {
                 said.message.push_str(
                     "; a contract speaks of the arguments and of `result`, and uses no effect",

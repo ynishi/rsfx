@@ -334,9 +334,9 @@ impl<'a> OwnTypes<'a> {
             aliases: HashMap::new(),
             ranks: BTreeMap::new(),
         };
-        let program = expanded(program, symbols);
+        let made = expanded(program);
         let mut found = Found::default();
-        found.module(&program, "");
+        found.module(&made.program, program, "");
         found.settle();
         for (key, ty) in &found.types {
             own.types.insert(
@@ -938,7 +938,10 @@ impl Way {
 }
 
 impl Found {
-    fn module(&mut self, program: &Program, module: &str) {
+    /// `written` is the module as the program writes it. What makes a value is written behind the
+    /// items of its module, so that there is no place for that of a type in a `mod` that a macro
+    /// makes: it is not known here.
+    fn module(&mut self, program: &Program, written: &Program, module: &str) {
         for item in &program.items {
             match item {
                 Item::RawRust { text, .. } => self.raw(text, module, false),
@@ -965,7 +968,15 @@ impl Found {
                     }
                 }
                 Item::ModInline { name, program, .. } => {
-                    self.module(program, &submodule(module, name))
+                    let written = written.items.iter().find_map(|item| match item {
+                        Item::ModInline {
+                            name: of, program, ..
+                        } if of == name => Some(program),
+                        _ => None,
+                    });
+                    if let Some(written) = written {
+                        self.module(program, written, &submodule(module, name));
+                    }
                 }
                 _ => {}
             }
