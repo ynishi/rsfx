@@ -1,0 +1,5 @@
+// accepted
+macro_rules! id { ($($t:tt)*) => { $($t)* }; }
+unsafe extern "C" { safe fn abs(n: i32) -> i32; }
+fn f(n: i32) -> i32 with {} { fn abs(n: i32) -> i32 { n } id!(abs(n)) }
+fn main() {}

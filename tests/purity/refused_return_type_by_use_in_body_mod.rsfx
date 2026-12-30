@@ -1,0 +1,9 @@
+// refused: E0101
+fn f() -> bool with {} {
+    mod c {
+        use std::process::Command as C;
+        pub fn open() -> C { C::new("ls") }
+    }
+    c::open().status().is_ok()
+}
+fn main() {}

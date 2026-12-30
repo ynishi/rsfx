@@ -1,0 +1,4 @@
+// refused: E0101
+unsafe extern "C" { safe fn abs(n: i32) -> i32; }
+fn f(n: i32) -> i32 with {} { #[cfg(any())] fn abs(n: i32) -> i32 { n } abs(n) }
+fn main() {}

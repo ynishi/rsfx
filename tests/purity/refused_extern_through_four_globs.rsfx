@@ -1,0 +1,16 @@
+// refused: E0101
+fn f(n: i32) -> i32 with {} {
+    mod b {
+        pub use a::*;
+        pub mod a {
+            pub use inner::*;
+            pub mod inner {
+                pub use deep::*;
+                pub mod deep { unsafe extern "C" { pub safe fn abs(n: i32) -> i32; } }
+            }
+        }
+    }
+    use b::*;
+    abs(n)
+}
+fn main() {}

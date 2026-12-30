@@ -1,0 +1,7 @@
+// refused: E0101
+fn f(mut env: std::process::Command) -> bool with {} {
+    use std::env;
+    let _ = env::consts::OS;
+    env.status().is_ok()
+}
+fn main() {}

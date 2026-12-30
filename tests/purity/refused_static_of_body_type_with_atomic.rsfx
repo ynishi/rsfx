@@ -1,0 +1,8 @@
+// refused: E0101
+use std::sync::atomic::{AtomicU32, Ordering};
+fn f() -> u32 with {} {
+    struct S(AtomicU32);
+    static N: S = S(AtomicU32::new(0));
+    N.0.load(Ordering::SeqCst)
+}
+fn main() {}

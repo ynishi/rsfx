@@ -17,6 +17,7 @@ use crate::domain::body::parse_body;
 use crate::domain::flow::{Matches, macro_args, matches_args};
 use crate::domain::no_alloc::uses_and_names;
 use crate::domain::pattern::is_plain;
+use crate::domain::scopes::{LocalItem, Namespace, Resolved, Scopes};
 use crate::domain::symbols::{
     ARRAY, Found, Home, Imports, Placed, Receiver, SLICE, Symbols, Ty, names_of, names_of_expr,
     params_of,
@@ -105,8 +106,10 @@ fn read(context: BodyContext<'_>, symbols: &Symbols, returns: &dyn ReturnTypes) 
         return BodyTypes::default();
     };
     let params = params_of(context.func);
+    let scopes = Scopes::new(symbols, context.module);
     let mut inferrer = Inferrer {
         context,
+        scopes,
         symbols,
         returns,
         vars: Vec::new(),
@@ -181,6 +184,8 @@ pub fn copies(ty: &syn::Type) -> Copies {
 
 struct Inferrer<'a> {
     context: BodyContext<'a>,
+    /// The items and `use`s of the enclosing blocks and `mod`s of the body.
+    scopes: Scopes<'a>,
     symbols: &'a Symbols,
     returns: &'a dyn ReturnTypes,
     vars: Vec<(String, Option<Ty>)>,
@@ -346,33 +351,23 @@ fn join(one: Option<Ty>, other: Option<Ty>) -> Option<Ty> {
 impl Inferrer<'_> {
     // ---- names ----
 
-    fn expand(&self, names: &[String]) -> Vec<Found> {
-        self.symbols
-            .expand_with(names, self.context.module, self.context.uses)
+    /// The items of the modules, or of another crate, that a path may resolve to: none if it
+    /// resolves to an item declared in the body.
+    fn expand(&self, names: &[String], namespace: Namespace) -> Vec<Found> {
+        self.scopes.resolve(names, namespace).parts().0
+    }
+
+    /// The variable a name refers to: the innermost of that name, unless a scope of the body
+    /// shadows it.
+    fn var_named(&self, name: &str) -> Option<usize> {
+        let at = self.vars.iter().rposition(|(var, _)| var == name)?;
+        (!self.scopes.hides_variable(name, at)).then_some(at)
     }
 
     /// Resolves a type annotation written in this body.
     fn annotated(&self, ty: &syn::Type) -> Option<Ty> {
-        let mut ty = Ty::full(ty);
-        self.find_homes(&mut ty);
-        let ty = match self.context.owner {
-            Some(owner) => ty.replace_self(owner),
-            None => ty,
-        };
-        let ty = self.symbols.resolve_type(ty, self.context.module);
+        let ty = self.scopes.resolve_type(Ty::full(ty), self.context.owner);
         Some(self.bounded(ty))
-    }
-
-    /// Resolves the homes that need the `use`s of the body or `Self`.
-    fn find_homes(&self, ty: &mut Ty) {
-        let home = std::mem::take(&mut ty.home);
-        ty.home = match &home {
-            Home::Written(path) if path.as_slice() == ["Self"] => self.context.owner_home.clone(),
-            _ => self
-                .symbols
-                .resolve_home(home, self.context.module, self.context.uses),
-        };
-        ty.args.iter_mut().for_each(|arg| self.find_homes(arg));
     }
 
     /// The module of the struct, or of the enum of the variant (`shape`), that `names` refers to.
@@ -391,7 +386,7 @@ impl Inferrer<'_> {
         if let Some(whole) = whole.filter(|whole| whole.name == name) {
             return whole.home.clone();
         }
-        let found = self.expand(names);
+        let found = self.expand(names, Namespace::Value);
         let found = found.iter().find(|found| found.path.len() > 1);
         found.map_or(Home::Unknown, |found| {
             let of = &found.path[..found.path.len() - 1];
@@ -437,7 +432,7 @@ impl Inferrer<'_> {
             Some(owner) if name == "Self" => owner.to_string(),
             _ => name.to_string(),
         };
-        self.expand(names)
+        self.expand(names, Namespace::Type)
             .iter()
             .find_map(|found| match found.path.as_slice() {
                 [.., name, variant] if self.symbols.has_variant(&own(name), variant) => {
@@ -465,9 +460,9 @@ impl Inferrer<'_> {
                         self.symbols.has_variant(&ty.name, &name.ident.to_string())
                     })
                     || (is_plain(name)
-                        && self
-                            .symbols
-                            .is_unit_struct(&self.expand(&[name.ident.to_string()])));
+                        && self.symbols.is_unit_struct(
+                            &self.expand(&[name.ident.to_string()], Namespace::Value),
+                        ));
                 if is_value {
                     return;
                 }
@@ -584,6 +579,7 @@ impl Inferrer<'_> {
 
     fn block(&mut self, block: &syn::Block) -> Option<Ty> {
         let base = self.vars.len();
+        self.scopes.enter_block(block, base);
         let mut last = None;
         for stmt in &block.stmts {
             last = None;
@@ -615,22 +611,42 @@ impl Inferrer<'_> {
                     let ty = self.macro_call(&call.mac);
                     last = ty.filter(|_| call.semi_token.is_none());
                 }
-                Stmt::Item(syn::Item::Fn(item)) => {
-                    let outer = std::mem::take(&mut self.vars);
-                    for input in &item.sig.inputs {
-                        if let syn::FnArg::Typed(param) = input {
-                            let ty = self.annotated(&param.ty);
-                            self.bind(&param.pat, ty);
-                        }
-                    }
-                    self.block(&item.block);
-                    self.vars = outer;
-                }
-                Stmt::Item(_) => {}
+                Stmt::Item(item) => self.item(item),
             }
         }
+        self.scopes.leave();
         self.vars.truncate(base);
         last
+    }
+
+    /// Reads the functions of an item declared in a body: none of the variables around it is in
+    /// scope in them.
+    fn item(&mut self, item: &syn::Item) {
+        match item {
+            syn::Item::Fn(item) => {
+                let outer = std::mem::take(&mut self.vars);
+                let bounds = self.scopes.detach();
+                for input in &item.sig.inputs {
+                    if let syn::FnArg::Typed(param) = input {
+                        let ty = self.annotated(&param.ty);
+                        self.bind(&param.pat, ty);
+                    }
+                }
+                self.block(&item.block);
+                self.scopes.restore(bounds);
+                self.vars = outer;
+            }
+            syn::Item::Mod(item) => {
+                if let Some((_, items)) = &item.content {
+                    self.scopes.enter_module(items, self.vars.len());
+                    for item in items {
+                        self.item(item);
+                    }
+                    self.scopes.leave();
+                }
+            }
+            _ => {}
+        }
     }
 
     fn all<'e>(&mut self, exprs: impl IntoIterator<Item = &'e Expr>) -> Vec<Option<Ty>> {
@@ -654,11 +670,15 @@ impl Inferrer<'_> {
             Expr::Path(path) => {
                 let names = names_of_expr(path);
                 if let [name] = names.as_slice()
-                    && let Some((_, ty)) = self.vars.iter().rev().find(|(var, _)| var == name)
+                    && let Some(at) = self.var_named(name)
                 {
-                    return ty.clone();
+                    return self.vars[at].1.clone();
                 }
-                self.constructed(&names)
+                match self.scopes.resolve(&names, Namespace::Value) {
+                    // An item declared in the body is no struct or variant of a module.
+                    Resolved::Local(_) => None,
+                    Resolved::Outside(_) => self.constructed(&names),
+                }
             }
             Expr::Lit(lit) => match &lit.lit {
                 syn::Lit::Str(_) => Some(Ty::named("str").referenced()),
@@ -895,7 +915,11 @@ impl Inferrer<'_> {
 
     /// The return type of a call of this path, inferred from the path alone.
     fn path_return(&self, names: &[String]) -> Option<Ty> {
-        let found = self.expand(names);
+        let found = match self.scopes.resolve(names, Namespace::Value) {
+            Resolved::Local(LocalItem::Function(ret)) => return known(ret),
+            Resolved::Local(_) => return None,
+            Resolved::Outside(found) => found,
+        };
         if let Some(ty) = self
             .returns
             .of_path(&found, self.context.owner, self.context.bounds)
@@ -949,7 +973,7 @@ impl Inferrer<'_> {
         };
         let names = names_of_expr(path);
         if let [name] = names.as_slice()
-            && self.vars.iter().any(|(var, _)| var == name)
+            && self.var_named(name).is_some()
         {
             return None;
         }

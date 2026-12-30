@@ -1,0 +1,6 @@
+// accepted
+#[linear]
+struct T { n: u32 }
+fn eat(t: T) -> u32 with {} { let T { n } = t; n }
+fn f(time: T) -> u32 with {} { use std::time; let _ = time::Duration::ZERO; eat(time) }
+fn main() {}

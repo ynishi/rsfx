@@ -34,7 +34,7 @@ fn distance(n: i32) -> i32 with { Ffi } { abs(n) }
 fn variables() -> usize with { Static } { environ }
 ```
 
-The items of an `extern` block inside a function body require no effect.
+The same applies to an `extern` block inside a function body. `rsfx` resolves names in a body by block scope, as `rustc` does: an item is in scope in the whole block that declares it, and shadows an item of the same name outside the block. The effects of a function declared in a body, also in a `mod` in the body, must be declared by the enclosing function. `rsfx` does not see the items that a macro invocation inside a function body declares, so write such an `extern` block without a macro.
 
 ## Macro expansion
 

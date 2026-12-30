@@ -1,0 +1,4 @@
+// accepted
+struct S(std::sync::atomic::AtomicU32);
+fn f() -> u32 with {} { struct S(u32); static N: S = S(1); N.0 }
+fn main() {}

@@ -1,0 +1,4 @@
+// accepted
+mod abs { pub fn abs(n: i32) -> i32 { n } }
+fn f(n: i32) -> i32 with {} { use abs::abs; abs(n) }
+fn main() {}

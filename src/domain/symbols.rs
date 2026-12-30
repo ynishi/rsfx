@@ -22,8 +22,9 @@ use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
 use crate::domain::effect_names::declared_as;
 use crate::domain::macros::{Expanded, Macros, expanded};
+use crate::domain::scopes::{Namespace, Presence, Scopes};
 use crate::domain::std_effects::{
-    is_cell, outside_effect, static_effect, std_effect, std_method_effect,
+    is_cell, outside_effect, static_effect, std_effect, std_method_effect, std_namespace,
 };
 use crate::domain::types::{COLLECTED, ITERATOR, ReturnTypes, is_container, is_primitive};
 
@@ -80,6 +81,8 @@ struct Written {
 
 const TUPLE: &str = "(..)";
 const UNKNOWN: &str = "_";
+/// The name of every type declared in a function body ([`Ty::local`]).
+const LOCAL: &str = "{local}";
 /// The names that `Ty::full` gives to `[T]` and `[T; N]`.
 pub const SLICE: &str = "[]";
 pub const ARRAY: &str = "[;]";
@@ -126,6 +129,12 @@ impl Ty {
 
     pub fn unknown() -> Self {
         Self::named(UNKNOWN)
+    }
+
+    /// A type declared in a function body. Which one is not recorded, but it is no type of a module
+    /// or of the standard library, whatever its name.
+    pub fn local() -> Self {
+        Self::named(LOCAL)
     }
 
     pub fn is_tuple(&self) -> bool {
@@ -338,7 +347,7 @@ impl fmt::Display for Ty {
         }
         f.write_str(match self.name.as_str() {
             ITERATOR => "Iterator",
-            COLLECTED => "_",
+            COLLECTED | LOCAL => "_",
             name => name,
         })?;
         if !args.is_empty() {
@@ -488,13 +497,49 @@ pub struct Symbols {
     /// segment.
     #[allow(clippy::type_complexity)]
     reach_cache: RefCell<HashMap<(String, Vec<String>, usize, String, Last), Reach>>,
-    /// The items that each module declares and a path can name, by module and name, with the
-    /// module in which each is visible.
-    items: HashMap<(String, String), String>,
+    /// The items that each module declares and a path can name, by module and name, with where each
+    /// is visible.
+    items: HashMap<(String, String), SeenIn>,
     /// The functions of `extern "C" { .. }`, each with its module.
     foreign: Vec<(String, String)>,
     /// [`Program::shadowed_effects`].
     shadowed_effects: BTreeMap<Effect, String>,
+}
+
+/// The modules in which the items of one name are visible, submodules included: one for the item in
+/// each namespace.
+#[derive(Default)]
+struct SeenIn {
+    value: Option<String>,
+    ty: Option<String>,
+}
+
+impl SeenIn {
+    fn add(&mut self, namespace: Namespace, seen_in: &str) {
+        let known = match namespace {
+            Namespace::Value => &mut self.value,
+            Namespace::Type => &mut self.ty,
+        };
+        // Two items of one name, under `#[cfg(..)]`: keep the widest visibility.
+        if known.as_ref().is_none_or(|known| is_within(known, seen_in)) {
+            *known = Some(seen_in.to_string());
+        }
+    }
+
+    fn of(&self, namespace: Namespace) -> Option<&String> {
+        match namespace {
+            Namespace::Value => self.value.as_ref(),
+            Namespace::Type => self.ty.as_ref(),
+        }
+    }
+
+    /// The widest visibility, of an item in either namespace.
+    fn widest(&self) -> Option<&String> {
+        match (&self.value, &self.ty) {
+            (Some(value), Some(ty)) if is_within(value, ty) => Some(ty),
+            (value, ty) => value.as_ref().or(ty.as_ref()),
+        }
+    }
 }
 
 /// Where a path written in a module leads, as seen from a module `home`: the submodules and the
@@ -578,7 +623,7 @@ impl Imports {
     }
 
     /// Looks up an imported name, with the spelling its `use` has: with or without `r#`.
-    fn named(&self, name: &str) -> Option<(&String, &Vec<String>)> {
+    pub fn named(&self, name: &str) -> Option<(&String, &Vec<String>)> {
         let as_written = self.names.get_key_value(name);
         as_written.or_else(|| self.names.get_key_value(&respelled(name)?))
     }
@@ -842,25 +887,30 @@ impl Symbols {
                 });
             }
         }
-        // The body of a foreign function is unknown; a call of it has the `Ffi` effect.
         for (module, name) in &symbols.foreign {
-            let mut effects = EffectSet::empty();
-            effects.insert_mut(ImplicitEffect::Ffi.into(), false);
-            fns.push(FnSig {
-                module: module.clone(),
-                owner: None,
-                name: name.clone(),
-                receiver: Receiver::None,
-                effects,
-                ret: None,
-                full_ret: None,
-                given: EffectSet::empty(),
-                open: Open::new(),
-                handler: false,
-            });
+            fns.push(Self::foreign_sig(module, name));
         }
         symbols.fns = fns;
         symbols
+    }
+
+    /// The signature of a function of an `extern` block: its body is unknown, so a call of it has
+    /// the `Ffi` effect.
+    pub fn foreign_sig(module: &str, name: &str) -> FnSig {
+        let mut effects = EffectSet::empty();
+        effects.insert_mut(ImplicitEffect::Ffi.into(), false);
+        FnSig {
+            module: module.to_string(),
+            owner: None,
+            name: name.to_string(),
+            receiver: Receiver::None,
+            effects,
+            ret: None,
+            full_ret: None,
+            given: EffectSet::empty(),
+            open: Open::new(),
+            handler: false,
+        }
     }
 
     fn collect_names(&mut self, program: &Program, module: &str, within: Option<&str>) {
@@ -875,7 +925,8 @@ impl Symbols {
                     let read = syn::parse_str::<syn::ItemTrait>(&decl.raw_trait);
                     let vis = read.map_or(syn::Visibility::Inherited, |read| read.vis);
                     self.declare(decl.name.clone(), module, &vis, None);
-                    self.record_item(module, decl.name.clone(), seen_in(&vis, module));
+                    let seen_in = seen_in(&vis, module);
+                    self.record_item(module, &decl.name, &[Namespace::Type], &seen_in);
                     for method in &decl.methods {
                         self.ops.insert(
                             (decl.effect.clone(), method.name.clone()),
@@ -916,7 +967,7 @@ impl Symbols {
                                 .map_or_else(|| module.to_string(), |vis| seen_in(&vis, module))
                         }
                     };
-                    self.record_item(module, func.name.clone(), seen_in);
+                    self.record_item(module, &func.name, &[Namespace::Value], &seen_in);
                 }
                 Item::ModInline { name, program, .. } => {
                     self.collect_names(program, &submodule(module, name), file);
@@ -927,12 +978,11 @@ impl Symbols {
     }
 
     /// Records an item that a module declares and a path can name.
-    fn record_item(&mut self, module: &str, name: String, seen_in: String) {
-        let key = (module.to_string(), name);
-        let known = self.items.entry(key).or_insert_with(|| seen_in.clone());
-        // Two items of one name, such as a type and a value: keep the widest visibility.
-        if is_within(known, &seen_in) {
-            *known = seen_in;
+    fn record_item(&mut self, module: &str, name: &str, namespaces: &[Namespace], seen_in: &str) {
+        let key = (module.to_string(), name.to_string());
+        let known = self.items.entry(key).or_default();
+        for namespace in namespaces {
+            known.add(*namespace, seen_in);
         }
     }
 
@@ -985,8 +1035,9 @@ impl Symbols {
 
     fn collect_raw_names(&mut self, raw: &str, module: &str) {
         for item in read_items(raw).unwrap_or_default() {
-            if let Some((name, vis)) = declared_by(&item) {
-                self.record_item(module, name.to_string(), seen_in(vis, module));
+            if let Some((name, vis, namespaces)) = declared_by(&item) {
+                let seen_in = seen_in(vis, module);
+                self.record_item(module, &name.to_string(), namespaces, &seen_in);
             }
             match item {
                 syn::Item::Struct(decl) => {
@@ -1026,13 +1077,13 @@ impl Symbols {
                             syn::ForeignItem::Fn(item) => {
                                 let name = item.sig.ident.to_string();
                                 let seen_in = seen_in(&item.vis, module);
-                                self.record_item(module, name.clone(), seen_in);
+                                self.record_item(module, &name, &[Namespace::Value], &seen_in);
                                 self.foreign.push((module.to_string(), name));
                             }
                             syn::ForeignItem::Static(item) => {
                                 let name = item.ident.to_string();
                                 let seen_in = seen_in(&item.vis, module);
-                                self.record_item(module, name.clone(), seen_in);
+                                self.record_item(module, &name, &[Namespace::Value], &seen_in);
                                 let key = (module.to_string(), name);
                                 self.written_statics.push((key, None));
                             }
@@ -1071,7 +1122,8 @@ impl Symbols {
                 syn::Item::Macro(item) => {
                     for item in thread_locals(&item.mac) {
                         let name = item.ident.to_string();
-                        self.record_item(module, name.clone(), seen_in(&item.vis, module));
+                        let seen_in = seen_in(&item.vis, module);
+                        self.record_item(module, &name, &[Namespace::Value], &seen_in);
                         let key = (module.to_string(), name);
                         self.written_statics.push((key, static_type(&item)));
                     }
@@ -1307,7 +1359,10 @@ impl Symbols {
             let has_all = |params: &Vec<String>| params.len() == ty.args.len();
             ty.is_known()
                 && !ty.by_ref
-                && !matches!(ty.name.as_str(), SLICE | ARRAY | COLLECTED | ITERATOR)
+                && !matches!(
+                    ty.name.as_str(),
+                    SLICE | ARRAY | COLLECTED | ITERATOR | LOCAL
+                )
                 && !matches!(ty.home, Home::Bound(_))
                 && !self.const_params.contains(&ty.name)
                 && self.params.get(&ty.name).is_none_or(has_all)
@@ -1393,7 +1448,11 @@ impl Symbols {
     /// cannot resolve (a type parameter, `T::Item`, a name of no `use`) is not reported as of
     /// another crate.
     pub fn home_of(&self, path: &[String], module: &str, uses: &Imports) -> Home {
-        let mut found = self.expand_with(path, module, uses);
+        self.home_among(self.expand_with(path, module, uses))
+    }
+
+    /// The same, for the candidates that the path resolves to.
+    pub fn home_among(&self, mut found: Vec<Found>) -> Home {
         for _ in 0..MAX_STEPS {
             let own = found.iter().find_map(|found| match found.path.as_slice() {
                 [name] => Some((found.module.clone(), name.clone())),
@@ -1602,8 +1661,13 @@ impl Symbols {
     }
 
     /// Whether a `static` of this type, written in `module`, is mutable state.
-    pub fn is_state(&self, ty: Option<Ty>, module: &str) -> bool {
-        ty.is_none_or(|ty| self.holds_cell(&self.resolve_type(ty, module), &mut BTreeSet::new()))
+    fn is_state(&self, ty: Option<Ty>, module: &str) -> bool {
+        ty.is_none_or(|ty| self.holds_state(&self.resolve_type(ty, module)))
+    }
+
+    /// Whether a `static` of this resolved type is mutable state.
+    pub fn holds_state(&self, ty: &Ty) -> bool {
+        self.holds_cell(ty, &mut BTreeSet::new())
     }
 
     /// Whether a value has interior mutability: it may change behind a shared reference.
@@ -1728,6 +1792,55 @@ impl Symbols {
     /// latter, and it is not resolved here.
     pub fn expand_glob(&self, glob: &[String], path: &[String], module: &str) -> Vec<Found> {
         self.resolve_cached(Some(glob), path, module)
+    }
+
+    /// Whether the name with these candidates ([`Self::expand`], [`Self::expand_glob`]) exists in
+    /// `namespace`, visibly from `module`: the most certain of the candidates counts.
+    pub fn presence(&self, found: &[Found], namespace: Namespace, module: &str) -> Presence {
+        let all = found
+            .iter()
+            .map(|one| self.presence_of(one, namespace, module));
+        all.max().unwrap_or(Presence::Absent)
+    }
+
+    fn presence_of(&self, one: &Found, namespace: Namespace, module: &str) -> Presence {
+        match one.path.as_slice() {
+            [name] => {
+                let item = self.items.get(&(one.module.clone(), name.clone()));
+                let is_module = self.modules.contains_key(&submodule(&one.module, name));
+                let is_in = |namespace: Namespace| {
+                    let seen_in = item.and_then(|item| item.of(namespace));
+                    seen_in.is_some_and(|seen_in| is_within(module, seen_in))
+                        || (is_module && namespace == Namespace::Type)
+                };
+                if is_in(namespace) {
+                    Presence::Declared
+                } else if one.by_use && !is_in(namespace.other()) {
+                    Presence::Named
+                } else {
+                    Presence::Absent
+                }
+            }
+            [of, variant] if self.items.contains_key(&(one.module.clone(), of.clone())) => {
+                if self.has_variant(of, variant) {
+                    Presence::Declared
+                } else {
+                    Presence::Absent
+                }
+            }
+            path => match std_namespace(path) {
+                Some(known) if known == namespace => Presence::Declared,
+                Some(_) => Presence::Absent,
+                // `std` itself declares only modules and macros.
+                None if namespace == Namespace::Value
+                    && matches!(path, [root, _] if is_std(root)) =>
+                {
+                    Presence::Absent
+                }
+                None if one.by_use => Presence::Named,
+                None => Presence::Possible,
+            },
+        }
     }
 
     /// The same as [`Self::expand`], but stops at the first `type Name = ..;` along the path.
@@ -1970,7 +2083,10 @@ impl Symbols {
     fn is_declared(&self, module: &str, path: &[String], state: &Resolution<'_>) -> bool {
         let longest = state.globs.keys().next_back();
         let at = longest.map_or(0, |length| path.len().saturating_sub(*length));
-        let declared = |name: &String| self.items.get(&(module.to_string(), name.clone()));
+        let declared = |name: &String| {
+            let item = self.items.get(&(module.to_string(), name.clone()));
+            item.and_then(SeenIn::widest)
+        };
         let seen_in = match (path.get(..at), path.get(at)) {
             (Some([]), Some(name)) => declared(name),
             // `use low::Kind::*;` imports the variants of `Kind`.
@@ -2743,21 +2859,40 @@ impl Symbols {
         effects
     }
 
-    /// The effects that the tokens of a macro may have, as far as their names show.
-    pub fn hidden_in(&self, tokens: TokenStream, module: &str) -> Hidden {
+    /// The effects that the argument tokens of a macro call may have, as far as their names show.
+    /// The names are resolved in `scopes`, those of the call. `is_variable` tells whether a name is
+    /// a variable there, which shadows the items.
+    pub fn hidden_in(
+        &self,
+        tokens: TokenStream,
+        scopes: &Scopes<'_>,
+        is_variable: &dyn Fn(&str) -> bool,
+    ) -> Hidden {
         let mut hidden = Hidden::default();
-        self.scan(tokens, module, &mut BTreeSet::new(), &mut hidden);
+        self.scan(
+            tokens,
+            scopes,
+            is_variable,
+            &mut BTreeSet::new(),
+            &mut hidden,
+        );
         hidden
     }
 
-    /// The same as [`Self::hidden_in`], for a `macro_rules!` of the program that `path` names in
-    /// `module` (`None`: there is none of that name). Its names are resolved in `module`, as rustc
-    /// resolves them.
-    pub fn hidden_in_macro(&self, path: &[String], module: &str) -> Option<Hidden> {
-        let tokens = self.macro_rules(path, module)?;
+    /// The same as [`Self::hidden_in`], for the rules of a `macro_rules!`. An item that they name
+    /// is resolved at the call, as in rustc, and `$crate::` refers to the modules; a variable of
+    /// the call is not in scope in them.
+    pub fn hidden_in_rules(&self, rules: TokenStream, scopes: &Scopes<'_>) -> Hidden {
+        self.hidden_in(rules, scopes, &|_| false)
+    }
+
+    /// The same as [`Self::hidden_in_rules`], for a `macro_rules!` of the program that `path` names
+    /// there (`None`: there is none of that name).
+    pub fn hidden_in_macro(&self, path: &[String], scopes: &Scopes<'_>) -> Option<Hidden> {
+        let tokens = self.macro_rules(path, scopes.module())?;
         let mut hidden = Hidden::default();
         let mut seen = BTreeSet::from([path.to_vec()]);
-        self.scan(tokens.clone(), module, &mut seen, &mut hidden);
+        self.scan(tokens.clone(), scopes, &|_| false, &mut seen, &mut hidden);
         Some(hidden)
     }
 
@@ -2775,7 +2910,8 @@ impl Symbols {
     fn scan(
         &self,
         tokens: TokenStream,
-        module: &str,
+        scopes: &Scopes<'_>,
+        is_variable: &dyn Fn(&str) -> bool,
         seen: &mut BTreeSet<Vec<String>>,
         hidden: &mut Hidden,
     ) {
@@ -2785,7 +2921,7 @@ impl Symbols {
         while at < tokens.len() {
             let first = match &tokens[at] {
                 TokenTree::Group(group) => {
-                    self.scan(group.stream(), module, seen, hidden);
+                    self.scan(group.stream(), scopes, is_variable, seen, hidden);
                     at += 1;
                     continue;
                 }
@@ -2820,30 +2956,30 @@ impl Symbols {
             } else if punct(at, '!') && !punct(at + 1, '=') {
                 if is_console_macro(&last) {
                     hidden.effects.insert(Effect::Console);
-                } else if let Some(tokens) = self.macro_rules(&path, module)
+                } else if let Some(tokens) = self.macro_rules(&path, scopes.module())
                     && seen.insert(path)
                 {
-                    self.scan(tokens.clone(), module, seen, hidden);
+                    self.scan(tokens.clone(), scopes, &|_| false, seen, hidden);
                 }
-            } else {
-                self.scan_path(&path, module, hidden);
+            } else if !matches!(path.as_slice(), [name] if is_variable(name)) {
+                self.scan_path(&path, scopes, hidden);
             }
         }
     }
 
-    fn scan_path(&self, path: &[String], module: &str, hidden: &mut Hidden) {
-        let found = self.expand(path, module);
-        let names_effect = found.iter().any(|found| {
+    fn scan_path(&self, path: &[String], scopes: &Scopes<'_>, hidden: &mut Hidden) {
+        let value = scopes.value(path);
+        let names_effect = value.found.iter().any(|found| {
             found
                 .path
                 .iter()
                 .any(|name| self.effects.contains_key(name))
         });
-        if self.names_state(&found) {
+        if value.is_state() {
             hidden.effects.insert(static_effect());
         }
         let mut needs = names_effect;
-        match self.function(&found, None) {
+        match value.callee(None) {
             Callee::Std(effect) => {
                 hidden.effects.insert(effect);
             }
@@ -3374,20 +3510,26 @@ fn may_change(ty: &syn::Type, names: &[String]) -> bool {
     !shared || names.iter().any(|name| name == "mut")
 }
 
-/// The name and the visibility of an item that a path can name.
-fn declared_by(item: &syn::Item) -> Option<(&syn::Ident, &syn::Visibility)> {
-    match item {
-        syn::Item::Const(item) => Some((&item.ident, &item.vis)),
-        syn::Item::Enum(item) => Some((&item.ident, &item.vis)),
-        syn::Item::Fn(item) => Some((&item.sig.ident, &item.vis)),
-        syn::Item::Static(item) => Some((&item.ident, &item.vis)),
-        syn::Item::Struct(item) => Some((&item.ident, &item.vis)),
-        syn::Item::Trait(item) => Some((&item.ident, &item.vis)),
-        syn::Item::TraitAlias(item) => Some((&item.ident, &item.vis)),
-        syn::Item::Type(item) => Some((&item.ident, &item.vis)),
-        syn::Item::Union(item) => Some((&item.ident, &item.vis)),
-        _ => None,
-    }
+/// The name and the visibility of an item that a path can name, and the namespaces it is in.
+fn declared_by(item: &syn::Item) -> Option<(&syn::Ident, &syn::Visibility, &'static [Namespace])> {
+    use Namespace::{Type, Value};
+    let declared: (&syn::Ident, &syn::Visibility, &'static [Namespace]) = match item {
+        syn::Item::Const(item) => (&item.ident, &item.vis, &[Value]),
+        syn::Item::Enum(item) => (&item.ident, &item.vis, &[Type]),
+        syn::Item::Fn(item) => (&item.sig.ident, &item.vis, &[Value]),
+        syn::Item::Static(item) => (&item.ident, &item.vis, &[Value]),
+        // `struct Name;` and `struct Name(..);` are values as well.
+        syn::Item::Struct(item) if !matches!(item.fields, syn::Fields::Named(_)) => {
+            (&item.ident, &item.vis, &[Value, Type])
+        }
+        syn::Item::Struct(item) => (&item.ident, &item.vis, &[Type]),
+        syn::Item::Trait(item) => (&item.ident, &item.vis, &[Type]),
+        syn::Item::TraitAlias(item) => (&item.ident, &item.vis, &[Type]),
+        syn::Item::Type(item) => (&item.ident, &item.vis, &[Type]),
+        syn::Item::Union(item) => (&item.ident, &item.vis, &[Type]),
+        _ => return None,
+    };
+    Some(declared)
 }
 
 /// The items of a piece of Rust.
