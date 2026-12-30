@@ -452,7 +452,9 @@ impl<'a> Scan<'a> {
                 }
             }
             Home::Outside => Sealing::Other,
-            Home::Unknown | Home::Written(_) | Home::Bound(_) => Sealing::Unknown,
+            Home::Unknown | Home::Written(_) | Home::Bound(_) | Home::Body { .. } => {
+                Sealing::Unknown
+            }
         }
     }
 

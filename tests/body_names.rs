@@ -193,6 +193,27 @@ const CASES: &[Case] = &[
         params: "p: P",
         body: "let P { sum } = p; sum + 1",
     },
+    Case {
+        name: "macro-called-where-a-fn-hides",
+        is_accepted: true,
+        module: SUM,
+        params: "",
+        body: "macro_rules! call { () => { sum() }; } { fn sum() -> usize { 3 } call!() }",
+    },
+    Case {
+        name: "macro-called-where-a-use-hides",
+        is_accepted: false,
+        module: "mod m { pub fn sum() -> usize WITH { WORK } }",
+        params: "",
+        body: "macro_rules! call { () => { sum() }; } { use m::sum; call!() }",
+    },
+    Case {
+        name: "macro-called-in-both-places",
+        is_accepted: false,
+        module: SUM,
+        params: "",
+        body: "macro_rules! call { () => { sum() }; } { fn sum() -> usize { 3 } call!(); } call!()",
+    },
 ];
 
 #[test]
@@ -421,6 +442,343 @@ fn sum() -> usize { vec![1, 2].len() }
         ("let-in-a-block-of-tokens", None, &let_in_block),
         ("let-in-tokens", None, &let_in_tokens),
     ]);
+}
+
+#[test]
+fn no_alloc_finds_the_functions_of_a_type_of_a_body() {
+    let mk = "trait Mk { fn mk(&self) -> usize { vec![1, 2].len() } }";
+    let own = "trait Own { fn mk(&self) -> usize { 3 } fn two(&self) -> usize { self.mk() } } struct S; impl Own for S {}";
+    let own_default =
+        format!("{mk}\n#[no_alloc] fn t() -> usize {{ {own} let s: S = S; s.mk() + S.two() }}");
+    let own_default_of_a_supertrait = format!(
+        "{mk}\n#[no_alloc] fn t() -> usize {{ {own} trait Sub: Own {{ fn go(&self) -> usize {{ self.mk() }} }} impl Sub for S {{}} S.go() }}"
+    );
+    let default_beside_another_type = format!(
+        "{mk}\n#[no_alloc] fn t() -> usize {{ struct S; impl Mk for S {{}} struct B; impl B {{ fn mk(&self) -> usize {{ 1 }} }} let b: B = B; let s: S = S; s.mk() + b.mk() }}"
+    );
+    let own_method_beside_another_type = format!(
+        "{mk}\n#[no_alloc] fn t() -> usize {{ struct S; impl Mk for S {{}} let _ = S; struct B; impl B {{ fn mk(&self) -> usize {{ 1 }} }} let b: B = B; b.mk() }}"
+    );
+    let two_of_one_name = format!(
+        "{mk}\n#[no_alloc] fn t() -> usize {{ {{ struct S; impl S {{ fn mk(&self) -> usize {{ 1 }} }} let s: S = S; s.mk(); }} struct S; impl Mk for S {{}} let s: S = S; s.mk() }}"
+    );
+    let trait_of_another_module = "mod a { pub trait Mk { fn mk(&self) -> usize { 3 } } }
+mod b { pub trait Mk { fn mk(&self) -> usize { vec![1].len() } } }
+#[no_alloc] fn t() -> usize { use a::Mk; struct S; impl Mk for S {} let s: S = S; s.mk() }";
+    assert_all(&[
+        ("default-of-a-body-trait", None, &own_default),
+        (
+            "default-of-a-body-supertrait",
+            None,
+            &own_default_of_a_supertrait,
+        ),
+        (
+            "default-of-a-body-trait-by-path",
+            None,
+            "trait Mk { fn mk() -> usize { vec![1, 2].len() } }
+#[no_alloc] fn t() -> usize { trait Own { fn mk() -> usize { 3 } } struct S; impl Own for S {} S::mk() }",
+        ),
+        (
+            "to-string-beside-another-type",
+            E0404,
+            "#[no_alloc] fn t() -> usize { use std::fmt; struct S; impl fmt::Display for S { fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result { Ok(()) } } struct B; impl B { fn to_string(&self) -> usize { 1 } } let b: B = B; let s: S = S; s.to_string().len() + b.to_string() }",
+        ),
+        (
+            "default-beside-another-type",
+            E0404,
+            &default_beside_another_type,
+        ),
+        (
+            "own-method-beside-another-type",
+            None,
+            &own_method_beside_another_type,
+        ),
+        ("two-types-of-one-name", E0404, &two_of_one_name),
+        ("trait-of-another-module", None, trait_of_another_module),
+        (
+            "blanket-impl-in-the-body",
+            None,
+            "trait Mk { fn mk(&self) -> usize { vec![1].len() } }
+#[no_alloc] fn t() -> usize { trait Own { fn mk(&self) -> usize; } impl<T> Own for T { fn mk(&self) -> usize { 3 } } struct S; let s: S = S; s.mk() }",
+        ),
+        (
+            "supertrait-of-a-module",
+            E0404,
+            "trait Mk { fn mk(&self) -> usize; }
+struct A; impl Mk for A { fn mk(&self) -> usize { vec![1, 2].len() } }
+#[no_alloc] fn t() -> usize { trait X: Mk { fn a(&self) -> usize { self.mk() } } impl X for A {} A.a() }",
+        ),
+        (
+            "through-deref",
+            E0404,
+            "struct A; impl A { fn mk(&self) -> usize { vec![1, 2].len() } }
+#[no_alloc] fn t() -> usize { struct S(A); impl std::ops::Deref for S { type Target = A; fn deref(&self) -> &A { &self.0 } } let s: S = S(A); s.mk() }",
+        ),
+        (
+            "own-method-named-as-one-that-allocates",
+            None,
+            "#[no_alloc] fn t() -> usize { struct S; impl S { fn push(&self) -> usize { 3 } } let s: S = S; s.push() }",
+        ),
+        (
+            "self-in-a-body-trait",
+            None,
+            "struct T;
+impl T {
+    fn make() -> usize { vec![1].len() }
+    #[no_alloc] fn t() -> usize { trait X { fn make() -> usize { 3 } fn go() -> usize { Self::make() } } struct S; impl X for S {} S::go() }
+}",
+        ),
+        (
+            "blanket-impl-of-a-module",
+            E0404,
+            "trait Mk { fn mk(&self) -> usize; }
+impl<T> Mk for T { fn mk(&self) -> usize { vec![1].len() } }
+#[no_alloc] fn t() -> usize { struct S; let s: S = S; s.mk() }",
+        ),
+        (
+            "alias-of-a-type-that-allocates",
+            E0404,
+            "#[no_alloc] fn t() -> usize { type V = Vec<u8>; V::new().len() }",
+        ),
+        (
+            "parameter-in-a-contract",
+            None,
+            "fn sum() -> usize { vec![1, 2].len() }
+fn go(a: usize, b: usize) -> usize { a + b }
+#[no_alloc] fn t(sum: usize) -> usize requires go(1, sum) > 0 { sum }",
+        ),
+    ]);
+}
+
+/// A macro whose code depends on a `#[cfg(..)]`, so that the code that it generates is analyzed.
+const RUN: &str = "macro_rules! run { ($f:expr) => { { #[cfg(unix)] let r = go($f); #[cfg(not(unix))] let r = go($f); r } }; }
+fn go(f: usize) -> usize { f }
+fn sum() -> usize { vec![1, 2].len() }";
+
+#[test]
+fn no_alloc_resolves_the_arguments_in_the_code_that_a_macro_generates() {
+    let run = |params: &str, body: &str| {
+        format!("{RUN}\n#[no_alloc] fn t({params}) -> usize {{ {body} }}")
+    };
+    assert_all(&[
+        (
+            "generated-let",
+            None,
+            &run("", "run!({ let sum = 1usize; go(sum) })"),
+        ),
+        (
+            "generated-closure",
+            None,
+            &run("x: Option<usize>", "run!(x.map_or(0, |sum| go(sum)))"),
+        ),
+        (
+            "generated-arm",
+            None,
+            &run(
+                "x: Option<usize>",
+                "run!(match x { Some(sum) => go(sum), None => 0 })",
+            ),
+        ),
+        (
+            "generated-after-the-let",
+            E0404,
+            &format!(
+                "{}\nfn of(f: fn() -> usize) -> usize {{ f() }}",
+                run("", "run!({ { let sum = 1usize; go(sum); } of(sum) })")
+            ),
+        ),
+        (
+            "generated-variable-of-the-definition",
+            None,
+            &run(
+                "",
+                "let sum = 1usize; macro_rules! own { () => { { #[cfg(unix)] let r = go(sum); #[cfg(not(unix))] let r = 0; r } }; } own!()",
+            ),
+        ),
+        // `/ *p` without the space would start a comment.
+        (
+            "generated-division",
+            E0404,
+            "macro_rules! part { ($a:expr, $b:expr) => { { #[cfg(unix)] let r = $a /$b; #[cfg(not(unix))] let r = 0; r + sum() } }; }
+fn sum() -> usize { vec![1, 2].len() }
+#[no_alloc] fn t(p: &usize) -> usize { part!(6, *p) }",
+        ),
+        (
+            "generated-division-of-an-excluded-part",
+            None,
+            "macro_rules! part { ($a:expr, $b:expr) => { { let r = $a /$b; #[cfg(any())] let r = vec![$a].len(); r } }; }
+#[no_alloc] fn t(p: &usize) -> usize { part!(6, *p) }",
+        ),
+    ]);
+}
+
+#[test]
+fn no_alloc_analyzes_a_macro_of_a_body_where_it_is_called() {
+    let sum = "fn sum() -> usize { vec![1, 2].len() }";
+    let m = "mod m { pub fn sum() -> usize { vec![1, 2].len() } }";
+    let id = "macro_rules! id { ($($t:tt)*) => { $($t)* }; }";
+    let call = "macro_rules! call { () => { sum() }; }";
+    let total =
+        |module: &str, body: &str| format!("{module}\n#[no_alloc] fn t() -> usize {{ {body} }}");
+    let cases = [
+        (
+            "macro-not-called",
+            None,
+            total(sum, &format!("{call} fn f() {{}} f(); 1")),
+        ),
+        (
+            "macro-variable-of-the-definition",
+            None,
+            total(
+                &format!("{sum}\nfn go(f: usize) -> usize {{ f }}"),
+                "let sum = 1usize; macro_rules! own { () => { go(sum) }; } { let _ = 1; own!() }",
+            ),
+        ),
+        (
+            "macro-variable-after-the-definition",
+            E0404,
+            total(sum, &format!("{call} let sum = || 3usize; sum() + call!()")),
+        ),
+        (
+            "macro-calls-another",
+            E0404,
+            total(
+                m,
+                &format!(
+                    "{call} macro_rules! top {{ () => {{ call!() }}; }} {{ use m::sum; top!() }}"
+                ),
+            ),
+        ),
+        (
+            "macro-calls-another-in-its-own-block",
+            E0404,
+            total(
+                m,
+                &format!(
+                    "{call} macro_rules! top {{ () => {{ {{ use m::sum; call!() }} }}; }} fn sum() -> usize {{ 3 }} sum() + top!()"
+                ),
+            ),
+        ),
+        (
+            "macro-of-the-module-calls-one-of-the-body",
+            E0404,
+            total(
+                &format!("{m}\nmacro_rules! top {{ () => {{ call!() }}; }}"),
+                &format!("{call} {{ use m::sum; top!() }}"),
+            ),
+        ),
+        (
+            "macro-calls-itself",
+            E0404,
+            total(
+                m,
+                "macro_rules! own { (a) => { { use m::sum; own!(b) } }; (b) => { sum() }; } fn sum() -> usize { 3 } own!(b) + own!(a)",
+            ),
+        ),
+        (
+            "macro-calls-itself-without-end",
+            None,
+            total(
+                "",
+                "macro_rules! own { (a) => { { fn f() {} f(); own!(b) } }; (b) => { { fn g() {} g(); own!(a) } }; (c) => { 3 }; } own!(c)",
+            ),
+        ),
+        (
+            "macro-in-an-argument",
+            E0404,
+            total(
+                &format!("{m}\n{id}"),
+                &format!("{call} {{ use m::sum; id!(call!()) }}"),
+            ),
+        ),
+        (
+            "macro-in-an-argument-of-one-of-the-body",
+            E0404,
+            total(
+                m,
+                &format!(
+                    "{call} macro_rules! own {{ ($e:expr) => {{ $e }}; }} {{ use m::sum; own!(call!()) }}"
+                ),
+            ),
+        ),
+        (
+            "macro-by-a-metavariable",
+            E0404,
+            total(
+                sum,
+                &format!("{call} macro_rules! own {{ ($m:ident) => {{ $m!() }}; }} own!(call)"),
+            ),
+        ),
+        (
+            "macro-defined-again",
+            None,
+            total(
+                sum,
+                &format!("{call} {{ macro_rules! call {{ () => {{ 3 }}; }} call!() }}"),
+            ),
+        ),
+        (
+            "macro-after-the-block-that-defines-it-again",
+            E0404,
+            total(
+                sum,
+                &format!(
+                    "{call} {{ macro_rules! call {{ () => {{ 3 }}; }} let _: usize = call!(); }} call!()"
+                ),
+            ),
+        ),
+        (
+            "macro-that-defines-another",
+            E0404,
+            total(
+                sum,
+                "macro_rules! def { () => { macro_rules! made { () => { sum() }; } }; } def!(); made!()",
+            ),
+        ),
+        (
+            "macro-after-its-block",
+            E0404,
+            total(
+                "macro_rules! buf { () => { vec![1].len() }; }",
+                "{ macro_rules! buf { () => { 3 }; } let _: usize = buf!(); } buf!()",
+            ),
+        ),
+        (
+            "call-before-the-let-in-tokens",
+            E0404,
+            total(
+                &format!("{id}\n{sum}"),
+                "id! { let a = sum(); let sum = 1usize; let r = a + sum; } r",
+            ),
+        ),
+        (
+            "members-of-an-impl-in-tokens",
+            E0404,
+            total(
+                &format!("{id}\n{sum}"),
+                "id! { struct S; impl S { fn sum() -> usize { 3 } fn go() -> usize { sum() } } let r = S::go() + S::sum(); } r",
+            ),
+        ),
+    ];
+    let cases: Vec<(&str, Option<&str>, &str)> = cases
+        .iter()
+        .map(|(name, refused, src)| (*name, *refused, src.as_str()))
+        .collect();
+    assert_all(&cases);
+}
+
+#[test]
+fn an_allocation_in_a_macro_of_a_body_is_reported_once() {
+    let body =
+        "macro_rules! buf { () => { vec![1].len() }; } { fn f() {} f(); buf!(); } buf!() + buf!()";
+    let of_module = "macro_rules! made { () => { vec![1].len() }; }";
+    let through =
+        "macro_rules! buf { () => { made!() }; } { fn f() {} f(); buf!(); } buf!() + buf!()";
+    for (name, module, body) in [("once", "", body), ("once-through", of_module, through)] {
+        let src = format!("{module}\n#[no_alloc] fn t() -> usize {{ {body} }}\nfn main() {{}}\n");
+        let (_, output, codes) = check(name, &src);
+        assert_eq!(codes, ["E0404"], "{name}: {output}");
+    }
 }
 
 #[test]

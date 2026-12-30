@@ -22,7 +22,7 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use proc_macro2::TokenStream;
+use proc_macro2::{Group, TokenStream, TokenTree};
 use quote::ToTokens;
 use syn::parse::Parser;
 use syn::spanned::Spanned;
@@ -153,16 +153,47 @@ pub fn nested(cfg_ranges: &CfgRanges) -> impl Iterator<Item = (&Range<usize>, &P
     })
 }
 
+fn excluded_ranges(cfg_ranges: &CfgRanges, cfg: &KnownCfg) -> Vec<Range<usize>> {
+    let excluded = cfg_ranges.iter().filter(|(_, pred)| cfg.excludes(pred));
+    excluded.map(|(range, _)| range.clone()).collect()
+}
+
+/// The tokens without those in the ranges `excluded` of their text. `read` are the tokens of that
+/// text: the same ones, in which each has its position in the text. Those kept have the spans that
+/// they had, which tell where in the program they are from.
+fn without_tokens(
+    tokens: &TokenStream,
+    read: &TokenStream,
+    excluded: &[Range<usize>],
+) -> TokenStream {
+    let kept = tokens.clone().into_iter().zip(read.clone());
+    let kept = kept.filter_map(|(token, read)| {
+        let at = read.span().byte_range().start;
+        if excluded.iter().any(|range| range.contains(&at)) {
+            return None;
+        }
+        Some(match (token, read) {
+            (TokenTree::Group(group), TokenTree::Group(read)) => {
+                let inside = without_tokens(&group.stream(), &read.stream(), excluded);
+                let mut own = Group::new(group.delimiter(), inside);
+                own.set_span(group.span());
+                TokenTree::Group(own)
+            }
+            (token, _) => token,
+        })
+    });
+    kept.collect()
+}
+
 /// The text with blanks in place of the ranges that `cfg` excludes (`None`: it excludes none).
 fn without_excluded(text: &str, cfg_ranges: &CfgRanges, cfg: &KnownCfg) -> Option<String> {
-    let mut excluded = cfg_ranges
-        .iter()
-        .filter(|(_, pred)| cfg.excludes(pred))
-        .peekable();
-    excluded.peek()?;
+    let excluded = excluded_ranges(cfg_ranges, cfg);
+    if excluded.is_empty() {
+        return None;
+    }
     let mut out = text.as_bytes().to_vec();
-    for (range, _) in excluded {
-        out[range.clone()].fill(b' ');
+    for range in excluded {
+        out[range].fill(b' ');
     }
     // A range starts and ends on a character boundary.
     Some(String::from_utf8_lossy(&out).into_owned())
@@ -209,12 +240,17 @@ pub fn strip_statements(
         cfg_ranges = self::cfg_ranges(&text, |collector| collector.visit_block(&body.block));
     }
     let preds = nested(&cfg_ranges).map(|(_, _, pred)| pred).collect();
-    let stripped = cfg.and_then(|cfg| without_excluded(&text, &cfg_ranges, cfg));
-    let code = match stripped {
-        Some(stripped) => stripped
+    let excluded = cfg.map_or_else(Vec::new, |cfg| excluded_ranges(&cfg_ranges, cfg));
+    let code = if excluded.is_empty() {
+        tokens.clone()
+    } else {
+        let read = text
             .parse::<TokenStream>()
-            .map_err(|error| anyhow::anyhow!("{error}"))?,
-        None => tokens.clone(),
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let Some(TokenTree::Group(read)) = read.into_iter().next() else {
+            anyhow::bail!("the expansion has no tokens");
+        };
+        without_tokens(tokens, &read.stream(), &excluded)
     };
     Ok(Statements { code, preds })
 }

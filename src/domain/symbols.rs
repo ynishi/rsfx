@@ -30,7 +30,7 @@ use crate::domain::std_effects::{
 use crate::domain::types::{COLLECTED, ITERATOR, ReturnTypes, is_container, is_primitive};
 
 /// The module a type was declared in, as far as it is known. Two types may have the same name.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub enum Home {
     #[default]
     Unknown,
@@ -41,6 +41,9 @@ pub enum Home {
     Bound(Vec<String>),
     /// In this module of the program, under this name.
     Own { module: String, name: String },
+    /// In a function body: the name of a type or a trait, and the position of its declaration there.
+    /// A body may declare several of one name, each in a block of its own.
+    Body { name: String, at: usize },
     /// In another crate.
     Outside,
 }
@@ -132,8 +135,8 @@ impl Ty {
         Self::named(UNKNOWN)
     }
 
-    /// A type declared in a function body. Which one is not recorded, but it is no type of a module
-    /// or of the standard library, whatever its name.
+    /// A type declared in a function body: no type of a module or of the standard library, whatever
+    /// its name. Its `home` is [`Home::Body`] if it is known which one it is.
     pub fn local() -> Self {
         Self::named(LOCAL)
     }
@@ -3039,11 +3042,6 @@ impl Symbols {
         self.macros.code_of_call(call)
     }
 
-    /// Whether a call in a body may lead to a `cfg` ([`Macros::may_reach_cfg`]).
-    pub fn may_reach_cfg(&self, call: &BodyCall<'_>) -> bool {
-        self.macros.may_reach_cfg(call)
-    }
-
     fn scan(
         &self,
         tokens: TokenStream,
@@ -3898,7 +3896,7 @@ pub fn names_of_expr(path: &syn::ExprPath) -> Vec<String> {
 }
 
 /// Whether it is an `impl<T> Trait for T`, or for a reference to `T`.
-fn is_for_any_type(block: &syn::ItemImpl) -> bool {
+pub fn is_for_any_type(block: &syn::ItemImpl) -> bool {
     let owner = Ty::of(&block.self_ty).name;
     let mut params = block.generics.type_params();
     block.trait_.is_some() && params.any(|param| param.ident == owner)

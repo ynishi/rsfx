@@ -54,7 +54,7 @@ struct Owner {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameUse {
     /// It refers to a variable or a parameter.
-    Variable,
+    Variable(Certainty),
     /// A pattern binds it.
     Binding,
     /// The name of a named argument of a macro: `width` in `format!("{width}", width = 3)`.
@@ -68,6 +68,26 @@ pub enum Certainty {
     /// It is among tokens after a `let`, a `for` or a `|` in the arguments of a macro that are no
     /// expressions. A call of it may still be of a function.
     Guessed,
+}
+
+impl Certainty {
+    /// Whether the name is to be read as the variable, where it is called or not.
+    pub fn is_variable(self, is_called: bool) -> bool {
+        match self {
+            Self::Certain => true,
+            Self::Guessed => !is_called,
+        }
+    }
+}
+
+impl NameUse {
+    /// How certain it is that the name refers to no item.
+    pub fn certainty(self) -> Certainty {
+        match self {
+            Self::Variable(certainty) => certainty,
+            Self::Binding | Self::Label => Certainty::Certain,
+        }
+    }
 }
 
 /// Variables by name.
@@ -91,6 +111,14 @@ pub struct BodyTypes {
 }
 
 impl BodyTypes {
+    /// Those of a text of which nothing but these names is known.
+    pub fn of_names(names: BTreeMap<usize, NameUse>) -> Self {
+        Self {
+            names,
+            ..Self::default()
+        }
+    }
+
     pub fn expr(&self, span: Span) -> Option<&Ty> {
         self.exprs.get(&at(span))
     }
@@ -427,7 +455,7 @@ impl Inferrer<'_> {
     fn variable(&mut self, path: &syn::ExprPath) -> Option<usize> {
         let name = path.path.get_ident()?;
         let at = self.var_named(&name.to_string())?;
-        self.record(name, NameUse::Variable);
+        self.record(name, NameUse::Variable(self.vars[at].certainty));
         Some(at)
     }
 
@@ -745,7 +773,9 @@ impl Inferrer<'_> {
             syn::Item::Trait(item) => {
                 let bounds = self.bounds.clone();
                 self.add_bounds(&item.generics);
-                let of = Ty::local();
+                let name = item.ident.to_string();
+                let of = Ty::named(&name).at(Home::Written(vec![name]));
+                let of = self.scopes.resolve_type(of, None);
                 let owner = Owner {
                     name: of.name,
                     home: of.home,
@@ -899,10 +929,8 @@ impl Inferrer<'_> {
                     let is_called = matches!(tokens.get(at + 1), Some(TokenTree::Group(args)) if args.delimiter() == Delimiter::Parenthesis);
                     let var = self.var_named(&name.to_string());
                     let certainty = var.map(|var| self.vars[var].certainty);
-                    if certainty == Some(Certainty::Certain)
-                        || certainty == Some(Certainty::Guessed) && !is_called
-                    {
-                        self.record(name, NameUse::Variable);
+                    if let Some(certainty) = certainty.filter(|one| one.is_variable(is_called)) {
+                        self.record(name, NameUse::Variable(certainty));
                     }
                 }
                 _ => {}
@@ -1236,7 +1264,7 @@ impl Inferrer<'_> {
         let names = names_of_expr(path);
         if let [name] = names.as_slice()
             && let Some(var) = self.var_named(name)
-            && self.vars[var].certainty == Certainty::Certain
+            && self.vars[var].certainty.is_variable(true)
         {
             self.variable(path);
             return None;
