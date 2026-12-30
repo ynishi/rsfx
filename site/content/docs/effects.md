@@ -19,6 +19,23 @@ Effect sets can be named with `type Policy = { ... };` to define reusable domain
 
 The marks (`mut`, `[1]`, `(Open -> Committed)`) are written at the effects in the alias, and not where the alias is used: the name of an alias takes none, in a `with`, in another alias or in `#[allow_effects(..)]` (`E0103`).
 
+## Items of an `extern` block
+
+A call of a `fn` of an `extern` block that stands in a module asks for `Ffi`, and a use of a `static` of one for `Static`. It is the same with `safe` before it, which speaks of memory safety and of nothing else that the function may do:
+
+```rust
+unsafe extern "C" {
+    safe fn abs(n: i32) -> i32;
+    safe static environ: usize;
+}
+
+fn distance(n: i32) -> i32 with { Ffi } { abs(n) }
+
+fn variables() -> usize with { Static } { environ }
+```
+
+No effect is asked for by the items of an `extern` block that stands in the body of a function, or that a macro makes.
+
 ## `impl` methods and higher-order closures
 
 Effect propagation works across inherent `impl` methods and closures marked with `with ||`:

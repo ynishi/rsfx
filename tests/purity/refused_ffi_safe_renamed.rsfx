@@ -1,0 +1,5 @@
+// refused: E0101
+mod c { unsafe extern "C" { pub safe fn abs(n: i32) -> i32; } }
+use c::abs as magnitude;
+fn distance(n: i32) -> i32 with {} { magnitude(n) }
+fn main() {}

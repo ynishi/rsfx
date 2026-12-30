@@ -1221,3 +1221,74 @@ fn a_head_that_cannot_be_read_is_said_once_under_two_lists() {
         assert_eq!(times, 1, "{said}");
     }
 }
+
+const FOREIGN: &str = r#"
+mod low {
+    pub struct T;
+    pub struct U;
+    pub struct V;
+    pub struct W;
+}
+
+#[deps()]
+mod app {
+    unsafe extern "C" {
+        pub safe fn take(t: crate::low::T); // SAID
+        pub safe fn give() -> crate::low::U; // SAID
+        pub safe static SEEN: crate::low::V; // SAID
+        pub unsafe static KEPT: crate::low::W; // SAID
+    }
+}
+
+fn main() {}
+"#;
+
+#[test]
+fn the_types_of_safe_and_unsafe_foreign_items_are_held() {
+    check("foreign-types", FOREIGN);
+}
+
+#[test]
+fn an_argument_of_a_foreign_fn_that_a_cfg_takes_out_is_not_said() {
+    for (name, item) in [
+        ("foreign-cfg", "pub fn go(#[cfg(any())] t: crate::low::T);"),
+        (
+            "foreign-cfg-safe",
+            "pub safe fn go(#[cfg(any())] t: crate::low::T);",
+        ),
+    ] {
+        let src = format!(
+            "mod low {{ pub struct T; }}\n\n#[deps()]\nmod app {{\n    unsafe extern \"C\" {{ {item} }}\n}}\n\nfn main() {{}}\n"
+        );
+        check(name, &src);
+    }
+}
+
+#[test]
+fn what_a_foreign_fn_names_its_arguments_holds_in_it_alone() {
+    for (name, item) in [
+        ("foreign-argument", "pub fn go(f: i32);"),
+        ("foreign-argument-safe", "pub safe fn go(f: i32);"),
+    ] {
+        let src = format!(
+            "mod low {{ pub fn f() {{}} }}\n\nuse low::f;\n\n#[deps()]\nmod app {{\n    use super::*;\n    unsafe extern \"C\" {{ {item} }}\n    pub fn a() {{ f(); }} // SAID\n}}\n\nfn main() {{}}\n"
+        );
+        check(name, &src);
+    }
+}
+
+#[test]
+fn a_safe_fn_is_seen_where_its_visibility_says() {
+    // Here `rustc` has its own say on a name that cannot be seen: only `E0402` is asked about.
+    for (name, vis, said_at) in [
+        ("foreign-seen-super", "pub(super)", vec![]),
+        ("foreign-seen-pub", "pub", vec![13]),
+    ] {
+        let src = format!(
+            "mod a {{\n    pub mod low {{\n        unsafe extern \"C\" {{\n            {vis} safe fn f();\n        }}\n    }}\n}}\n\nuse a::low::*;\n\n#[deps()]\nmod app {{\n    pub fn g() with {{ Ffi }} {{ crate::f(); }}\n}}\n\nfn main() {{}}\n"
+        );
+        let dir = write_files(name, &[("main.rsfx", src.as_str())]);
+        let (_, said) = rsfx(&dir, &["check", "main.rsfx"]);
+        assert_eq!(lines_of(&said, "E0402"), said_at, "{vis}: {said}");
+    }
+}

@@ -28,6 +28,7 @@ use syn::visit::{self, Visit};
 use crate::domain::ast::{Diagnostic, FnDecl, ImplBlock, Item, Program, Span};
 use crate::domain::body::parse_body;
 use crate::domain::cfg::{On, Pred, attrs_of};
+use crate::domain::symbols::foreign_item;
 
 /// The pieces of a text that are there only where something holds.
 pub type Marked = Vec<(Range<usize>, Pred)>;
@@ -57,6 +58,11 @@ impl Pieces<'_> {
 macro_rules! noted {
     ($($visit:ident($node:ident, $in_list:literal);)*) => {
         impl<'ast> Visit<'ast> for Pieces<'_> {
+            fn visit_foreign_item(&mut self, node: &'ast syn::ForeignItem) {
+                self.note(node, false);
+                visit::visit_foreign_item(self, &foreign_item(node));
+            }
+
             $(fn $visit(&mut self, node: &'ast syn::$node) {
                 self.note(node, $in_list);
                 visit::$visit(self, node);
@@ -69,7 +75,6 @@ noted! {
     visit_item(Item, false);
     visit_impl_item(ImplItem, false);
     visit_trait_item(TraitItem, false);
-    visit_foreign_item(ForeignItem, false);
     visit_stmt(Stmt, false);
     visit_expr(Expr, true);
     visit_arm(Arm, true);

@@ -484,8 +484,6 @@ pub struct Symbols {
     items: HashMap<(String, String), String>,
     /// The functions of `extern "C" { .. }`, with the module they are in.
     foreign: Vec<(String, String)>,
-    /// What is `safe` there, which `syn` does not read. Only [`Self::is_called`] asks for it.
-    foreign_safe: BTreeSet<(String, String)>,
     /// [`Program::taken`].
     taken: BTreeMap<Effect, String>,
 }
@@ -1002,7 +1000,7 @@ impl Symbols {
                 syn::Item::Use(item) => self.import_all(module, &item.tree, &item.vis),
                 syn::Item::ForeignMod(item) => {
                     for item in &item.items {
-                        match item {
+                        match &*foreign_item(item) {
                             syn::ForeignItem::Fn(item) => {
                                 let name = item.sig.ident.to_string();
                                 let seen_in = seen_in(&item.vis, module);
@@ -1015,18 +1013,6 @@ impl Symbols {
                                 self.note_item(module, name.clone(), seen_in);
                                 let key = (module.to_string(), name);
                                 self.written_statics.insert(key, None);
-                            }
-                            syn::ForeignItem::Verbatim(item) => {
-                                let name = safe_name(item);
-                                if let Some(name) = &name {
-                                    // `syn` does not read its visibility: a `pub` stands first.
-                                    let first = item.clone().into_iter().next();
-                                    let is_pub = matches!(first, Some(TokenTree::Ident(word)) if word == "pub");
-                                    let seen_in = if is_pub { "" } else { module };
-                                    self.note_item(module, name.clone(), seen_in.to_string());
-                                }
-                                let key = name.map(|name| (module.to_string(), name));
-                                self.foreign_safe.extend(key);
                             }
                             _ => {}
                         }
@@ -2922,7 +2908,6 @@ impl Symbols {
                     || self.fns.iter().any(is_function)
                     || self.is_constant(std::slice::from_ref(found))
                     || self.foreign.contains(&key)
-                    || self.foreign_safe.contains(&key)
             }
             _ => self
                 .variant_among(std::slice::from_ref(found), None)
@@ -3583,17 +3568,25 @@ fn closure_type_params_of(generics: &syn::Generics) -> BTreeSet<String> {
     set
 }
 
-/// The name of a `safe fn` or a `safe static` of an `extern "C" { .. }`.
-pub fn safe_name(item: &TokenStream) -> Option<String> {
-    let mut tokens = item.clone().into_iter();
-    tokens.find(
-        |token| matches!(token, TokenTree::Ident(word) if word == "fn" || word == "static"),
-    )?;
-    let mut names = tokens.filter_map(|token| match token {
-        TokenTree::Ident(name) if name != "mut" => Some(name.to_string()),
-        _ => None,
-    });
-    names.next()
+/// An item of an `extern "C" { .. }` as if no `safe` or `unsafe` stood before it: `syn` leaves
+/// those with a `safe`, and a `static` with an `unsafe`, unread.
+pub fn foreign_item(item: &syn::ForeignItem) -> Cow<'_, syn::ForeignItem> {
+    let syn::ForeignItem::Verbatim(tokens) = item else {
+        return Cow::Borrowed(item);
+    };
+    let mut tokens: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    // The first of these words: it stands before any name, and those of an attribute or of a
+    // `pub(in ..)` are in a group.
+    let qualifier = |token: &TokenTree| matches!(token, TokenTree::Ident(word) if word == "safe" || word == "unsafe");
+    let Some(at) = tokens.iter().position(qualifier) else {
+        return Cow::Borrowed(item);
+    };
+    tokens.remove(at);
+    // What is still not read is what `rustc` refuses, such as a function with a body.
+    match syn::parse2::<syn::ForeignItem>(tokens.into_iter().collect()) {
+        Ok(syn::ForeignItem::Verbatim(_)) | Err(_) => Cow::Borrowed(item),
+        Ok(read) => Cow::Owned(read),
+    }
 }
 
 pub fn params_of(func: &FnDecl) -> Params {
@@ -3631,8 +3624,55 @@ pub fn params_of(func: &FnDecl) -> Params {
 
 #[cfg(test)]
 mod tests {
-    use super::{Imports, Last, Reach, Symbols};
+    use quote::ToTokens;
+
+    use super::{Imports, Last, Reach, Symbols, foreign_item};
     use crate::domain::parser::parse_program;
+
+    #[test]
+    fn a_foreign_item_is_read_as_without_its_safe_or_unsafe() {
+        // Its kind, name, visibility and number of attributes; `None` where it is not read.
+        let read = |text: &str| {
+            let item: syn::ForeignItem = syn::parse_str(text).unwrap();
+            match &*foreign_item(&item) {
+                syn::ForeignItem::Fn(item) => Some((
+                    "fn",
+                    item.sig.ident.to_string(),
+                    item.vis.to_token_stream().to_string(),
+                    item.attrs.len(),
+                )),
+                syn::ForeignItem::Static(item) => Some((
+                    "static",
+                    item.ident.to_string(),
+                    item.vis.to_token_stream().to_string(),
+                    item.attrs.len(),
+                )),
+                _ => None,
+            }
+        };
+        for (written, without) in [
+            ("fn f(n: i32) -> i32;", "fn f(n: i32) -> i32;"),
+            ("static S: i32;", "static S: i32;"),
+            ("safe fn f();", "fn f();"),
+            ("safe static S: i32;", "static S: i32;"),
+            ("safe static mut S: i32;", "static mut S: i32;"),
+            ("unsafe static S: i32;", "static S: i32;"),
+            ("pub(crate) safe fn f();", "pub(crate) fn f();"),
+            ("pub(super) safe fn f();", "pub(super) fn f();"),
+            (
+                "/// Doc.\n#[link_name = \"g\"]\nsafe fn f();",
+                "/// Doc.\n#[link_name = \"g\"]\nfn f();",
+            ),
+            ("safe fn safe();", "fn safe();"),
+            ("safe fn r#move();", "fn r#move();"),
+            ("safe fn many(n: i32, ...);", "fn many(n: i32, ...);"),
+        ] {
+            let expected = read(without);
+            assert!(expected.is_some(), "{without}");
+            assert_eq!(read(written), expected, "{written}");
+        }
+        assert_eq!(read("safe fn f() {}"), None);
+    }
 
     const PROGRAM: &str = r#"
 mod low {

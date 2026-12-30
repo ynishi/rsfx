@@ -24,7 +24,7 @@ use crate::domain::cfg_ways::{Doubt, Why};
 use crate::domain::flow;
 use crate::domain::std_effects::is_prelude;
 use crate::domain::symbols::{
-    Callee, Imports, NamesThere, Placed, Symbols, Ty, is_std, names_of, submodule,
+    Callee, Imports, NamesThere, Placed, Symbols, Ty, foreign_item, is_std, names_of, submodule,
 };
 use crate::domain::types;
 
@@ -468,6 +468,10 @@ impl<'ast> Visit<'ast> for Names {
         visit::visit_path(self, path);
     }
 
+    fn visit_foreign_item(&mut self, item: &'ast syn::ForeignItem) {
+        visit::visit_foreign_item(self, &foreign_item(item));
+    }
+
     fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
         let mut uses = Imports::default();
         uses.add(&item.tree, &mut Vec::new());
@@ -575,6 +579,19 @@ mod tests {
             (
                 "fn f() { #[cfg(a)] let n = 1; g(n) }\nfn g(n: u8) {}".to_string(),
                 "n",
+            ),
+            // A `safe fn` is a name, and its head names types, as of one without `safe`.
+            (
+                "#[cfg(a)] unsafe extern \"C\" { safe fn far(); }\nfn f() { far() }".to_string(),
+                "far",
+            ),
+            (
+                "#[cfg(a)] struct T;\nunsafe extern \"C\" { fn go(t: T); }".to_string(),
+                "T",
+            ),
+            (
+                "#[cfg(a)] struct T;\nunsafe extern \"C\" { safe fn go(t: T); }".to_string(),
+                "T",
             ),
         ] {
             assert_eq!(without_a(&text).as_deref(), Some(name), "{text}");

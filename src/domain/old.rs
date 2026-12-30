@@ -43,7 +43,7 @@ use syn::visit::Visit;
 use crate::domain::ast::{ContractKind, FnDecl, Item, Misused, Old, Olds, Program};
 use crate::domain::flow::{Matches, macro_args, matches_args, names_shown};
 use crate::domain::macros::expanded;
-use crate::domain::symbols::{Symbols, params_of, safe_name, submodule};
+use crate::domain::symbols::{Symbols, foreign_item, params_of, submodule};
 use crate::domain::verus_lower::names;
 
 /// Tells what the `old(..)`s of every contract stand for. Once, on the whole program, when the names
@@ -203,10 +203,7 @@ impl<'ast> Visit<'ast> for Bound {
     }
 
     fn visit_foreign_item(&mut self, item: &'ast syn::ForeignItem) {
-        if let syn::ForeignItem::Verbatim(item) = item {
-            self.items.extend(safe_name(item));
-        }
-        syn::visit::visit_foreign_item(self, item);
+        syn::visit::visit_foreign_item(self, &foreign_item(item));
     }
 
     fn visit_foreign_item_static(&mut self, item: &'ast syn::ForeignItemStatic) {

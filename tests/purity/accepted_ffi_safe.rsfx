@@ -1,0 +1,8 @@
+// accepted
+unsafe extern "C" {
+    safe fn abs(n: i32) -> i32;
+    safe static environ: usize;
+}
+fn distance(n: i32) -> i32 with { Ffi } { abs(n) }
+fn read() -> usize with { Static } { environ }
+fn main() {}
