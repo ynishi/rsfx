@@ -1,0 +1,4 @@
+// refused: E0101
+macro_rules! id { ($($t:tt)*) => { $($t)* }; }
+fn f(n: i32) -> i32 with {} { unsafe extern "C" { safe fn abs(n: i32) -> i32; } id!(abs(n)) }
+fn main() {}

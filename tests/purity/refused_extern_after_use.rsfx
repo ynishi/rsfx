@@ -1,0 +1,3 @@
+// refused: E0101
+fn f(n: i32) -> i32 with {} { let r = abs(n); unsafe extern "C" { safe fn abs(n: i32) -> i32; } r }
+fn main() {}

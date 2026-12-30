@@ -34,7 +34,7 @@ fn distance(n: i32) -> i32 with { Ffi } { abs(n) }
 fn variables() -> usize with { Static } { environ }
 ```
 
-The items of an `extern` block inside a function body require no effect.
+The same applies to an `extern` block inside a function body: a name that a block declares is known in all of that block and only there, and hides an item of that name outside it. What a function in a body does, in a `mod` or not, counts for the function around it.
 
 ## Macro expansion
 

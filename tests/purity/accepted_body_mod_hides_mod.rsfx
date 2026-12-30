@@ -1,0 +1,4 @@
+// accepted
+mod c { unsafe extern "C" { pub safe fn abs(n: i32) -> i32; } }
+fn f(n: i32) -> i32 with {} { mod c { pub fn abs(n: i32) -> i32 { n } } c::abs(n) }
+fn main() {}

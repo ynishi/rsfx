@@ -1,0 +1,4 @@
+// accepted
+static mut N: u32 = 0;
+fn f() -> u32 with {} { mod c { pub static N: u32 = 1; } c::N }
+fn main() {}

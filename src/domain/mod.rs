@@ -30,6 +30,7 @@ pub mod pattern;
 pub mod pbt_lower;
 pub mod reach;
 pub mod rule_scope;
+pub mod scopes;
 pub mod seal_fields;
 pub mod spent;
 pub mod std_effects;

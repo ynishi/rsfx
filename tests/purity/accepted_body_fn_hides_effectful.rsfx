@@ -1,0 +1,4 @@
+// accepted
+fn now() -> u32 with { Clock } { let _ = std::time::Instant::now(); 1 }
+fn f() -> u32 with {} { fn now() -> u32 { 2 } now() }
+fn main() {}

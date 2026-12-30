@@ -1,0 +1,9 @@
+// accepted
+mod m {
+    pub struct S;
+    impl S { pub fn now() -> u32 with { Clock } { let _ = std::time::Instant::now(); 1 } }
+}
+use m::S;
+fn g() -> u32 with { Clock } { S::now() }
+fn f() -> u32 with {} { struct S; impl S { fn now() -> u32 { 2 } } S::now() }
+fn main() {}

@@ -1,0 +1,6 @@
+// accepted
+#[effect]
+trait Log { fn add(&mut self, n: u32); }
+fn note(n: u32) with { mut Log } { Log::add(n); }
+fn f(n: u32) -> u32 with { mut Log } { fn note(n: u32) -> u32 { n } note(n) }
+fn main() {}

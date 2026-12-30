@@ -23,11 +23,12 @@ use crate::domain::cfg;
 use crate::domain::code::RsfxCode;
 use crate::domain::leaving::{MacroExit, macro_exit};
 use crate::domain::pattern::{field_at, is_irrefutable, is_plain, is_rest};
+use crate::domain::scopes::{LocalItem, Namespace, Scopes};
 use crate::domain::spent::{Destructured, Step, Use};
 use crate::domain::std_effects::{io_function, outside, outside_effect, static_effect};
 use crate::domain::symbols::{
-    ARRAY, Callee, FnSig, Found, Hidden, Imports, Open, Placed, Receiver, Shadowing, Symbols, Ty,
-    any_of, is_console_macro, names_of, names_of_expr, params_of, static_type, thread_locals,
+    ARRAY, Callee, FnSig, Found, Hidden, Open, Placed, Receiver, Shadowing, Symbols, Ty, any_of,
+    is_console_macro, names_of, names_of_expr, params_of, thread_locals,
 };
 use crate::domain::types::{
     self, BodyTypes, Copies, copies, inserted_type_args, is_container, is_inserting, is_iterator,
@@ -87,8 +88,7 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
         unrestricted: placed.handles.is_some(),
         in_async: false,
         lowered: placed.lowered,
-        local_uses: Vec::new(),
-        local_statics: Vec::new(),
+        scopes: Scopes::new(symbols, &placed.module),
         local_macros: BTreeMap::new(),
         state: State::start(func),
         loops: Vec::new(),
@@ -363,11 +363,8 @@ struct Walk<'a> {
     in_async: bool,
     /// Whether rsfx lowers the function: then each capability it uses must be a parameter.
     lowered: bool,
-    /// The `use`s of the enclosing blocks, the innermost last.
-    local_uses: Vec<Imports>,
-    /// The `static`s and `const`s of the enclosing blocks, the innermost last, each with whether it
-    /// is mutable state.
-    local_statics: Vec<HashMap<String, bool>>,
+    /// The items and `use`s of the enclosing blocks and `mod`s of the body.
+    scopes: Scopes<'a>,
     /// The token streams of the body's `macro_rules!`, to find the effects they may use.
     local_macros: BTreeMap<String, TokenStream>,
     state: State,
@@ -413,6 +410,8 @@ struct InnerFn {
     base: usize,
     /// The index of its frame in [`Walk::frames`].
     frame: usize,
+    /// The number of scopes around it: those of its body come after them.
+    depth: usize,
     /// Its parameters, with their types where these are known.
     params: Vec<(String, Option<Ty>)>,
 }
@@ -1040,7 +1039,7 @@ impl Walk<'_> {
             return Some(owner);
         }
         // Through an alias (`use m::Q as R`).
-        let named = self.type_named(&self.expand(&names_of(path)))?;
+        let named = self.type_named(&self.expand(&names_of(path), Namespace::Type))?;
         Some(named.name).filter(|name| self.symbols.is_struct(name))
     }
 
@@ -1333,11 +1332,16 @@ impl Walk<'_> {
             return Meaning::Binds;
         }
         let text = name.ident.to_string();
-        let found = self.expand(std::slice::from_ref(&text));
+        let (found, local) = self.value_named(std::slice::from_ref(&text));
+        // Of the items of a body, a function is the one a pattern may bind the name of anew.
+        let is_local_value = matches!(
+            local,
+            Some(LocalItem::Const | LocalItem::Static { .. } | LocalItem::Type)
+        );
         let is_value = text == "None"
+            || is_local_value
             || self.is_unit_struct(name)
             || self.symbols.is_constant(&found)
-            || self.local_statics.iter().any(|all| all.contains_key(&text))
             || self.variant_named(&found).is_some();
         if is_value {
             Meaning::Value
@@ -1583,7 +1587,9 @@ impl Walk<'_> {
 
     /// What a name refers to at the current position (`None`: no variable or parameter).
     fn root(&self, name: &str) -> Option<Root<'_>> {
+        // An item of a block entered since the variable was bound hides it.
         let var = self.var(name);
+        let var = var.filter(|var| !self.scopes.hides_variable(name, *var));
         let Some(inner) = self.inner_fns.last() else {
             return var.map(Root::Var);
         };
@@ -1591,7 +1597,7 @@ impl Walk<'_> {
             return Some(Root::Var(var));
         }
         let (_, ty) = inner.params.iter().rev().find(|(one, _)| one == name)?;
-        Some(Root::Param(inner, ty.as_ref()))
+        (!self.scopes.hides_since(name, inner.depth)).then_some(Root::Param(inner, ty.as_ref()))
     }
 
     /// The variable a name refers to at the current position (`None`: no variable, as for a
@@ -1973,7 +1979,7 @@ impl Walk<'_> {
             Pat::Or(cases) => return cases.cases.iter().find_map(|case| self.struct_of(case)),
             _ => return None,
         };
-        self.type_named(&self.expand(&names_of(path)))
+        self.type_named(&self.expand(&names_of(path), Namespace::Type))
     }
 
     /// Whether a struct pattern destructures the struct, not just binds the value or ignores it.
@@ -1990,58 +1996,21 @@ impl Walk<'_> {
 
     // ---- names ----
 
-    /// The items a path may resolve to, through the `use`s of the enclosing blocks and of the
-    /// module.
-    fn expand(&self, names: &[String]) -> Vec<Found> {
-        let mut names = names.to_vec();
-        for uses in self.local_uses.iter().rev() {
-            if let Some(target) = names.first().and_then(|first| uses.names.get(first)) {
-                names.splice(..1, target.iter().cloned());
-            }
-        }
-        let mut found = self.symbols.expand(&names, self.module);
-        for glob in self.local_uses.iter().flat_map(|uses| &uses.globs) {
-            found.extend(self.symbols.expand_glob(glob, &names, self.module));
-        }
-        found
+    /// The items of the modules, or of another crate, that a path may resolve to: none if an item
+    /// of the body has the name.
+    fn expand(&self, names: &[String], namespace: Namespace) -> Vec<Found> {
+        self.scopes.resolve(names, namespace).parts().0
     }
 
-    /// Whether a path names a mutable-state `static`.
-    fn names_state(&self, names: &[String], found: &[Found]) -> bool {
-        let local = match names {
-            [name] => self
-                .local_statics
-                .iter()
-                .rev()
-                .find_map(|all| all.get(name)),
-            _ => None,
-        };
-        local
-            .copied()
-            .unwrap_or_else(|| self.symbols.names_state(found))
+    /// What a path names as a value: the candidates outside of the body, or the item of the body.
+    fn value_named(&self, names: &[String]) -> (Vec<Found>, Option<LocalItem>) {
+        self.scopes.resolve(names, Namespace::Value).parts()
     }
 
-    /// The `static`s and `const`s of a block: they are in scope in the whole block.
-    fn statics_of(&self, block: &syn::Block) -> HashMap<String, bool> {
-        let mut all = HashMap::new();
-        let mut add = |item: &syn::ItemStatic| {
-            let changes = self.symbols.is_state(static_type(item), self.module);
-            all.insert(item.ident.to_string(), changes);
-        };
-        let mut consts = Vec::new();
-        for stmt in &block.stmts {
-            match stmt {
-                Stmt::Item(syn::Item::Static(item)) => add(item),
-                Stmt::Item(syn::Item::Const(item)) => consts.push(item.ident.to_string()),
-                Stmt::Item(syn::Item::Macro(item)) => {
-                    thread_locals(&item.mac).iter().for_each(&mut add)
-                }
-                Stmt::Macro(stmt) => thread_locals(&stmt.mac).iter().for_each(&mut add),
-                _ => {}
-            }
-        }
-        all.extend(consts.into_iter().map(|name| (name, false)));
-        all
+    /// Whether what [`Self::value_named`] gave is a mutable-state `static`.
+    fn names_state(&self, found: &[Found], local: Option<&LocalItem>) -> bool {
+        matches!(local, Some(LocalItem::Static { is_state: true }))
+            || self.symbols.names_state(found)
     }
 
     fn ty(&self, ty: &syn::Type) -> Ty {
@@ -2507,16 +2476,21 @@ impl Walk<'_> {
     /// The effect that a path in value position names.
     fn capability_named(&self, path: &syn::ExprPath) -> Option<(String, Effect)> {
         let names = names_of_expr(path);
-        if names.len() == 1 && self.root(&names[0]).is_some() {
+        if names.len() == 1
+            && (self.root(&names[0]).is_some() || self.value_named(&names).1.is_some())
+        {
             return None;
         }
-        self.expand(&names).iter().find_map(|found| {
-            let name = found.path.last()?;
-            let effect = self.effect_named(name)?;
-            let is_type = self.symbols.types.contains(name);
-            (!is_type || self.symbols.is_port_struct(effect))
-                .then(|| (name.clone(), effect.clone()))
-        })
+        // An effect is a trait or a struct.
+        self.expand(&names, Namespace::Type)
+            .iter()
+            .find_map(|found| {
+                let name = found.path.last()?;
+                let effect = self.effect_named(name)?;
+                let is_type = self.symbols.types.contains(name);
+                (!is_type || self.symbols.is_port_struct(effect))
+                    .then(|| (name.clone(), effect.clone()))
+            })
     }
 
     /// The name of the parameter that holds the capability for `effect`.
@@ -2813,15 +2787,9 @@ impl Walk<'_> {
 
     /// `tail`: the block's value is the function's return value.
     fn block(&mut self, block: &syn::Block, tail: bool) -> Option<Ty> {
-        let mut uses = Imports::default();
-        for stmt in &block.stmts {
-            if let Stmt::Item(syn::Item::Use(item)) = stmt {
-                uses.add(&item.tree, &mut Vec::new());
-            }
-        }
-        self.local_uses.push(uses);
+        self.scopes.enter_block(block, self.state.vars.len());
         let value = self.statements(block, tail);
-        self.local_uses.pop();
+        self.scopes.leave();
         value
     }
 
@@ -2839,7 +2807,6 @@ impl Walk<'_> {
             true => Frame::Bare,
             false => Frame::Block { base, statement: 0 },
         });
-        self.local_statics.push(self.statics_of(block));
         let mut value = None;
         let mut yielded = false;
         for (idx, stmt) in block.stmts.iter().enumerate() {
@@ -2873,7 +2840,6 @@ impl Walk<'_> {
                 Stmt::Item(item) => self.inner_item(item),
             }
         }
-        self.local_statics.pop();
         self.frames.pop();
         if tail && !yielded {
             self.exit(false);
@@ -2900,7 +2866,8 @@ impl Walk<'_> {
             }
             syn::Item::Impl(item) => {
                 handler = item.trait_.as_ref().is_some_and(|(_, path, _)| {
-                    self.expand(&names_of(path)).iter().any(|found| {
+                    let traits = self.expand(&names_of(path), Namespace::Type);
+                    traits.iter().any(|found| {
                         let name = found.path.last();
                         name.is_some_and(|name| self.symbols.effects.contains_key(name))
                     })
@@ -2921,6 +2888,18 @@ impl Walk<'_> {
                     }
                 }
             }
+            syn::Item::Mod(item) => {
+                if let Some((_, items)) = &item.content {
+                    // A `macro_rules!` of a `mod` ends with it.
+                    let macros = self.local_macros.clone();
+                    self.scopes.enter_module(items, self.state.vars.len());
+                    for item in items {
+                        self.inner_item(item);
+                    }
+                    self.scopes.leave();
+                    self.local_macros = macros;
+                }
+            }
             _ => {}
         }
         let was_unrestricted = self.unrestricted;
@@ -2932,6 +2911,7 @@ impl Walk<'_> {
                 let inner = InnerFn {
                     base: walk.state.vars.len(),
                     frame: walk.frames.len(),
+                    depth: walk.scopes.depth(),
                     params: walk.params_in(sig, owner),
                 };
                 walk.inner_fns.push(inner);
@@ -3040,7 +3020,10 @@ impl Walk<'_> {
 
     fn is_unit_struct(&self, name: &syn::PatIdent) -> bool {
         let names = [name.ident.to_string()];
-        is_plain(name) && self.symbols.is_unit_struct(&self.expand(&names))
+        is_plain(name)
+            && self
+                .symbols
+                .is_unit_struct(&self.expand(&names, Namespace::Value))
     }
 
     /// Binds the names of a pattern that matched the value of type `ty` at `place`. A pattern that
@@ -3214,7 +3197,7 @@ impl Walk<'_> {
         if let Some(whole) = whole.filter(|whole| self.symbols.has_variant(&whole.name, &last)) {
             return format!("{}::{last}", whole.name);
         }
-        if let Some(variant) = self.variant_named(&self.expand(&names)) {
+        if let Some(variant) = self.variant_named(&self.expand(&names, Namespace::Value)) {
             return variant;
         }
         match self.owner {
@@ -3820,7 +3803,7 @@ impl Walk<'_> {
                 let ty = if owner.contains("::") {
                     Some(Ty::named(&owner))
                 } else {
-                    self.type_named(&self.expand(&names_of(&literal.path)))
+                    self.type_named(&self.expand(&names_of(&literal.path), Namespace::Type))
                 };
                 let ty = ty.map(|ty| self.constructed(ty));
                 let holds_ports = ty.as_ref().is_some_and(|ty| ty.is_constructed);
@@ -3922,16 +3905,21 @@ impl Walk<'_> {
         {
             return (self.state.vars[idx].ty.clone(), Place::Var(idx));
         }
-        let found = self.expand(&names);
+        let (found, local) = self.value_named(&names);
         let line = self.line(path.span());
         let callee = names.join("::");
-        if self.names_state(&names, &found) {
+        if self.names_state(&found, local.as_ref()) {
             self.use_static(&callee, line);
             return (None, Place::Temp);
         }
         // A function passed as a value is called by the receiver: this function needs its effects.
         let symbols = self.symbols;
-        match symbols.function(&found, self.owner) {
+        let foreign = matches!(local, Some(LocalItem::Foreign))
+            .then(|| Symbols::foreign_sig(self.module, &callee));
+        let target = foreign
+            .as_ref()
+            .map_or_else(|| symbols.function(&found, self.owner), Callee::Known);
+        match target {
             Callee::Known(sig) => {
                 for spec in sig.effects.specs() {
                     self.require(&spec.effect, spec.is_mut, "function", &callee, line);
@@ -4135,7 +4123,7 @@ impl Walk<'_> {
 
         // `Effect::op(..)`: a call on the capability.
         let symbols = self.symbols;
-        let found = self.expand(&names);
+        let (found, local) = self.value_named(&names);
         let effect = found
             .iter()
             .filter(|_| names.len() >= 2)
@@ -4197,7 +4185,12 @@ impl Walk<'_> {
             return Some(Ty::with(wrapper, vec![inner]));
         }
 
-        match symbols.function(&found, self.owner) {
+        let foreign = matches!(local, Some(LocalItem::Foreign))
+            .then(|| Symbols::foreign_sig(self.module, &callee));
+        let target = foreign
+            .as_ref()
+            .map_or_else(|| symbols.function(&found, self.owner), Callee::Known);
+        match target {
             Callee::Std(effect) => {
                 self.args(&call.args, None);
                 self.call_std(&effect, &callee, line);
@@ -4632,8 +4625,8 @@ impl Walk<'_> {
         // A longer path names a macro in a module, not a macro of the body.
         let local = self.local_macros.get(&name).filter(|_| path.len() == 1);
         let own = match local {
-            Some(tokens) => Some(self.symbols.hidden_in(tokens.clone(), self.module)),
-            None => self.symbols.hidden_in_macro(&path, self.module),
+            Some(tokens) => Some(self.symbols.hidden_in(tokens.clone(), &self.scopes)),
+            None => self.symbols.hidden_in_macro(&path, &self.scopes),
         };
         if let Some(hidden) = own {
             self.hidden(&name, hidden, line);
@@ -4667,9 +4660,11 @@ impl Walk<'_> {
             for text in args.iter().filter_map(text_of) {
                 for shown in names_in_format(&text) {
                     let names = [shown];
-                    if self.root(&names[0]).is_none()
-                        && self.names_state(&names, &self.expand(&names))
-                    {
+                    if self.root(&names[0]).is_some() {
+                        continue;
+                    }
+                    let (found, local) = self.value_named(&names);
+                    if self.names_state(&found, local.as_ref()) {
                         self.use_static(&names[0], line);
                     }
                 }
@@ -4735,7 +4730,7 @@ impl Walk<'_> {
     /// A macro whose arguments are not Rust expressions: it must contain nothing that the checks
     /// track.
     fn opaque_macro(&mut self, name: &str, mac: &syn::Macro, line: usize) {
-        let mut hidden = self.symbols.hidden_in(mac.tokens.clone(), self.module);
+        let mut hidden = self.symbols.hidden_in(mac.tokens.clone(), &self.scopes);
         let mut names = Vec::new();
         idents(mac.tokens.clone(), &mut names);
         let linear = names.into_iter().find(|name| {
@@ -4743,25 +4738,23 @@ impl Walk<'_> {
                 .is_some_and(|idx| self.state.vars[idx].holds != Holds::Nothing)
         });
         hidden.needs_capability = hidden.needs_capability.or(linear);
-        let mut declared = HashMap::new();
-        for item in thread_locals(mac) {
-            declared.insert(item.ident.to_string(), false);
-        }
-        self.local_statics.push(declared);
+        // A mutable `static` of the body may stand where the scan of paths does not look, such as
+        // after `..`. The names of a `thread_local!` here are declarations, not uses.
+        let declared: Vec<String> = thread_locals(mac)
+            .iter()
+            .map(|item| item.ident.to_string())
+            .collect();
         let mut names = Vec::new();
         idents(mac.tokens.clone(), &mut names);
         for name in names {
-            if self
-                .local_statics
-                .iter()
-                .rev()
-                .find_map(|all| all.get(&name))
-                == Some(&true)
-            {
+            if declared.contains(&name) {
+                continue;
+            }
+            let (_, local) = self.value_named(&[name]);
+            if matches!(local, Some(LocalItem::Static { is_state: true })) {
                 hidden.effects.insert(static_effect());
             }
         }
-        self.local_statics.pop();
         self.hidden(name, hidden, line);
     }
 

@@ -22,6 +22,7 @@ use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
 use crate::domain::effect_names::declared_as;
 use crate::domain::macros::{Expanded, Macros, expanded};
+use crate::domain::scopes::{LocalItem, Namespace, Scopes};
 use crate::domain::std_effects::{
     is_cell, outside_effect, static_effect, std_effect, std_method_effect,
 };
@@ -842,25 +843,30 @@ impl Symbols {
                 });
             }
         }
-        // The body of a foreign function is unknown; a call of it has the `Ffi` effect.
         for (module, name) in &symbols.foreign {
-            let mut effects = EffectSet::empty();
-            effects.insert_mut(ImplicitEffect::Ffi.into(), false);
-            fns.push(FnSig {
-                module: module.clone(),
-                owner: None,
-                name: name.clone(),
-                receiver: Receiver::None,
-                effects,
-                ret: None,
-                full_ret: None,
-                given: EffectSet::empty(),
-                open: Open::new(),
-                handler: false,
-            });
+            fns.push(Self::foreign_sig(module, name));
         }
         symbols.fns = fns;
         symbols
+    }
+
+    /// The signature of a function of an `extern` block: its body is unknown, so a call of it has
+    /// the `Ffi` effect.
+    pub fn foreign_sig(module: &str, name: &str) -> FnSig {
+        let mut effects = EffectSet::empty();
+        effects.insert_mut(ImplicitEffect::Ffi.into(), false);
+        FnSig {
+            module: module.to_string(),
+            owner: None,
+            name: name.to_string(),
+            receiver: Receiver::None,
+            effects,
+            ret: None,
+            full_ret: None,
+            given: EffectSet::empty(),
+            open: Open::new(),
+            handler: false,
+        }
     }
 
     fn collect_names(&mut self, program: &Program, module: &str, within: Option<&str>) {
@@ -1728,6 +1734,38 @@ impl Symbols {
     /// latter, and it is not resolved here.
     pub fn expand_glob(&self, glob: &[String], path: &[String], module: &str) -> Vec<Found> {
         self.resolve_cached(Some(glob), path, module)
+    }
+
+    /// Whether a `use ..::*` written in `module` does import a name, given the candidates that
+    /// [`Self::expand_glob`] has for it: an item of the program, or what a `use` names there.
+    /// `None`: it may import it from another crate, which rsfx does not read. `or_module`: whether
+    /// a `mod` of that name counts, as where a type is named.
+    pub fn glob_imports(&self, found: &[Found], module: &str, or_module: bool) -> Option<bool> {
+        let is_seen = |of: &str, name: &String| {
+            let seen_in = self.items.get(&(of.to_string(), name.clone()));
+            seen_in.is_some_and(|seen_in| is_within(module, seen_in))
+        };
+        let mut all_read = true;
+        for one in found {
+            if one.by_use {
+                return Some(true);
+            }
+            match one.path.as_slice() {
+                [name] => {
+                    let is_module = || self.modules.contains_key(&submodule(&one.module, name));
+                    if is_seen(&one.module, name) || (or_module && is_module()) {
+                        return Some(true);
+                    }
+                }
+                [of, variant] if self.items.contains_key(&(one.module.clone(), of.clone())) => {
+                    if self.has_variant(of, variant) {
+                        return Some(true);
+                    }
+                }
+                _ => all_read = false,
+            }
+        }
+        all_read.then_some(false)
     }
 
     /// The same as [`Self::expand`], but stops at the first `type Name = ..;` along the path.
@@ -2743,21 +2781,22 @@ impl Symbols {
         effects
     }
 
-    /// The effects that the tokens of a macro may have, as far as their names show.
-    pub fn hidden_in(&self, tokens: TokenStream, module: &str) -> Hidden {
+    /// The effects that the tokens of a macro may have, as far as their names show. `scopes`: those
+    /// of the place of the call, where the names are looked up.
+    pub fn hidden_in(&self, tokens: TokenStream, scopes: &Scopes<'_>) -> Hidden {
         let mut hidden = Hidden::default();
-        self.scan(tokens, module, &mut BTreeSet::new(), &mut hidden);
+        self.scan(tokens, scopes, &mut BTreeSet::new(), &mut hidden);
         hidden
     }
 
-    /// The same as [`Self::hidden_in`], for a `macro_rules!` of the program that `path` names in
-    /// `module` (`None`: there is none of that name). Its names are resolved in `module`, as rustc
-    /// resolves them.
-    pub fn hidden_in_macro(&self, path: &[String], module: &str) -> Option<Hidden> {
-        let tokens = self.macro_rules(path, module)?;
+    /// The same as [`Self::hidden_in`], for a `macro_rules!` of the program that `path` names there
+    /// (`None`: there is none of that name). An item that it names is looked up at the call, as
+    /// rustc does; `$crate::` leads to the modules.
+    pub fn hidden_in_macro(&self, path: &[String], scopes: &Scopes<'_>) -> Option<Hidden> {
+        let tokens = self.macro_rules(path, scopes.module())?;
         let mut hidden = Hidden::default();
         let mut seen = BTreeSet::from([path.to_vec()]);
-        self.scan(tokens.clone(), module, &mut seen, &mut hidden);
+        self.scan(tokens.clone(), scopes, &mut seen, &mut hidden);
         Some(hidden)
     }
 
@@ -2775,7 +2814,7 @@ impl Symbols {
     fn scan(
         &self,
         tokens: TokenStream,
-        module: &str,
+        scopes: &Scopes<'_>,
         seen: &mut BTreeSet<Vec<String>>,
         hidden: &mut Hidden,
     ) {
@@ -2785,7 +2824,7 @@ impl Symbols {
         while at < tokens.len() {
             let first = match &tokens[at] {
                 TokenTree::Group(group) => {
-                    self.scan(group.stream(), module, seen, hidden);
+                    self.scan(group.stream(), scopes, seen, hidden);
                     at += 1;
                     continue;
                 }
@@ -2820,30 +2859,36 @@ impl Symbols {
             } else if punct(at, '!') && !punct(at + 1, '=') {
                 if is_console_macro(&last) {
                     hidden.effects.insert(Effect::Console);
-                } else if let Some(tokens) = self.macro_rules(&path, module)
+                } else if let Some(tokens) = self.macro_rules(&path, scopes.module())
                     && seen.insert(path)
                 {
-                    self.scan(tokens.clone(), module, seen, hidden);
+                    self.scan(tokens.clone(), scopes, seen, hidden);
                 }
             } else {
-                self.scan_path(&path, module, hidden);
+                self.scan_path(&path, scopes, hidden);
             }
         }
     }
 
-    fn scan_path(&self, path: &[String], module: &str, hidden: &mut Hidden) {
-        let found = self.expand(path, module);
+    fn scan_path(&self, path: &[String], scopes: &Scopes<'_>, hidden: &mut Hidden) {
+        let (found, local) = scopes.resolve(path, Namespace::Value).parts();
         let names_effect = found.iter().any(|found| {
             found
                 .path
                 .iter()
                 .any(|name| self.effects.contains_key(name))
         });
-        if self.names_state(&found) {
+        let is_local_state = matches!(local, Some(LocalItem::Static { is_state: true }));
+        if is_local_state || self.names_state(&found) {
             hidden.effects.insert(static_effect());
         }
         let mut needs = names_effect;
-        match self.function(&found, None) {
+        let foreign = matches!(local, Some(LocalItem::Foreign))
+            .then(|| Self::foreign_sig(scopes.module(), &path.join("::")));
+        let callee = foreign
+            .as_ref()
+            .map_or_else(|| self.function(&found, None), Callee::Known);
+        match callee {
             Callee::Std(effect) => {
                 hidden.effects.insert(effect);
             }

@@ -1,0 +1,9 @@
+// refused: E0101
+fn f(n: i32) -> i32 with {} {
+    mod c {
+        unsafe extern "C" { safe fn abs(n: i32) -> i32; }
+        pub fn g(n: i32) -> i32 { abs(n) }
+    }
+    c::g(n)
+}
+fn main() {}

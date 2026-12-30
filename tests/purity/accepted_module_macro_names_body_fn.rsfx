@@ -1,0 +1,5 @@
+// accepted
+unsafe extern "C" { safe fn abs(n: i32) -> i32; }
+macro_rules! m { () => { abs(-1) } }
+fn f() -> i32 with {} { fn abs(n: i32) -> i32 { n } m!() }
+fn main() {}
