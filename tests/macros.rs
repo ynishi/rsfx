@@ -826,6 +826,61 @@ fn main() {}
 }
 
 #[test]
+fn of_more_calls_among_the_members_of_a_block_each_is_put_in_its_own_place() {
+    said_at(
+        "in-trait-two-calls",
+        r#"
+macro_rules! m { ($n:ident) => { fn $n() -> u32 { 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 } }; }
+trait Say {
+    m!(one);
+    m!(two);
+    fn loud() {
+        println!("x"); // SAID
+    }
+    m!(three);
+}
+fn main() {}
+"#,
+        "E0101",
+    );
+}
+
+#[test]
+fn what_is_said_of_a_made_method_names_the_macro() {
+    let said = said_at(
+        "in-impl-named",
+        r#"
+struct S;
+macro_rules! m { () => { fn say() { println!("x"); } }; }
+impl S {
+    m!(); // SAID
+    fn n(&self) -> u32 ensures result == 1 { 1 }
+}
+fn main() {}
+"#,
+        "E0101",
+    );
+    assert!(said.contains(" (in what `m!` makes)"), "{said}");
+}
+
+#[test]
+fn a_path_does_not_lead_to_a_macro_of_the_body() {
+    said_at(
+        "path-over-local",
+        r#"
+mod a { macro_rules! say { () => { println!("x") }; } pub(crate) use say; }
+fn f() with {} {
+    macro_rules! say { () => { () }; }
+    say!();
+    crate::a::say!(); // SAID
+}
+fn main() {}
+"#,
+        "E0101",
+    );
+}
+
+#[test]
 fn what_is_made_among_members_is_held_to_no_alloc_and_to_the_foreign_effect() {
     said_at(
         "in-impl-allocates",
