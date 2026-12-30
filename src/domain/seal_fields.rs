@@ -250,7 +250,7 @@ fn check_code(
         symbols,
         module: &placed.module,
         owner_home: &placed.owner_home,
-        reading: types::infer_types(placed, &uses, symbols, returns),
+        reading: types::infer_types(placed, symbols, returns),
         uses,
         line_of: Lines::Of(func.span.line),
         subject: if placed.nameless {

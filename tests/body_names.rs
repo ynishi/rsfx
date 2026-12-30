@@ -547,6 +547,20 @@ impl<T> Mk for T { fn mk(&self) -> usize { vec![1].len() } }
 fn go(a: usize, b: usize) -> usize { a + b }
 #[no_alloc] fn t(sum: usize) -> usize requires go(1, sum) > 0 { sum }",
         ),
+        // The two types have one name, at one position of the contract and of the body.
+        (
+            "type-in-a-contract-and-in-the-body",
+            E0404,
+            "trait Mk { fn mk(&self) -> usize { vec![1].len() } }
+#[no_alloc] fn t(n: usize) -> usize requires ({ struct S; impl Mk for S {} S.mk() }) <= n
+{ ({ struct S; impl S { fn mk(&self) -> usize { 3 } } S.mk() }) + n }",
+        ),
+        (
+            "type-in-the-body-as-in-a-contract",
+            None,
+            "#[no_alloc] fn t(n: usize) -> usize requires ({ struct S; impl S { fn mk(&self) -> usize { 3 } } S.mk() }) <= n
+{ ({ struct S; impl S { fn mk(&self) -> usize { 3 } } S.mk() }) + n }",
+        ),
     ]);
 }
 
@@ -868,6 +882,393 @@ mod classifier { use super::ast::Attr; pub fn len(a: &Attr) -> usize { a.text.le
             let (ok, output, codes) = check(&format!("{name}-{place}"), &src);
             assert!(!ok, "{name} in a {place}: {output}");
             assert_eq!(codes, [code], "{name} in a {place}: {output}");
+        }
+    }
+}
+
+/// The type of a value is known from the expression that makes it, so its methods are not mistaken
+/// for those of another type with the same names.
+#[test]
+fn a_value_of_a_type_of_the_body_has_the_methods_of_that_type() {
+    let e0408 = Some("E0408");
+    let tick = "mod m { pub struct M; impl M { pub fn tick(&self) -> usize { vec![1].len() } } }";
+    let hot = |body: &str| format!("{tick}\n#[no_alloc] fn hot() -> usize {{ {body} }}");
+    let own = "fn tick(&self) -> usize { 1 }";
+    let works = "fn tick(&self) -> usize { vec![1].len() }";
+    let make = "trait Mk { fn mk(&self) { let _ = vec![1]; } }
+macro_rules! one { () => {{ struct Label; impl Label { fn mk(&self) {} } fn f(l: &Label) { l.mk(); } f(&Label); }}; }
+macro_rules! two { () => {{ struct Label; impl Mk for Label {} fn f(l: &Label) { l.mk(); } f(&Label); }}; }";
+    let cases = [
+        (
+            "made-unit",
+            None,
+            hot(&format!("struct S; impl S {{ {own} }} let s = S; s.tick()")),
+        ),
+        (
+            "made-unit-works",
+            E0404,
+            hot(&format!(
+                "struct S; impl S {{ {works} }} let s = S; s.tick()"
+            )),
+        ),
+        (
+            "made-struct",
+            None,
+            hot(&format!(
+                "struct S {{ n: u8 }} impl S {{ {own} }} let s = S {{ n: 1 }}; s.tick()"
+            )),
+        ),
+        (
+            "made-tuple",
+            None,
+            hot(&format!(
+                "struct S(u8); impl S {{ {own} }} let s = S(1); s.tick()"
+            )),
+        ),
+        (
+            "made-by-a-constructor-as-value",
+            None,
+            hot(&format!(
+                "struct S(u8); impl S {{ {own} }} Some(1).map(S).map_or(0, |s| s.tick())"
+            )),
+        ),
+        (
+            "made-variants",
+            None,
+            hot(&format!(
+                "enum E {{ A, B(u8), C {{ n: u8 }} }} impl E {{ {own} }} use E::*; let (a, b, c, d) = (E::A, E::B(1), E::C {{ n: 1 }}, A); a.tick() + b.tick() + c.tick() + d.tick()"
+            )),
+        ),
+        (
+            "made-self",
+            None,
+            hot(&format!(
+                "enum E {{ A, B }} impl E {{ {own} fn go() -> usize {{ let e = Self::A; e.tick() }} }} let _ = E::B; E::go()"
+            )),
+        ),
+        (
+            "made-in-a-mod-and-by-an-alias",
+            None,
+            hot(&format!(
+                "mod c {{ pub struct S {{ pub n: u8 }} impl S {{ pub {own} }} }} type T = c::S; let (a, b) = (c::S {{ n: 1 }}, T {{ n: 1 }}); a.tick() + b.tick()"
+            )),
+        ),
+        (
+            "made-and-out-of-its-block",
+            None,
+            hot(&format!(
+                "let s = {{ struct S; impl S {{ {own} }} S }}; s.tick()"
+            )),
+        ),
+        (
+            "made-effect",
+            None,
+            "static mut N: u32 = 0;
+struct M; impl M { fn tick(&self) with { Static } { unsafe { N += 1; } } }
+fn f() { struct L; impl L { fn tick(&self) {} } let l = L; l.tick(); }"
+                .to_string(),
+        ),
+        (
+            "made-ok",
+            None,
+            "#[no_swallow] fn f() -> usize { struct S { n: usize } impl S { fn ok(self) -> usize { self.n } } let s = S { n: 1 }; s.ok() }"
+                .to_string(),
+        ),
+        (
+            "made-result",
+            e0408,
+            "#[no_swallow] fn f(r: Result<u8, u8>) -> Option<u8> { struct S { r: Result<u8, u8> } let s = S { r }; s.r.ok() }"
+                .to_string(),
+        ),
+        // The two types have one name, at one position of the code of two macros.
+        (
+            "made-in-two-pieces",
+            E0404,
+            format!("{make}\n#[no_alloc] fn hot() {{ one!(); two!(); }}"),
+        ),
+        (
+            "made-in-one-piece",
+            None,
+            format!("{make}\n#[no_alloc] fn hot() {{ one!(); }}"),
+        ),
+    ];
+    let cases: Vec<(&str, Option<&str>, &str)> = cases
+        .iter()
+        .map(|(name, refused, src)| (*name, *refused, src.as_str()))
+        .collect();
+    assert_all(&cases);
+}
+
+/// A method that a type of the body does not have is that of its `Deref` target, and no other one
+/// of the name.
+#[test]
+fn a_method_behind_a_deref_of_a_type_of_the_body_is_that_of_the_target() {
+    let (e0101, e0105) = (Some("E0101"), Some("E0105"));
+    // `M::tick` has an effect, and `Calm::tick` has none.
+    let src = |module: &str, body: &str| {
+        format!(
+            "static mut N: u32 = 0;
+struct M;
+impl M {{ fn tick(&self) with {{ Static }} {{ unsafe {{ N += 1; }} }} }}
+struct Calm;
+impl Calm {{ fn tick(&self) with {{}} {{}} }}
+{module}
+fn f() with {{}} {{ {body} }}"
+        )
+    };
+    let deref_as = |of_trait: &str, ty: &str, target: &str| {
+        format!(
+            "struct {ty}({target}); impl {of_trait} for {ty} {{ type Target = {target}; fn deref(&self) -> &{target} {{ &self.0 }} }}"
+        )
+    };
+    let deref = |ty: &str, target: &str| deref_as("std::ops::Deref", ty, target);
+    let to_m = deref("L", "M");
+    let to_calm = deref("L", "Calm");
+    let own_trait = "trait Deref { type Target; fn deref(&self) -> &Self::Target; }";
+    let of_use = deref_as("Deref", "L", "M");
+    // Only the trait of the standard library gives `L` the methods of its target.
+    let of_both = "struct L(M, Calm); impl Deref for L { type Target = M; fn deref(&self) -> &M { &self.0 } } impl std::ops::Deref for L { type Target = Calm; fn deref(&self) -> &Calm { &self.1 } }";
+    let generic = "struct W<T>(T); impl<T> std::ops::Deref for W<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }";
+    let cases = [
+        (
+            "deref-made",
+            e0101,
+            src("", &format!("{to_m} let l = L(M); l.tick();")),
+        ),
+        (
+            "deref-noted",
+            e0101,
+            src("", &format!("{to_m} let l: L = L(M); l.tick();")),
+        ),
+        (
+            "deref-made-to-one-without-effect",
+            None,
+            src("", &format!("{to_calm} let l = L(Calm); l.tick();")),
+        ),
+        (
+            "deref-noted-to-one-without-effect",
+            None,
+            src("", &format!("{to_calm} let l: L = L(Calm); l.tick();")),
+        ),
+        (
+            "deref-beside-an-own-method",
+            None,
+            src(
+                "",
+                &format!("{to_m} impl L {{ fn tick(&self) {{}} }} let l = L(M); l.tick();"),
+            ),
+        ),
+        (
+            "deref-beside-an-own-function-that-is-no-method",
+            e0101,
+            src(
+                "",
+                &format!("{to_m} impl L {{ fn tick() {{}} }} L::tick(); let l = L(M); l.tick();"),
+            ),
+        ),
+        (
+            "deref-beside-a-default-method-of-the-module",
+            None,
+            src(
+                "trait Tick { fn tick(&self) {} }",
+                &format!("{to_m} impl Tick for L {{}} let l = L(M); l.tick();"),
+            ),
+        ),
+        (
+            "deref-to-another-type-of-the-body",
+            None,
+            src(
+                "",
+                &format!(
+                    "struct K; impl K {{ fn tick(&self) {{}} }} {} let l = L(K); l.tick();",
+                    deref("L", "K")
+                ),
+            ),
+        ),
+        (
+            "deref-twice",
+            e0101,
+            src(
+                "",
+                &format!(
+                    "{} {} let l = L(K(M)); l.tick();",
+                    deref("K", "M"),
+                    deref("L", "K")
+                ),
+            ),
+        ),
+        (
+            "deref-twice-to-one-without-effect",
+            None,
+            src(
+                "",
+                &format!(
+                    "{} {} let l = L(K(Calm)); l.tick();",
+                    deref("K", "Calm"),
+                    deref("L", "K")
+                ),
+            ),
+        ),
+        (
+            "deref-by-a-use",
+            e0101,
+            src(
+                "use std::ops::Deref;",
+                &format!("{of_use} let l = L(M); l.tick();"),
+            ),
+        ),
+        (
+            "deref-by-a-use-of-the-body",
+            e0101,
+            src(
+                "",
+                &format!(
+                    "use std::ops::Deref as D; {} let l = L(M); l.tick();",
+                    deref_as("D", "L", "M")
+                ),
+            ),
+        ),
+        (
+            "deref-of-an-own-trait-of-the-body",
+            None,
+            src(
+                "",
+                &format!("{own_trait} {of_both} let l = L(M, Calm); l.tick();"),
+            ),
+        ),
+        (
+            "deref-of-an-own-trait-of-the-module",
+            None,
+            src(
+                own_trait,
+                &format!("{of_both} let l = L(M, Calm); l.tick();"),
+            ),
+        ),
+        (
+            "deref-to-a-type-argument",
+            e0101,
+            src("", &format!("{generic} let w: W<M> = W(M); w.tick();")),
+        ),
+        (
+            "deref-to-a-type-argument-without-effect",
+            None,
+            src(
+                "",
+                &format!("{generic} let w: W<Calm> = W(Calm); w.tick();"),
+            ),
+        ),
+        // It is not known which type has the method, so it may be any of the name.
+        (
+            "deref-in-the-module-behind-one-in-the-body",
+            e0105,
+            src(
+                &deref("K", "M"),
+                &format!("{} let l: L = L(K(M)); l.tick();", deref("L", "K")),
+            ),
+        ),
+        (
+            "deref-to-a-type-argument-that-is-not-known",
+            e0105,
+            src("", &format!("{generic} let w = W(M); w.tick();")),
+        ),
+        (
+            "alias-of-a-reference",
+            e0105,
+            src("", "type R<'a> = &'a M; let r: R = &M; r.tick();"),
+        ),
+        (
+            "deref-in-the-code-of-a-macro",
+            e0101,
+            src(
+                "macro_rules! id { ($($t:tt)*) => { $($t)* }; }",
+                &format!("{to_m} let l = L(M); id! {{ l.tick(); }}"),
+            ),
+        ),
+        (
+            "deref-in-the-code-of-a-macro-to-one-without-effect",
+            None,
+            src(
+                "macro_rules! id { ($($t:tt)*) => { $($t)* }; }",
+                &format!("{to_calm} let l = L(Calm); id! {{ l.tick(); }}"),
+            ),
+        ),
+    ];
+    let cases: Vec<(&str, Option<&str>, &str)> = cases
+        .iter()
+        .map(|(name, refused, src)| (*name, *refused, src.as_str()))
+        .collect();
+    assert_all(&cases);
+}
+
+/// A type annotation adds nothing to an expression that makes a value.
+#[test]
+fn a_made_value_is_checked_as_with_an_annotation() {
+    let seal = "#[seal_fields(Acc::sum)]
+mod m { pub struct Acc { pub sum: u8 } }";
+    let effect = "static mut N: u32 = 0;
+struct M; impl M { fn tick(&self) with { Static } { unsafe { N += 1; } } }";
+    // `NOTE` is the annotation, or nothing. The codes of a type of a module are known.
+    let cases = [
+        (
+            "effect-of-a-module",
+            Some("E0101"),
+            format!("{effect}\nfn f() with {{}} {{ let s NOTE = M; s.tick(); }}"),
+            ": M",
+        ),
+        (
+            "effect",
+            None,
+            format!(
+                "{effect}\nfn f() with {{}} {{ struct S; impl S {{ fn tick(&self) {{ unsafe {{ N += 1; }} }} }} let s NOTE = S; s.tick(); }}"
+            ),
+            ": S",
+        ),
+        (
+            "swallow",
+            None,
+            "#[no_swallow] fn f() { struct S(u8); impl S { fn go(&self) -> Result<u8, u8> { Ok(1) } } let s NOTE = S(1); let _ = s.go(); let _ = s.go().ok(); }"
+                .to_string(),
+            ": S",
+        ),
+        (
+            "wildcard-of-a-module",
+            Some("E0410"),
+            "enum E { A, B }
+#[no_wildcard_match] fn f() -> u8 { let e NOTE = E::A; match e { E::A => 1, _ => 2 } }"
+                .to_string(),
+            ": E",
+        ),
+        (
+            "wildcard",
+            None,
+            "#[no_wildcard_match] fn f() -> u8 { enum E { A, B } let e NOTE = E::A; match e { E::A => 1, _ => 2 } }"
+                .to_string(),
+            ": E",
+        ),
+        (
+            "seal-of-a-module",
+            Some("E0412"),
+            format!("{seal}\nfn f() -> u8 {{ let a NOTE = m::Acc {{ sum: 1 }}; a.sum }}"),
+            ": m::Acc",
+        ),
+        (
+            "seal",
+            None,
+            format!(
+                "{seal}\nfn f() -> u8 {{ struct L {{ sum: u8 }} let a NOTE = L {{ sum: 1 }}; a.sum }}"
+            ),
+            ": L",
+        ),
+    ];
+    for (name, code, src, note) in cases {
+        let codes = |place: &str, note: &str| {
+            let src = format!("{}\nfn main() {{}}\n", src.replace("NOTE", note));
+            check(&format!("note-{name}-{place}"), &src).2
+        };
+        let without = codes("without", "");
+        assert_eq!(without, codes("with", note), "{name}");
+        if let Some(code) = code {
+            assert_eq!(without, [code], "{name}");
         }
     }
 }

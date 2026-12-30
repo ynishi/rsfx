@@ -50,7 +50,7 @@
 //! counts as one that cannot be expanded.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use proc_macro2::{Delimiter, Group, Ident, TokenStream, TokenTree};
@@ -61,8 +61,8 @@ use crate::domain::macros::{
     BodyCall, Called, DEFINITION_LEN, Definition, Expansion, MacroId, Origin, Piece, Source,
     TokenFrom, Written, ends_definitions, local_definition,
 };
-use crate::domain::scopes::{BlockItems, Namespace, Resolved, Scopes};
-use crate::domain::symbols::{Home, Imports, Symbols, Ty, is_for_any_type, names_of};
+use crate::domain::scopes::{BlockItems, Namespace, Resolved, Scopes, TextId};
+use crate::domain::symbols::{Found, Home, Symbols, Ty, is_for_any_type, is_std, names_of};
 use crate::domain::types::{
     BodyTypes, Certainty, GeneratedCode, NameUse, Passed, ReturnTypes, Variable, Within,
     infer_generated,
@@ -152,23 +152,253 @@ pub(crate) fn written(path: Vec<String>) -> Ty {
 
 /// The functions that the `impl`s and the traits of a body declare. Their code is analyzed where it
 /// is written.
-#[derive(Default)]
+///
+/// A method call on a value of a type of the body is resolved as in rustc:
+///
+/// ```text
+/// Members::method(type, name)
+///   1. the body declares it for the type  --> Method::OfBody
+///   2. a trait of a module provides it    --> Method::Provided
+///   3. the type implements `Deref`        --> its `Target`: again from 1 if it is a type of the
+///                                             body, otherwise Method::Of
+///   4. nothing of these                   --> Method::OfBody
+/// ```
+#[derive(Clone, Default)]
 pub(crate) struct Members {
     /// The names of the functions of every `impl`, for a type of which it is not known which one of
     /// the body it is.
     pub(crate) names: BTreeSet<String>,
     /// What each type and each trait of the body has, by its [`Home::Body`].
-    pub(crate) of: HashMap<Home, Declared>,
+    of: HashMap<Home, Declared>,
     /// What every type has: the `impl<T> Trait for T` of the body.
-    pub(crate) of_any: Declared,
+    of_any: Declared,
 }
 
-#[derive(Default)]
-pub(crate) struct Declared {
-    pub(crate) functions: BTreeSet<String>,
+#[derive(Clone, Default)]
+struct Declared {
+    /// Each with whether it takes `self`: only then is it a method.
+    functions: BTreeMap<String, bool>,
     /// The traits that the type implements, or the supertraits of the trait.
-    pub(crate) traits: Vec<Ty>,
-    pub(crate) is_trait: bool,
+    traits: Vec<Ty>,
+    /// What it dereferences to: several, if it depends on the type arguments or on `#[cfg(..)]`.
+    targets: Vec<Target>,
+    is_trait: bool,
+}
+
+/// The `Target` of an `impl Deref for ..`.
+#[derive(Clone)]
+struct Target {
+    /// Each type parameter of the `impl` in it has the name that [`placeholder`] returns.
+    ty: Ty,
+    /// The type arguments of the type with the `impl`: the placeholder of each that is a type
+    /// parameter, and an empty text for another one.
+    params: Vec<String>,
+}
+
+/// Which function a type of a body has by a name.
+pub(crate) enum Member<T> {
+    /// One that the body declares.
+    InBody,
+    /// What the modules provide.
+    Provided(T),
+    /// None that is known: the type may dereference to another one, for example.
+    Unknown,
+}
+
+/// What a method call on a value of a type of a body refers to.
+pub(crate) enum Method<T> {
+    /// A method that the body declares, or none that is known, such as a derived one.
+    OfBody,
+    /// What the modules provide.
+    Provided(T),
+    /// A method of this type, which the type dereferences to and which is not declared in the body
+    /// ([`Ty::unknown`]: it is not known which type it is).
+    Of(Ty),
+}
+
+/// The maximum number of times that a value is dereferenced for one method call: the default
+/// `recursion_limit` of rustc.
+const MAX_DEREFS: usize = 128;
+
+impl Members {
+    /// Those of a whole body, whose function is in `scopes`.
+    pub(crate) fn of_body(block: &syn::Block, mut scopes: Scopes<'_>) -> Self {
+        let mut members = Self::default();
+        let mut braces = Braces {
+            starts: HashMap::new(),
+            text: &TextId::Written,
+            scopes: &mut scopes,
+            members: &mut members,
+        };
+        braces.visit_block(block);
+        members
+    }
+
+    /// What the type or the trait of the body that is declared at `of` has by a name. If
+    /// `takes_self`, only methods count. `provided` returns what the modules provide by the name for
+    /// a type that implements these traits of theirs, or for a trait with these supertraits (then
+    /// its second argument is true).
+    pub(crate) fn find<T>(
+        &self,
+        of: &Home,
+        name: &str,
+        takes_self: bool,
+        provided: impl FnOnce(&[Ty], bool) -> Option<T>,
+    ) -> Member<T> {
+        let is_trait = self.of.get(of).is_some_and(|own| own.is_trait);
+        let Some(traits) = self.traits_outside(of, name, takes_self, is_trait) else {
+            return Member::InBody;
+        };
+        provided(&traits, is_trait).map_or(Member::Unknown, Member::Provided)
+    }
+
+    /// The method `name` of a value of the type `ty` of the body. `provided` as in [`Self::find`].
+    pub(crate) fn method<T>(
+        &self,
+        ty: &Ty,
+        name: &str,
+        provided: impl Fn(&[Ty], bool) -> Option<T>,
+    ) -> Method<T> {
+        let mut ty = ty.pointee().clone();
+        for _ in 0..MAX_DEREFS {
+            if !ty.is_local() {
+                return Method::Of(ty);
+            }
+            // Such as `type Name<'a> = &'a Other;`.
+            if !matches!(ty.home, Home::Body { .. }) {
+                return Method::Of(Ty::unknown());
+            }
+            match self.find(&ty.home, name, true, &provided) {
+                Member::InBody => return Method::OfBody,
+                Member::Provided(provided) => return Method::Provided(provided),
+                Member::Unknown => {}
+            }
+            let Some(target) = self.target_of(&ty) else {
+                return Method::OfBody;
+            };
+            ty = target.pointee().clone();
+        }
+        Method::Of(Ty::unknown())
+    }
+
+    /// The type that a value of this type of the body dereferences to (`None`: it does not implement
+    /// `Deref`).
+    fn target_of(&self, ty: &Ty) -> Option<Ty> {
+        match self.of.get(&ty.home)?.targets.as_slice() {
+            [] => None,
+            [target] => Some(target.for_value(ty)),
+            _ => Some(Ty::unknown()),
+        }
+    }
+
+    /// The traits of the modules that a type of the body implements, or that are supertraits of a
+    /// trait of the body (`None`: the body declares a function `name` of the type or the trait).
+    fn traits_outside(
+        &self,
+        of: &Home,
+        name: &str,
+        takes_self: bool,
+        is_trait: bool,
+    ) -> Option<Vec<Ty>> {
+        let mut outside = Vec::new();
+        let mut followed = HashSet::new();
+        let first = self.of.get(of).into_iter().chain([&self.of_any]);
+        let mut left: Vec<(&Declared, bool)> = first.map(|one| (one, true)).collect();
+        while let Some((declared, is_first)) = left.pop() {
+            let function = declared.functions.get(name);
+            if function.is_some_and(|is_method| *is_method || !takes_self) {
+                return None;
+            }
+            for one in &declared.traits {
+                let Home::Body { .. } = &one.home else {
+                    // A type has an `impl` of its own for each supertrait of its traits.
+                    if is_first || is_trait {
+                        outside.push(one.clone());
+                    }
+                    continue;
+                };
+                if followed.insert(&one.home) {
+                    left.extend(self.of.get(&one.home).map(|declared| (declared, false)));
+                }
+            }
+        }
+        Some(outside)
+    }
+}
+
+impl Declared {
+    fn add_functions(&mut self, functions: BTreeMap<String, bool>) {
+        for (name, is_method) in functions {
+            *self.functions.entry(name).or_default() |= is_method;
+        }
+    }
+
+    /// Adds a `Target`, unless it is there: the same `impl` may be read more than once.
+    fn add_target(&mut self, target: Target) {
+        let is_same =
+            |held: &Target| held.params == target.params && is_same_type(&held.ty, &target.ty);
+        if !self.targets.iter().any(is_same) {
+            self.targets.push(target);
+        }
+    }
+}
+
+impl Target {
+    /// That of an `impl Deref for ..`, as written.
+    fn of_impl(block: &syn::ItemImpl) -> Self {
+        let params = block.generics.type_params();
+        let params: Vec<String> = params.map(|param| param.ident.to_string()).collect();
+        let written = block.items.iter().find_map(|item| match item {
+            syn::ImplItem::Type(item) if item.ident == "Target" => Some(Ty::full(&item.ty)),
+            _ => None,
+        });
+        let args = Ty::full(&block.self_ty).args.into_iter();
+        Self {
+            ty: with_placeholders(written.unwrap_or_else(Ty::unknown), &params),
+            params: args
+                .map(|arg| match params.contains(&arg.name) {
+                    true => placeholder(&arg.name),
+                    false => String::new(),
+                })
+                .collect(),
+        }
+    }
+
+    fn unknown() -> Self {
+        Self {
+            ty: Ty::unknown(),
+            params: Vec::new(),
+        }
+    }
+
+    /// The type that a value of the type `of` dereferences to.
+    fn for_value(&self, of: &Ty) -> Ty {
+        self.ty.clone().with_args(&self.params, &of.args, true)
+    }
+}
+
+/// The name that stands for a type parameter: that of no type, so that resolving it changes
+/// nothing.
+fn placeholder(param: &str) -> String {
+    format!("{{{param}}}")
+}
+
+fn with_placeholders(mut ty: Ty, params: &[String]) -> Ty {
+    if let Home::Written(path) = &ty.home
+        && let [name] = path.as_slice()
+        && params.contains(name)
+    {
+        let param = Ty::named(&placeholder(name));
+        return if ty.by_ref { param.referenced() } else { param };
+    }
+    let args = ty.args.into_iter();
+    ty.args = args.map(|arg| with_placeholders(arg, params)).collect();
+    ty
+}
+
+/// The name of a function, with whether it takes `self`.
+fn named_function(sig: &syn::Signature) -> (String, bool) {
+    (sig.ident.to_string(), sig.receiver().is_some())
 }
 
 /// Reads the `{`s of a text that have a meaning for names, in its macro calls as well, and what the
@@ -176,6 +406,7 @@ pub(crate) struct Declared {
 struct Braces<'s, 'a> {
     /// Keyed by the position of the `{`.
     starts: HashMap<usize, Brace>,
+    text: &'s TextId,
     /// The scopes around the current place.
     scopes: &'s mut Scopes<'a>,
     members: &'s mut Members,
@@ -184,6 +415,18 @@ struct Braces<'s, 'a> {
 impl Braces<'_, '_> {
     fn resolved(&self, path: &syn::Path) -> Ty {
         self.scopes.resolve_type(written(names_of(path)), None)
+    }
+
+    /// Whether a path of a trait names `Deref` of the standard library.
+    fn is_std_deref(&self, path: &syn::Path) -> bool {
+        let resolved = self.scopes.resolve(&names_of(path), Namespace::Type);
+        let (found, _) = resolved.parts();
+        let is_deref = |one: &Found| match one.path.as_slice() {
+            [root, module, name] => is_std(root) && module == "ops" && name == "Deref",
+            _ => false,
+        };
+        // A trait of the module shadows what a `use ..::*` imports.
+        found.iter().any(is_deref) && !matches!(self.resolved(path).home, Home::Own { .. })
     }
 
     fn add(&mut self, at: syn::token::Brace, brace: Brace) {
@@ -203,7 +446,7 @@ impl Braces<'_, '_> {
 
 impl<'ast> Visit<'ast> for Braces<'_, '_> {
     fn visit_block(&mut self, block: &'ast syn::Block) {
-        let items = BlockItems::of_block(block);
+        let items = BlockItems::of_block(block, self.text);
         self.scopes.enter(&items, 0);
         self.add(block.brace_token, Brace::Scope(items));
         visit::visit_block(self, block);
@@ -214,7 +457,7 @@ impl<'ast> Visit<'ast> for Braces<'_, '_> {
         let Some((brace, items)) = &item.content else {
             return;
         };
-        let items = BlockItems::of_module(items);
+        let items = BlockItems::of_module(items, self.text);
         self.scopes.enter(&items, 0);
         self.add(*brace, Brace::Scope(items));
         visit::visit_item_mod(self, item);
@@ -226,12 +469,21 @@ impl<'ast> Visit<'ast> for Braces<'_, '_> {
         self.add(item.brace_token, Brace::Members(of.clone()));
         let of_trait = item.trait_.as_ref().map(|(_, path, _)| self.resolved(path));
         let functions = item.items.iter().filter_map(|item| match item {
-            syn::ImplItem::Fn(item) => Some(item.sig.ident.to_string()),
+            syn::ImplItem::Fn(item) => Some(named_function(&item.sig)),
             _ => None,
         });
-        let functions: BTreeSet<String> = functions.collect();
-        self.members.names.extend(functions.iter().cloned());
+        let functions: BTreeMap<String, bool> = functions.collect();
+        self.members.names.extend(functions.keys().cloned());
         let of = self.scopes.resolve_type(of, None);
+        let deref = item.trait_.as_ref();
+        let deref = deref.filter(|(_, path, _)| self.is_std_deref(path));
+        let target = deref.map(|_| {
+            let written = Target::of_impl(item);
+            Target {
+                ty: self.scopes.resolve_type(written.ty, Some(&of)),
+                ..written
+            }
+        });
         let declared = if is_for_any_type(item) {
             Some(&mut self.members.of_any)
         } else if let Home::Body { .. } = of.home {
@@ -240,8 +492,11 @@ impl<'ast> Visit<'ast> for Braces<'_, '_> {
             None
         };
         if let Some(declared) = declared {
-            declared.functions.extend(functions);
+            declared.add_functions(functions);
             declared.traits.extend(of_trait);
+            if let Some(target) = target {
+                declared.add_target(target);
+            }
         }
         visit::visit_item_impl(self, item);
     }
@@ -254,15 +509,22 @@ impl<'ast> Visit<'ast> for Braces<'_, '_> {
             _ => None,
         });
         let supertraits: Vec<Ty> = supertraits.collect();
+        let is_deref = item.supertraits.iter().any(|bound| match bound {
+            syn::TypeParamBound::Trait(bound) => self.is_std_deref(&bound.path),
+            _ => false,
+        });
         let functions = item.items.iter().filter_map(|item| match item {
-            syn::TraitItem::Fn(item) => Some(item.sig.ident.to_string()),
+            syn::TraitItem::Fn(item) => Some(named_function(&item.sig)),
             _ => None,
         });
         let of = self.scopes.resolve_type(of, None);
         let declared = self.members.of.entry(of.home).or_default();
         declared.is_trait = true;
-        declared.functions.extend(functions);
+        declared.add_functions(functions.collect());
         declared.traits.extend(supertraits);
+        if is_deref {
+            declared.add_target(Target::unknown());
+        }
         visit::visit_item_trait(self, item);
     }
 
@@ -509,6 +771,8 @@ struct CallSite {
     /// The innermost call that is written in the body.
     place: (usize, usize),
     line: usize,
+    /// The position of the `!` of the call in the body whose expansion is read.
+    bang: usize,
 }
 
 /// What is known around the function bodies of a check.
@@ -516,9 +780,9 @@ struct CallSite {
 pub(crate) struct Environment<'a> {
     pub(crate) symbols: &'a Symbols,
     pub(crate) module: &'a str,
-    /// The `use`s of the body.
-    pub(crate) uses: &'a Imports,
     pub(crate) returns: &'a dyn ReturnTypes,
+    /// What the body declares that the code to read is a part of (empty: the code is a whole body).
+    pub(crate) members: &'a Members,
     /// The position of the `!` of a call in the body that is not to be expanded: that of an item,
     /// which the [expansion of the program](crate::domain::macros::Configured) left as it is.
     pub(crate) unexpanded: Option<usize>,
@@ -600,6 +864,8 @@ struct KnownTypes {
 /// Infers the types in the pieces of an expansion.
 struct PieceTypes<'r> {
     environment: Environment<'r>,
+    /// The position of the `!` of the call in the body.
+    call: usize,
     expansion: &'r Expansion,
     definitions: &'r Definitions,
     cache: &'r TypeCache,
@@ -609,9 +875,9 @@ impl PieceTypes<'_> {
     /// The types in the piece of this number, called in `scopes` with these variables around it.
     fn of(&self, number: usize, scopes: &Scopes<'_>, variables: Vec<Variable>) -> Rc<Inferred> {
         let marks = scopes.marks();
-        let text = format!("{variables:?}");
+        let shown = format!("{variables:?}");
         let is_known =
-            |one: &&KnownTypes| one.piece == number && one.marks == marks && one.variables == text;
+            |one: &&KnownTypes| one.piece == number && one.marks == marks && one.variables == shown;
         if let Some(known) = self.cache.known.borrow().iter().find(is_known) {
             return Rc::clone(&known.inferred);
         }
@@ -625,13 +891,16 @@ impl PieceTypes<'_> {
         self.cache.count.update(|count| count + 1);
         self.cache.depth.update(|depth| depth + 1);
         let within = InPiece { types: self, piece };
+        let text = TextId::Piece {
+            call: self.call,
+            number,
+        };
         let code = GeneratedCode {
             block,
             module: self.environment.module,
-            uses: self.environment.uses,
             owner: defined.owner,
             bounds: defined.bounds,
-            scopes: scopes.clone(),
+            scopes: scopes.clone().in_text(text),
             variables,
             within: &within,
         };
@@ -648,7 +917,7 @@ impl PieceTypes<'_> {
             self.cache.known.borrow_mut().push(KnownTypes {
                 piece: number,
                 marks,
-                variables: text,
+                variables: shown,
                 inferred: Rc::clone(&inferred),
                 _scopes: scopes.items(),
             });
@@ -783,7 +1052,7 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
             generated: vec![false; scopes.depth()],
             scopes,
             bounds,
-            members: Members::default(),
+            members: environment.members.clone(),
             text: Rc::new(Text {
                 id: 0,
                 kind: TextKind::Body,
@@ -807,7 +1076,8 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
     }
 
     /// Reads a function body, a contract, or arguments of a macro call in one of them. `blocks` has
-    /// the syntax tree, or nothing if it cannot be parsed, and `types` those of the whole body.
+    /// the syntax tree, or nothing if it cannot be parsed, and `types` those of the whole body. What
+    /// an earlier text declares is not in it.
     pub(crate) fn read(
         &mut self,
         tokens: TokenStream,
@@ -815,6 +1085,8 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
         types: Rc<BodyTypes>,
         lines: Lines,
     ) {
+        // The types of another text have nothing to do with those of this one.
+        self.members = self.environment.members.clone();
         self.text = self.new_text(TextKind::Body, types, BTreeMap::new(), blocks);
         self.tokens(tokens, lines);
     }
@@ -849,8 +1121,17 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
         blocks: &[syn::Block],
     ) -> Rc<Text> {
         self.ids += 1;
+        let in_text = match (&kind, &self.call) {
+            (TextKind::Piece(_, number), Some(call)) => TextId::Piece {
+                call: call.bang,
+                number: *number,
+            },
+            (TextKind::Rules(definition), _) => TextId::Rules(definition.id().clone()),
+            (TextKind::Body | TextKind::Piece(..), _) => TextId::Written,
+        };
         let mut braces = Braces {
             starts: HashMap::new(),
+            text: &in_text,
             scopes: &mut self.scopes,
             members: &mut self.members,
         };
@@ -919,8 +1200,7 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
                 self.scopes.leave();
             }
             Some(Brace::Members(of)) => {
-                let owner = self.owner.as_ref().map(|owner| owner.name.as_str());
-                let of = self.scopes.resolve_type(of.clone(), owner);
+                let of = self.scopes.resolve_type(of.clone(), self.owner.as_ref());
                 let outer = self.owner.replace(of);
                 self.tokens(group.stream(), lines);
                 self.owner = outer;
@@ -1126,6 +1406,7 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
             args: Rc::new(args),
             place: (self.text.id, call.at),
             line: call.site.line,
+            bang: call.bang,
         });
         match code {
             Some(Ok(expansion)) => {
@@ -1239,6 +1520,7 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
         let around = self.around(piece, args, given, defined.variables(&piece.definition));
         let types = PieceTypes {
             environment: self.environment,
+            call: call.bang,
             expansion,
             definitions: &self.definitions,
             cache: &self.types,
@@ -1250,6 +1532,7 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
         }
         let types = PieceTypes {
             environment: self.environment,
+            call: call.bang,
             expansion,
             definitions: &self.definitions,
             cache: &self.types,
@@ -1365,11 +1648,13 @@ struct MacroCall<'t> {
 /// Whether a receiver of the type `ty` in generated code was read as such where it is written, with
 /// the type `there`. If the type is not known in the generated code, nothing new is.
 fn is_read_as(there: Option<&Ty>, ty: Option<&Ty>) -> bool {
-    fn is_same_type(one: &Ty, other: &Ty) -> bool {
-        let mut args = one.args.iter().zip(&other.args);
-        one == other && one.home == other.home && args.all(|(one, other)| is_same_type(one, other))
-    }
     ty.is_none_or(|ty| there.is_some_and(|there| is_same_type(there, ty)))
+}
+
+/// Whether the two are equal, also in where they are declared.
+fn is_same_type(one: &Ty, other: &Ty) -> bool {
+    let mut args = one.args.iter().zip(&other.args);
+    one == other && one.home == other.home && args.all(|(one, other)| is_same_type(one, other))
 }
 
 pub(crate) fn is_punct(token: Option<&TokenTree>, ch: char) -> bool {

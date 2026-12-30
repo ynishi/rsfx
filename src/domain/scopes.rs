@@ -17,20 +17,74 @@
 //! only in the namespaces in which it provides it: after `use std::env;`, a variable `env` is still
 //! the variable. [`Presence`] is that decision, also for a crate that rsfx does not read.
 //!
+//! [`Scopes::shape`] tells which struct or variant a path names, declared in the body or in a
+//! module, and [`Scopes::constructed`] the type of the value that an expression makes with it:
+//!
+//! ```text
+//! path --> Self, Self::V    the type of the enclosing `impl`
+//!          in the body      its declaration there
+//!          outside of it    Symbols::shape_among(the candidates)
+//!      --> Shape --> Scopes::declaration --> its form: `L { .. }`, `L(..)` or `L` makes a value
+//! ```
+//!
 //! Of two items of one name in one namespace, of which `#[cfg(..)]` removes one, the one that
 //! requires an effect is kept. Each name of each scope is resolved once per lookup, so every lookup
 //! terminates, in a time that does not multiply with the number of nested globs.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use syn::{Item, Stmt};
 
+use crate::domain::macros::MacroId;
 use crate::domain::symbols::{
-    Callee, FnSig, Found, Home, Imports, Symbols, Ty, bare, foreign_item, names_of, static_type,
-    thread_locals,
+    Callee, Declaration, Fields, FnSig, Form, Found, Home, Imports, Shape, Symbols, Ty, bare,
+    foreign_item, names_of, static_type, thread_locals,
 };
+
+/// The text in which a type of a body is declared: positions in two texts are not comparable.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub enum TextId {
+    /// The body or the contract that is read.
+    #[default]
+    Written,
+    /// The piece of this number in the expansion of the call in the body whose `!` is at `call`.
+    Piece { call: usize, number: usize },
+    /// All the rules of a macro.
+    Rules(MacroId),
+}
+
+/// How an expression uses a path to make a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Construction {
+    /// `L { .. }`
+    Literal,
+    /// `L(..)`
+    Call,
+    /// `L`
+    Value,
+}
+
+impl Construction {
+    /// The namespace of the path.
+    fn namespace(self) -> Namespace {
+        match self {
+            Self::Literal => Namespace::Type,
+            Self::Call | Self::Value => Namespace::Value,
+        }
+    }
+
+    /// Whether it makes a value of a struct or a variant of this form. `L` alone is a function if
+    /// it has fields.
+    fn fits(self, form: Form) -> bool {
+        match self {
+            Self::Literal => true,
+            Self::Call => form == Form::Tuple,
+            Self::Value => form == Form::Unit,
+        }
+    }
+}
 
 /// The namespace in which the last segment of a path is resolved. The segments before it name
 /// types and modules.
@@ -141,7 +195,13 @@ enum Decl {
     Static(Vec<Option<Ty>>),
     Const,
     Module(Rc<BlockScope>),
+    /// Also any item of a type, as `Type::name`: then without a home.
     Type(Rc<TypeDecl>),
+    /// Only what a path leads to: a scope declares the enum.
+    Variant {
+        of: Rc<TypeDecl>,
+        name: String,
+    },
 }
 
 /// A type or a trait that a scope declares.
@@ -151,15 +211,15 @@ struct TypeDecl {
     home: Home,
     /// The types of its fields, of those of all variants for an `enum`.
     fields: Vec<Ty>,
-    /// The variants of an `enum`, each with whether its name is a value as well.
-    variants: BTreeMap<String, bool>,
+    declaration: Declaration,
 }
 
 impl TypeDecl {
-    /// A type or a trait of this name, without what is in it.
-    fn named(name: &syn::Ident) -> Self {
+    /// A type or a trait of this name in `text`, without what is in it.
+    fn named(name: &syn::Ident, text: &TextId) -> Self {
         Self {
             home: Home::Body {
+                text: text.clone(),
                 name: name.to_string(),
                 at: name.span().byte_range().start,
             },
@@ -169,8 +229,10 @@ impl TypeDecl {
 
     fn of<'f>(
         name: &syn::Ident,
+        text: &TextId,
         generics: &syn::Generics,
         fields: impl IntoIterator<Item = &'f syn::Field>,
+        declaration: Declaration,
     ) -> Self {
         let params: Vec<String> = generics
             .type_params()
@@ -181,13 +243,19 @@ impl TypeDecl {
             fields: fields
                 .map(|field| without_params(Ty::full(&field.ty), &params))
                 .collect(),
-            ..Self::named(name)
+            declaration,
+            ..Self::named(name, text)
         }
     }
 
-    fn has_variant(&self, name: &str, namespace: Namespace) -> bool {
-        let is_value = self.variants.get(bare(name));
-        is_value.is_some_and(|is_value| *is_value || namespace == Namespace::Type)
+    /// The variant that `name` refers to in this namespace: one with named fields is no value.
+    fn variant(self: &Rc<Self>, name: &str, namespace: Namespace) -> Option<Decl> {
+        let (name, fields) = self.declaration.variant(name)?;
+        let is_there = fields.form != Form::Named || namespace == Namespace::Type;
+        is_there.then(|| Decl::Variant {
+            of: Rc::clone(self),
+            name: name.clone(),
+        })
     }
 }
 
@@ -227,7 +295,7 @@ impl Decl {
                 let two = Rc::unwrap_or_clone(two);
                 let one = Rc::make_mut(one);
                 one.fields.extend(two.fields);
-                one.variants.extend(two.variants);
+                one.declaration.join(two.declaration);
             }
             (held, other) if other.rank() > held.rank() => *held = other,
             _ => {}
@@ -256,11 +324,11 @@ struct BlockScope {
 }
 
 impl BlockScope {
-    fn of_block(block: &syn::Block) -> Self {
+    fn of_block(block: &syn::Block, text: &TextId) -> Self {
         let mut scope = Self::default();
         for stmt in &block.stmts {
             match stmt {
-                Stmt::Item(item) => scope.add(item),
+                Stmt::Item(item) => scope.add(item, text),
                 Stmt::Macro(stmt) => scope.add_thread_locals(&stmt.mac),
                 _ => {}
             }
@@ -268,15 +336,28 @@ impl BlockScope {
         scope
     }
 
-    fn of_module(items: &[Item]) -> Self {
+    fn of_module(items: &[Item], text: &TextId) -> Self {
         let mut scope = Self {
             is_module: true,
             ..Self::default()
         };
         for item in items {
-            scope.add(item);
+            scope.add(item, text);
         }
         scope
+    }
+
+    /// Adds the types that it declares, with those of the `mod`s in it.
+    fn add_types_to(&self, all: &mut Vec<Rc<TypeDecl>>) {
+        for declared in self.types.values() {
+            match &declared.decl {
+                Decl::Type(decl) if matches!(decl.home, Home::Body { .. }) => {
+                    all.push(Rc::clone(decl));
+                }
+                Decl::Module(inside) => inside.add_types_to(all),
+                _ => {}
+            }
+        }
     }
 
     /// Whether it has no effect on any path.
@@ -289,8 +370,8 @@ impl BlockScope {
             && self.aliases.is_empty()
     }
 
-    /// Records what an item declares.
-    fn add(&mut self, item: &Item) {
+    /// Records what an item in `text` declares.
+    fn add(&mut self, item: &Item, text: &TextId) {
         let opaque = || Decl::Type(Rc::default());
         match item {
             Item::Fn(item) => {
@@ -310,8 +391,10 @@ impl BlockScope {
             Item::Struct(item) => {
                 let decl = Decl::Type(Rc::new(TypeDecl::of(
                     &item.ident,
+                    text,
                     &item.generics,
                     &item.fields,
+                    Declaration::Struct(Fields::of(&item.fields)),
                 )));
                 // `struct Name;` and `struct Name(..);` are values as well.
                 if !matches!(item.fields, syn::Fields::Named(_)) {
@@ -321,18 +404,27 @@ impl BlockScope {
             }
             Item::Enum(item) => {
                 let fields = item.variants.iter().flat_map(|variant| &variant.fields);
-                let mut decl = TypeDecl::of(&item.ident, &item.generics, fields);
-                decl.variants = item.variants.iter().map(variant_of).collect();
-                let decl = Decl::Type(Rc::new(decl));
+                let decl = Decl::Type(Rc::new(TypeDecl::of(
+                    &item.ident,
+                    text,
+                    &item.generics,
+                    fields,
+                    Declaration::of_enum(item),
+                )));
                 declare(&mut self.types, &item.ident, decl, &item.vis);
             }
             Item::Union(item) => {
-                let decl = TypeDecl::of(&item.ident, &item.generics, &item.fields.named);
-                let decl = Decl::Type(Rc::new(decl));
+                let decl = Decl::Type(Rc::new(TypeDecl::of(
+                    &item.ident,
+                    text,
+                    &item.generics,
+                    &item.fields.named,
+                    Declaration::Other,
+                )));
                 declare(&mut self.types, &item.ident, decl, &item.vis);
             }
             Item::Trait(item) => {
-                let decl = Decl::Type(Rc::new(TypeDecl::named(&item.ident)));
+                let decl = Decl::Type(Rc::new(TypeDecl::named(&item.ident, text)));
                 declare(&mut self.types, &item.ident, decl, &item.vis);
             }
             Item::TraitAlias(item) => declare(&mut self.types, &item.ident, opaque(), &item.vis),
@@ -340,7 +432,7 @@ impl BlockScope {
             Item::Mod(item) => {
                 let inside = item.content.as_ref();
                 let inside = inside.map_or_else(opaque, |(_, items)| {
-                    Decl::Module(Rc::new(Self::of_module(items)))
+                    Decl::Module(Rc::new(Self::of_module(items, text)))
                 });
                 declare(&mut self.types, &item.ident, inside, &item.vis);
             }
@@ -420,11 +512,6 @@ impl BlockScope {
         self.public_uses.globs.extend(other.public_uses.globs);
         self.aliases.extend(other.aliases);
     }
-}
-
-fn variant_of(variant: &syn::Variant) -> (String, bool) {
-    let name = bare(&variant.ident.to_string()).to_string();
-    (name, !matches!(variant.fields, syn::Fields::Named(_)))
 }
 
 fn is_public(vis: &syn::Visibility) -> bool {
@@ -529,12 +616,14 @@ enum TypeHead {
 pub struct BlockItems(Rc<BlockScope>);
 
 impl BlockItems {
-    pub fn of_block(block: &syn::Block) -> Self {
-        Self(Rc::new(BlockScope::of_block(block)))
+    /// Those of a block in `text`.
+    pub fn of_block(block: &syn::Block, text: &TextId) -> Self {
+        Self(Rc::new(BlockScope::of_block(block, text)))
     }
 
-    pub fn of_module(items: &[Item]) -> Self {
-        Self(Rc::new(BlockScope::of_module(items)))
+    /// Those of a `mod` in `text`.
+    pub fn of_module(items: &[Item], text: &TextId) -> Self {
+        Self(Rc::new(BlockScope::of_module(items, text)))
     }
 }
 
@@ -544,7 +633,12 @@ impl BlockItems {
 pub struct Scopes<'a> {
     symbols: &'a Symbols,
     module: &'a str,
+    /// The text of the blocks that are entered by their syntax tree.
+    text: TextId,
     frames: Vec<Frame>,
+    /// The types of the scopes entered so far, by their [`Home::Body`]: a value may leave the block
+    /// that declares its type.
+    declared: Rc<HashMap<Home, Rc<TypeDecl>>>,
 }
 
 impl<'a> Scopes<'a> {
@@ -552,24 +646,42 @@ impl<'a> Scopes<'a> {
         Self {
             symbols,
             module,
+            text: TextId::default(),
             frames: Vec::new(),
+            declared: Rc::default(),
         }
+    }
+
+    /// The same scopes, where the blocks that [`Self::enter_block`] and [`Self::enter_module`] enter
+    /// from here on are in this text.
+    pub fn in_text(self, text: TextId) -> Self {
+        Self { text, ..self }
     }
 
     /// Enters a block, around which `bound` variables are bound.
     pub fn enter_block(&mut self, block: &syn::Block, bound: usize) {
-        self.enter(&BlockItems::of_block(block), bound);
+        self.enter(&BlockItems::of_block(block, &self.text), bound);
     }
 
     /// Enters a `mod` in a body, around which `bound` variables are bound: none of them is in scope
     /// in it.
     pub fn enter_module(&mut self, items: &[Item], bound: usize) {
-        self.enter(&BlockItems::of_module(items), bound);
+        self.enter(&BlockItems::of_module(items, &self.text), bound);
     }
 
     /// Enters the block or the `mod` that has these items, around which `bound` variables are
     /// bound.
     pub fn enter(&mut self, items: &BlockItems, bound: usize) {
+        let mut types = Vec::new();
+        items.0.add_types_to(&mut types);
+        types.retain(|one| {
+            let held = self.declared.get(&one.home);
+            !held.is_some_and(|held| Rc::ptr_eq(held, one))
+        });
+        if !types.is_empty() {
+            let types = types.into_iter().map(|one| (one.home.clone(), one));
+            Rc::make_mut(&mut self.declared).extend(types);
+        }
         self.frames.push(Frame {
             scope: Rc::clone(&items.0),
             bound,
@@ -694,8 +806,110 @@ impl<'a> Scopes<'a> {
     /// A type written here, with every name resolved to its declaration. A type declared in the
     /// body becomes [`Ty::local`]. `owner` is the type that `Self` refers to; without it, `Self`
     /// stays.
-    pub fn resolve_type(&self, ty: Ty, owner: Option<&str>) -> Ty {
+    pub fn resolve_type(&self, ty: Ty, owner: Option<&Ty>) -> Ty {
         self.type_within(&self.chain(), ty, owner)
+    }
+
+    /// The declaration of a type of a module, or of a scope entered so far (`None`: it is not known
+    /// which type it is, or it is of another crate).
+    pub fn declaration(&self, home: &Home) -> Option<&Declaration> {
+        match home {
+            Home::Own { module, name } => self.symbols.declaration_at(module, name),
+            Home::Body { .. } => self.declared.get(home).map(|decl| &decl.declaration),
+            Home::Unknown | Home::Written(_) | Home::Bound(_) | Home::Outside => None,
+        }
+    }
+
+    /// The struct or the variant that a path written here names. `owner` is the type that `Self`
+    /// refers to.
+    pub fn shape(&self, path: &[String], namespace: Namespace, owner: Option<&Ty>) -> Shape {
+        if let Some((first, rest)) = path.split_first()
+            && first == "Self"
+        {
+            return self.shape_of_owner(rest, owner);
+        }
+        let walked = self.walk(&self.chain(), path, namespace, &mut Lookup::default());
+        match &walked.end {
+            End::Local(Decl::Variant { of, name }, _) => Shape::Variant {
+                of: of.home.clone(),
+                name: name.clone(),
+            },
+            End::Local(Decl::Type(decl), _) => match decl.declaration {
+                Declaration::Struct(_) => Shape::Struct(decl.home.clone()),
+                Declaration::Enum(_) | Declaration::Other => Shape::Other,
+            },
+            End::Local(..) => Shape::Other,
+            _ => self.symbols.shape_among(self.candidates(&walked)),
+        }
+    }
+
+    /// What `Self`, with these segments behind it, names.
+    fn shape_of_owner(&self, rest: &[String], owner: Option<&Ty>) -> Shape {
+        let Some(home) = owner.map(|owner| &owner.home) else {
+            return Shape::Unknown;
+        };
+        let Some(declaration) = self.declaration(home) else {
+            return match home {
+                Home::Outside => Shape::Other,
+                _ => Shape::Unknown,
+            };
+        };
+        match (declaration, rest) {
+            (Declaration::Struct(_), []) => Shape::Struct(home.clone()),
+            (Declaration::Enum(_), [name]) => match declaration.variant(name) {
+                Some((name, _)) => Shape::Variant {
+                    of: home.clone(),
+                    name: name.clone(),
+                },
+                None => Shape::Other,
+            },
+            _ => Shape::Other,
+        }
+    }
+
+    /// The type of the value that an expression makes with this path (`None`: the path names no
+    /// struct or variant that rsfx knows, or this use of it makes no value of it). `owner` is the
+    /// type that `Self` refers to.
+    pub fn constructed(&self, path: &[String], by: Construction, owner: Option<&Ty>) -> Option<Ty> {
+        let shape = self.shape(path, by.namespace(), owner);
+        let (home, form) = match shape {
+            Shape::Struct(home) => match self.declaration(&home)? {
+                Declaration::Struct(fields) => {
+                    let form = fields.form;
+                    (home, form)
+                }
+                Declaration::Enum(_) | Declaration::Other => return None,
+            },
+            Shape::Variant { of, name } => {
+                let form = self.declaration(&of)?.variant(&name)?.1.form;
+                (of, form)
+            }
+            Shape::Other | Shape::Unknown => return None,
+        };
+        if !by.fits(form) {
+            return None;
+        }
+        // The type arguments of `Self` are those of the `impl`.
+        if let Some(owner) = owner.filter(|_| path.first().is_some_and(|first| first == "Self")) {
+            return Some(self.own_type(owner).owned());
+        }
+        let ty = match &home {
+            Home::Own { name, .. } => Ty::named(name),
+            _ => Ty::local(Vec::new()),
+        };
+        Some(ty.at(home))
+    }
+
+    /// The type that `Self` refers to, under the name of its declaration.
+    fn own_type(&self, owner: &Ty) -> Ty {
+        match &owner.home {
+            Home::Own { name, .. } => Ty {
+                name: name.clone(),
+                ..owner.clone()
+            },
+            Home::Body { .. } => owner.clone(),
+            _ => self.symbols.resolve_type(owner.clone(), self.module),
+        }
     }
 
     /// Whether `name` as a value is not the variable number `var`: a block entered since it was
@@ -862,8 +1076,15 @@ impl<'a> Scopes<'a> {
                 next.possible.append(&mut possible);
                 return next;
             }
-            // Which item of a type it is does not matter: it is declared in the body.
-            End::Local(_, within) => End::Local(Decl::Type(Rc::default()), within),
+            End::Local(decl, within) => {
+                let variant = match &decl {
+                    Decl::Type(of) if behind.is_empty() => of.variant(name, namespace),
+                    _ => None,
+                };
+                // Which other item of a type it is does not matter: it is declared in the body.
+                let item = variant.unwrap_or_else(|| Decl::Type(Rc::default()));
+                End::Local(item, within)
+            }
             End::Nothing => End::Nothing,
         };
         Walked { end, possible }
@@ -1016,12 +1237,13 @@ impl<'a> Scopes<'a> {
                 let chain = entered(&within, &inside);
                 return self.named(&chain, name, namespace, !is_inside, lookup);
             }
-            End::Local(Decl::Type(of), within) if of.has_variant(name, namespace) => {
-                return Named {
-                    end: Some(End::Local(Decl::Type(Rc::default()), within)),
+            End::Local(Decl::Type(of), within) => {
+                let variant = of.variant(name, namespace);
+                return variant.map_or_else(Named::default, |variant| Named {
+                    end: Some(End::Local(variant, within)),
                     is_declared: true,
                     possible: Vec::new(),
-                };
+                });
             }
             End::Local(..) | End::Nothing => return Named::default(),
             End::Written(glob) => glob,
@@ -1063,7 +1285,7 @@ impl<'a> Scopes<'a> {
             },
             Decl::Const => LocalItem::Const,
             Decl::Module(_) => LocalItem::Module,
-            Decl::Type(_) => LocalItem::Type,
+            Decl::Type(_) | Decl::Variant { .. } => LocalItem::Type,
         }
     }
 
@@ -1091,7 +1313,7 @@ impl<'a> Scopes<'a> {
     }
 
     /// [`Self::resolve_type`], for a type written in the last scope of `chain`.
-    fn type_within(&self, chain: &[Rc<BlockScope>], mut ty: Ty, owner: Option<&str>) -> Ty {
+    fn type_within(&self, chain: &[Rc<BlockScope>], mut ty: Ty, owner: Option<&Ty>) -> Ty {
         let args: Vec<Ty> = std::mem::take(&mut ty.args)
             .into_iter()
             .map(|arg| self.type_within(chain, arg, owner))
@@ -1103,7 +1325,7 @@ impl<'a> Scopes<'a> {
                     Decl::Type(decl) => decl.home.clone(),
                     _ => Home::Unknown,
                 };
-                let local = Ty::local().at(home);
+                let local = Ty::local(args).at(home);
                 return if by_ref { local.referenced() } else { local };
             }
             TypeHead::Outside(ty) => ty,
@@ -1115,18 +1337,21 @@ impl<'a> Scopes<'a> {
         resolved
     }
 
-    fn type_head(&self, chain: &[Rc<BlockScope>], mut ty: Ty, owner: Option<&str>) -> TypeHead {
+    fn type_head(&self, chain: &[Rc<BlockScope>], mut ty: Ty, owner: Option<&Ty>) -> TypeHead {
         let (path, is_bound) = match &ty.home {
             Home::Written(path) if ty.is_known() => (path.clone(), false),
             Home::Bound(path) if ty.is_known() => (path.clone(), true),
             _ => return TypeHead::Outside(self.symbols.resolve_type(ty, self.module)),
         };
         if path.as_slice() == ["Self"] {
-            let ty = match owner {
-                Some(owner) => ty.replace_self(owner),
-                None => ty,
-            };
-            return TypeHead::Outside(self.symbols.resolve_type(ty, self.module));
+            return TypeHead::Outside(match owner {
+                Some(owner) => {
+                    let mut of = self.own_type(owner);
+                    of.by_ref |= ty.by_ref;
+                    of
+                }
+                None => self.symbols.resolve_type(ty, self.module),
+            });
         }
         let walked = self.walk(chain, &path, Namespace::Type, &mut Lookup::default());
         let found = self.candidates(&walked);
@@ -1177,8 +1402,60 @@ fn entered(chain: &[Rc<BlockScope>], inside: &Rc<BlockScope>) -> Chain {
 
 #[cfg(test)]
 mod tests {
-    use super::{LocalItem, Namespace, Resolved, Scopes};
-    use crate::domain::symbols::{Symbols, Ty};
+    use super::{Construction, LocalItem, Namespace, Resolved, Scopes, TextId};
+    use crate::domain::macros::Configured;
+    use crate::domain::parser::parse_program;
+    use crate::domain::symbols::{Declaration, Home, Shape, Symbols, Ty};
+
+    /// Declared in a body and in a module, for the same answers.
+    const TYPES: &str = "
+        pub struct T { pub a: u8 }
+        pub struct P(pub u8);
+        pub struct U;
+        impl U { pub fn new() -> U { U } }
+        pub enum E { B(u8), A, C { x: u8 } }
+        pub fn go() {}
+        pub const K: u8 = 1;
+        pub mod m { pub struct Q(pub u8); pub enum F { G } }
+        pub use m::Q as R;
+        pub use E::*;
+        pub type S = P;
+    ";
+
+    fn symbols_of(program: &str) -> Symbols {
+        let program = parse_program(program).unwrap();
+        Symbols::of(&Configured::of(&program, None))
+    }
+
+    fn names(path: &str) -> Vec<String> {
+        path.split("::").map(str::to_string).collect()
+    }
+
+    /// Calls `test` with the scopes of a body that declares [`TYPES`], and with those of a body in a
+    /// module that does.
+    fn in_both(test: impl Fn(&str, &Scopes<'_>)) {
+        let none = Symbols::default();
+        let mut scopes = Scopes::new(&none, "");
+        let block = syn::parse_str(&format!("{{ {TYPES} }}")).unwrap();
+        scopes.enter_block(&block, 0);
+        test("body", &scopes);
+        let of_module = symbols_of(TYPES);
+        let mut scopes = Scopes::new(&of_module, "");
+        scopes.enter_block(&syn::parse_str("{}").unwrap(), 0);
+        test("module", &scopes);
+    }
+
+    /// The type that `name` is there.
+    fn type_named(scopes: &Scopes<'_>, name: &str) -> Ty {
+        scopes.resolve_type(Ty::full(&syn::parse_str(name).unwrap()), None)
+    }
+
+    fn declared_name(home: &Home) -> String {
+        match home {
+            Home::Own { name, .. } | Home::Body { name, .. } => name.clone(),
+            other => format!("{other:?}"),
+        }
+    }
 
     /// What the value `path` is inside these blocks, the innermost last.
     fn resolved(blocks: &[&str], path: &str) -> Resolved {
@@ -1283,7 +1560,7 @@ mod tests {
             _ => None,
         };
         let own = "{ mod c { pub struct File; pub fn open() -> File { File } } }";
-        assert_eq!(ret(&[own], "c::open"), Some(Ty::local()));
+        assert_eq!(ret(&[own], "c::open"), Some(Ty::local(Vec::new())));
         let renamed = "{ mod c { use std::fs::File as F; pub fn open() -> F { todo!() } } }";
         assert_eq!(ret(&[renamed], "c::open"), Some(Ty::named("File")));
         let shadowed = ["{ fn open() -> File { todo!() } }", "{ struct File; }"];
@@ -1297,6 +1574,152 @@ mod tests {
             #[cfg(b)] unsafe extern "C" { fn abs(); }
         }"#;
         assert!(matches!(local(&[block], "abs"), Some(LocalItem::Foreign)));
+    }
+
+    #[test]
+    fn a_path_has_the_shape_of_its_declaration() {
+        let cases = [
+            ("T", Namespace::Type, "struct T"),
+            ("P", Namespace::Value, "struct P"),
+            ("R", Namespace::Value, "struct Q"),
+            ("S", Namespace::Type, "struct P"),
+            ("m::Q", Namespace::Value, "struct Q"),
+            ("E::A", Namespace::Value, "E::A"),
+            ("E::B", Namespace::Value, "E::B"),
+            ("E::C", Namespace::Type, "E::C"),
+            ("A", Namespace::Value, "E::A"),
+            ("m::F::G", Namespace::Value, "F::G"),
+            ("E", Namespace::Type, "other"),
+            ("go", Namespace::Value, "other"),
+            ("K", Namespace::Value, "other"),
+            ("std::cmp::Ordering::Less", Namespace::Value, "other"),
+            ("nowhere", Namespace::Value, "unknown"),
+        ];
+        in_both(|place, scopes| {
+            for (path, namespace, expected) in cases {
+                let shape = match scopes.shape(&names(path), namespace, None) {
+                    Shape::Struct(home) => format!("struct {}", declared_name(&home)),
+                    Shape::Variant { of, name } => format!("{}::{name}", declared_name(&of)),
+                    Shape::Other => "other".to_string(),
+                    Shape::Unknown => "unknown".to_string(),
+                };
+                assert_eq!(shape, expected, "{path} in a {place}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_value_is_constructed_by_a_path_in_the_form_of_its_declaration() {
+        use Construction::{Call, Literal, Value};
+        let cases = [
+            ("T", Literal, Some("T")),
+            ("P", Call, Some("P")),
+            ("P", Literal, Some("P")),
+            // It is a function.
+            ("P", Value, None),
+            ("U", Value, Some("U")),
+            ("U", Call, None),
+            ("U::new", Call, None),
+            ("R", Call, Some("Q")),
+            ("S", Literal, Some("P")),
+            ("m::Q", Call, Some("Q")),
+            ("E::A", Value, Some("E")),
+            ("E::A", Call, None),
+            ("E::B", Call, Some("E")),
+            ("E::B", Value, None),
+            ("E::C", Literal, Some("E")),
+            ("A", Value, Some("E")),
+            ("B", Call, Some("E")),
+            ("C", Literal, Some("E")),
+            ("m::F::G", Value, Some("F")),
+            ("E::Z", Value, None),
+            ("go", Call, None),
+            ("K", Value, None),
+        ];
+        in_both(|place, scopes| {
+            for (path, by, expected) in cases {
+                let ty = scopes.constructed(&names(path), by, None);
+                let name = ty.as_ref().map(|ty| declared_name(&ty.home));
+                assert_eq!(name.as_deref(), expected, "{path} by {by:?} in a {place}");
+                assert_eq!(
+                    ty.is_some_and(|ty| ty.is_local()),
+                    expected.is_some() && place == "body",
+                    "{path} by {by:?} in a {place}"
+                );
+            }
+            let of_self = [
+                ("P", "Self", Call, true),
+                ("P", "Self", Value, false),
+                ("E", "Self::A", Value, true),
+                ("E", "Self::B", Value, false),
+                ("E", "Self::go", Call, false),
+                ("U", "Self::new", Call, false),
+            ];
+            for (owner, path, by, is_value) in of_self {
+                let owner = type_named(scopes, owner);
+                let ty = scopes.constructed(&names(path), by, Some(&owner));
+                let home = ty.map(|ty| ty.home);
+                let expected = is_value.then_some(owner.home);
+                assert_eq!(home, expected, "{path} by {by:?} in a {place}");
+            }
+            assert!(scopes.constructed(&names("Self"), Call, None).is_none());
+        });
+    }
+
+    #[test]
+    fn a_type_is_known_after_its_block() {
+        let none = Symbols::default();
+        let mut scopes = Scopes::new(&none, "");
+        let block = "{ enum E { B(u8), A } mod m { pub struct Q { a: u8 } } }";
+        scopes.enter_block(&syn::parse_str(block).unwrap(), 0);
+        let homes = ["E", "m::Q"].map(|name| type_named(&scopes, name).home);
+        scopes.leave();
+        assert!(!type_named(&scopes, "E").is_local());
+        let [of_enum, of_struct] = homes.map(|home| scopes.declaration(&home).cloned());
+        let Some(Declaration::Enum(variants)) = of_enum else {
+            panic!("{of_enum:?}");
+        };
+        let variants: Vec<&str> = variants.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(variants, ["B", "A"]);
+        assert!(matches!(of_struct, Some(Declaration::Struct(fields)) if fields.names == ["a"]));
+    }
+
+    #[test]
+    fn a_type_of_a_body_is_told_by_its_text_and_keeps_its_arguments() {
+        let none = Symbols::default();
+        let block = syn::parse_str("{ struct W<T> { v: T } }").unwrap();
+        let ty_in = |text: TextId| {
+            let mut scopes = Scopes::new(&none, "").in_text(text);
+            scopes.enter_block(&block, 0);
+            type_named(&scopes, "W<String>")
+        };
+        let written = ty_in(TextId::Written);
+        assert_eq!(written.args, [Ty::named("String")]);
+        assert_eq!(written.home, ty_in(TextId::Written).home);
+        let piece = |call, number| ty_in(TextId::Piece { call, number }).home;
+        assert_ne!(written.home, piece(0, 0));
+        assert_ne!(piece(0, 0), piece(1, 0));
+        assert_ne!(piece(0, 0), piece(0, 1));
+    }
+
+    #[test]
+    fn enums_of_one_name_are_told_by_their_module() {
+        let symbols = symbols_of("mod a { pub enum E { A } } mod b { pub enum E { B } struct F; }");
+        let of = |module: &str| Home::Own {
+            module: module.to_string(),
+            name: "E".to_string(),
+        };
+        assert_eq!(symbols.enums_named("E"), [of("a"), of("b")]);
+        assert!(symbols.enums_named("F").is_empty());
+        let scopes = Scopes::new(&symbols, "");
+        let shape = scopes.shape(&names("b::E::B"), Namespace::Value, None);
+        let expected = Shape::Variant {
+            of: of("b"),
+            name: "B".to_string(),
+        };
+        assert_eq!(shape, expected);
+        let shape = scopes.shape(&names("b::E::A"), Namespace::Value, None);
+        assert_eq!(shape, Shape::Unknown);
     }
 
     #[test]

@@ -163,7 +163,7 @@ fn scan_matches(placed: &Placed<'_>, symbols: &Symbols, returns: &dyn ReturnType
         return Vec::new();
     };
     let uses = types::uses_in(func);
-    let reading = types::infer_types(placed, &uses, symbols, returns);
+    let reading = types::infer_types(placed, symbols, returns);
     let mut scanner = MatchScanner {
         first_line: func.body_span.line,
         symbols,

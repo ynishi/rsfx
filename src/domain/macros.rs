@@ -342,7 +342,7 @@ struct MacroDef {
 }
 
 /// Identifies a `macro_rules!`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MacroId {
     /// One of a module: by its number in the program.
     Program(usize),
@@ -368,11 +368,11 @@ pub enum MacroId {
 /// m!(1)          --> let bad = 1; m!(@ bad)     `bad` of level 0
 ///   m!(@ bad)    --> bad + bad()                the argument of level 0, `bad()` of level 1
 /// ```
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Origin(Option<Rc<RulesOrigin>>);
 
 /// The origin of a token in the rules of a macro.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct RulesOrigin {
     id: MacroId,
     level: usize,
@@ -416,7 +416,7 @@ pub enum Source {
 }
 
 /// Where a token is written.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Written {
     pub origin: Origin,
     /// Its position in the text of the body, or in the rules of a macro of the program.

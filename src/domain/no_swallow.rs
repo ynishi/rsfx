@@ -127,7 +127,7 @@ pub fn scan_swallows(
     let Ok(body) = parse_body(&func.body, func.body_span.line) else {
         return Vec::new();
     };
-    let reading = types::infer_types(placed, &types::uses_in(func), symbols, returns);
+    let reading = types::infer_types(placed, symbols, returns);
     let mut scanner = SwallowScanner {
         first_line: func.body_span.line,
         reading,

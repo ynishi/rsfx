@@ -4,6 +4,7 @@
 //! meanings.
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::rc::Rc;
@@ -25,7 +26,7 @@ use crate::domain::code::RsfxCode;
 use crate::domain::leaving::{MacroExit, macro_exit};
 use crate::domain::macro_args::{MacroArgs, macro_args, matches_args, std_macro};
 use crate::domain::macro_code::{
-    CodeReader, Context, Environment, Lines, Members, NameVisitor, Site as NameSite,
+    CodeReader, Context, Environment, Lines, Members, Method, NameVisitor, Site as NameSite,
 };
 use crate::domain::macros::Definition;
 use crate::domain::pattern::{field_at, is_irrefutable, is_plain, is_rest};
@@ -33,8 +34,8 @@ use crate::domain::scopes::{LocalItem, Namespace, Resolved, Scopes};
 use crate::domain::spent::{Destructured, Step, Use};
 use crate::domain::std_effects::{io_function, outside, outside_effect, static_effect};
 use crate::domain::symbols::{
-    ARRAY, Callee, FnSig, Found, Hidden, Imports, Open, Placed, Receiver, Shadowing, Symbols, Ty,
-    any_of, is_console_macro, names_of, names_of_expr, params_of,
+    ARRAY, Callee, FnSig, Found, Hidden, Open, Placed, Receiver, Shadowing, Symbols, Ty, any_of,
+    is_console_macro, names_of, names_of_expr, params_of,
 };
 use crate::domain::types::{
     self, BodyTypes, Copies, copies, inserted_type_args, is_container, is_inserting, is_iterator,
@@ -75,7 +76,6 @@ pub struct Analysis {
 pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
     let func = &*placed.func;
     let body = parse_body(&func.body, func.body_span.line)?;
-    let uses = types::uses_in(func);
     let mut available = func.effects.clone();
     for using in body.usings.values() {
         available.insert_mut(symbols.used_as(&using.name), using.is_mut);
@@ -84,8 +84,8 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
         func,
         module: &placed.module,
         owner: placed.owner.as_deref(),
+        owner_type: placed.owner_type(),
         symbols,
-        uses: &uses,
         body: &body,
         available,
         port_effects: symbols.parameter_effects(placed),
@@ -98,6 +98,7 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
         lowered: placed.lowered,
         unexpanded: placed.unexpanded,
         scopes: Scopes::new(symbols, &placed.module),
+        members: OnceCell::new(),
         local_macros: Vec::new(),
         state: State::start(func),
         loops: Vec::new(),
@@ -190,7 +191,7 @@ fn merge_missing_effects(
 /// Returns the types in the body, for expressions the walk cannot type itself: it stops at
 /// containers.
 pub fn read(placed: &Placed<'_>, symbols: &Symbols) -> BodyTypes {
-    types::infer_types(placed, &types::uses_in(&placed.func), symbols, symbols)
+    types::infer_types(placed, symbols, symbols)
 }
 
 /// The same, where a contract knows the parameters of its function as variables.
@@ -363,9 +364,9 @@ struct Walk<'a> {
     func: &'a FnDecl,
     module: &'a str,
     owner: Option<&'a str>,
+    /// The same type, with its home.
+    owner_type: Option<Ty>,
     symbols: &'a Symbols,
-    /// The `use`s of the body.
-    uses: &'a Imports,
     body: &'a Body,
     available: EffectSet,
     /// The effects of the ports the function receives as ordinary arguments (it has no `with`).
@@ -389,6 +390,8 @@ struct Walk<'a> {
     unexpanded: Option<usize>,
     /// The items and `use`s of the enclosing blocks and `mod`s of the body.
     scopes: Scopes<'a>,
+    /// [`Self::members`], once it was asked for.
+    members: OnceCell<Members>,
     /// The macros in scope that the body defines, to find the effects they may use.
     local_macros: Vec<Rc<Definition>>,
     state: State,
@@ -447,15 +450,47 @@ impl NameVisitor for HiddenEffects<'_> {
         self.symbols.hide_path(path, &value, &mut self.hidden);
     }
 
-    fn method(&mut self, name: &str, ty: Option<Ty>, _members: &Members, _site: NameSite) {
-        self.symbols
-            .hide_method(name, ty.as_ref(), &mut self.hidden);
+    fn method(&mut self, name: &str, ty: Option<Ty>, members: &Members, _site: NameSite) {
+        let symbols = self.symbols;
+        let local = ty.as_ref().map(Ty::pointee).filter(|ty| ty.is_local());
+        let Some(local) = local else {
+            symbols.hide_method(name, ty.as_ref(), &mut self.hidden);
+            return;
+        };
+        match method_of_body(symbols, members, local, name) {
+            Method::OfBody => {}
+            Method::Provided(callee) => symbols.hide_callee(name, &callee, &mut self.hidden),
+            Method::Of(ty) => symbols.hide_method(name, Some(&ty), &mut self.hidden),
+        }
     }
 
     fn unknown_macro(&mut self, path: &[String], _site: NameSite) {
         if path.last().is_some_and(|name| is_console_macro(name)) {
             self.hidden.effects.insert(Effect::Console);
         }
+    }
+}
+
+/// The method `name` of a value of the type `ty`, which a body with these members declares.
+fn method_of_body<'s>(
+    symbols: &'s Symbols,
+    members: &Members,
+    ty: &Ty,
+    name: &str,
+) -> Method<Callee<'s>> {
+    members.method(ty, name, |traits, is_trait| {
+        symbols.method_of_traits(traits, is_trait, name)
+    })
+}
+
+/// The method `name` of a value of the type `ty`, or if that has none, of the `Deref` target of the
+/// type: any method of this name, because it is not known which type that is.
+fn method_behind<'s>(symbols: &'s Symbols, ty: Option<&Ty>, name: &str) -> Callee<'s> {
+    match symbols.method(ty, name) {
+        Callee::Unknown if !ty.is_some_and(|ty| types::is_std(&ty.pointee().name)) => {
+            symbols.method(None, name)
+        }
+        callee => callee,
     }
 }
 
@@ -4195,6 +4230,8 @@ impl Walk<'_> {
                 given: op.given.clone(),
                 open: Open::new(),
                 handler: true,
+                trait_name: None,
+                is_provided: false,
             });
             self.args(&call.args, sig.as_ref());
             let needs_mut = op.as_ref().is_some_and(|op| op.takes_mut);
@@ -4376,17 +4413,14 @@ impl Walk<'_> {
         {
             return self.container_call(call, &name, on, place, line);
         }
-        let callee = match symbols.method(on.as_ref(), &name) {
-            // It may be a method of the `Deref` target of the type.
-            Callee::Unknown
-                if ty.is_none()
-                    && !on
-                        .as_ref()
-                        .is_some_and(|on| types::is_std(&on.pointee().name)) =>
-            {
-                symbols.method(None, &name)
-            }
-            callee => callee,
+        let local = on.as_ref().map(Ty::pointee).filter(|on| on.is_local());
+        let of_body = local.map(|on| method_of_body(symbols, self.members(), on, &name));
+        let callee = match of_body {
+            Some(Method::OfBody) => Callee::Unknown,
+            Some(Method::Provided(callee)) => callee,
+            Some(Method::Of(target)) => method_behind(symbols, Some(&target), &name),
+            None if ty.is_none() => method_behind(symbols, on.as_ref(), &name),
+            None => symbols.method(on.as_ref(), &name),
         };
         match callee {
             Callee::Known(sig) => {
@@ -4433,14 +4467,24 @@ impl Walk<'_> {
         }
     }
 
+    /// The functions of the types that the body declares.
+    fn members(&self) -> &Members {
+        self.members.get_or_init(|| {
+            let scopes = Scopes::new(self.symbols, self.module);
+            Members::of_body(&self.body.block, scopes)
+        })
+    }
+
     /// Whether an inferred type determines the methods of a value: it is a type of the
-    /// program, or a type of the standard library with known methods.
+    /// program, also one that a body declares, or a type of the standard library with known
+    /// methods.
     fn determines_methods(&self, ty: &Ty) -> bool {
         let ty = ty.pointee();
         let is_own = |name: &String| {
             self.symbols.types.contains(name) || self.symbols.effects.contains_key(name)
         };
         std::iter::once(&ty.name).chain(&ty.also).any(is_own)
+            || ty.is_local()
             || types::is_std(&ty.name)
             || ty.is_tuple()
             || outside(ty).is_some()
@@ -4766,8 +4810,8 @@ impl Walk<'_> {
         let environment = Environment {
             symbols: self.symbols,
             module: self.module,
-            uses: self.uses,
             returns: self.symbols,
+            members: self.members(),
             unexpanded: self.unexpanded,
         };
         let effects = HiddenEffects {
@@ -4776,7 +4820,7 @@ impl Walk<'_> {
         };
         let mut reader = CodeReader::new(
             environment,
-            self.owner.map(Ty::named),
+            self.owner_type.clone(),
             self.bounds.clone(),
             self.scopes.clone(),
             self.local_macros.clone(),

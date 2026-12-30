@@ -34,7 +34,7 @@ use crate::domain::ast::{Attr, ContractKind, Diagnostic, Effect, FnDecl, Program
 use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
 use crate::domain::macro_code::{
-    CodeReader, Context, Declared, Environment, Lines, Members, NameVisitor, Place, Site, is_punct,
+    CodeReader, Context, Environment, Lines, Member, Members, NameVisitor, Place, Site, is_punct,
     written,
 };
 use crate::domain::rule_scope::RuleScope;
@@ -43,7 +43,7 @@ use crate::domain::symbols::{
     ARRAY, Found, Home, Imports, Placed, Receiver, SLICE, Symbols, Ty, contracts_with_args,
     params_of,
 };
-use crate::domain::types::{BodyTypes, ReturnTypes, infer_types, uses_in};
+use crate::domain::types::{BodyTypes, ReturnTypes, infer_types};
 
 /// Checks an expanded program.
 pub fn check_no_alloc(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
@@ -375,15 +375,16 @@ impl Bodies<'_> {
             recorded: BTreeSet::new(),
             facts: Facts::default(),
         };
-        let uses = uses_in(func);
+        // A body and a contract are each read as a whole.
+        let none = Members::default();
         let environment = Environment {
             symbols: self.symbols,
             module: &placed.module,
-            uses: &uses,
             returns: &self.returns,
+            members: &none,
             unexpanded: placed.unexpanded,
         };
-        let owner = placed.owner.as_deref().map(Ty::named);
+        let owner = placed.owner_type();
         let scopes = Scopes::new(self.symbols, &placed.module);
         let mut reader =
             CodeReader::new(environment, owner, bounds, scopes, Vec::new(), allocations);
@@ -401,8 +402,7 @@ impl Bodies<'_> {
     }
 
     fn types(&self, placed: &Placed<'_>) -> Rc<BodyTypes> {
-        let uses = uses_in(&placed.func);
-        Rc::new(infer_types(placed, &uses, self.symbols, &self.returns))
+        Rc::new(infer_types(placed, self.symbols, &self.returns))
     }
 
     /// Calls [`ProgramReturns::functions`].
@@ -484,67 +484,29 @@ fn of_placed(placed: &Placed<'_>, owner: &str) -> bool {
         || (placed.handles.is_none() && placed.trait_name.as_deref() == Some(owner))
 }
 
-/// Which function a type of the body has by a name.
-enum Member {
-    /// One that the body declares.
-    InBody,
-    /// One of these, which the modules provide.
-    Provided(Vec<usize>),
-    /// It is not known: the type may dereference to another one, for example.
-    Unknown,
-}
-
-impl Members {
-    /// What a type or a trait of the body has by a name. `functions` are those of `returns`.
-    fn find(&self, ty: &Ty, name: &str, returns: &ProgramReturns<'_>) -> Member {
-        let own = self.of.get(&ty.home);
-        let is_which_known = matches!(ty.home, Home::Body { .. });
-        if !is_which_known && self.names.contains(name) {
-            return Member::InBody;
-        }
-        let provided = if is_which_known {
-            let is_trait = own.is_some_and(|own| own.is_trait);
-            let Some(traits) = self.traits_outside(&ty.home, name, is_trait) else {
+impl ProgramReturns<'_> {
+    /// What a type or a trait of the body has by a name: the functions that the modules provide are
+    /// those of `self`. If `takes_self`, only methods count.
+    fn member(
+        &self,
+        members: &Members,
+        ty: &Ty,
+        name: &str,
+        takes_self: bool,
+    ) -> Member<Vec<usize>> {
+        let any = |all: Vec<usize>| (!all.is_empty()).then_some(all);
+        if !matches!(ty.home, Home::Body { .. }) {
+            if members.names.contains(name) {
                 return Member::InBody;
-            };
+            }
+            return any(self.provided(name)).map_or(Member::Unknown, Member::Provided);
+        }
+        members.find(&ty.home, name, takes_self, |traits, is_trait| {
             // `Self` in a trait is any type that implements it, and so its supertraits.
-            let of_supertraits = is_trait.then(|| returns.of_traits(&traits, name));
-            let of_supertraits = of_supertraits.filter(|all| !all.is_empty());
-            of_supertraits.unwrap_or_else(|| returns.provided_by(&traits, name))
-        } else {
-            returns.provided(name)
-        };
-        match provided.is_empty() {
-            true => Member::Unknown,
-            false => Member::Provided(provided),
-        }
-    }
-
-    /// The traits of the modules that a type of the body implements, or that are supertraits of a
-    /// trait of the body (`None`: the body declares a function `name` of the type or the trait).
-    fn traits_outside(&self, of: &Home, name: &str, is_trait: bool) -> Option<Vec<Ty>> {
-        let mut outside = Vec::new();
-        let mut followed = BTreeSet::new();
-        let first = self.of.get(of).into_iter().chain([&self.of_any]);
-        let mut left: Vec<(&Declared, bool)> = first.map(|one| (one, true)).collect();
-        while let Some((declared, is_first)) = left.pop() {
-            if declared.functions.contains(name) {
-                return None;
-            }
-            for one in &declared.traits {
-                let Home::Body { at, .. } = &one.home else {
-                    // A type has an `impl` of its own for each supertrait of its traits.
-                    if is_first || is_trait {
-                        outside.push(one.clone());
-                    }
-                    continue;
-                };
-                if followed.insert(*at) {
-                    left.extend(self.of.get(&one.home).map(|declared| (declared, false)));
-                }
-            }
-        }
-        Some(outside)
+            let of_supertraits = is_trait.then(|| self.of_traits(traits, name));
+            let of_supertraits = of_supertraits.and_then(any);
+            of_supertraits.or_else(|| any(self.provided_by(traits, name)))
+        })
     }
 }
 
@@ -586,7 +548,8 @@ impl NameVisitor for Allocations<'_> {
                 Some(owner) if is_local_self && of.len() == 1 => owner.clone(),
                 _ => context.scopes.resolve_type(written(of.to_vec()), None),
             };
-            match context.members.find(&ty, last, &self.bodies.returns) {
+            let returns = &self.bodies.returns;
+            match returns.member(context.members, &ty, last, false) {
                 Member::InBody => {}
                 Member::Provided(candidates) => self.record_call(
                     site.place,
@@ -619,7 +582,7 @@ impl NameVisitor for Allocations<'_> {
             self.record_call(site.place, call);
         } else if let Some((ty, of)) = of_type {
             let ty = Ty::named(ty).at(Home::Written(of.to_vec()));
-            let ty = context.scopes.resolve_type(ty, owner);
+            let ty = context.scopes.resolve_type(ty, context.owner);
             self.clone_of(&ty, shown, site);
         } else if found.iter().any(|found| self.allocates(found)) {
             self.record_allocation(shown, site);
@@ -639,7 +602,7 @@ impl NameVisitor for Allocations<'_> {
         }
         let mut provided = Vec::new();
         if let Some(local) = ty.as_ref().map(Ty::pointee).filter(|ty| ty.is_local()) {
-            match members.find(local, name, &self.bodies.returns) {
+            match self.bodies.returns.member(members, local, name, true) {
                 Member::InBody => return,
                 Member::Provided(candidates) => provided = candidates,
                 Member::Unknown => ty = None,
