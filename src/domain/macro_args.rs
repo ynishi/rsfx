@@ -4,7 +4,8 @@
 //! ```text
 //! arguments --> macro_args   --> the expressions among them
 //!           --> matches_args --> the value, the pattern and the guard of `matches!`
-//! name      --> std_macro    --> StdMacro: values or a pattern, and where the format string is
+//! name      --> std_macro    --> StdMacro: values or a pattern, where the format string is, and
+//!                                which values are only compared
 //! ```
 
 use syn::parse::{ParseStream, Parser};
@@ -27,6 +28,8 @@ pub struct StdMacro {
     pub args: MacroArgs,
     /// The index of the argument that is a format string (`None`: the macro takes none).
     pub format: Option<usize>,
+    /// The number of arguments, from the first one on, that it only compares, as `==` does.
+    pub compared: usize,
 }
 
 pub const STD_MACROS: &[StdMacro] = &[
@@ -44,10 +47,10 @@ pub const STD_MACROS: &[StdMacro] = &[
     values("writeln", Some(1)),
     values("assert", Some(1)),
     values("debug_assert", Some(1)),
-    values("assert_eq", Some(2)),
-    values("assert_ne", Some(2)),
-    values("debug_assert_eq", Some(2)),
-    values("debug_assert_ne", Some(2)),
+    comparison("assert_eq"),
+    comparison("assert_ne"),
+    comparison("debug_assert_eq"),
+    comparison("debug_assert_ne"),
     values("dbg", None),
     values("vec", None),
     values("pin", None),
@@ -58,6 +61,7 @@ pub const STD_MACROS: &[StdMacro] = &[
         name: "matches",
         args: MacroArgs::Pattern,
         format: None,
+        compared: 0,
     },
 ];
 
@@ -66,6 +70,15 @@ const fn values(name: &'static str, format: Option<usize>) -> StdMacro {
         name,
         args: MacroArgs::Values,
         format,
+        compared: 0,
+    }
+}
+
+/// A macro that compares two values, and takes a message after them.
+const fn comparison(name: &'static str) -> StdMacro {
+    StdMacro {
+        compared: 2,
+        ..values(name, Some(2))
     }
 }
 

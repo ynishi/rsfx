@@ -21,6 +21,7 @@ use crate::domain::module_contract::{check_module_contracts, check_port_params, 
 use crate::domain::no_alloc::check_no_alloc;
 use crate::domain::no_swallow::check_no_swallow;
 use crate::domain::no_wildcard_match::check_no_wildcard_match;
+use crate::domain::owned::check_owned;
 use crate::domain::seal_fields::check_seal_fields;
 use crate::domain::symbols::{Home, Open, Placed, Symbols, Ty, names_of, submodule};
 use crate::domain::trait_impls::{StdTrait, TraitImpl, derived_by, impls_for_linear};
@@ -71,6 +72,7 @@ pub fn check_with(configured: &Configured<'_>, symbols: &Symbols) -> Vec<Diagnos
         diagnostics.extend(Generators::of(configured, &decls, symbols).problems());
     }
     check_module_contracts(program, symbols, &mut diagnostics);
+    check_owned(program, symbols, &mut diagnostics);
     // These two read a macro as code of the module that defines it.
     check_deps(configured.written, symbols, &mut diagnostics);
     check_no_alloc(program, symbols, &mut diagnostics);

@@ -1836,9 +1836,15 @@ impl Symbols {
             .collect()
     }
 
-    /// What a path with these candidates outside a body names. A variant is recognized by the
-    /// module that declares its enum, not by the names alone.
-    pub fn shape_among(&self, found: Vec<Found>) -> Shape {
+    /// What a path written in `module`, with these candidates outside a body, names in `namespace`.
+    /// A variant is recognized by the module that declares its enum, not by the names alone.
+    pub fn shape_among(&self, mut found: Vec<Found>, namespace: Namespace, module: &str) -> Shape {
+        // What the module declares shadows what a `use ..::*` in it may import by the same name.
+        let is_declared =
+            |one: &Found| self.presence_of(one, namespace, module) == Presence::Declared;
+        if let Some(at) = found.iter().position(is_declared) {
+            found = vec![found.swap_remove(at)];
+        }
         let variant = found.iter().find_map(|found| {
             let [of, name] = found.path.as_slice() else {
                 return None;
@@ -3317,7 +3323,7 @@ impl Symbols {
         self.macros.definition_of(call)
     }
 
-    /// Calls [`Macros::kind_of`], for a call around which no macro is hidden.
+    /// Calls [`Macros::kind_of`], for a call of which `call.local` are all the macros around it.
     pub fn kind_of_macro(&self, call: &BodyCall<'_>) -> MacroKind {
         self.macros.kind_of(call, &BTreeSet::new())
     }

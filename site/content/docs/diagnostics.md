@@ -78,7 +78,7 @@ See [Module Rules](../module-rules/) and [Contracts & Testing](../contracts-and-
 |---|---|---|
 | `E0401` | A function declares an effect that the `#[allow_effects(..)]` of its module does not allow. | Move the function, or allow the effect. |
 | `E0402` | A module is used that `#[deps(..)]` does not list. | Go through a listed module, or list this one. |
-| `E0403` | A public function under `#[require_contracts]` has no non-vacuous contract. | Write one, or give a reason with `#[no_contract = ".."]`. |
+| `E0403` | A public function under `#[require_contracts]` has no non-vacuous contract. | Write one, or give a reason with `#[no_contract = ".."]`, as for an `extern "C"` function, which cannot have a contract. |
 | `E0404` | A `#[no_alloc]` function allocates, calls a function that does, or declares `Alloc`. | Take what it needs as an argument. |
 | `E0405` | A type that a module `#[owns(..)]` is constructed outside of that module. | Call a function of that module. |
 | `E0406` | The `#[owns(..)]` declarations form a cycle, or do not have exactly one root. | Name one root and the types it contains. |

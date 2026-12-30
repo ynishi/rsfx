@@ -26,7 +26,7 @@ use crate::domain::code::RsfxCode;
 use crate::domain::leaving::{MacroExit, macro_exit};
 use crate::domain::macro_args::{MacroArgs, macro_args, matches_args, std_macro};
 use crate::domain::macro_code::{
-    CodeReader, Context, Environment, Lines, Members, Method, NameVisitor, Site as NameSite,
+    CodeReader, Context, Environment, Lines, Members, Method, NameVisitor, Role, Site as NameSite,
 };
 use crate::domain::macros::Definition;
 use crate::domain::pattern::{field_at, is_irrefutable, is_plain, is_rest};
@@ -441,6 +441,7 @@ impl NameVisitor for HiddenEffects<'_> {
     fn path(
         &mut self,
         path: &[String],
+        _role: Role,
         resolved: Resolved,
         _may_call: bool,
         context: &Context<'_, '_>,

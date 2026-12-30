@@ -38,8 +38,8 @@ use crate::domain::ast::{Attr, ContractKind, Diagnostic, Effect, FnDecl, Program
 use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
 use crate::domain::macro_code::{
-    CodeReader, Context, Environment, Lines, MAX_DEREFS, Member, Members, NameVisitor, Place, Site,
-    is_punct, is_same_type, written,
+    CodeReader, Context, Environment, Lines, MAX_DEREFS, Member, Members, NameVisitor, Place, Role,
+    Site, is_punct, is_same_type, written,
 };
 use crate::domain::rule_scope::RuleScope;
 use crate::domain::scopes::{LocalItem, Resolved, Scopes};
@@ -557,7 +557,7 @@ fn is_to_read(seen: &[Ty], ty: &Ty) -> bool {
 
 /// The body of a function as a syntax tree: nothing if it cannot be parsed, which is reported
 /// elsewhere.
-fn blocks_of(func: &FnDecl) -> Vec<syn::Block> {
+pub(crate) fn blocks_of(func: &FnDecl) -> Vec<syn::Block> {
     let body = parse_body(&func.body, func.body_span.line);
     body.into_iter().map(|body| body.block).collect()
 }
@@ -614,6 +614,7 @@ impl NameVisitor for Allocations<'_> {
     fn path(
         &mut self,
         path: &[String],
+        _role: Role,
         resolved: Resolved,
         may_call: bool,
         context: &Context<'_, '_>,

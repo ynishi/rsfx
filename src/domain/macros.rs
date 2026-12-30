@@ -1785,8 +1785,19 @@ fn collect_source_macros(
     }
 }
 
+/// Whether a module has an `#[owns(..)]`.
+fn has_owned(program: &Program) -> bool {
+    program.items.iter().any(|item| match item {
+        Item::ModInline {
+            contract, program, ..
+        } => contract.owns.is_some() || has_owned(program),
+        _ => false,
+    })
+}
+
 /// The `use`s of a program, for the program with the macro calls expanded. They matter only if there
-/// is a `cfg` in some code: for a program without one, the result is empty.
+/// is a `cfg` in some code, or for the rule of `#[owns(..)]`: for a program without either, the
+/// result is empty.
 fn uses_of(program: &Program) -> ProgramUses {
     /// Calls `visit` with each text that may have a `use`, its module, and whether it is a function
     /// body.
@@ -1878,7 +1889,7 @@ fn uses_of(program: &Program) -> ProgramUses {
         has_cfg = has_cfg || text.contains("cfg");
     });
     let mut all = ProgramUses::default();
-    if !has_cfg {
+    if !has_cfg && !has_owned(program) {
         return all;
     }
     for_each_text(program, "", &mut |text, module, is_body| {

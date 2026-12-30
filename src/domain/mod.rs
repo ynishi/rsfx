@@ -29,6 +29,7 @@ pub mod no_wildcard_match;
 pub mod old;
 pub mod opt_out;
 pub mod own_types;
+pub mod owned;
 pub mod parser;
 pub mod pattern;
 pub mod pbt_lower;

@@ -898,7 +898,10 @@ impl<'a> Scopes<'a> {
                 Declaration::Enum(_) | Declaration::Other => Shape::Other,
             },
             End::Local(..) => Shape::Other,
-            _ => self.symbols.shape_among(self.candidates(&walked)),
+            _ => {
+                let found = self.candidates(&walked);
+                self.symbols.shape_among(found, namespace, self.module)
+            }
         }
     }
 

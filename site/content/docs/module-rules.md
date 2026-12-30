@@ -56,6 +56,8 @@ fn add() {
 }
 ```
 
+This applies wherever the code is written: in any function or method, in a contract, in the value of a `const`, and in the code that a macro of the program generates. Every variant of an owned enum counts, also one without fields (`Status::Open`), and so does a constructor that is passed on as a function (`.map(Line)`). A pattern, a call of a function of the type (`Item::new(1)`), and a comparison (`status == Status::Open`, `assert_eq!`, `matches!`) do not construct a value. `rsfx` does not check the arguments of a macro of another crate, nor a macro of the program that it cannot expand.
+
 A list with two roots or none, or with types that contain each other in a cycle, is `E0406`.
 
 ## Sealed fields (`#[seal_fields]`)
@@ -80,7 +82,7 @@ Three more attributes apply to every function and method of a module and of its 
 
 | Rule | What `rsfx check` rejects | Opt-out |
 |---|---|---|
-| `#[require_contracts]` | a public function without a non-vacuous `requires` or `ensures` (`E0403`) | `#[no_contract = "<reason>"]` |
+| `#[require_contracts]` | a public function without a non-vacuous `requires` or `ensures` (`E0403`). An `extern "C"` function cannot have one, so it needs the opt-out | `#[no_contract = "<reason>"]` |
 | `#[no_swallow]` | code that silently discards the error of a `Result` (`E0408`) | `#[allow_swallow = "<reason>"]` |
 | `#[no_wildcard_match]` | a catch-all arm that hides variants of an enum of the program (`E0410`) | `#[allow_wildcard_match = "<reason>"]` |
 
