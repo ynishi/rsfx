@@ -381,6 +381,7 @@ impl Bodies<'_> {
             module: &placed.module,
             uses: &uses,
             returns: &self.returns,
+            unexpanded: placed.unexpanded,
         };
         let owner = placed.owner.as_deref().map(Ty::named);
         let scopes = Scopes::new(self.symbols, &placed.module);

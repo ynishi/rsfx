@@ -66,10 +66,12 @@ const KINDS: [Kind; 2] = [
 ];
 
 /// A program for one of the checks. In `items`, `BAD` declares the function `bad` that `t` may not
-/// call, and `CFG` is in the code of a macro that has a `#[cfg(..)]`, or nothing.
+/// call, `DOES` is in the head of another function that calls it, and `CFG` is in the code of a
+/// macro that has a `#[cfg(..)]`, or nothing.
 fn program(kind: &Kind, items: &str, params: &str, body: &str, cfg: &str) -> String {
     let bad = format!("fn bad() -> usize {} {{ {} }}", kind.with, kind.work);
     let items = items.replace("BAD", &bad).replace("CFG", cfg);
+    let items = items.replace("DOES", kind.with);
     let t = kind.may_not.replace("PARAMS", params);
     format!("{items}\n{t} {{ {body} }}\nfn main() {{}}\n")
 }
@@ -466,6 +468,303 @@ fn an_item_is_resolved_in_the_scopes_at_the_call() {
             body: "m!()",
         },
     ]);
+}
+
+/// Two expansions of one macro have variables of their own, as two macros do.
+#[test]
+fn a_macro_that_calls_itself_has_other_variables_in_each_expansion() {
+    assert_all(&[
+        Case {
+            name: "rules_of_two_macros",
+            is_accepted: false,
+            items: "BAD\nmacro_rules! i { ($s:ident) => { $s + bad() }; }\n\
+                    macro_rules! m { ($n:expr) => {{ CFG let bad = $n; i!(bad) }}; }",
+            params: "",
+            body: "m!(1usize)",
+        },
+        Case {
+            name: "variable_passed_to_itself",
+            is_accepted: false,
+            items: "BAD\nmacro_rules! m { (@ $s:ident) => { $s + bad() }; \
+                    ($n:expr) => {{ CFG let bad = $n; m!(@ bad) }}; }",
+            params: "",
+            body: "m!(1usize)",
+        },
+        Case {
+            name: "variable_passed_to_itself_as_a_value",
+            is_accepted: false,
+            items: "BAD\nfn of(f: fn() -> usize) -> usize { f() }\n\
+                    macro_rules! m { (@ $s:ident) => { $s + of(bad) }; \
+                    ($n:expr) => {{ CFG let bad = $n; m!(@ bad) }}; }",
+            params: "",
+            body: "m!(1usize)",
+        },
+        Case {
+            name: "variable_passed_to_itself_by_another",
+            is_accepted: false,
+            items: "BAD\nmacro_rules! i { ($s:ident) => { m!(@ $s) }; }\n\
+                    macro_rules! m { (@ $s:ident) => { $s + bad() }; \
+                    ($n:expr) => {{ CFG let bad = $n; i!(bad) }}; }",
+            params: "",
+            body: "m!(1usize)",
+        },
+        Case {
+            name: "variable_used_from_the_argument_only",
+            is_accepted: true,
+            items: "BAD\nfn same(n: usize) -> usize { n }\n\
+                    macro_rules! m { (@ $s:ident) => { same($s) }; \
+                    ($n:expr) => {{ CFG let bad = $n; m!(@ bad) }}; }",
+            params: "",
+            body: "m!(1usize)",
+        },
+        Case {
+            name: "variable_in_each",
+            is_accepted: true,
+            items: "BAD\nfn same(n: usize) -> usize { n }\n\
+                    macro_rules! m { (@ $s:ident) => {{ let bad = $s + 1; same(bad) }}; \
+                    ($n:expr) => {{ CFG let bad = $n; m!(@ bad) }}; }",
+            params: "",
+            body: "m!(1usize)",
+        },
+        Case {
+            name: "function_passed_into_a_let",
+            is_accepted: false,
+            items: "BAD\nmacro_rules! m { (@ $e:expr) => {{ let bad = 1usize; bad + $e }}; \
+                    () => {{ CFG m!(@ bad()) }}; }",
+            params: "",
+            body: "m!()",
+        },
+        Case {
+            name: "function_passed_into_a_closure",
+            is_accepted: false,
+            items: "BAD\nmacro_rules! m { \
+                    (@ $e:expr) => { Some(1usize).map(|bad| bad + $e).unwrap_or(0) }; \
+                    () => {{ CFG m!(@ bad()) }}; }",
+            params: "",
+            body: "m!()",
+        },
+        Case {
+            name: "variable_passed_on_more_than_once",
+            is_accepted: false,
+            items: "BAD\nmacro_rules! m { (@ $a:ident) => { $a + bad() }; \
+                    (@ $a:ident $h:tt $($t:tt)*) => {{ let bad = $a + $h; m!(@ bad $($t)*) }}; \
+                    ($($t:tt)*) => {{ CFG let z = 0usize; m!(@ z $($t)*) }}; }",
+            params: "",
+            body: "m!(1 2 3)",
+        },
+        Case {
+            name: "macro_of_the_body",
+            is_accepted: false,
+            items: "BAD",
+            params: "",
+            body: "macro_rules! m { (@ $s:ident) => { $s + bad() }; \
+                   ($n:expr) => {{ let bad = $n; m!(@ bad) }}; } m!(1usize)",
+        },
+    ]);
+}
+
+/// The macro may take the arguments apart: what looks like a `let` there need not bind the names
+/// after it.
+#[test]
+fn what_the_arguments_seem_to_bind_is_a_variable_only_if_the_expansion_binds_it() {
+    const OF: &str = "BAD\nfn of(f: fn() -> usize) -> usize { f() }\n\
+                      macro_rules! k { ($e:expr) => { of($e) }; }\n";
+    let with_of = |rest: &str| &*Box::leak(format!("{OF}{rest}").into_boxed_str());
+    assert_all(&[
+        Case {
+            name: "statement_in_a_block",
+            is_accepted: false,
+            items: with_of("macro_rules! m { ($s:stmt => $e:expr) => {{ CFG { $s; } $e }}; }"),
+            params: "",
+            body: "m!(let bad = 1usize => of(bad))",
+        },
+        Case {
+            name: "statement_in_a_block_then_nested",
+            is_accepted: false,
+            items: with_of("macro_rules! m { ($s:stmt => $e:expr) => {{ CFG { $s; } $e }}; }"),
+            params: "",
+            body: "m!(let bad = 1usize => k!(bad))",
+        },
+        Case {
+            name: "let_of_a_call",
+            is_accepted: false,
+            items: "BAD\nmacro_rules! m { (let $f:ident = $n:expr) => {{ CFG $f() + $n }}; }",
+            params: "",
+            body: "m!(let bad = 3)",
+        },
+        Case {
+            name: "closure_of_a_call",
+            is_accepted: false,
+            items: "BAD\nmacro_rules! m { (|$f:ident| $n:expr) => {{ CFG $f() + $n }}; }",
+            params: "",
+            body: "m!(|bad| 3)",
+        },
+        Case {
+            name: "closure_of_a_value",
+            is_accepted: false,
+            items: with_of("macro_rules! m { (|$f:ident| $n:expr) => {{ CFG of($f) + $n }}; }"),
+            params: "",
+            body: "m!(|bad| 3)",
+        },
+        Case {
+            name: "label_of_a_call",
+            is_accepted: false,
+            items: "BAD\nmacro_rules! m { ($f:ident = $n:expr) => {{ CFG $f() + $n }}; }",
+            params: "",
+            body: "m!(bad = 3)",
+        },
+        Case {
+            name: "let_in_a_block",
+            is_accepted: false,
+            items: with_of(
+                "macro_rules! m { (let $v:ident = $n:expr; $($e:tt)*) => \
+                 {{ CFG { let $v = $n; let _ = $v; } $($e)* }}; }",
+            ),
+            params: "",
+            body: "m!(let bad = 1usize; of(bad))",
+        },
+        Case {
+            name: "block_taken_apart",
+            is_accepted: false,
+            items: with_of(
+                "macro_rules! m { ({ let $v:ident = $n:expr; $($e:tt)* }) => \
+                 {{ CFG { let $v = $n; let _ = $v; } $($e)* }}; }",
+            ),
+            params: "",
+            body: "m!({ let bad = 1usize; of(bad) })",
+        },
+        Case {
+            name: "block_put_together",
+            is_accepted: true,
+            items: "BAD\nfn same(n: usize) -> usize { n }\n\
+                    macro_rules! m { ({ let $v:ident = $n:expr; $($e:tt)* }) => \
+                    {{ CFG let $v = $n; $($e)* }}; }",
+            params: "",
+            body: "m!({ let bad = 1usize; same(bad) })",
+        },
+    ]);
+}
+
+/// The arguments are read where the call is, and again where they mean something else.
+#[test]
+fn an_argument_that_means_something_else_in_the_expansion_is_read_there() {
+    const OTHER: &str = "mod other { pub BAD }\n\
+                         #[allow(dead_code)]\nfn bad() -> usize { 3 }\n\
+                         macro_rules! c { () => { bad() }; }\n";
+    const TICK: &str = "BAD\nstruct S;\nimpl S { fn tick(&self) -> usize DOES { bad() } }\n\
+                        struct Q;\nimpl Q { fn tick(&self) -> usize { 1 } }\n\
+                        macro_rules! m { ($r:ident, $v:expr, $e:expr) => {{ CFG let $r = $v; $e }}; }\n";
+    let with_other = |rest: &str| &*Box::leak(format!("{OTHER}{rest}").into_boxed_str());
+    assert_all(&[
+        Case {
+            name: "call_that_names_another_item",
+            is_accepted: false,
+            items: with_other("macro_rules! m { ($e:expr) => {{ CFG use other::bad; $e }}; }"),
+            params: "",
+            body: "m!(c!())",
+        },
+        Case {
+            name: "call_that_names_the_same_item",
+            is_accepted: true,
+            items: with_other(
+                "macro_rules! m { ($e:expr) => {{ CFG { #[allow(unused_imports)] use other::bad; } $e }}; }",
+            ),
+            params: "",
+            body: "m!(c!())",
+        },
+        Case {
+            name: "method_of_another_type",
+            is_accepted: false,
+            items: TICK,
+            params: "",
+            body: "let r = Q; r.tick() + m!(r, S, r.tick())",
+        },
+        Case {
+            name: "method_of_the_same_type",
+            is_accepted: true,
+            items: TICK,
+            params: "",
+            body: "let r = Q; r.tick() + m!(r, Q, r.tick())",
+        },
+    ]);
+}
+
+#[test]
+fn the_number_of_calls_in_an_expansion_does_not_hide_the_later_ones() {
+    let numbers = |count: usize| -> String { (0..count).map(|n| format!("{n} ")).collect() };
+    let leak = |text: String| &*Box::leak(text.into_boxed_str());
+    let many = leak(format!("m!({})", numbers(300)));
+    let blocks = leak(format!("m!({})", numbers(70)));
+    let too_many = format!(
+        "BAD\nmacro_rules! one {{ ($x:tt) => {{ $x }}; }}\n\
+         macro_rules! c {{ () => {{ bad() }}; }}\n\
+         macro_rules! all {{ ($($x:tt)*) => {{ $( let _ = one!($x); )* }}; }}\n\
+         macro_rules! m {{ ($($x:tt)*) => {{{{ CFG \
+         $( {{ fn g() -> usize {{ $x }} let _ = g(); all!({}); }} )* c!() }}}}; }}",
+        numbers(70)
+    );
+    assert_all(&[
+        // Within the limits, only the rule that matches counts.
+        Case {
+            name: "many_calls",
+            is_accepted: true,
+            items: "BAD\nmacro_rules! one { (never) => { bad() }; ($x:tt) => { $x }; }\n\
+                    macro_rules! m { ($($x:tt)*) => {{ CFG $( let _ = one!($x); )* 1usize }}; }",
+            params: "",
+            body: many,
+        },
+        Case {
+            name: "many_calls_then_two_scopes",
+            is_accepted: false,
+            items: "BAD\nmacro_rules! one { ($x:tt) => { $x }; }\n\
+                    macro_rules! c { () => { bad() }; }\n\
+                    macro_rules! m { ($($x:tt)*) => {{ CFG $( let _ = one!($x); )* \
+                    let a = { fn bad() -> usize { 1 } c!() }; a + c!() }}; }",
+            params: "",
+            body: many,
+        },
+        // Each block has a scope of its own, in which `all!` is read again.
+        Case {
+            name: "too_many_scopes",
+            is_accepted: false,
+            items: leak(too_many),
+            params: "",
+            body: blocks,
+        },
+    ]);
+}
+
+/// A `#[cfg(..)]` in the rules of a macro that another macro generates decides which code is
+/// checked.
+#[test]
+fn a_cfg_in_a_generated_macro_is_evaluated() {
+    let accepted: &[&str] = &[];
+    for kind in &KINDS {
+        let found = [kind.code];
+        for (name, cfg, expected) in [
+            ("off", "any()", accepted),
+            ("never", "all(unix, not(unix))", accepted),
+            ("on", "unix", &found[..]),
+        ] {
+            let inner = format!("macro_rules! inner {{ () => {{ #[cfg({cfg})] {{ bad(); }} }}; }}");
+            let outer =
+                format!("macro_rules! outer {{ () => {{{{ {inner} inner!(); 1usize }}}}; }}");
+            let defines = format!("macro_rules! defines {{ () => {{ {inner} }}; }}");
+            for (place, items, body) in [
+                ("module", format!("BAD\n{outer}"), "outer!()".to_string()),
+                ("body", "BAD".to_string(), format!("{outer} outer!()")),
+                (
+                    "later",
+                    format!("BAD\n{defines}"),
+                    "defines!(); inner!(); 1".to_string(),
+                ),
+            ] {
+                let src = program(kind, &items, "", &body, "");
+                let name = format!("generated_cfg_{name}_{place}-{}", kind.name);
+                assert_codes(&name, &src, expected);
+            }
+        }
+    }
 }
 
 /// The rules of a macro `m`, a call of it, and the same code written by hand.

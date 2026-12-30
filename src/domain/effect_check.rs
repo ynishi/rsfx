@@ -778,6 +778,36 @@ mod tests {
     use super::*;
     use crate::domain::parser::parse_program;
 
+    /// The rules of the macro are read instead: a call left in the place of an item was already
+    /// tried, up to a limit that the calls in it would all reach again.
+    #[test]
+    fn a_call_that_the_expansion_of_the_program_left_is_not_expanded_again() {
+        const FAN: &str = "macro_rules! m { (stop) => { static T: u8 = std::process::id() as u8; }; \
+                           ($($t:tt)*) => { m!($($t)* a); m!($($t)* b); }; }\n";
+        for (call, expanded, code) in [
+            ("m!();", 0, RsfxCode::E0101),
+            ("impl S { m!(); }", 0, RsfxCode::E0101),
+            // Among the arguments, a call was not tried.
+            (
+                "macro_rules! id { ($e:expr) => { $e }; }\nm!(id!(1));",
+                1,
+                RsfxCode::E0101,
+            ),
+            // In a body, it is expanded.
+            ("fn f() with {} { m!(); }", 1, RsfxCode::E0101),
+        ] {
+            let program = parse_program(&format!("{FAN}struct S;\n{call}\n")).unwrap();
+            let configured = Configured::of(&program, None);
+            let symbols = Symbols::of(&configured);
+            let found = check_with(&configured, &symbols);
+            assert!(
+                found.iter().any(|one| one.code == code),
+                "{call}: {found:?}"
+            );
+            assert_eq!(symbols.expanded_in_bodies(), expanded, "{call}");
+        }
+    }
+
     #[test]
     fn allows_hello_world_with_console_effect() {
         let src = r#"

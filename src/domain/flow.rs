@@ -95,6 +95,7 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
         unrestricted: placed.handles.is_some(),
         in_async: false,
         lowered: placed.lowered,
+        unexpanded: placed.unexpanded,
         scopes: Scopes::new(symbols, &placed.module),
         local_macros: Vec::new(),
         state: State::start(func),
@@ -383,6 +384,8 @@ struct Walk<'a> {
     in_async: bool,
     /// Whether rsfx lowers the function: then each capability it uses must be a parameter.
     lowered: bool,
+    /// As in [`Placed::unexpanded`].
+    unexpanded: Option<usize>,
     /// The items and `use`s of the enclosing blocks and `mod`s of the body.
     scopes: Scopes<'a>,
     /// The macros in scope that the body defines, to find the effects they may use.
@@ -4764,6 +4767,7 @@ impl Walk<'_> {
             module: self.module,
             uses: self.uses,
             returns: self.symbols,
+            unexpanded: self.unexpanded,
         };
         let effects = HiddenEffects {
             symbols: self.symbols,

@@ -722,6 +722,9 @@ pub struct Placed<'a> {
     /// The macro of the program that it was expanded from, as [`Item::RawRust`],
     /// [`RawMember`](crate::domain::ast::RawMember) and [`MemberExpansion`] have it.
     pub expanded_from: Option<String>,
+    /// For a macro call in the place of an item or a member, which the expansion of the program
+    /// left as it is: the position of its `!` in the body.
+    pub unexpanded: Option<usize>,
 }
 
 impl Placed<'_> {
@@ -791,6 +794,7 @@ impl<'a> Placed<'a> {
             is_parsed_function: true,
             raw_at: None,
             expanded_from: None,
+            unexpanded: None,
         }
     }
 }
@@ -2447,7 +2451,7 @@ impl Symbols {
                 syn::Item::Const(item) => code.push(raw.value(&item.ident, &item.expr)),
                 syn::Item::Static(item) => code.push(raw.value(&item.ident, &item.expr)),
                 syn::Item::Macro(item) if item.ident.is_none() => {
-                    code.push(raw.value(&item.mac.path, item));
+                    code.push(raw.call(&item.mac, item));
                 }
                 syn::Item::Impl(block) => {
                     let owner = Ty::of(&block.self_ty);
@@ -2466,7 +2470,7 @@ impl Symbols {
                             }
                             syn::ImplItem::Const(item) => raw.value(&item.ident, &item.expr),
                             syn::ImplItem::Macro(item) if self.is_own_macro(&item.mac, module) => {
-                                raw.value(&item.mac.path, item)
+                                raw.call(&item.mac, item)
                             }
                             _ => continue,
                         };
@@ -2497,7 +2501,7 @@ impl Symbols {
                                 None => continue,
                             },
                             syn::TraitItem::Macro(item) if self.is_own_macro(&item.mac, module) => {
-                                raw.value(&item.mac.path, item)
+                                raw.call(&item.mac, item)
                             }
                             _ => continue,
                         };
@@ -2913,6 +2917,12 @@ impl Symbols {
     /// Whether it is a call of a `macro_rules!` of the program.
     fn is_own_macro(&self, call: &syn::Macro, module: &str) -> bool {
         self.macros.rules(&names_of(&call.path), module).is_some()
+    }
+
+    /// Calls [`Macros::expanded_in_bodies`].
+    #[cfg(test)]
+    pub fn expanded_in_bodies(&self) -> usize {
+        self.macros.expanded_in_bodies()
     }
 
     /// Calls [`Macros::definition_of`].
@@ -3346,6 +3356,7 @@ impl<'t> RawCode<'t> {
             is_parsed_function: false,
             raw_at: None,
             expanded_from: expanded_from.map(str::to_string),
+            unexpanded: None,
         }
     }
 
@@ -3354,6 +3365,15 @@ impl<'t> RawCode<'t> {
         let mut placed = self.code(self.slice(name.span()), body, value.span());
         // The `{ ` added above is not in the source text.
         placed.raw_at = value.span().byte_range().start.checked_sub(2);
+        placed
+    }
+
+    /// A macro call that is the whole `item`.
+    fn call(&self, call: &syn::Macro, item: &impl Spanned) -> Placed<'static> {
+        let mut placed = self.value(&call.path, item);
+        let bang = call.bang_token.span.byte_range().start;
+        // After the `{ ` added above.
+        placed.unexpanded = Some(bang + 2 - item.span().byte_range().start);
         placed
     }
 

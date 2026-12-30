@@ -27,15 +27,27 @@
 //!
 //! ```text
 //! a token of the same `Origin` binds it, in the piece or around the call --> infer_generated
-//! it is an argument, and a variable where it is written                  --> Text::around
+//! it is an argument, and certainly a variable around the call            --> Text::around
 //! it is in the rules of a macro, and a variable where that is defined    --> Text::around
 //! ```
+//!
+//! What the arguments themselves seem to bind is not enough: the macro may put the name that a
+//! `let` or a `|..|` in them binds, and a name after it, into different blocks. Only if the
+//! generated code cannot be parsed, a name that is certainly a variable among the arguments counts
+//! as one.
 //!
 //! ## Arguments
 //!
 //! The arguments of a call are read where the call is. So a name from them is not reported again in
-//! the generated code, unless it refers to something else there: because the macro declares an item
-//! or imports one, or because the type of a receiver is known only there.
+//! the generated code, unless it was taken for a variable there, or refers to something else in the
+//! generated code: because the macro declares an item or imports one, or because the type of a
+//! receiver is known only there.
+//!
+//! ## Limit
+//!
+//! The same piece means something else in other scopes, or with other variables around it, and is
+//! read again for each. If that is more than [`MAX_READ`] times for one call in a body, the call
+//! counts as one that cannot be expanded.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -46,13 +58,14 @@ use syn::visit::{self, Visit};
 
 use crate::domain::body::take_blocks;
 use crate::domain::macros::{
-    BodyCall, Called, DEFINITION_LEN, Definition, Expansion, MacroId, Origin, Piece, TokenFrom,
-    Written, local_definition,
+    BodyCall, Called, DEFINITION_LEN, Definition, Expansion, MacroId, Origin, Piece, Source,
+    TokenFrom, Written, ends_definitions, local_definition,
 };
 use crate::domain::scopes::{BlockItems, Namespace, Resolved, Scopes};
 use crate::domain::symbols::{Home, Imports, Symbols, Ty, is_for_any_type, names_of};
 use crate::domain::types::{
-    BodyTypes, Certainty, GeneratedCode, Passed, ReturnTypes, Variable, Within, infer_generated,
+    BodyTypes, Certainty, GeneratedCode, NameUse, Passed, ReturnTypes, Variable, Within,
+    infer_generated,
 };
 
 /// Receives the names that a [`CodeReader`] finds. Generated code may be read more than once, so
@@ -92,7 +105,8 @@ pub(crate) type Place = usize;
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Token {
     Written(usize, usize),
-    Generated((usize, usize), Written),
+    /// The innermost call in the body, and the token in the rules of a macro.
+    Generated((usize, usize), Source),
 }
 
 /// What holds around a path.
@@ -291,6 +305,18 @@ impl Text {
         certainty.is_some_and(|certainty| certainty.is_variable(is_called))
     }
 
+    /// Whether the name at this position, among the arguments of a call, refers to a variable
+    /// wherever `piece` has it. `given` are the variables around the call that the arguments name.
+    fn is_variable_for(&self, piece: &Piece, at: usize, given: Option<&Passed>) -> bool {
+        if self.around.contains_key(&at) {
+            return true;
+        }
+        let is_certain = self.types.names.get(&at) == Some(&NameUse::Variable(Certainty::Certain));
+        let is_around = || given.is_some_and(|given| given.contains_key(&at));
+        // If the piece can be parsed, it shows what binds the other names.
+        is_certain && (is_around() || piece.block().is_none())
+    }
+
     /// Where the token at this position is written (`None`: it is not in a source text).
     fn written(&self, at: usize) -> Option<Written> {
         match &self.kind {
@@ -299,7 +325,7 @@ impl Text {
                 let token = expansion.piece(*number).tokens.get(&at);
                 token.map(|token| token.written.clone())
             }
-            TextKind::Rules(definition) => definition.written(at),
+            TextKind::Rules(definition) => definition.written(at, 0),
         }
     }
 }
@@ -412,11 +438,24 @@ fn start_of(token: &TokenTree) -> usize {
 /// first token.
 #[derive(Default)]
 struct ReadArgs {
-    /// Each path, with whether it may be called.
-    paths: BTreeMap<usize, (Vec<String>, bool)>,
+    paths: BTreeMap<usize, ReadPath>,
     methods: BTreeSet<usize>,
-    /// The macro calls, each with its line.
-    calls: BTreeMap<usize, (Vec<String>, usize)>,
+    calls: BTreeMap<usize, ReadCall>,
+}
+
+struct ReadPath {
+    path: Vec<String>,
+    /// As in [`NameKind::Path`].
+    is_called: bool,
+    may_call: bool,
+}
+
+/// A macro call among the arguments.
+struct ReadCall {
+    path: Vec<String>,
+    line: usize,
+    /// The position of its `!`.
+    bang: usize,
 }
 
 impl ReadArgs {
@@ -439,10 +478,19 @@ impl ReadArgs {
                         }
                         NameKind::Macro => {
                             let line = lines.of(&tokens[end - 1]);
-                            self.calls.insert(place, (path, line));
+                            let bang = tokens.get(end).map_or(place, start_of);
+                            self.calls.insert(place, ReadCall { path, line, bang });
                         }
-                        NameKind::Path { may_call, .. } => {
-                            self.paths.insert(place, (path, may_call));
+                        NameKind::Path {
+                            is_called,
+                            may_call,
+                        } => {
+                            let read = ReadPath {
+                                path,
+                                is_called,
+                                may_call,
+                            };
+                            self.paths.insert(place, read);
                         }
                         NameKind::Other => {}
                     }
@@ -471,6 +519,9 @@ pub(crate) struct Environment<'a> {
     /// The `use`s of the body.
     pub(crate) uses: &'a Imports,
     pub(crate) returns: &'a dyn ReturnTypes,
+    /// The position of the `!` of a call in the body that is not to be expanded: that of an item,
+    /// which the [expansion of the program](crate::domain::macros::Configured) left as it is.
+    pub(crate) unexpanded: Option<usize>,
 }
 
 /// A place in which a macro is defined.
@@ -507,9 +558,10 @@ impl Definitions {
     }
 }
 
-/// The number of times that the code of macros is read for one call in a body. Beyond it, each
-/// piece, and the rules of each macro, are read in the scopes of only one more of its calls.
-const MAX_ANALYZED: usize = 256;
+/// The maximum number of times that the code of macros is read for one call in a body. Beyond it, all
+/// the rules of the macros are read instead. For these, the limit counts anew, and beyond it the
+/// rules of each macro are read in the scopes of only one more of its calls.
+const MAX_READ: usize = 4_000;
 
 /// The maximum depth of the calls in generated code whose type is inferred to know that of the
 /// code around them.
@@ -564,19 +616,8 @@ impl PieceTypes<'_> {
             return Rc::clone(&known.inferred);
         }
         let piece = self.expansion.piece(number);
-        let starts: Vec<usize> = piece
-            .code
-            .clone()
-            .into_iter()
-            .map(|token| start_of(&token))
-            .collect();
-        let start_of_block = |block: &syn::Block| block.brace_token.span.open().byte_range().start;
-        let whole = piece
-            .blocks()
-            .first()
-            .filter(|block| starts == [start_of_block(block)]);
         // Which variables there are is not known in code that cannot be parsed.
-        let Some(block) = whole else {
+        let Some(block) = piece.block() else {
             return Rc::default();
         };
         let defined = self.definitions.of(&piece.definition);
@@ -673,7 +714,7 @@ impl<'r> Within<'r> for InPiece<'r> {
     }
 }
 
-/// The code of a macro, as [`CodeReader::analyzed`] has it.
+/// The code of a macro, as [`CodeRead`] has it.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Unit {
     Piece(usize),
@@ -682,7 +723,15 @@ enum Unit {
 
 /// Some code of macros that was read: the [scopes](Scopes::marks) in which it was, the call in the
 /// body, and the variables around it.
-type Analyzed = (Unit, Vec<usize>, (usize, usize), String);
+type UnitRead = (Unit, Vec<usize>, (usize, usize), String);
+
+/// The code of macros that was read for the current call in the body.
+#[derive(Default)]
+struct CodeRead {
+    all: BTreeSet<UnitRead>,
+    /// Whether a piece was not read because of the limit.
+    is_cut: bool,
+}
 
 /// Reads a body and its contracts as tokens, so that no form of expression and no argument of a
 /// macro is missed.
@@ -704,8 +753,7 @@ pub(crate) struct CodeReader<'a, V> {
     definitions: Definitions,
     /// The call in the body, if the tokens are the code of a macro.
     call: Option<CallSite>,
-    /// The code that was read for the current call in the body.
-    analyzed: BTreeSet<Analyzed>,
+    code_read: CodeRead,
     /// The texts read for it: their scopes are told apart by their address.
     kept: Vec<Rc<Text>>,
     types: TypeCache,
@@ -750,7 +798,7 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
                 all: BTreeMap::new(),
             },
             call: None,
-            analyzed: BTreeSet::new(),
+            code_read: CodeRead::default(),
             kept: Vec::new(),
             types: TypeCache::default(),
             places: BTreeMap::new(),
@@ -820,11 +868,10 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
 
     /// This position of the current text.
     fn site(&mut self, at: usize, line: usize) -> Site {
-        let token = match (self.text.written(at), &self.call) {
-            (Some(written), Some(call)) if written.origin.is_in_body() => {
-                Token::Written(call.body.id, written.at)
-            }
-            (Some(written), Some(call)) => Token::Generated(call.place, written),
+        let source = self.text.written(at).map(|written| written.source());
+        let token = match (source, &self.call) {
+            (Some(Source::Body(at)), Some(call)) => Token::Written(call.body.id, at),
+            (Some(source), Some(call)) => Token::Generated(call.place, source),
             _ => Token::Written(self.text.id, at),
         };
         let next = self.places.len();
@@ -844,10 +891,7 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
                 Next::Group(group) => {
                     let macros = self.local.len();
                     self.group(group, lines);
-                    // A `macro_rules!` ends with the `{ .. }` around it. The braces of a macro call
-                    // are none around the code that it generates.
-                    let is_call = is_punct(at.checked_sub(1).map(|before| &tokens[before]), '!');
-                    if group.delimiter() == Delimiter::Brace && !is_call {
+                    if ends_definitions(&tokens, at) {
                         self.local.truncate(macros);
                     }
                     at + 1
@@ -941,8 +985,12 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
         let Some((at, call)) = self.in_args(tokens) else {
             return false;
         };
-        let read = call.args.paths.get(&at);
-        read.is_some_and(|(there, may_be_called)| there == path && (*may_be_called || !may_call))
+        let read = call.args.paths.get(&at).filter(|there| {
+            // Where it was taken for a variable, it was not reported.
+            let is_variable = path.len() == 1 && call.body.is_variable(at, there.is_called);
+            !is_variable && there.path == path && (there.may_call || !may_call)
+        });
+        read.is_some()
             && self
                 .scopes
                 .resolves_alike(path, Namespace::Value, |scope| !self.generated[scope])
@@ -957,7 +1005,7 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
         let name = self.in_args(&tokens[at..=at]);
         name.is_some_and(|(at, call)| {
             let there = call.body.types.receivers.get(&at);
-            call.args.methods.contains(&at) && (ty.is_none() || there == ty)
+            call.args.methods.contains(&at) && is_read_as(there, ty)
         })
     }
 
@@ -1034,7 +1082,7 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
                     let read = self.in_args(&tokens[at..*end]);
                     let is_read = read.is_some_and(|(at, site)| {
                         let there = site.args.calls.get(&at);
-                        there.is_some_and(|(there, _)| there == path)
+                        there.is_some_and(|there| there.path == *path)
                     });
                     if !is_read {
                         self.visitor.unknown_macro(path, site);
@@ -1061,15 +1109,15 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
             self.visitor.unknown_macro(call.path, call.site);
             return false;
         };
-        let code = self.environment.symbols.code_of_call(
-            &definition,
-            &BodyCall {
-                path: call.path,
-                args: &call.args,
-                module: self.environment.module,
-                local: &self.local,
-            },
-        );
+        let is_expanded = self.environment.unexpanded != Some(call.bang);
+        let body_call = BodyCall {
+            path: call.path,
+            args: &call.args,
+            module: self.environment.module,
+            local: &self.local,
+        };
+        let symbols = self.environment.symbols;
+        let code = is_expanded.then(|| symbols.code_of_call(&definition, &body_call));
         let mut args = ReadArgs::default();
         args.add(call.args.clone(), call.read);
         self.definitions.body.text = Some(Rc::clone(&self.text));
@@ -1080,15 +1128,18 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
             line: call.site.line,
         });
         match code {
-            Ok(expansion) => {
+            Some(Ok(expansion)) => {
                 let (number, args) = expansion.outermost();
                 self.piece(&expansion, number, args, call.bang);
+                if std::mem::take(&mut self.code_read).is_cut {
+                    self.rules(&definition);
+                }
                 self.local.extend(expansion.defines().iter().cloned());
             }
-            Err(_) => self.rules(&definition),
+            Some(Err(_)) | None => self.rules(&definition),
         }
         self.call = None;
-        self.analyzed.clear();
+        self.code_read = CodeRead::default();
         self.types = TypeCache::default();
         self.kept.clear();
         true
@@ -1108,21 +1159,24 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
         let mut site = outer.clone();
         if let Some(written) = self.text.written(call.at) {
             if written.origin.is_call_site()
-                && let Some((path, line)) = outer.args.calls.get(&written.at)
-                && path == call.path
+                && let Some(read) = outer.args.calls.get(&written.at)
+                && read.path == call.path
             {
                 // It is read among the arguments as well.
                 let there = self.definition_of(call);
                 let id = expansion.piece(number).definition.id();
                 let is_same_macro = there.is_some_and(|there| there.id() == id);
                 let around = self.scopes.marks_among(|scope| !self.generated[scope]);
-                if is_same_macro && around == self.scopes.marks() {
+                if is_same_macro
+                    && around == self.scopes.marks()
+                    && self.has_variables_of_args(&outer.body, read, call.bang, args)
+                {
                     return;
                 }
-                site.line = *line;
+                site.line = read.line;
             }
-            if written.origin.is_in_body() {
-                site.place = (outer.body.id, written.at);
+            if let Source::Body(at) = written.source() {
+                site.place = (outer.body.id, at);
             }
         }
         self.call = Some(site);
@@ -1130,16 +1184,48 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
         self.call = Some(outer);
     }
 
+    /// Whether the arguments of a macro call, itself among the arguments of the call in the `body`,
+    /// name the same variables in the current text as there. `args` are their positions here.
+    fn has_variables_of_args(
+        &self,
+        body: &Text,
+        read: &ReadCall,
+        bang: usize,
+        args: &[usize],
+    ) -> bool {
+        let here = self.text.types.given.get(&bang);
+        let there = body.types.given.get(&read.bang);
+        args.iter().all(|at| {
+            let written = self.text.written(*at);
+            let written = written.filter(|written| written.origin.is_call_site());
+            let there = written.and_then(|written| there?.get(&written.at));
+            match (here.and_then(|here| here.get(at)), there) {
+                (None, None) => true,
+                (Some(here), Some(there)) => {
+                    (here.certainty == Certainty::Certain || here.certainty == there.certainty)
+                        && is_read_as(there.ty.as_ref(), here.ty.as_ref())
+                }
+                _ => false,
+            }
+        })
+    }
+
     /// Whether some code of macros is still to be read in the current scopes, with these variables
     /// around it: in equal ones, it means the same. So a macro that calls itself, and one that is
     /// called many times, come to an end.
-    fn is_to_analyze(&mut self, unit: Unit, call: &CallSite, variables: String) -> bool {
-        let (marks, variables) = if self.analyzed.len() < MAX_ANALYZED {
-            (self.scopes.marks(), variables)
+    fn is_to_read(&mut self, unit: Unit, call: &CallSite, variables: String) -> bool {
+        let is_full = self.code_read.all.len() >= MAX_READ;
+        if is_full && matches!(unit, Unit::Piece(_)) {
+            self.code_read.is_cut = true;
+            return false;
+        }
+        let marks = if is_full {
+            Vec::new()
         } else {
-            (Vec::new(), String::new())
+            self.scopes.marks()
         };
-        self.analyzed.insert((unit, marks, call.place, variables))
+        let read = (unit, marks, call.place, variables);
+        self.code_read.all.insert(read)
     }
 
     /// Reads a piece at its call in the current text, whose `!` is at `bang`.
@@ -1149,16 +1235,17 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
         };
         let piece = expansion.piece(number);
         let defined = self.definitions.of(&piece.definition);
-        let around = self.around(piece, args, defined.variables(&piece.definition));
+        let given = self.text.types.given.get(&bang);
+        let around = self.around(piece, args, given, defined.variables(&piece.definition));
         let types = PieceTypes {
             environment: self.environment,
             expansion,
             definitions: &self.definitions,
             cache: &self.types,
         };
-        let variables = types.variables(piece, args, self.text.types.given.get(&bang));
+        let variables = types.variables(piece, args, given);
         let text = format!("{variables:?} {around:?}");
-        if !self.is_to_analyze(Unit::Piece(number), &call, text) {
+        if !self.is_to_read(Unit::Piece(number), &call, text) {
             return;
         }
         let types = PieceTypes {
@@ -1175,16 +1262,20 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
     }
 
     /// The names in a piece that refer to a variable where they are written. `args` are the
-    /// positions of the arguments in the current text, and `defined` the variables around the
-    /// macro.
+    /// positions of the arguments in the current text, `given` the variables around the call that
+    /// these name, and `defined` those around the macro.
     fn around(
         &self,
         piece: &Piece,
         args: &[usize],
+        given: Option<&Passed>,
         defined: Option<&Passed>,
     ) -> BTreeMap<usize, Certainty> {
         let certainty = |from: TokenFrom| match from {
-            TokenFrom::Args(number) => self.text.variable(*args.get(number)?),
+            TokenFrom::Args(number) => {
+                let is_variable = self.text.is_variable_for(piece, *args.get(number)?, given);
+                is_variable.then_some(Certainty::Certain)
+            }
             TokenFrom::Rules(at) => {
                 let variable = defined?.get(&piece.definition.defined_at(at)?);
                 variable.map(|variable| variable.certainty)
@@ -1202,7 +1293,7 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
             return;
         };
         let unit = Unit::Rules(definition.id().clone());
-        if !self.is_to_analyze(unit, &call, String::new()) {
+        if !self.is_to_read(unit, &call, String::new()) {
             return;
         }
         let defined = self.definitions.of(definition);
@@ -1269,6 +1360,16 @@ struct MacroCall<'t> {
     /// The position of the `!`.
     bang: usize,
     site: Site,
+}
+
+/// Whether a receiver of the type `ty` in generated code was read as such where it is written, with
+/// the type `there`. If the type is not known in the generated code, nothing new is.
+fn is_read_as(there: Option<&Ty>, ty: Option<&Ty>) -> bool {
+    fn is_same_type(one: &Ty, other: &Ty) -> bool {
+        let mut args = one.args.iter().zip(&other.args);
+        one == other && one.home == other.home && args.all(|(one, other)| is_same_type(one, other))
+    }
+    ty.is_none_or(|ty| there.is_some_and(|there| is_same_type(there, ty)))
 }
 
 pub(crate) fn is_punct(token: Option<&TokenTree>, ch: char) -> bool {
