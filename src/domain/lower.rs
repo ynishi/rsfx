@@ -12,6 +12,7 @@ use crate::domain::ast::{
 use crate::domain::changes::{Changes, IN_IMPL, Part, in_impl};
 use crate::domain::contract_check::parse_no_contract;
 use crate::domain::flow::{Edits, capability_param};
+use crate::domain::macros::Configured;
 use crate::domain::no_swallow::parse_allow_swallow;
 use crate::domain::no_wildcard_match::parse_allow_wildcard_match;
 use crate::domain::symbols::{Open, Placed, Symbols, params_of, submodule};
@@ -58,7 +59,14 @@ impl LoweredRust {
 /// expanding `#[effect] trait` capabilities into explicit `&dyn Trait` parameters. This is the code
 /// that the program runs as: it contains nothing of any `covers`.
 pub fn lower_to_rust(program: &Program, changes: &Changes) -> LoweredRust {
-    lower_with(program, changes, CoversIn::LeftOut, &BTreeMap::new())
+    let symbols = Symbols::of(&Configured::of(program, None));
+    lower_with(
+        program,
+        &symbols,
+        changes,
+        CoversIn::LeftOut,
+        &BTreeMap::new(),
+    )
 }
 
 /// How the `covers` clauses of a function are lowered to Rust.
@@ -113,14 +121,14 @@ pub fn checking_name(func: &FnDecl, covers: CoversIn) -> String {
 }
 
 /// Like [`lower_to_rust`], but lowers the `covers` as the argument `covers` says, and appends the
-/// caller's text at the end of each module that `at_end` names.
+/// caller's text at the end of each module that `at_end` names. `symbols` are those of the program.
 pub fn lower_with(
     program: &Program,
+    symbols: &Symbols,
     changes: &Changes,
     covers: CoversIn,
     at_end: &BTreeMap<String, String>,
 ) -> LoweredRust {
-    let symbols = Symbols::of(program);
     let mut out = String::new();
     let mut span_map = BTreeMap::new();
     let mut file_map = BTreeMap::from([(1, program.file.clone())]);
@@ -134,7 +142,7 @@ pub fn lower_with(
     lower_items(
         program,
         "",
-        &symbols,
+        symbols,
         changes,
         &mut Vec::new(),
         covers,
@@ -1261,7 +1269,8 @@ mod tests {
 
     fn rust_of(source: &str) -> String {
         let program = crate::domain::parser::parse_program(source).unwrap();
-        let changes = Changes::of(&program, &Symbols::of(&program));
+        let symbols = Symbols::of(&Configured::of(&program, None));
+        let changes = Changes::of(&program, &symbols);
         lower_to_rust(&program, &changes).code
     }
 

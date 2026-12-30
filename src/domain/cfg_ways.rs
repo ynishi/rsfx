@@ -18,19 +18,27 @@
 //! satisfiable combination of values of every three predicates, and every piece of code at least
 //! once. That a combination is unsatisfiable is proved, not inferred from a failed search: see
 //! [`crate::domain::cfg_solve`]. If the search would take too long, the result says so ([`PartialCoverage`]).
+//!
+//! The predicates, the `compile_error!`s and the definitions are those of the expanded program
+//! ([`Configured::expanded`]), so a `#[cfg(..)]` that a macro of the program generates counts like a
+//! written one. For a macro call in a function body or in a contract, only the predicates in its
+//! expansion are collected.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use proc_macro2::TokenStream;
 use quote::{ToTokens, quote};
 use serde::Serialize;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 
-use crate::domain::ast::{FnDecl, Item, Program, Visibility};
+use crate::domain::ast::{FnDecl, ImplBlock, Item, Program, Visibility};
 use crate::domain::body::parse_body;
 use crate::domain::cfg::{Atom, CfgSet, Pred};
 use crate::domain::cfg_solve::{Lit, SolveResult, Solver};
 use crate::domain::cfg_strip::{self, CfgRanges};
+use crate::domain::changes::in_impl;
+use crate::domain::macros::{Configured, Macros};
 use crate::domain::std_effects::std_effect;
 use crate::domain::symbols::{Imports, is_std, is_within, parent, seen_in, submodule};
 use crate::domain::targets::{TARGETS, Target};
@@ -55,6 +63,9 @@ pub struct Configurations {
     pub duplicates: Vec<Duplicate>,
     /// The file and line of the first `compile_error!`.
     pub compile_error: Option<(Option<String>, usize)>,
+    /// Every option that a `#[cfg(..)]` of the program tests: the configurations tell the value of
+    /// no other.
+    pub options: BTreeSet<Atom>,
 }
 
 /// One configuration of a program.
@@ -109,12 +120,15 @@ pub struct Duplicate {
 
 /// The configurations of a program: all of them, or a subset if there are more than `most`. In a
 /// package, an enabled feature implies the features that it enables. `None`: the program has no
-/// `#[cfg(..)]`.
-pub fn configurations(program: &Program, package: &Package, most: usize) -> Option<Configurations> {
+/// `#[cfg(..)]`. `whole` is the program without a configuration.
+pub fn configurations(
+    whole: &Configured<'_>,
+    package: &Package,
+    most: usize,
+) -> Option<Configurations> {
     let mut declarations = Declarations::default();
-    declarations.collect(program, "", None, &Pred::All(Vec::new()));
-    let mut collected = Collected::default();
-    collect_program(program, "", None, &Pred::All(Vec::new()), &mut collected);
+    declarations.collect(&whole.expanded, "", None, &Pred::All(Vec::new()));
+    let mut collected = Collected::of(whole);
     for (module, (file, all)) in &declarations.0 {
         collected.add_pairs(all, module, file.as_deref());
     }
@@ -132,6 +146,7 @@ pub fn configurations(program: &Program, package: &Package, most: usize) -> Opti
         })
         .collect();
     Some(Configurations {
+        options: config_space.atoms.iter().cloned().collect(),
         duplicates: config_space.duplicates(&all),
         compile_error: collected
             .compile_errors
@@ -145,8 +160,7 @@ pub fn configurations(program: &Program, package: &Package, most: usize) -> Opti
 
 /// Whether a program has any `#[cfg(..)]` or `compile_error!`.
 pub fn has_cfg(program: &Program) -> bool {
-    let mut collected = Collected::default();
-    collect_program(program, "", None, &Pred::All(Vec::new()), &mut collected);
+    let collected = Collected::of(&Configured::of(program, None));
     !collected.preds.iter().all(Pred::is_none) || !collected.compile_errors.is_empty()
 }
 
@@ -213,6 +227,14 @@ struct NamePair {
 }
 
 impl Collected {
+    fn of(whole: &Configured<'_>) -> Self {
+        let mut collected = Self::default();
+        let program = &whole.expanded;
+        let always = Pred::All(Vec::new());
+        collect_program(program, "", None, &always, &whole.macros, &mut collected);
+        collected
+    }
+
     /// Records the pairs of definitions of one name in one scope.
     fn add_pairs(&mut self, all: &[Def], module: &str, file: Option<&str>) {
         let mut by_name: BTreeMap<&str, Vec<&Def>> = BTreeMap::new();
@@ -262,13 +284,8 @@ impl SourceText<'_> {
 
     /// Records every `#[cfg(..)]` in the text.
     fn collect_cfgs(&self, collected: &mut Collected) {
-        for (range, _) in &self.cfg_ranges {
-            let within = self
-                .cfg_ranges
-                .iter()
-                .filter(|(other, _)| other.start <= range.start && range.end <= other.end);
-            let all = within.fold(self.enclosing.clone(), |all, (_, pred)| all.and(pred));
-            collected.preds.insert(all);
+        for (_, _, pred) in cfg_strip::nested(&self.cfg_ranges) {
+            collected.preds.insert(self.enclosing.and(&pred));
         }
     }
 }
@@ -278,6 +295,7 @@ fn collect_program(
     module: &str,
     within: Option<&str>,
     enclosing: &Pred,
+    macros: &Macros,
     collected: &mut Collected,
 ) {
     let file = program.file.as_deref().or(within);
@@ -285,7 +303,7 @@ fn collect_program(
     for item in &program.items {
         let own = &enclosing.and(&cfg_strip::of_item(item));
         collected.preds.insert(own.clone());
-        let mut raw = |raw: &str, first: usize| {
+        let raw = |raw: &str, first: usize, enclosing: &Pred, collected: &mut Collected| {
             let text = SourceText {
                 cfg_ranges: cfg_strip::in_items(raw),
                 enclosing,
@@ -295,38 +313,31 @@ fn collect_program(
             };
             text.collect_cfgs(collected);
             if let Ok(file) = syn::parse_file(raw) {
-                ConflictVisitor {
-                    text: &text,
-                    collected,
-                }
-                .visit_file(&file);
+                let mut visitor = ConflictVisitor::new(&text, macros, collected);
+                visitor.visit_file(&file);
             }
         };
         match item {
-            Item::Function(func) => collect_fn(func, own, module, file, collected),
+            Item::Function(func) => collect_fn(func, own, module, file, macros, collected),
             Item::ModInline { name, program, .. } => {
-                collect_program(program, &submodule(module, name), file, own, collected);
+                let module = submodule(module, name);
+                collect_program(program, &module, file, own, macros, collected);
             }
             Item::LinearStruct(decl, _) | Item::EffectStruct(decl) => {
-                raw(&decl.raw_struct, decl.span.line);
+                raw(&decl.raw_struct, decl.span.line, enclosing, collected);
             }
-            Item::EffectTrait(decl) => raw(&decl.raw_trait, decl.span.line),
-            Item::RawRust { text, span, .. } => raw(text, span.line),
+            Item::EffectTrait(decl) => {
+                raw(&decl.raw_trait, decl.span.line, enclosing, collected);
+            }
+            Item::RawRust { text, span, .. } => raw(text, span.line, enclosing, collected),
             Item::ImplBlock(block) => {
                 for method in &block.methods {
                     let own = &own.and(&Pred::of_text(&method.attr_text()));
                     collected.preds.insert(own.clone());
-                    collect_fn(method, own, module, file, collected);
+                    collect_fn(method, own, module, file, macros, collected);
                 }
                 for member in &block.raw_items {
-                    let text = SourceText {
-                        cfg_ranges: cfg_strip::in_member(&member.text),
-                        enclosing: own,
-                        module,
-                        file,
-                        first: member.span.line,
-                    };
-                    text.collect_cfgs(collected);
+                    raw(&in_impl(&member.text), member.span.line, own, collected);
                 }
             }
             Item::EffectAlias(_) | Item::ModDecl { .. } => {}
@@ -339,6 +350,7 @@ fn collect_fn(
     enclosing: &Pred,
     module: &str,
     file: Option<&str>,
+    macros: &Macros,
     collected: &mut Collected,
 ) {
     let text = |cfg_ranges, first| SourceText {
@@ -351,27 +363,44 @@ fn collect_fn(
     for cfg_ranges in cfg_strip::in_head(func) {
         text(cfg_ranges, func.head_span.line).collect_cfgs(collected);
     }
+    // Of a contract, only the expansions of its macro calls are stripped (`cfg_strip::strip`).
+    for contract in func.contracts.iter().filter(|one| one.expr.contains('!')) {
+        let text = text(Vec::new(), contract.span.line);
+        let expr = format!("{{ {} }}", contract.expr_without_old());
+        if let Ok(body) = parse_body(&expr, 1) {
+            ConflictVisitor::new(&text, macros, collected).visit_block(&body.block);
+        }
+    }
     let text = text(cfg_strip::in_body(&func.body), func.body_span.line);
     text.collect_cfgs(collected);
-    let may_say = |word: &str| func.body.contains(word);
-    if (may_say("cfg") || may_say("compile_error"))
+    // A macro call may expand to a `#[cfg(..)]`.
+    if (func.body.contains("cfg") || func.body.contains('!'))
         && let Ok(body) = parse_body(&func.body, 1)
     {
-        ConflictVisitor {
-            text: &text,
-            collected,
-        }
-        .visit_block(&body.block);
+        ConflictVisitor::new(&text, macros, collected).visit_block(&body.block);
     }
 }
 
-/// Visits Rust syntax to find `compile_error!`s and duplicate definitions.
+/// Visits Rust syntax to find `compile_error!`s, duplicate definitions, and the predicates in the
+/// expansions of the macro calls in bodies.
 struct ConflictVisitor<'a> {
     text: &'a SourceText<'a>,
+    macros: &'a Macros,
+    /// The name and the rules of each `macro_rules!` visited so far.
+    local: Vec<(String, TokenStream)>,
     collected: &'a mut Collected,
 }
 
-impl ConflictVisitor<'_> {
+impl<'a> ConflictVisitor<'a> {
+    fn new(text: &'a SourceText<'a>, macros: &'a Macros, collected: &'a mut Collected) -> Self {
+        Self {
+            text,
+            macros,
+            local: Vec::new(),
+            collected,
+        }
+    }
+
     fn add_scope(&mut self, all: &[Def]) {
         self.collected
             .add_pairs(all, self.text.module, self.text.file);
@@ -384,6 +413,23 @@ impl<'ast> Visit<'ast> for ConflictVisitor<'_> {
             let (pred, line) = (self.text.pred(mac), self.text.line(mac));
             let file = self.text.file.map(str::to_string);
             self.collected.compile_errors.push((pred, file, line));
+            return;
+        }
+        let expanded = self.macros.cfgs_in_call(mac, &self.local);
+        if !expanded.is_empty() {
+            let enclosing = self.text.pred(mac);
+            let all = expanded.iter().map(|pred| enclosing.and(pred));
+            self.collected.preds.extend(all);
+        }
+    }
+
+    fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
+        match &item.ident {
+            Some(name) => {
+                let rules = item.mac.tokens.clone();
+                self.local.push((name.to_string(), rules));
+            }
+            None => visit::visit_item_macro(self, item),
         }
     }
 
@@ -519,7 +565,9 @@ impl Declarations {
                         let own = own.and(&Pred::of_text(&method.attr_text()));
                         (method.name.clone(), own, method.span.line)
                     });
+                    let expanded = expanded_methods(block, own, module, file);
                     if let Ok(head) = head {
+                        let methods = methods.chain(expanded);
                         all.extend(impl_defs(&head, methods, own, block.span.line));
                     }
                 }
@@ -768,6 +816,39 @@ fn defs(item: &syn::Item, text: &SourceText<'_>) -> Vec<Def> {
         _ => Vec::new(),
     };
     all.retain(|def| def.name != "_");
+    all
+}
+
+/// The name, predicate and line of each method that a macro call among the members of the block
+/// expanded to.
+fn expanded_methods(
+    block: &ImplBlock,
+    enclosing: &Pred,
+    module: &str,
+    file: Option<&str>,
+) -> Vec<(String, Pred, usize)> {
+    let mut all = Vec::new();
+    let members = block.raw_items.iter();
+    for member in members.filter(|member| member.expanded_from.is_some()) {
+        let raw = in_impl(&member.text);
+        let text = SourceText {
+            cfg_ranges: cfg_strip::in_items(&raw),
+            enclosing,
+            module,
+            file,
+            first: member.span.line,
+        };
+        // Parse errors are reported elsewhere.
+        let Ok(read) = syn::parse_str::<syn::ItemImpl>(&raw) else {
+            continue;
+        };
+        all.extend(read.items.iter().filter_map(|one| match one {
+            syn::ImplItem::Fn(method) => {
+                Some((method.sig.ident.to_string(), text.pred(one), text.line(one)))
+            }
+            _ => None,
+        }));
+    }
     all
 }
 
@@ -1234,7 +1315,12 @@ mod tests {
     const MOST: usize = 64;
 
     fn of(text: &str, package: &Package, most: usize) -> Configurations {
-        configurations(&parse_program(text).unwrap(), package, most).unwrap_or_default()
+        found(text, package, most).unwrap_or_default()
+    }
+
+    fn found(text: &str, package: &Package, most: usize) -> Option<Configurations> {
+        let program = parse_program(text).unwrap();
+        configurations(&Configured::of(&program, None), package, most)
     }
 
     /// The first set of enabled options of each configuration.
@@ -1797,11 +1883,51 @@ mod tests {
             "#[cfg(unix)]\nfn f() {}\ncompile_error!(\"no\");\n",
             "#[cfg(unix)]\nfn f() {}\n#[cfg(not(unix))]\nfn f() {}\n#[cfg(any(unix, not(unix)))]\nfn f() {}\n",
         ] {
-            let configs = configurations(&parse_program(text).unwrap(), &Package::default(), MOST);
+            let configs = found(text, &Package::default(), MOST);
             let configs = configs.expect("it has a `#[cfg(..)]`");
             assert!(configs.all.is_empty() && configs.part.is_none(), "{text}");
         }
-        let plain = parse_program("fn f() {}\n").unwrap();
-        assert!(configurations(&plain, &Package::default(), MOST).is_none());
+        assert!(found("fn f() {}\n", &Package::default(), MOST).is_none());
+    }
+
+    #[test]
+    fn a_cfg_that_a_macro_generates_counts_like_a_written_one() {
+        // The predicate is assembled from the arguments of the call.
+        let gated = "macro_rules! gated { ($f:literal) => { #[cfg(feature = $f)] fn f() {} }; }\n";
+        assert_eq!(
+            all(&format!("{gated}gated!(\"a\");\n")),
+            ["", "feature = \"a\""]
+        );
+        let options = of(
+            &format!("{gated}gated!(\"a\");\n"),
+            &Package::default(),
+            MOST,
+        )
+        .options;
+        assert_eq!(options, BTreeSet::from([Atom::new("feature", Some("a"))]));
+        // A macro that is not called has no code.
+        assert!(all(gated).is_empty());
+        for text in [
+            // Among the members of a block, and in a function body.
+            "macro_rules! m { () => { #[cfg(test)] fn f() {} }; }\nstruct S;\nimpl S { m!(); }\n",
+            "macro_rules! m { () => { #[cfg(test)] { g(); } }; }\nfn f() { m!(); }\n",
+            "fn f() { macro_rules! m { () => { #[cfg(test)] { g(); } }; } m!(); }\n",
+            "macro_rules! m { () => { #[cfg(test)] { g(); } }; }\nmacro_rules! n { () => { m!() }; }\nfn f() { n!(); }\n",
+            "macro_rules! m { () => { #[cfg(test)] { g(); } }; }\nmacro_rules! n { () => { fn f() { m!(); } }; }\nn!();\n",
+            // Definitions of one macro.
+            "#[cfg(test)] macro_rules! m { () => { fn f() {} }; }\n#[cfg(not(test))] macro_rules! m { () => {}; }\nm!();\n",
+        ] {
+            assert_eq!(all(text), ["", "test"], "{text}");
+        }
+        // A `compile_error!` and a duplicate definition in an expansion exclude a configuration.
+        let error =
+            "macro_rules! m { () => { #[cfg(not(unix))] compile_error!(\"no\"); }; }\nm!();\n";
+        assert_eq!(all(error), ["unix"]);
+        for text in [
+            "macro_rules! m { ($p:meta) => { #[cfg($p)] fn f() {} }; }\nm!(unix);\nm!(test);\n",
+            "macro_rules! m { ($p:meta) => { #[cfg($p)] fn f() {} }; }\nstruct S;\nimpl S { m!(unix); #[cfg(test)] fn f() with {} {} }\n",
+        ] {
+            assert_eq!(all(text), ["", "test", "unix"], "{text}");
+        }
     }
 }

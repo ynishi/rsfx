@@ -15,13 +15,14 @@ use syn::visit::Visit;
 
 use crate::domain::ast::{
     Contract, ContractKind, Diagnostic, Effect, EffectMethod, EffectSet, EffectTraitDecl, FnDecl,
-    ImplBlock, ImplicitEffect, Item, LinearMark, Program, Qualifiers, Span, StateTransition,
-    UnresolvedEffect, Visibility, Why,
+    ImplBlock, ImplicitEffect, Item, LinearMark, MemberExpansion, Program, Qualifiers, Span,
+    StateTransition, UnresolvedEffect, Visibility, Why,
 };
 use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
 use crate::domain::effect_names::declared_as;
-use crate::domain::macros::{Expanded, Macros, expanded};
+use crate::domain::macros::{BodyCall, Configured, Generated, LocalMacros, Macros, visibility_of};
+use crate::domain::parser::parses_function;
 use crate::domain::scopes::{Namespace, Presence, Scopes};
 use crate::domain::std_effects::{
     is_cell, outside_effect, static_effect, std_effect, std_method_effect, std_namespace,
@@ -673,6 +674,16 @@ pub struct Hidden {
     pub needs_capability: Option<String>,
 }
 
+/// The macros of the program that a scan has followed, by the paths of their calls.
+#[derive(Default)]
+struct Followed {
+    /// Those whose rules were scanned.
+    rules: BTreeSet<Vec<String>>,
+    /// Whether the scan is in the code of a macro: a call there is not expanded, and all the rules
+    /// of its macro are scanned.
+    in_macro: bool,
+}
+
 /// A piece of code of the program, with its location.
 #[derive(Clone)]
 pub struct Placed<'a> {
@@ -696,10 +707,13 @@ pub struct Placed<'a> {
     pub nameless: bool,
     /// A contract of a function: its name is that of the function.
     pub is_contract: bool,
+    /// Whether rsfx parses it as a function, or would if it were written in place of the macro call
+    /// that generates it ([`parses_function`]). The module rules apply to these functions only.
+    pub is_parsed_function: bool,
     /// The position of its body in the raw Rust it was found in, which rsfx emits unchanged.
     pub raw_at: Option<usize>,
-    /// The macro of the program that it was expanded from, as [`Item::RawRust`] and
-    /// [`RawMember`](crate::domain::ast::RawMember) have it.
+    /// The macro of the program that it was expanded from, as [`Item::RawRust`],
+    /// [`RawMember`](crate::domain::ast::RawMember) and [`MemberExpansion`] have it.
     pub expanded_from: Option<String>,
 }
 
@@ -735,7 +749,7 @@ impl Lines {
 
 /// Returns the line range of every function of a program.
 pub fn lines_of_functions(program: &Program) -> Vec<Lines> {
-    let symbols = Symbols::of(program);
+    let symbols = Symbols::of(&Configured::of(program, None));
     let (code, _) = symbols.code_of(program);
     let of = |placed: &Placed<'_>| {
         let func = &placed.func;
@@ -765,6 +779,7 @@ impl<'a> Placed<'a> {
             lowered: true,
             nameless: false,
             is_contract: false,
+            is_parsed_function: true,
             raw_at: None,
             expanded_from: None,
         }
@@ -804,13 +819,12 @@ impl Symbols {
         }
     }
 
-    /// Collects the names of the program, including those in macro expansions ([`expanded`]).
-    pub fn of(program: &Program) -> Self {
-        let Expanded { program, macros } = expanded(program);
-        let program = &*program;
+    /// Collects the names of the program, including those in macro expansions.
+    pub fn of(configured: &Configured<'_>) -> Self {
+        let program = &*configured.expanded;
         let mut symbols = Self {
             shadowed_effects: program.shadowed_effects.clone(),
-            macros,
+            macros: configured.macros.clone(),
             ..Self::default()
         };
         symbols.collect_names(program, "", None);
@@ -2314,7 +2328,13 @@ impl Symbols {
                     for member in &block.raw_items {
                         let start = code.len();
                         let text = format!("impl T {{ {} }}", member.text);
-                        self.collect_raw_code(&text, member.span.line, module, code, unreadable);
+                        let raw = RawCode {
+                            text: &text,
+                            line: member.span.line,
+                            module,
+                            members_from: &[],
+                        };
+                        self.collect_raw_code(&raw, code, unreadable);
                         // A macro expansion is in the same place as the methods, so in a handler it
                         // is one of the handler's. So is a macro call that is not expanded: it may
                         // expand to methods.
@@ -2332,17 +2352,25 @@ impl Symbols {
                     text,
                     span,
                     expanded_from,
+                    members_from,
                     ..
                 } => {
-                    self.collect_raw_code(text, span.line, module, code, unreadable);
-                    for placed in &mut code[from..] {
-                        placed.expanded_from.clone_from(expanded_from);
+                    let raw = RawCode {
+                        text,
+                        line: span.line,
+                        module,
+                        members_from,
+                    };
+                    self.collect_raw_code(&raw, code, unreadable);
+                    if expanded_from.is_some() {
+                        for placed in &mut code[from..] {
+                            placed.expanded_from.clone_from(expanded_from);
+                        }
                     }
                 }
                 Item::EffectTrait(decl) => {
-                    let line = decl.span.line;
                     let start = code.len();
-                    self.collect_raw_code(&decl.raw_trait, line, module, code, unreadable);
+                    self.collect_raw_code(&RawCode::of_trait(decl, module), code, unreadable);
                     // An item without a name, such as a macro call, is not an operation.
                     for placed in code[start..].iter_mut().filter(|placed| !placed.nameless) {
                         if let Some(method) = decl.methods.iter().find(|m| {
@@ -2379,12 +2407,13 @@ impl Symbols {
 
     fn collect_raw_code(
         &self,
-        text: &str,
-        line: usize,
-        module: &str,
+        raw: &RawCode<'_>,
         code: &mut Vec<Placed<'_>>,
         unreadable: &mut Vec<Diagnostic>,
     ) {
+        let RawCode {
+            text, line, module, ..
+        } = *raw;
         let items = match read_items(text) {
             Ok(items) => items,
             Err(error) => {
@@ -2397,10 +2426,13 @@ impl Symbols {
                 return;
             }
         };
-        let raw = RawCode { text, line, module };
         for item in &items {
             match item {
-                syn::Item::Fn(item) => code.push(raw.method(&item.sig, &item.block)),
+                syn::Item::Fn(item) => {
+                    let mut placed = raw.method(&item.vis, &item.sig, &item.block);
+                    placed.is_parsed_function = parses_function(&item.sig, None);
+                    code.push(placed);
+                }
                 syn::Item::Const(item) => code.push(raw.value(&item.ident, &item.expr)),
                 syn::Item::Static(item) => code.push(raw.value(&item.ident, &item.expr)),
                 syn::Item::Macro(item) if item.ident.is_none() => {
@@ -2416,7 +2448,11 @@ impl Symbols {
                         .and_then(|(_, path, _)| self.effect_named(&names_of(path), module));
                     for item in &block.items {
                         let mut placed = match item {
-                            syn::ImplItem::Fn(item) => raw.method(&item.sig, &item.block),
+                            syn::ImplItem::Fn(item) => {
+                                let mut placed = raw.method(&item.vis, &item.sig, &item.block);
+                                placed.is_parsed_function = parses_function(&item.sig, Some(block));
+                                placed
+                            }
                             syn::ImplItem::Const(item) => raw.value(&item.ident, &item.expr),
                             syn::ImplItem::Macro(item) if self.is_own_macro(&item.mac, module) => {
                                 raw.value(&item.mac.path, item)
@@ -2439,7 +2475,9 @@ impl Symbols {
                     for item in &decl.items {
                         let mut placed = match item {
                             syn::TraitItem::Fn(item) => match &item.default {
-                                Some(block) => raw.method(&item.sig, block),
+                                Some(block) => {
+                                    raw.method(&syn::Visibility::Inherited, &item.sig, block)
+                                }
                                 None => continue,
                             },
                             syn::TraitItem::Const(item) => match &item.default {
@@ -2771,8 +2809,14 @@ impl Symbols {
     /// The functions in the Rust that rsfx passes through.
     pub fn functions_in_raw(&self, text: &str, line: usize, module: &str) -> Vec<Placed<'_>> {
         let mut code = Vec::new();
+        let raw = RawCode {
+            text,
+            line,
+            module,
+            members_from: &[],
+        };
         // The check reports what cannot be parsed.
-        self.collect_raw_code(text, line, module, &mut code, &mut Vec::new());
+        self.collect_raw_code(&raw, &mut code, &mut Vec::new());
         code
     }
 
@@ -2785,13 +2829,7 @@ impl Symbols {
     ) -> Option<Placed<'a>> {
         let mut code = Vec::new();
         let mut unreadable = Vec::new();
-        self.collect_raw_code(
-            &decl.raw_trait,
-            decl.span.line,
-            module,
-            &mut code,
-            &mut unreadable,
-        );
+        self.collect_raw_code(&RawCode::of_trait(decl, module), &mut code, &mut unreadable);
         for mut placed in code {
             if !placed.nameless && placed.func.name == method.name {
                 placed.adopt_operation(method);
@@ -2873,27 +2911,103 @@ impl Symbols {
             tokens,
             scopes,
             is_variable,
-            &mut BTreeSet::new(),
+            &mut Followed::default(),
             &mut hidden,
         );
         hidden
     }
 
-    /// The same as [`Self::hidden_in`], for the rules of a `macro_rules!`. An item that they name
-    /// is resolved at the call, as in rustc, and `$crate::` refers to the modules; a variable of
-    /// the call is not in scope in them.
-    pub fn hidden_in_rules(&self, rules: TokenStream, scopes: &Scopes<'_>) -> Hidden {
-        self.hidden_in(rules, scopes, &|_| false)
+    /// The same as [`Self::hidden_in`], for a call with the arguments `args` of the `macro_rules!`
+    /// that `path` names there: one of the body (`local`) or of the program (`None`: there is none
+    /// of that name). An item that the macro names is resolved at the call, as in rustc, and
+    /// `$crate::` refers to the modules; a variable of the call is in scope only in the arguments.
+    pub fn hidden_in_macro(
+        &self,
+        path: &[String],
+        args: &TokenStream,
+        local: LocalMacros<'_>,
+        scopes: &Scopes<'_>,
+        is_variable: &dyn Fn(&str) -> bool,
+    ) -> Option<Hidden> {
+        let call = BodyCall {
+            path,
+            args,
+            module: scopes.module(),
+            local,
+        };
+        let rules = self.macros.rules_of_call(&call)?;
+        let mut hidden = Hidden::default();
+        match self.macros.code_of_call(&call) {
+            Some(code) => self.scan_generated(code, args, scopes, is_variable, &mut hidden),
+            None => {
+                let mut followed = Followed {
+                    in_macro: true,
+                    ..Followed::default()
+                };
+                self.scan(
+                    rules.clone(),
+                    scopes,
+                    &|_| false,
+                    &mut followed,
+                    &mut hidden,
+                );
+            }
+        }
+        Some(hidden)
     }
 
-    /// The same as [`Self::hidden_in_rules`], for a `macro_rules!` of the program that `path` names
-    /// there (`None`: there is none of that name).
-    pub fn hidden_in_macro(&self, path: &[String], scopes: &Scopes<'_>) -> Option<Hidden> {
-        let tokens = self.macro_rules(path, scopes.module())?;
-        let mut hidden = Hidden::default();
-        let mut seen = BTreeSet::from([path.to_vec()]);
-        self.scan(tokens.clone(), scopes, &|_| false, &mut seen, &mut hidden);
-        Some(hidden)
+    /// Scans the code of a call of a macro of the program: what it generates, if that may depend on
+    /// a `#[cfg(..)]` ([`Macros::code_of_call`]), or else all the rules of the macro, once.
+    fn scan_macro(
+        &self,
+        path: &[String],
+        args: &TokenStream,
+        scopes: &Scopes<'_>,
+        is_variable: &dyn Fn(&str) -> bool,
+        followed: &mut Followed,
+        hidden: &mut Hidden,
+    ) {
+        let Some(rules) = self.macro_rules(path, scopes.module()) else {
+            return;
+        };
+        let call = BodyCall {
+            path,
+            args,
+            module: scopes.module(),
+            local: &[],
+        };
+        let code = match followed.in_macro {
+            true => None,
+            false => self.macros.code_of_call(&call),
+        };
+        if let Some(code) = code {
+            self.scan_generated(code, args, scopes, is_variable, hidden);
+        } else if followed.rules.insert(path.to_vec()) {
+            let was_in_macro = std::mem::replace(&mut followed.in_macro, true);
+            self.scan(rules.clone(), scopes, &|_| false, followed, hidden);
+            followed.in_macro = was_in_macro;
+        }
+    }
+
+    /// Scans the code that a call with the arguments `args` generates. A name in it is a variable
+    /// of the call only if it comes from these arguments.
+    fn scan_generated(
+        &self,
+        code: Vec<Generated>,
+        args: &TokenStream,
+        scopes: &Scopes<'_>,
+        is_variable: &dyn Fn(&str) -> bool,
+        hidden: &mut Hidden,
+    ) {
+        let mut followed = Followed {
+            in_macro: true,
+            ..Followed::default()
+        };
+        for one in code {
+            let given = names_passed(args, &one);
+            let is_given_variable = |name: &str| given.contains(name) && is_variable(name);
+            self.scan(one.code, scopes, &is_given_variable, &mut followed, hidden);
+        }
     }
 
     /// The rules of the macro that `path` names in `module` ([`Macros::rules`]).
@@ -2906,13 +3020,23 @@ impl Symbols {
         self.macro_rules(&names_of(&call.path), module).is_some()
     }
 
-    /// `seen` holds the paths of the macros that were already scanned.
+    /// The code that a call in a body generates, if it is to be analyzed in place of the rules
+    /// ([`Macros::code_of_call`]).
+    pub fn code_of_call(&self, call: &BodyCall<'_>) -> Option<Vec<Generated>> {
+        self.macros.code_of_call(call)
+    }
+
+    /// Whether a call in a body may lead to a `cfg` ([`Macros::may_reach_cfg`]).
+    pub fn may_reach_cfg(&self, call: &BodyCall<'_>) -> bool {
+        self.macros.may_reach_cfg(call)
+    }
+
     fn scan(
         &self,
         tokens: TokenStream,
         scopes: &Scopes<'_>,
         is_variable: &dyn Fn(&str) -> bool,
-        seen: &mut BTreeSet<Vec<String>>,
+        followed: &mut Followed,
         hidden: &mut Hidden,
     ) {
         let tokens: Vec<TokenTree> = tokens.into_iter().collect();
@@ -2921,7 +3045,7 @@ impl Symbols {
         while at < tokens.len() {
             let first = match &tokens[at] {
                 TokenTree::Group(group) => {
-                    self.scan(group.stream(), scopes, is_variable, seen, hidden);
+                    self.scan(group.stream(), scopes, is_variable, followed, hidden);
                     at += 1;
                     continue;
                 }
@@ -2956,10 +3080,12 @@ impl Symbols {
             } else if punct(at, '!') && !punct(at + 1, '=') {
                 if is_console_macro(&last) {
                     hidden.effects.insert(Effect::Console);
-                } else if let Some(tokens) = self.macro_rules(&path, scopes.module())
-                    && seen.insert(path)
-                {
-                    self.scan(tokens.clone(), scopes, &|_| false, seen, hidden);
+                } else {
+                    let args = match tokens.get(at + 1) {
+                        Some(TokenTree::Group(args)) => args.stream(),
+                        _ => TokenStream::new(),
+                    };
+                    self.scan_macro(&path, &args, scopes, is_variable, followed, hidden);
                 }
             } else if !matches!(path.as_slice(), [name] if is_variable(name)) {
                 self.scan_path(&path, scopes, hidden);
@@ -3293,15 +3419,27 @@ struct RawCode<'t> {
     /// The line the text starts on.
     line: usize,
     module: &'t str,
+    /// The parts of the text that macro calls among the members of a block expanded to.
+    members_from: &'t [MemberExpansion],
 }
 
-impl RawCode<'_> {
+impl<'t> RawCode<'t> {
+    fn of_trait(decl: &'t EffectTraitDecl, module: &'t str) -> Self {
+        Self {
+            text: &decl.raw_trait,
+            line: decl.span.line,
+            module,
+            members_from: &decl.members_from,
+        }
+    }
+
     fn slice(&self, span: proc_macro2::Span) -> String {
         self.text[span.byte_range()].to_string()
     }
 
     fn code(&self, name: String, body: String, body_at: proc_macro2::Span) -> Placed<'static> {
         let span = Span::new(self.line + body_at.start().line - 1);
+        let expanded_from = macro_at(self.members_from, body_at);
         Placed {
             func: Cow::Owned(FnDecl {
                 docs: Vec::new(),
@@ -3337,8 +3475,9 @@ impl RawCode<'_> {
             lowered: false,
             nameless: true,
             is_contract: false,
+            is_parsed_function: false,
             raw_at: None,
-            expanded_from: None,
+            expanded_from: expanded_from.map(str::to_string),
         }
     }
 
@@ -3350,12 +3489,18 @@ impl RawCode<'_> {
         placed
     }
 
-    fn method(&self, sig: &syn::Signature, block: &syn::Block) -> Placed<'static> {
+    fn method(
+        &self,
+        vis: &syn::Visibility,
+        sig: &syn::Signature,
+        block: &syn::Block,
+    ) -> Placed<'static> {
         let body = block.brace_token.span.join();
         let mut placed = self.code(sig.ident.to_string(), self.slice(body), body);
         placed.nameless = false;
         placed.raw_at = Some(body.byte_range().start);
         let func = placed.func.to_mut();
+        func.visibility = visibility_of(vis);
         func.span = Span::new(self.line + sig.ident.span().start().line - 1);
         func.head_span = func.span;
         func.params = self.slice(sig.paren_token.span.join());
@@ -3372,6 +3517,13 @@ impl RawCode<'_> {
     }
 }
 
+/// The macro whose expansion contains the code at `span` in the text of a block.
+pub fn macro_at(members_from: &[MemberExpansion], span: proc_macro2::Span) -> Option<&str> {
+    let mut all = members_from.iter();
+    let found = all.find(|one| one.range.contains(&span.byte_range().start));
+    found.map(|one| one.name.as_str())
+}
+
 /// The contracts of a function, as code. They run when it is called and when it returns, and have
 /// no effect.
 fn contracts_of<'a>(placed: &Placed<'a>) -> Vec<Placed<'a>> {
@@ -3384,6 +3536,7 @@ fn contracts_of<'a>(placed: &Placed<'a>) -> Vec<Placed<'a>> {
                 text: "",
                 line: contract.span.line,
                 module: &placed.module,
+                members_from: &[],
             };
             let body = format!("{{ {} }}", contract.expr_without_old());
             let mut code = raw.code(
@@ -3435,7 +3588,8 @@ pub fn contracts_with_args<'a>(placed: &Placed<'a>) -> Vec<Placed<'a>> {
     func.contracts.iter().map(of).collect()
 }
 
-fn idents_of(tokens: TokenStream, names: &mut Vec<String>) {
+/// Collects every identifier among some tokens.
+pub fn idents_of(tokens: TokenStream, names: &mut Vec<String>) {
     for token in tokens {
         match token {
             TokenTree::Group(group) => idents_of(group.stream(), names),
@@ -3443,6 +3597,17 @@ fn idents_of(tokens: TokenStream, names: &mut Vec<String>) {
             _ => {}
         }
     }
+}
+
+/// The identifiers among the arguments of a macro call that may be in a piece of the code that it
+/// generates: those passed on to the call that expands to the piece.
+pub fn names_passed(args: &TokenStream, piece: &Generated) -> BTreeSet<String> {
+    let names = |args: &TokenStream| -> BTreeSet<String> {
+        let mut names = Vec::new();
+        idents_of(args.clone(), &mut names);
+        names.into_iter().collect()
+    };
+    &names(args) & &names(&piece.args)
 }
 
 /// The type of a `static` (`None`: it is `static mut`).
@@ -3851,8 +4016,12 @@ pub fn params_of(func: &FnDecl) -> Params {
 mod tests {
     use quote::ToTokens;
 
-    use super::{Imports, Last, Reach, Symbols, foreign_item};
+    use super::{Configured, Imports, Last, Reach, Symbols, foreign_item};
     use crate::domain::parser::parse_program;
+
+    fn symbols_of(program: &str) -> Symbols {
+        Symbols::of(&Configured::of(&parse_program(program).unwrap(), None))
+    }
 
     #[test]
     fn a_foreign_item_is_parsed_as_without_its_safe_or_unsafe() {
@@ -3904,7 +4073,7 @@ mod tests {
         // The code of a program before macro expansion: each call is one value.
         let values = |src: &str| -> Vec<(String, Option<String>)> {
             let program = parse_program(src).unwrap();
-            let symbols = Symbols::of(&program);
+            let symbols = Symbols::of(&Configured::of(&program, None));
             let (code, _) = symbols.code_of(&program);
             let values = code.into_iter().filter(|placed| placed.nameless);
             values
@@ -3965,7 +4134,7 @@ mod app {
 
     #[test]
     fn a_path_is_resolved_to_the_first_module_that_is_not_free() {
-        let symbols = Symbols::of(&parse_program(PROGRAM).unwrap());
+        let symbols = symbols_of(PROGRAM);
         for (path, home, want) in [
             ("crate::low::f", "app", outside("low", false)),
             ("super::low::T", "app", outside("low", false)),
@@ -4008,7 +4177,7 @@ mod app {
     fn a_use_that_starts_with_the_name_it_imports() {
         let program = "mod low { pub fn low() {} pub fn f() {} }\n\
             mod app { use super::*; use low::low; use anyhow::anyhow; }";
-        let symbols = Symbols::of(&parse_program(program).unwrap());
+        let symbols = symbols_of(program);
         for (path, last, want) in [
             // The `use` itself: its `low` is the module that the glob imports.
             ("low::low", Last::Module, outside("low", false)),
@@ -4027,7 +4196,7 @@ mod app {
 
     #[test]
     fn the_last_name_of_a_use_may_be_a_module() {
-        let symbols = Symbols::of(&parse_program(PROGRAM).unwrap());
+        let symbols = symbols_of(PROGRAM);
         for (path, want) in [
             ("crate::low", outside("low", false)),
             ("super", Reach::Free),
@@ -4050,7 +4219,7 @@ mod app {
     use crate::low;
 }
 "#;
-        let symbols = Symbols::of(&parse_program(program).unwrap());
+        let symbols = symbols_of(program);
         let none = Imports::default();
         for (path, want) in [
             ("s::low::f", outside("low", false)),
@@ -4066,7 +4235,7 @@ mod app {
 
     #[test]
     fn an_import_by_a_use_in_a_body_is_reported_at_the_use() {
-        let symbols = Symbols::of(&parse_program(PROGRAM).unwrap());
+        let symbols = symbols_of(PROGRAM);
         let mut uses = Imports::default();
         uses.names.insert("f".to_string(), names("crate::low::f"));
         uses.globs.push(names("super"));

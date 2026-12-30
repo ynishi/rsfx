@@ -38,7 +38,9 @@ The same applies to an `extern` block inside a function body. `rsfx` resolves na
 
 ## Macro expansion
 
-`rsfx` checks the expansion of a `macro_rules!` of the program in a module as if it were written at the macro invocation. The functions and `impl`s in the expansion must declare their effects, and its `static`s, `extern` blocks, `use`s, types and modules are resolved by name. A diagnostic about the expansion points at the line of the invocation and names the macro. The same applies to an invocation among the members of an `impl`, a trait or an `extern` block; there, only a diagnostic about an inherent `impl` (one without a trait) is guaranteed to name the macro.
+`rsfx` checks the expansion of a `macro_rules!` of the program in a module as if it were written at the macro invocation. The functions and `impl`s in the expansion must declare their effects, and its `static`s, `extern` blocks, `use`s, types and modules are resolved by name. The [module rules](../module-rules/) and the requirements on the `impl`s of a `#[linear]` struct apply to it as they do to written code: what a rule does not check in written code, it does not check in an expansion. A diagnostic about the expansion points at the line of the invocation and names the macro. The same applies to an invocation among the members of an `impl`, a trait or an `extern` block. A `#[cfg(..)]` in an expansion is evaluated as in written code.
+
+For an invocation in a function body or in a contract, `rsfx` looks for effects and allocations in all the rules of the macro, not only in the one that matches. If the invocation can lead to a `cfg`, directly or through other macros, `rsfx` expands it and checks only the code that it generates. It ignores the `#[cfg(..)]`s and reads all the rules if the invocation matches no rule, leads to more than 1000 different invocations, or is nested more than 128 macros deep.
 
 ```rust
 macro_rules! counter {
@@ -55,11 +57,11 @@ fn hit() -> u64 with { Static } {
 }
 ```
 
-A macro expansion cannot contain a `with` clause, so write a function that has an effect outside the macro. A macro can generate a handler (`impl Clock for ..`).
+A macro expansion cannot contain a `with` clause or a contract, so write a function that has an effect, or a `pub fn` of a module with `#[require_contracts]`, outside the macro. A macro can generate a handler (`impl Clock for ..`).
 
-`rsfx` does not check the items of an invocation that it cannot expand: a macro from another crate, a macro whose rules use unsupported syntax such as `${count(..)}`, an expansion nested more than 8 macros deep (as with a recursive macro), and an invocation that leads to more than 10000 invocations, itself included. `rsfx` does not resolve a macro through a name that a `use` gives it (`use a::say as shout;`). It ignores every `#[cfg(..)]` inside an expansion and treats all of the expansion as compiled, so put the `#[cfg(..)]` on the invocation.
+`rsfx` does not check the items of an invocation that it cannot expand: a macro from another crate, a macro whose rules use unsupported syntax such as `${count(..)}`, an expansion nested more than 8 macros deep (as with a recursive macro), and an invocation that leads to more than 10000 invocations, itself included. For a macro of the program, the warning `W0408` reports the invocation and the reason: write out what it generates, or simplify the macro. `rsfx` does not resolve a macro through a name that a `use` gives it (`use a::say as shout;`).
 
-`rsfx` does not apply `#[require_contracts]`, `#[owns]`, `#[no_swallow]`, `#[no_wildcard_match]`, or the requirements on the `impl`s of a `#[linear]` struct to expanded code: write out, without a macro, the code that these rules are meant to check. `rsfx test` cannot construct values of a type in a `mod` that a macro expands to: write out that `mod`.
+`rsfx test` cannot construct values of a type in a `mod` that a macro expands to: write out that `mod`.
 
 ## `impl` methods and higher-order closures
 

@@ -1281,13 +1281,13 @@ mod tests {
 
     #[test]
     fn derived_programs_keep_the_shadowed_names() {
-        use crate::domain::macros::expanded;
+        use crate::domain::macros::Configured;
         use crate::domain::test_code::without_tests;
 
         let program = parse_program(&under("Clock", "")).unwrap();
         assert!(!program.shadowed_effects.is_empty());
         assert_eq!(
-            expanded(&program).program.shadowed_effects,
+            Configured::of(&program, None).expanded.shadowed_effects,
             program.shadowed_effects
         );
         assert_eq!(

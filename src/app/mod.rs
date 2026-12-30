@@ -1,7 +1,7 @@
 pub mod port;
 pub mod report_json;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -10,19 +10,20 @@ use serde::Serialize;
 
 use crate::app::port::{ExecOutput, RustCompiler, SourceStore, VerusVerifier};
 use crate::domain::ast::{Diagnostic, Item, Program};
-use crate::domain::cfg::CfgSet;
+use crate::domain::cfg::{Atom, CfgSet, KnownCfg};
 use crate::domain::cfg_strip::{strip, without_cfgs};
 use crate::domain::cfg_ways::{
     Configuration, Package, SuspectedError, configurations, distinguishing_condition, has_cfg,
 };
-use crate::domain::effect_check::{check_effects, effects_declared_twice};
+use crate::domain::effect_check::{check_effects_in, effects_declared_twice};
 use crate::domain::effect_names;
 use crate::domain::judged::{CheckResult, Coverage, UnresolvedNames, doubt_note, judge};
 use crate::domain::lower::{CoversIn, LoweredRust, lower_to_rust, lower_with};
+use crate::domain::macros::Configured;
 use crate::domain::old;
 use crate::domain::parser::read_source;
 use crate::domain::pbt_lower::{LeftOut, LoweredPbt, TestOptions, lower_to_pbt};
-use crate::domain::symbols::{Lines, lines_of_functions};
+use crate::domain::symbols::{Lines, Symbols, lines_of_functions};
 use crate::domain::test_code::{has_testable_test_code, without_tests};
 use crate::domain::verus_lower::{LoweredVerus, Refused, Uncovered, lower_to_verus};
 
@@ -295,7 +296,14 @@ pub fn check_source(
         });
     };
 
-    let lowered = lower_with(&program, &judged.changes, CoversIn::Typed, &BTreeMap::new());
+    let symbols = Symbols::of(&Configured::of(&program, None));
+    let lowered = lower_with(
+        &program,
+        &symbols,
+        &judged.changes,
+        CoversIn::Typed,
+        &BTreeMap::new(),
+    );
     let gen_rs = work_dir.join(generated_rs_name(input));
     store.write_generated(&gen_rs, &lowered.code)?;
     let is_lib = !program
@@ -496,6 +504,8 @@ pub struct VerifyReport {
 struct VerusText {
     /// Empty where the program has no `#[cfg(..)]`.
     configurations: Vec<Configuration>,
+    /// The first of them, in which `program` is expanded.
+    cfg: Option<KnownCfg>,
     program: Program,
     lowered: LoweredVerus,
 }
@@ -513,26 +523,35 @@ impl<'a> VerusTexts<'a> {
     /// are verified separately.
     fn of(program: &'a Program, package: &'a Package, refused: &Refused) -> Self {
         const MOST: usize = 1024;
-        let text = |program: Program, configurations| VerusText {
-            lowered: lower_to_verus(&program, refused),
-            program,
-            configurations,
+        let text = |program: Program, configurations, cfg: Option<KnownCfg>| {
+            let lowered = lower_to_verus(&Configured::of(&program, cfg.as_ref()), refused);
+            VerusText {
+                configurations,
+                cfg,
+                program,
+                lowered,
+            }
         };
-        let mut texts = Self {
+        let texts = |options: BTreeSet<Atom>| Self {
             all: Vec::new(),
             coverage: Coverage::default(),
             program,
-            lacks: UnresolvedNames::new(program, package),
+            lacks: UnresolvedNames::new(program, package, options),
         };
-        let Some(chosen) = configurations(program, package, MOST) else {
+        let chosen = configurations(&Configured::of(program, None), package, MOST);
+        let Some(chosen) = chosen else {
+            let mut texts = texts(BTreeSet::new());
             texts.coverage.configurations = 1;
-            texts.all.push(text(program.clone(), Vec::new()));
+            texts.all.push(text(program.clone(), Vec::new(), None));
             return texts;
         };
+        let options = chosen.options;
+        let mut texts = texts(options.clone());
         texts.coverage.configurations = chosen.all.len();
         texts.coverage.part = chosen.part;
         let all = parallel_map(chosen.all, &|way: Configuration| {
-            text(configured_for_verus(program, &way), vec![way])
+            let cfg = KnownCfg::among(first_of(&way), options.clone());
+            text(configured_for_verus(program, &way), vec![way], Some(cfg))
         });
         for one in all {
             let is_same = |other: &&mut VerusText| {
@@ -569,7 +588,10 @@ impl<'a> VerusTexts<'a> {
             .filter(|(at, _)| is_selected(*at));
         let mut configurations = texts.flat_map(|(_, text)| &text.configurations);
         let doubt = |way: &Configuration| {
-            let missing = || self.lacks.of(&configured_for_verus(self.program, way));
+            let missing = || {
+                let program = configured_for_verus(self.program, way);
+                self.lacks.of(&program, &first_of(way))
+            };
             way.doubt.clone().or_else(missing)
         };
         let doubts: Option<Vec<SuspectedError>> = configurations.by_ref().map(doubt).collect();
@@ -586,8 +608,12 @@ impl<'a> VerusTexts<'a> {
 /// The program in one configuration, with every `#[cfg]` removed, so that nothing depends on where
 /// Verus runs.
 fn configured_for_verus(program: &Program, way: &Configuration) -> Program {
-    let on = way.on.first().cloned().unwrap_or_default();
-    without_cfgs(strip(program, &on).0)
+    without_cfgs(strip(program, &first_of(way)).0)
+}
+
+/// One set of enabled options of a configuration: every `#[cfg(..)]` has the same value in all.
+fn first_of(way: &Configuration) -> CfgSet {
+    way.on.first().cloned().unwrap_or_default()
 }
 
 /// The Verus sources of a program, with its diagnostics.
@@ -782,7 +808,8 @@ fn prove(
             });
         }
         earlier_stderr = verus_text(&lines, true);
-        text.lowered = lower_to_verus(&text.program, &refused);
+        let configured = Configured::of(&text.program, text.cfg.as_ref());
+        text.lowered = lower_to_verus(&configured, &refused);
     }
     let out = verifier.verify(verus_rs, true)?;
     let lines = verus_lines(&out.stderr);
@@ -949,6 +976,8 @@ pub fn emit_test(
         true => Some(compiler.test_cfg(work_dir)?),
         false => None,
     };
+    // The compiler lists every option that is set.
+    let cfg = on.clone().map(KnownCfg::complete);
     let checked = |program: Program| {
         let whole = resolve_names(program);
         let configured = match &on {
@@ -958,7 +987,7 @@ pub fn emit_test(
         // An effect must be defined once across all configurations.
         let mut diagnostics = effects_declared_twice(&whole);
         if diagnostics.is_empty() {
-            diagnostics = check_effects(&configured);
+            diagnostics = check_effects_in(&configured, cfg.as_ref());
         }
         (whole, configured, diagnostics)
     };
@@ -971,8 +1000,8 @@ pub fn emit_test(
         }
         _ => checked(without_tests(&source)),
     };
-    let left_out = LeftOut::of(&whole, &configured);
-    let lowered = lower_to_pbt(&configured, &left_out, asked)?;
+    let left_out = LeftOut::of(&whole, &configured, cfg.as_ref());
+    let lowered = lower_to_pbt(&configured, cfg.as_ref(), &left_out, asked)?;
     Ok((lowered, diagnostics))
 }
 

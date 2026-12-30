@@ -13,23 +13,21 @@ use proc_macro2::{Delimiter, TokenStream, TokenTree};
 
 use crate::domain::ast::{Attr, ContractKind, Diagnostic, Effect, Program};
 use crate::domain::code::RsfxCode;
-use crate::domain::macros::expanded;
+use crate::domain::macros::{BodyCall, DEFINITION_LEN, local_definition};
 use crate::domain::rule_scope::RuleScope;
 use crate::domain::symbols::{
-    ARRAY, Found, Imports, Placed, Receiver, SLICE, Symbols, Ty, params_of,
+    ARRAY, Found, Imports, Placed, Receiver, SLICE, Symbols, Ty, names_passed, params_of,
 };
 use crate::domain::types::{ReturnTypes, infer_types};
 
+/// Checks an expanded program.
 pub fn check_no_alloc(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
-    let scope_of =
-        |program: &Program| RuleScope::of(program, |module| module.no_alloc, Attr::is_no_alloc);
-    if scope_of(program).is_empty() {
+    // A `mod` expanded from a macro inherits the `#[no_alloc]` of the enclosing module.
+    let scope = RuleScope::of(program, |module| module.no_alloc, Attr::is_no_alloc);
+    if scope.is_empty() {
         return;
     }
-    let expansion = expanded(program);
-    // A `mod` expanded from a macro inherits the `#[no_alloc]` of the enclosing module.
-    let scope = scope_of(&expansion.program);
-    let (code, _) = symbols.code_of(&expansion.program);
+    let (code, _) = symbols.code_of(program);
     let returns = ProgramReturns::new(code, symbols);
     let marked: Vec<bool> = returns
         .iter_placed()
@@ -213,7 +211,9 @@ impl Bodies<'_> {
         let file = self.symbols.file_of(&placed.module);
         let mut report = |problem: String, line: usize| {
             let message = format!("function `{}` is marked `#[no_alloc]` {problem}", func.name);
-            diagnostics.push(Diagnostic::new(RsfxCode::E0404, message, line).in_file(file));
+            let mut diagnostic = Diagnostic::new(RsfxCode::E0404, message, line).in_file(file);
+            diagnostic.name_macro(placed.expanded_from.as_deref());
+            diagnostics.push(diagnostic);
         };
         if let Some(alloc) = self.declared_alloc(placed) {
             report(format!("but declares `{alloc}` effect"), func.span.line);
@@ -328,6 +328,8 @@ impl Bodies<'_> {
             names,
             bounds,
             receivers,
+            local: Vec::new(),
+            in_macro: false,
             macros: BTreeSet::new(),
             facts: Facts::default(),
         };
@@ -447,7 +449,13 @@ struct Scan<'a> {
     bounds: HashMap<String, Ty>,
     /// The types of the method receivers, keyed by the position of the method name.
     receivers: BTreeMap<usize, Ty>,
-    /// The paths of the macros of the program that are being analyzed.
+    /// The macros of the body that may lead to a `cfg`: each is analyzed where it is called. The
+    /// rules of any other one are analyzed where it is defined, like the code around it.
+    local: Vec<(String, TokenStream)>,
+    /// Whether the tokens are the code of a macro: a call there is not expanded, and all the rules
+    /// of its macro are analyzed.
+    in_macro: bool,
+    /// The paths of the macros of the program whose rules are being analyzed.
     macros: BTreeSet<Vec<String>>,
     facts: Facts,
 }
@@ -457,6 +465,13 @@ impl Scan<'_> {
         let tokens: Vec<TokenTree> = tokens.into_iter().collect();
         let mut at = 0;
         while at < tokens.len() {
+            if let Some((name, rules)) = local_definition(&tokens[at..])
+                && !self.in_macro
+                && self.define(name, rules)
+            {
+                at += DEFINITION_LEN;
+                continue;
+            }
             let (path, end) = match &tokens[at] {
                 TokenTree::Group(group) => {
                     self.tokens(group.stream(), lines);
@@ -502,7 +517,11 @@ impl Scan<'_> {
             return;
         }
         if is_punct(tokens.get(end), '!') && !is_punct(tokens.get(end + 1), '=') {
-            self.macro_call(path, last, line);
+            let args = match tokens.get(end + 1) {
+                Some(TokenTree::Group(args)) => args.stream(),
+                _ => TokenStream::new(),
+            };
+            self.macro_call(path, last, &args, line);
             return;
         }
         // `fn name(..)` in a body is not a call.
@@ -603,32 +622,81 @@ impl Scan<'_> {
         }
     }
 
-    /// Analyzes what a macro call does. Its arguments are analyzed with the rest of the tokens.
-    fn macro_call(&mut self, path: &[String], name: &str, line: usize) {
-        if let Some(tokens) = self.bodies.symbols.macro_rules(path, self.module) {
-            if self.macros.insert(path.to_vec()) {
-                let mut inside = Scan {
-                    bodies: self.bodies,
-                    // Names in the expansion are resolved where the macro is called.
-                    module: self.module,
-                    owner: None,
-                    uses: Imports::default(),
-                    names: BTreeSet::new(),
-                    bounds: HashMap::new(),
-                    receivers: BTreeMap::new(),
-                    macros: self.macros.clone(),
-                    facts: Facts::default(),
-                };
-                inside.tokens(tokens.clone(), Lines::At(line));
-                let facts = inside.facts;
-                self.facts.allocates.extend(facts.allocates);
-                self.facts.calls.extend(facts.calls);
-                // Removed so that each call is analyzed; a recursive call inside it is skipped.
-                self.macros.remove(path);
-            }
-        } else if matches!(name, "vec" | "format") {
-            self.facts.allocates.push((format!("{name}!"), line));
+    /// Adds a macro of the body. Returns whether it is analyzed where it is called.
+    fn define(&mut self, name: String, rules: TokenStream) -> bool {
+        // It shadows an earlier one of its name.
+        self.local.retain(|(other, _)| *other != name);
+        let local = local_macros(&self.local);
+        let may_reach_cfg = self.bodies.symbols.may_reach_cfg(&BodyCall {
+            path: &[],
+            args: &rules,
+            module: self.module,
+            local: &local,
+        });
+        if may_reach_cfg {
+            self.local.push((name, rules));
         }
+        may_reach_cfg
+    }
+
+    /// Analyzes what a macro call does. Its arguments are analyzed with the rest of the tokens.
+    fn macro_call(&mut self, path: &[String], name: &str, args: &TokenStream, line: usize) {
+        let symbols = self.bodies.symbols;
+        let mut local = self.local.iter();
+        let own = local.find(|(name, _)| matches!(path, [only] if only == name));
+        let own = own.map(|(_, rules)| rules);
+        let Some(rules) = own.or_else(|| symbols.macro_rules(path, self.module)) else {
+            if matches!(name, "vec" | "format") {
+                self.facts.allocates.push((format!("{name}!"), line));
+            }
+            return;
+        };
+        let rules = rules.clone();
+        // What it generates, if that may depend on a `#[cfg(..)]`, or else all its rules.
+        let code = match self.in_macro {
+            true => None,
+            false => symbols.code_of_call(&BodyCall {
+                path,
+                args,
+                module: self.module,
+                local: &local_macros(&self.local),
+            }),
+        };
+        if let Some(code) = code {
+            for one in code {
+                // The names of this body are in scope only in the arguments.
+                let mut names = names_passed(args, &one);
+                names.retain(|name| self.names.contains(name));
+                self.code_of_macro(one.code, names, line);
+            }
+        } else if self.macros.insert(path.to_vec()) {
+            self.code_of_macro(rules, BTreeSet::new(), line);
+            // Removed so that each call is analyzed; a recursive call inside it is skipped.
+            self.macros.remove(path);
+        }
+    }
+
+    /// Analyzes the code of a macro that is called on this line. Of the names of this body, only
+    /// `names` are in scope there.
+    fn code_of_macro(&mut self, code: TokenStream, names: BTreeSet<String>, line: usize) {
+        let mut inside = Scan {
+            bodies: self.bodies,
+            // Names in the code are resolved where the macro is called.
+            module: self.module,
+            owner: None,
+            uses: Imports::default(),
+            names,
+            bounds: HashMap::new(),
+            receivers: BTreeMap::new(),
+            local: Vec::new(),
+            in_macro: true,
+            macros: self.macros.clone(),
+            facts: Facts::default(),
+        };
+        inside.tokens(code, Lines::At(line));
+        let facts = inside.facts;
+        self.facts.allocates.extend(facts.allocates);
+        self.facts.calls.extend(facts.calls);
     }
 
     fn expand(&self, path: &[String]) -> Vec<Found> {
@@ -659,6 +727,12 @@ impl Scan<'_> {
         ) || method_allocates(name)
             || method_of_std_allocates(&ty, name)
     }
+}
+
+/// The macros of a body, as [`BodyCall`] takes them.
+fn local_macros(all: &[(String, TokenStream)]) -> Vec<(&str, &TokenStream)> {
+    let all = all.iter();
+    all.map(|(name, rules)| (name.as_str(), rules)).collect()
 }
 
 /// The types of the standard library whose clone allocates (`Rc` and `Arc` only increment a

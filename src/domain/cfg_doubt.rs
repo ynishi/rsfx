@@ -23,6 +23,7 @@ use crate::domain::ast::{Effect, Item, Program};
 use crate::domain::body::parse_body;
 use crate::domain::cfg_ways::{SuspectedError, Why};
 use crate::domain::flow;
+use crate::domain::macros::Configured;
 use crate::domain::std_effects::is_prelude;
 use crate::domain::symbols::{
     Callee, Imports, Placed, ProgramNames, Symbols, Ty, foreign_item, is_std, names_of, submodule,
@@ -38,10 +39,11 @@ pub struct AllNames {
 }
 
 impl AllNames {
-    pub fn of(program: &Program) -> Self {
-        let symbols = Symbols::of(program);
+    /// `whole` is the program without a configuration.
+    pub fn of(whole: &Configured<'_>) -> Self {
+        let symbols = Symbols::of(whole);
         let mut locals: BTreeMap<_, BTreeSet<String>> = BTreeMap::new();
-        for placed in symbols.code_of(program).0 {
+        for placed in symbols.code_of(&whole.expanded).0 {
             let names = locals.entry(key_of(&placed)).or_default();
             if let Ok(body) = parse_body(&placed.func.body, 1) {
                 let mut inner = UsedNames::default();
@@ -66,11 +68,14 @@ fn key_of(placed: &Placed<'_>) -> (String, usize, String) {
 /// The first unresolved name of a configuration. `crates`: the names of the dependencies, if they
 /// are known.
 pub fn unresolved_name(
-    config: &Program,
+    configured: &Configured<'_>,
     all_names: &AllNames,
     crates: Option<&BTreeSet<String>>,
 ) -> Option<SuspectedError> {
-    let symbols = &Symbols::of(config);
+    let symbols = &Symbols::of(configured);
+    // The names in the expansion of a macro of the program are known. A call that is left there
+    // may expand to any.
+    let config = &*configured.expanded;
     let mut macros = MacroSources::default();
     macros.read(config, "");
     let resolver = Resolver {
@@ -549,16 +554,20 @@ impl<'ast> Visit<'ast> for UsedNames {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::cfg::{Atom, CfgSet};
+    use crate::domain::cfg::{Atom, CfgSet, KnownCfg};
     use crate::domain::cfg_strip::strip;
     use crate::domain::parser::parse_program;
 
     /// The unresolved name, with no option set, in a program that defines it under `a`.
     fn unresolved_without_a(text: &str) -> Option<String> {
         let program = parse_program(text).unwrap();
-        let all_names = AllNames::of(&program);
+        let all_names = AllNames::of(&Configured::of(&program, None));
         let crates = BTreeSet::from(["known".to_string()]);
-        let of = |on: CfgSet| unresolved_name(&strip(&program, &on).0, &all_names, Some(&crates));
+        let of = |on: CfgSet| {
+            let stripped = strip(&program, &on).0;
+            let configured = Configured::of(&stripped, Some(&KnownCfg::complete(on)));
+            unresolved_name(&configured, &all_names, Some(&crates))
+        };
         let with_a: CfgSet = [Atom::new("a", None)].into_iter().collect();
         assert_eq!(of(with_a), None, "{text}");
         of(CfgSet::default()).map(|doubt| {
@@ -611,6 +620,12 @@ mod tests {
             (
                 "#[cfg(a)] struct T;\nunsafe extern \"C\" { safe fn go(t: T); }".to_string(),
                 "T",
+            ),
+            // The macro of the program defines the name only under `a`.
+            (
+                "macro_rules! make { () => { #[cfg(a)] fn go() {} }; }\nmake!();\nfn f() { go() }"
+                    .to_string(),
+                "go",
             ),
         ] {
             assert_eq!(unresolved_without_a(&text).as_deref(), Some(name), "{text}");

@@ -54,7 +54,10 @@ pub fn check_ghosts(
             "ghost `{}` has an `impl Drop`, but a `#[linear(ghost)]` struct must have no run-time behavior: remove the `impl`",
             one.name
         );
-        Diagnostic::new(RsfxCode::E0205, message, one.line).in_file(one.file.as_deref())
+        let diagnostic = Diagnostic::new(RsfxCode::E0205, message, one.line);
+        let mut diagnostic = diagnostic.in_file(one.file.as_deref());
+        diagnostic.name_macro(one.expanded_from.as_deref());
+        diagnostic
     }));
 }
 

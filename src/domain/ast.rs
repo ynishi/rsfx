@@ -650,7 +650,19 @@ pub struct EffectTraitDecl {
     /// The lines of `raw_trait` (the first is 0) that start with blanks left by a removed rsfx
     /// attribute, and the empty lines that follow a line it left empty.
     pub blanked: BTreeSet<usize>,
+    /// The parts of `raw_trait` that macro calls among the members expanded to.
+    pub members_from: Vec<MemberExpansion>,
     pub span: Span,
+}
+
+/// The members that a macro call in a block (an `impl`, a trait or an `extern` block) expanded to.
+/// Only [`Configured::of`](crate::domain::macros::Configured::of) creates them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberExpansion {
+    /// Their position in the text of the block.
+    pub range: Range<usize>,
+    /// The name of the macro.
+    pub name: String,
 }
 
 /// A struct with an rsfx attribute: a linear resource (`#[linear] struct Name { ... }`), or a
@@ -880,8 +892,11 @@ pub enum Item {
         /// As in [`EffectTraitDecl`], for the lines of `text`.
         blanked: BTreeSet<usize>,
         /// The name of the outermost program macro it was expanded from. Only
-        /// [`expanded`](crate::domain::macros::expanded) creates items with this set.
+        /// [`Configured::of`](crate::domain::macros::Configured::of) creates items with this set.
         expanded_from: Option<String>,
+        /// The parts of `text` that macro calls among the members of a block expanded to. Empty if
+        /// all of it was expanded from a macro.
+        members_from: Vec<MemberExpansion>,
         span: Span,
     },
 }
@@ -1030,6 +1045,15 @@ impl Diagnostic {
 
     pub fn is_error(&self) -> bool {
         self.severity == Severity::Error
+    }
+
+    /// Adds to the message the macro whose expansion contains the code, if it comes from one: the
+    /// line of the diagnostic is that of the call.
+    pub fn name_macro(&mut self, expanded_from: Option<&str>) {
+        if let Some(name) = expanded_from {
+            self.message
+                .push_str(&format!(" (in the expansion of `{name}!`)"));
+        }
     }
 
     pub fn about(mut self, about: About) -> Self {

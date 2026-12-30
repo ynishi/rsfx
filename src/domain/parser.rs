@@ -32,6 +32,15 @@ pub fn read_source(source: &str) -> Result<Program> {
     Ok(program)
 }
 
+/// Whether [`read_source`] parses this function of plain Rust into a [`FnDecl`], where it is an item
+/// or a member of `block`. Any other function stays in the text of the raw Rust.
+pub fn parses_function(sig: &syn::Signature, block: Option<&syn::ItemImpl>) -> bool {
+    // It parses the `impl` of a trait only if that uses the syntax of rsfx.
+    let is_in_trait_impl = block.is_some_and(|block| block.trait_.is_some());
+    let head = quote::ToTokens::to_token_stream(sig).to_string();
+    !is_in_trait_impl && Parser::new(&head).looks_like_fn_decl()
+}
+
 /// Runs [`read_source`] on a single-file program and resolves its names.
 #[cfg(test)]
 pub fn parse_program(source: &str) -> Result<Program> {
@@ -672,6 +681,7 @@ impl<'a> Parser<'a> {
             raw_trait,
             methods,
             blanked,
+            members_from: Vec::new(),
             span: Span::new(trait_line),
         })
     }
@@ -1483,6 +1493,7 @@ fn raw_item(docs: Vec<DocComment>, text: String, line: usize) -> Item {
         text,
         blanked: BTreeSet::new(),
         expanded_from: None,
+        members_from: Vec::new(),
         span: Span::new(line),
     }
 }

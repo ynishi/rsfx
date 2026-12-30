@@ -96,7 +96,7 @@ pub fn parse_allow_swallow(attr: &Attr) -> Option<ReasonAttr> {
 /// Enforce `#[no_swallow]` ([`E0408`](crate::domain::code::RsfxCode::E0408)) and validate
 /// `#[allow_swallow]` ([`E0409`](crate::domain::code::RsfxCode::E0409),
 /// [`W0403`](crate::domain::code::RsfxCode::W0403)) across
-/// the program.
+/// the program, which is given expanded.
 pub fn check_no_swallow(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
     let scope = RuleScope::of(program, |module| module.no_swallow, Attr::is_no_swallow);
     let has_opt_out = any_function(program, |func| {
@@ -159,18 +159,14 @@ fn check_fn(
     }
 
     for hit in hits.into_iter().flatten() {
-        diagnostics.push(
-            Diagnostic::new(
-                RsfxCode::E0408,
-                format!(
-                    "function `{}` is in a `#[no_swallow]` scope and {}",
-                    func.name,
-                    hit.kind.description()
-                ),
-                hit.line,
-            )
-            .in_file(file),
+        let message = format!(
+            "function `{}` is in a `#[no_swallow]` scope and {}",
+            func.name,
+            hit.kind.description()
         );
+        let mut diagnostic = Diagnostic::new(RsfxCode::E0408, message, hit.line).in_file(file);
+        diagnostic.name_macro(placed.expanded_from.as_deref());
+        diagnostics.push(diagnostic);
     }
 }
 

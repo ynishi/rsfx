@@ -9,7 +9,7 @@ use quote::ToTokens;
 use crate::domain::ast::{FnDecl, Item, Program};
 use crate::domain::cfg::{self, Pred};
 use crate::domain::fitted::{Instantiation, bounds_on, type_for};
-use crate::domain::macros::expanded;
+use crate::domain::macros::Configured;
 use crate::domain::symbols::{Symbols, head_of, names_of, submodule};
 
 /// A type by its module and name.
@@ -332,16 +332,15 @@ pub struct OwnTypes<'a> {
 }
 
 impl<'a> OwnTypes<'a> {
-    pub fn of(program: &Program, symbols: &'a Symbols) -> Self {
+    pub fn of(configured: &Configured<'_>, symbols: &'a Symbols) -> Self {
         let mut own = Self {
             symbols,
             types: BTreeMap::new(),
             aliases: HashMap::new(),
             ranks: BTreeMap::new(),
         };
-        let expansion = expanded(program);
         let mut found = Found::default();
-        found.module(&expansion.program, program, "");
+        found.module(&configured.expanded, configured.written, "");
         found.settle();
         for (key, ty) in &found.types {
             own.types.insert(

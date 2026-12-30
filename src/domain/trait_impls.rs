@@ -11,19 +11,17 @@
 //!                                                             that the program declares
 //! ```
 //!
-//! Not found are:
-//!
-//! - an `impl` that a `macro_rules!` expands to;
-//! - an `impl` for a `type` alias that resolves to its own parameter, as `Id<Proof>` with
-//!   `type Id<T> = T;`.
+//! The program is given expanded, so an `impl` that a macro of the program generates is found, unless
+//! the macro is called in a function body. Not found either is an `impl` for a `type` alias that
+//! resolves to its own parameter, as `Id<Proof>` with `type Id<T> = T;`.
 
 use std::collections::{BTreeSet, HashMap};
 
 use syn::visit::Visit;
 
-use crate::domain::ast::{FnDecl, Item, LinearMark, Program};
+use crate::domain::ast::{FnDecl, Item, LinearMark, MemberExpansion, Program};
 use crate::domain::body::parse_body;
-use crate::domain::symbols::{Imports, MAX_STEPS, Symbols, TypeAt, names_of, submodule};
+use crate::domain::symbols::{Imports, MAX_STEPS, Symbols, TypeAt, macro_at, names_of, submodule};
 
 /// A standard library trait that affects whether a value is duplicated or dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +75,8 @@ pub struct TraitImpl {
     /// The line of the `impl`.
     pub line: usize,
     pub file: Option<String>,
+    /// The macro of the program that it was expanded from.
+    pub expanded_from: Option<String>,
 }
 
 /// Returns each `impl` of one of these traits for a `#[linear]` struct, wherever it is.
@@ -119,11 +119,26 @@ fn collect_impls(program: &Program, module: &str, symbols: &Symbols, found: &mut
         file: symbols.file_of(module),
         symbols,
         scopes: Vec::new(),
+        expanded_from: None,
+        members_from: &[],
         found: Vec::new(),
     };
     for item in &program.items {
         match item {
-            Item::RawRust { text, span, .. } => found.extend(impls(span.line).in_text(text)),
+            Item::RawRust {
+                text,
+                span,
+                expanded_from,
+                members_from,
+                ..
+            } => {
+                let impls = Impls {
+                    expanded_from: expanded_from.as_deref(),
+                    members_from,
+                    ..impls(span.line)
+                };
+                found.extend(impls.in_text(text));
+            }
             Item::Function(func) => found.extend(impls(func.body_span.line).in_body(func)),
             Item::ImplBlock(block) => {
                 let header = format!("{} {{}}", block.header);
@@ -133,7 +148,11 @@ fn collect_impls(program: &Program, module: &str, symbols: &Symbols, found: &mut
                 }
                 for member in &block.raw_items {
                     let text = format!("impl T {{ {} }}", member.text);
-                    found.extend(impls(member.span.line).in_text(&text));
+                    let impls = Impls {
+                        expanded_from: member.expanded_from.as_deref(),
+                        ..impls(member.span.line)
+                    };
+                    found.extend(impls.in_text(&text));
                 }
             }
             Item::ModInline { name, program, .. } => {
@@ -203,6 +222,10 @@ struct Impls<'a> {
     symbols: &'a Symbols,
     /// The scopes of the enclosing blocks, the innermost last.
     scopes: Vec<Scope>,
+    /// The macro that all of the text was expanded from.
+    expanded_from: Option<&'a str>,
+    /// The parts of the text that macro calls among the members of a block expanded to.
+    members_from: &'a [MemberExpansion],
     found: Vec<TraitImpl>,
 }
 
@@ -344,12 +367,15 @@ impl<'ast> Visit<'ast> for Impls<'_> {
             && let Some((name, mark)) =
                 self.linear_struct(&block.self_ty, self.scopes.len(), MAX_STEPS)
         {
+            let at = block.impl_token.span;
+            let of_member = macro_at(self.members_from, at);
             self.found.push(TraitImpl {
                 of,
                 name,
                 mark,
-                line: self.first + block.impl_token.span.start().line - 1,
+                line: self.first + at.start().line - 1,
                 file: self.file.map(str::to_string),
+                expanded_from: self.expanded_from.or(of_member).map(str::to_string),
             });
         }
         syn::visit::visit_item_impl(self, block);
