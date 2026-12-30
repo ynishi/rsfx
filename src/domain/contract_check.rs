@@ -203,6 +203,11 @@ pub fn parse_reason_attr(attr: &Attr, attr_name: &str) -> Option<ReasonAttr> {
 /// The name of the attribute that opts a function out of `#[require_contracts]`.
 pub const NO_CONTRACT_ATTR: &str = "no_contract";
 
+/// Whether it is an outer `#[no_contract ...]` attribute, well formed or not.
+pub fn is_no_contract(attr: &syn::Attribute) -> bool {
+    matches!(attr.style, syn::AttrStyle::Outer) && attr.path().is_ident(NO_CONTRACT_ATTR)
+}
+
 /// Parse an outer `#[no_contract ...]` attribute.
 ///
 /// Returns `None` for inner attributes, non-`no_contract` attributes, or syntactically invalid

@@ -1,0 +1,15 @@
+---
+source: tests/scoped_rules.rs
+expression: "check(\"extern_no_contract\", &[(\"main.rsfx\", src)])"
+---
+error[E0403] main.rsfx:9: public function `bare` in `#[require_contracts]` module `strict` has an ABI (`extern`), so it cannot have a contract; write `#[no_contract = "<reason>"]`
+error[E0403] main.rsfx:15: public function `bare_method` in `#[require_contracts]` module `strict` has an ABI (`extern`), so it cannot have a contract; write `#[no_contract = "<reason>"]`
+error[E0407] main.rsfx:20: `#[no_contract]` on function `empty` requires a non-empty reason string, e.g. `#[no_contract = "reason"]`
+error[E0403] main.rsfx:21: public function `empty` in `#[require_contracts]` module `strict` has an ABI (`extern`), so it cannot have a contract; write `#[no_contract = "<reason>"]`
+error[E0407] main.rsfx:23: malformed `#[no_contract]` on function `malformed`; write `#[no_contract = "<reason>"]`
+error[E0403] main.rsfx:24: public function `malformed` in `#[require_contracts]` module `strict` has an ABI (`extern`), so it cannot have a contract; write `#[no_contract = "<reason>"]`
+warning[W0402] main.rsfx:26: unnecessary `#[no_contract]` on function `unneeded`: not subject to `#[require_contracts]`
+error[E0403] main.rsfx:35: public function `generated` in `#[require_contracts]` module `strict` must declare at least one `requires` or `ensures` contract (in the expansion of `make!`); a macro cannot generate a contract, so write the function outside the macro
+error[E0403] main.rsfx:44: public function `generated_method` in `#[require_contracts]` module `strict` must declare at least one `requires` or `ensures` contract (in the expansion of `member!`); a macro cannot generate a contract, so write the function outside the macro
+warning[W0402] main.rsfx:48: unnecessary `#[no_contract]` on function `outside`: not subject to `#[require_contracts]`
+warning[W0402] main.rsfx:52: unnecessary `#[no_contract]` on function `provided`: not subject to `#[require_contracts]`

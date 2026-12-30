@@ -21,7 +21,8 @@ const NO_CONTRACT: OptOutRule = OptOutRule {
 ///   method, or of a port it takes, that the module does not allow
 /// - [`E0403`](crate::domain::code::RsfxCode::E0403): a public function in a
 ///   `#[require_contracts]` module has no substantive contract (a `requires` or an `ensures`);
-///   `#[no_contract = "..."]` exempts a function
+///   `#[no_contract = "..."]` exempts a function. A function with an ABI (`extern "C" fn`), which
+///   cannot have a contract, needs the opt-out
 /// - [`E0405`](crate::domain::code::RsfxCode::E0405): an owned child type is constructed outside
 ///   its owning module
 /// - [`E0406`](crate::domain::code::RsfxCode::E0406): the ownership graph has a cycle, several
@@ -30,11 +31,15 @@ const NO_CONTRACT: OptOutRule = OptOutRule {
 /// - [`W0402`](crate::domain::code::RsfxCode::W0402): outside `#[require_contracts]`, private,
 ///   redundant with a substantive contract, or duplicated
 ///
-/// The program is given expanded. Checked are the functions and the methods that rsfx parses, and
-/// those among the expansions of macros that it would parse if they were written there
-/// ([`Placed::is_parsed_function`]). Not checked, whether written or generated: a function with an
-/// ABI (`extern "C" fn`), a default method of a trait, a method in the `impl` of a trait (unless
-/// the `impl` is written with the syntax of rsfx), and the value of a `const` or a `static`.
+/// The program is given expanded. `E0401` and `E0405` check the functions and the methods that
+/// rsfx parses, and those among the expansions of macros that it would parse if they were written
+/// there ([`Placed::is_parsed_function`]). They do not check, whether written or generated: a
+/// function with an ABI (`extern "C" fn`), a default method of a trait, a method in the `impl` of a
+/// trait (unless the `impl` is written with the syntax of rsfx), and the value of a `const` or a
+/// `static`.
+///
+/// `E0403` checks every public function and method with a body, with or without an ABI.
+/// `#[no_contract]` is read on every function and method, but not on one that a macro generates.
 ///
 /// [`deps`](crate::domain::deps) checks `#[deps(..)]`.
 pub fn check_module_contracts(
@@ -57,6 +62,13 @@ pub fn check_module_contracts(
     for placed in code.iter().filter(|placed| is_expanded_function(placed)) {
         expanded.entry(&placed.module).or_default().push(placed);
     }
+    let mut passed_through: BTreeMap<&str, Vec<&Placed<'_>>> = BTreeMap::new();
+    for placed in code.iter().filter(|placed| is_passed_through(placed)) {
+        passed_through
+            .entry(&placed.module)
+            .or_default()
+            .push(placed);
+    }
 
     let root_file = program.file.as_deref();
     walk_module(
@@ -67,9 +79,16 @@ pub fn check_module_contracts(
         false,
         &owned_children,
         &expanded,
+        &passed_through,
         symbols,
         diagnostics,
     );
+}
+
+/// Whether it is a function in Rust that rsfx passes through, written or generated, that
+/// [`is_expanded_function`] does not include: only its contract obligation is checked.
+fn is_passed_through(placed: &Placed<'_>) -> bool {
+    placed.raw_at.is_some() && !placed.nameless && !is_expanded_function(placed)
 }
 
 /// Whether a macro of the program expands to it, and it is a function that is checked in written
@@ -288,6 +307,7 @@ fn walk_module(
     require_contracts: bool,
     owned_children: &BTreeMap<String, String>,
     expanded: &BTreeMap<&str, Vec<&Placed<'_>>>,
+    passed_through: &BTreeMap<&str, Vec<&Placed<'_>>>,
     symbols: &Symbols,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -325,6 +345,7 @@ fn walk_module(
                     next_req,
                     owned_children,
                     expanded,
+                    passed_through,
                     symbols,
                     diagnostics,
                 );
@@ -374,13 +395,33 @@ fn walk_module(
             symbols,
             diagnostics,
         );
-        for diagnostic in &mut diagnostics[from..] {
-            diagnostic.name_macro(placed.expanded_from.as_deref());
-            if diagnostic.code == RsfxCode::E0403 {
-                diagnostic.message.push_str(
-                    "; a macro cannot generate a contract, so write the function outside the macro",
-                );
-            }
+        name_expansion(placed, &mut diagnostics[from..]);
+    }
+
+    for placed in passed_through.get(mod_path).into_iter().flatten() {
+        let from = diagnostics.len();
+        // A generated one is told to move out of the macro first.
+        let needs_opt_out = !placed.is_parsed_function && placed.expanded_from.is_none();
+        check_contract_obligation(
+            &placed.func,
+            mod_name,
+            file,
+            require_contracts,
+            needs_opt_out,
+            diagnostics,
+        );
+        name_expansion(placed, &mut diagnostics[from..]);
+    }
+}
+
+/// Says of the diagnostics of a function which macro generated it, if one did.
+fn name_expansion(placed: &Placed<'_>, diagnostics: &mut [Diagnostic]) {
+    for diagnostic in diagnostics {
+        diagnostic.name_macro(placed.expanded_from.as_deref());
+        if placed.expanded_from.is_some() && diagnostic.code == RsfxCode::E0403 {
+            diagnostic.message.push_str(
+                "; a macro cannot generate a contract, so write the function outside the macro",
+            );
         }
     }
 }
@@ -556,6 +597,23 @@ fn check_fn_against_module_contract(
     }
 
     // 2. Layer 2 contract obligation (`#[require_contracts]` -> E0403) and `#[no_contract]` (E0407, W0402)
+    check_contract_obligation(func, mod_name, file, require_contracts, false, diagnostics);
+    // 3. External construction of owned child entities (`#[owns(...)]` -> E0405)
+    if !owned_children.is_empty() {
+        check_external_owned_construction(func, mod_path, file, owned_children, diagnostics);
+    }
+}
+
+/// `E0403`, `E0407` and `W0402` of one function. `is_foreign`: it has an ABI, so the message asks
+/// for the opt-out rather than for a contract.
+fn check_contract_obligation(
+    func: &FnDecl,
+    mod_name: &str,
+    file: Option<&str>,
+    require_contracts: bool,
+    is_foreign: bool,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     let is_e0403_target = require_contracts && func.visibility.is_public();
     let has_substantive_contract = func
         .requires_and_ensures()
@@ -571,7 +629,12 @@ fn check_fn_against_module_contract(
     let no_contract = opt_out::check(func, file, &NO_CONTRACT, unneeded, diagnostics);
 
     if is_e0403_target && !has_substantive_contract && no_contract == OptOut::Absent {
-        let message = if func.requires_and_ensures().next().is_none() {
+        let message = if is_foreign {
+            format!(
+                "public function `{}` in `#[require_contracts]` module `{mod_name}` has an ABI (`extern`), so it cannot have a contract; write `#[no_contract = \"<reason>\"]`",
+                func.name
+            )
+        } else if func.requires_and_ensures().next().is_none() {
             format!(
                 "public function `{}` in `#[require_contracts]` module `{mod_name}` must declare at least one `requires` or `ensures` contract",
                 func.name
@@ -583,10 +646,6 @@ fn check_fn_against_module_contract(
             )
         };
         diagnostics.push(Diagnostic::new(RsfxCode::E0403, message, func.span.line).in_file(file));
-    }
-    // 3. External construction of owned child entities (`#[owns(...)]` -> E0405)
-    if !owned_children.is_empty() {
-        check_external_owned_construction(func, mod_path, file, owned_children, diagnostics);
     }
 }
 

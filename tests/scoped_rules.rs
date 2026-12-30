@@ -190,3 +190,92 @@ fn strict_rules_example_passes_and_needs_each_attribute() {
         "{bare}"
     );
 }
+
+/// A function with an ABI cannot have a contract, so a public one needs the opt-out, which is
+/// checked as on any other function.
+#[test]
+fn extern_functions_and_their_no_contract() {
+    let src = r#"
+#[require_contracts]
+mod strict {
+    pub struct S;
+
+    #[no_contract = "called from C"]
+    pub extern "C" fn exempt(x: i32) -> i32 { x }
+
+    pub extern "C" fn bare(x: i32) -> i32 { x }
+
+    impl S {
+        #[no_contract = "called from C"]
+        pub extern "C" fn exempt_method() {}
+
+        pub unsafe extern "C" fn bare_method() {}
+
+        extern "C" fn private() {}
+    }
+
+    #[no_contract = " "]
+    pub extern "C" fn empty() {}
+
+    #[no_contract]
+    pub extern "C" fn malformed() {}
+
+    #[no_contract = "private"]
+    extern "C" fn unneeded() {}
+
+    macro_rules! make {
+        ($name:ident) => {
+            #[no_contract = "not read"]
+            pub extern "C" fn $name() {}
+        };
+    }
+    make!(generated);
+
+    macro_rules! member {
+        () => {
+            #[no_contract = "not read"]
+            pub extern "C" fn generated_method() {}
+        };
+    }
+    impl S {
+        member!();
+    }
+}
+
+#[no_contract = "out of scope"]
+pub extern "C" fn outside() {}
+
+pub trait T {
+    #[no_contract = "out of scope"]
+    fn provided(&self) {}
+}
+
+unsafe extern "C" {
+    pub fn declared(x: i32) -> i32;
+}
+
+fn main() {}
+"#;
+    insta::assert_snapshot!(check("extern_no_contract", &[("main.rsfx", src)]));
+}
+
+/// `Self` in a member that rsfx passes through is the type of its `impl`.
+#[test]
+fn self_in_an_extern_method_is_the_type_of_the_impl() {
+    let src = r#"
+struct S;
+
+impl S {
+    fn say() with { Console } { println!("x") }
+
+    pub extern "C" fn run() { Self::say() }
+}
+
+fn main() {}
+"#;
+    let out = check("extern_self", &[("main.rsfx", src)]);
+    assert!(
+        out.contains("error[E0101] main.rsfx:7: ") && out.contains("`Self::say`"),
+        "{out}"
+    );
+}

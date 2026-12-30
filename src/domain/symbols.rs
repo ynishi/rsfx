@@ -15,12 +15,13 @@ use syn::spanned::Spanned;
 use syn::visit::Visit;
 
 use crate::domain::ast::{
-    Contract, ContractKind, Diagnostic, Effect, EffectMethod, EffectSet, EffectTraitDecl, FnDecl,
-    ImplBlock, ImplicitEffect, Item, LinearMark, MemberExpansion, Program, Qualifiers, Span,
-    StateTransition, UnresolvedEffect, Visibility, Why,
+    Attr, Contract, ContractKind, Diagnostic, Effect, EffectMethod, EffectSet, EffectTraitDecl,
+    FnDecl, ImplBlock, ImplicitEffect, Item, LinearMark, MemberExpansion, Program, Qualifiers,
+    Span, StateTransition, UnresolvedEffect, Visibility, Why,
 };
 use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
+use crate::domain::contract_check::is_no_contract;
 use crate::domain::effect_names::declared_as;
 use crate::domain::macros::{
     BodyCall, Configured, Definition, Expansion, MacroKind, Macros, NotExpanded, visibility_of,
@@ -2727,14 +2728,9 @@ impl Symbols {
                             members_from: &[],
                         };
                         self.collect_raw_code(&raw, code, unreadable);
-                        // A macro expansion is in the same place as the methods, so in a handler it
-                        // is one of the handler's. So is a macro call that is not expanded: it may
-                        // expand to methods.
-                        if member.expanded_from.is_some()
-                            || syn::parse_str::<syn::ImplItemMacro>(&member.text).is_ok()
-                        {
-                            self.apply_impl_header(block, module, &mut code[start..]);
-                        }
+                        // A member is in the same place as the methods: `Self` is the type of
+                        // the `impl`, and in a handler it is one of the handler's.
+                        self.apply_impl_header(block, module, &mut code[start..]);
                         for placed in &mut code[start..] {
                             placed.expanded_from.clone_from(&member.expanded_from);
                         }
@@ -2788,6 +2784,13 @@ impl Symbols {
                 }
                 _ => {}
             }
+            // What a macro generates has no opt-out: `rustc` would reject the attribute in the
+            // `macro_rules!`.
+            for placed in &mut code[from..] {
+                if placed.expanded_from.is_some() && !placed.func.attrs.is_empty() {
+                    placed.func.to_mut().attrs.clear();
+                }
+            }
             // The contracts of a module's items were added by the recursion.
             if !matches!(item, Item::ModInline { .. }) {
                 let contracts: Vec<Placed<'a>> =
@@ -2821,7 +2824,7 @@ impl Symbols {
         for item in &items {
             match item {
                 syn::Item::Fn(item) => {
-                    let mut placed = raw.method(&item.vis, &item.sig, &item.block);
+                    let mut placed = raw.method(&item.attrs, &item.vis, &item.sig, &item.block);
                     placed.is_parsed_function = parses_function(&item.sig, None);
                     code.push(placed);
                 }
@@ -2841,7 +2844,8 @@ impl Symbols {
                     for item in &block.items {
                         let mut placed = match item {
                             syn::ImplItem::Fn(item) => {
-                                let mut placed = raw.method(&item.vis, &item.sig, &item.block);
+                                let mut placed =
+                                    raw.method(&item.attrs, &item.vis, &item.sig, &item.block);
                                 placed.is_parsed_function = parses_function(&item.sig, Some(block));
                                 placed
                             }
@@ -2873,7 +2877,8 @@ impl Symbols {
                         let mut placed = match item {
                             syn::TraitItem::Fn(item) => match &item.default {
                                 Some(block) => {
-                                    raw.method(&syn::Visibility::Inherited, &item.sig, block)
+                                    let inherited = &syn::Visibility::Inherited;
+                                    raw.method(&item.attrs, inherited, &item.sig, block)
                                 }
                                 None => continue,
                             },
@@ -3861,8 +3866,11 @@ impl<'t> RawCode<'t> {
         placed
     }
 
+    /// A function. Of its attributes it keeps `#[no_contract]`: the other rules of attributes do
+    /// not apply to Rust that rsfx passes through.
     fn method(
         &self,
+        attrs: &[syn::Attribute],
         vis: &syn::Visibility,
         sig: &syn::Signature,
         block: &syn::Block,
@@ -3872,6 +3880,14 @@ impl<'t> RawCode<'t> {
         placed.nameless = false;
         placed.raw_at = Some(body.byte_range().start);
         let func = placed.func.to_mut();
+        let opt_outs = attrs.iter().filter(|attr| is_no_contract(attr));
+        func.attrs = opt_outs
+            .map(|attr| Attr {
+                text: self.slice(attr.span()),
+                span: Span::new(self.line + attr.span().start().line - 1),
+                is_inner: false,
+            })
+            .collect();
         func.visibility = visibility_of(vis);
         func.span = Span::new(self.line + sig.ident.span().start().line - 1);
         func.head_span = func.span;

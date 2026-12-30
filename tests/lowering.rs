@@ -935,3 +935,86 @@ fn main() {}
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{text}");
 }
+
+const PASSED_THROUGH_NO_CONTRACT_PROGRAM: &str = r#"
+#[require_contracts]
+mod strict {
+    pub struct S;
+
+    /// Called from C.
+    #[no_contract = "called from C"]
+    pub extern "C" fn exempt(x: i32) -> i32 { x }
+
+    #[no_contract = "on the same line"] pub extern "C" fn same_line() {}
+
+    impl S {
+        #[inline]
+        #[no_contract = "a reason over \
+                         two lines"]
+        pub extern "C" fn method() {}
+    }
+
+    pub fn id(x: u64) -> u64
+        ensures result == x
+    {
+        x
+    }
+}
+
+trait Plain {
+    #[no_contract = "out of scope"]
+    fn provided(&self) {}
+}
+
+#[effect]
+trait Port {
+    fn get(&self) -> u8;
+
+    #[no_contract = "out of scope"]
+    fn twice(&self) -> u8 {
+        2
+    }
+}
+
+fn main() {}
+"#;
+
+#[test]
+fn no_contract_is_left_out_of_passed_through_rust() {
+    let name = "passed_through_no_contract";
+    let rust = emitted(name, PASSED_THROUGH_NO_CONTRACT_PROGRAM);
+    assert!(!rust.contains("no_contract"), "{rust}");
+    assert!(!rust.contains("two lines"), "{rust}");
+    assert_precedes(&rust, "/// Called from C.", "pub extern \"C\" fn exempt");
+    assert_precedes(&rust, "#[inline]", "pub extern \"C\" fn method");
+
+    let verus = rsfx(name, "emit-verus", PASSED_THROUGH_NO_CONTRACT_PROGRAM);
+    let verus = String::from_utf8(verus.stdout).unwrap();
+    assert!(
+        verus.contains("fn id") && !verus.contains("no_contract"),
+        "{verus}"
+    );
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let built = Command::new(env!("CARGO_BIN_EXE_rsfx"))
+        .current_dir(&dir)
+        .args(["--work-dir", "work", "build", "main.rsfx", "-o", "built"])
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&built.stdout),
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    // The errors of `rustc` behind the attributes keep their lines.
+    let wrong = PASSED_THROUGH_NO_CONTRACT_PROGRAM.replace("fn main() {}", "fn main() { 1u8 }");
+    let line = 1 + wrong.lines().position(|line| line.contains("1u8")).unwrap();
+    let out = rsfx(name, "check", &wrong);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        said.contains(&format!("error[E0308] main.rsfx:{line}: ")),
+        "{said}"
+    );
+}
