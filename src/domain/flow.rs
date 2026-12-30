@@ -5547,6 +5547,10 @@ mod tests {
             ("debug_assert_ne", true, format(2)),
             ("dbg", true, None),
             ("vec", true, None),
+            ("pin", true, None),
+            ("addr_of", true, None),
+            ("addr_of_mut", true, None),
+            ("ready", true, None),
             ("matches", false, Some(ReadOnly::Pattern)),
         ];
         let others = [

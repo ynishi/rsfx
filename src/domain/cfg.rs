@@ -79,7 +79,8 @@ impl FromIterator<Atom> for CfgSet {
     }
 }
 
-/// The configuration in which the `#[cfg(..)]`s of a macro expansion are evaluated.
+/// The configuration in which the `#[cfg(..)]`s of a macro expansion, and those in the arguments of a
+/// macro call, are evaluated.
 #[derive(Debug, Clone)]
 pub struct KnownCfg {
     on: CfgSet,
@@ -100,6 +101,11 @@ impl KnownCfg {
             on,
             known: Some(known),
         }
+    }
+
+    /// The options that are set.
+    pub fn on(&self) -> &CfgSet {
+        &self.on
     }
 
     /// Whether the predicate is known to be false. Code whose predicate is unknown is kept, so that

@@ -50,6 +50,10 @@ pub const STD_MACROS: &[StdMacro] = &[
     values("debug_assert_ne", Some(2)),
     values("dbg", None),
     values("vec", None),
+    values("pin", None),
+    values("addr_of", None),
+    values("addr_of_mut", None),
+    values("ready", None),
     StdMacro {
         name: "matches",
         args: MacroArgs::Pattern,

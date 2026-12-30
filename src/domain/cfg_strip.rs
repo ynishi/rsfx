@@ -14,10 +14,12 @@
 //! `#[cfg(..)]` is processed wherever rustc removes code: on an item, a statement, a member of an
 //! `impl` or a trait, a field, a variant, an arm, a parameter, an element of a list, and as
 //! `#![cfg(..)]` at the start of a module. `cfg_attr(..)` and `cfg!(..)` are not processed: the code
-//! that depends on them is treated as present. Neither are the tokens of a macro invocation. The
-//! expansion of a macro of the program is processed when it is expanded
-//! ([`macros`](crate::domain::macros)), with [`strip_tokens`] and [`strip_statements`]. Its code is
-//! on the line of the call, so what is removed from it is not among the [`RemovedLines`].
+//! that depends on them is treated as present. The arguments of a macro call in a body are processed
+//! as far as the macro is known to evaluate the `#[cfg(..)]`s in them
+//! ([`cfg_args`]). The expansion of a macro of the program is processed when
+//! it is expanded ([`macros`](crate::domain::macros)), with [`strip_tokens`] and
+//! [`strip_statements`]. Its code is on the line of the call, so what is removed from it is not among
+//! the [`RemovedLines`].
 
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -31,17 +33,28 @@ use syn::visit::{self, Visit};
 use crate::domain::ast::{Diagnostic, FnDecl, ImplBlock, Item, Program, Span};
 use crate::domain::body::parse_body;
 use crate::domain::cfg::{CfgSet, KnownCfg, Pred, attrs_of};
-use crate::domain::symbols::foreign_item;
+use crate::domain::cfg_args;
+use crate::domain::macros::{Configured, Macros};
+use crate::domain::symbols::{foreign_item, submodule};
 
 /// The ranges of a text that have a `#[cfg(..)]`, each with its predicate.
 pub type CfgRanges = Vec<(Range<usize>, Pred)>;
 
-struct CfgCollector<'a> {
+/// Collects the ranges of a text that have a `#[cfg(..)]`, outside of the arguments of macro calls.
+pub struct CfgCollector<'a> {
     text: &'a str,
-    cfg_ranges: CfgRanges,
+    pub cfg_ranges: CfgRanges,
 }
 
-impl CfgCollector<'_> {
+impl<'a> CfgCollector<'a> {
+    /// `text` is the text that the visited syntax was parsed from.
+    pub fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            cfg_ranges: Vec::new(),
+        }
+    }
+
     /// `in_list`: the range includes the following comma.
     fn record(&mut self, node: &impl ToTokens, in_list: bool) {
         let pred = Pred::of(&attrs_of(node));
@@ -92,10 +105,7 @@ record_cfgs! {
 
 /// The `#[cfg(..)]` ranges of a text that `read` visits. Parse errors are reported elsewhere.
 fn cfg_ranges<'a>(text: &'a str, read: impl FnOnce(&mut CfgCollector<'a>)) -> CfgRanges {
-    let mut collector = CfgCollector {
-        text,
-        cfg_ranges: Vec::new(),
-    };
+    let mut collector = CfgCollector::new(text);
     if text.contains("cfg") {
         read(&mut collector);
     }
@@ -201,6 +211,12 @@ fn without_tokens(
     kept
 }
 
+/// The tokens of a text without those in these ranges of it.
+pub fn without_ranges(tokens: &TokenStream, excluded: &[Range<usize>]) -> TokenStream {
+    let mut read = tokens.clone().into_iter();
+    without_tokens(tokens.clone(), &mut read, excluded)
+}
+
 /// Removes from the expansion of a macro the code that `cfg` excludes. `before` and `behind`
 /// complete the expansion into items. An expansion that does not parse is an error: which of its
 /// code `cfg` excludes is unknown.
@@ -230,18 +246,20 @@ pub struct Statements {
     pub preds: Vec<Pred>,
 }
 
-/// Evaluates the `#[cfg(..)]`s in the expansion of a macro call in a function body. An expansion
-/// that has a `cfg` and does not parse as statements is an error: which of its code `cfg` excludes
-/// is unknown.
+/// Evaluates the `#[cfg(..)]`s in the expansion of a macro call in a function body, also those in the
+/// arguments of the calls that `is_standard` accepts. An expansion that has a `cfg` and does not
+/// parse as statements is an error: which of its code `cfg` excludes is unknown.
 pub fn strip_statements(
     tokens: &TokenStream,
     cfg: Option<&KnownCfg>,
+    is_standard: &dyn Fn(&syn::Macro) -> bool,
 ) -> anyhow::Result<Statements> {
     let text = format!("{{ {tokens} }}");
     let mut cfg_ranges = Vec::new();
     if text.contains("cfg") {
         let body = parse_body(&text, 1)?;
         cfg_ranges = self::cfg_ranges(&text, |collector| collector.visit_block(&body.block));
+        cfg_ranges.extend(cfg_args::in_standard_args(&text, &body.block, is_standard));
     }
     let preds = nested(&cfg_ranges).map(|(_, _, pred)| pred).collect();
     let excluded = cfg.map_or_else(Vec::new, |cfg| excluded_ranges(&cfg_ranges, cfg));
@@ -415,33 +433,63 @@ impl RemovedLines {
     }
 }
 
-/// The program as configured by `on`, and the removed lines.
-pub fn strip(program: &Program, on: &CfgSet) -> (Program, RemovedLines) {
+/// The program as configured by `cfg`, and the removed lines. An option that `cfg` does not know is
+/// unset, except in the arguments of macro calls, where the code that depends on it is kept.
+pub fn strip(program: &Program, cfg: &KnownCfg) -> (Program, RemovedLines) {
     let mut stripper = Stripper {
-        on,
+        on: cfg.on(),
         removed: RemovedLines::default(),
     };
-    let stripped = stripper.program(program, None);
+    let mut stripped = stripper.program(program, None);
+    // The macros in scope are those of this configuration.
+    if let Some(macros) = macros_for_args(&mut stripped, cfg) {
+        cfg_args::strip_args(
+            &mut stripped,
+            &macros,
+            cfg,
+            &mut |text, excluded, file, first| stripper.remove(text, excluded.iter(), file, first),
+        );
+    }
     (stripped, stripper.removed)
 }
 
-/// Removes from a stripped program the `#[cfg(..)]`s that remain in its functions: they are true
-/// in this configuration, and may be false where the text is compiled.
-pub fn without_cfgs(mut stripped: Program) -> Program {
-    fn program(stripped: &mut Program) {
+/// The macros of a stripped program, if there is a `cfg` in the arguments of a macro call.
+fn macros_for_args(stripped: &mut Program, cfg: &KnownCfg) -> Option<Macros> {
+    cfg_args::is_in_program(stripped).then(|| Configured::of(stripped, Some(cfg)).macros)
+}
+
+/// Removes from a program that is stripped for `cfg` the `#[cfg(..)]`s that remain in its functions,
+/// also those in the arguments of the macros of the standard library: they are true in this
+/// configuration, and may be false where the text is compiled.
+pub fn without_cfgs(mut stripped: Program, cfg: &KnownCfg) -> Program {
+    /// The macros for the `#[cfg(..)]`s in arguments (`None`: there are none).
+    type InArgs<'a> = Option<(&'a Macros, &'a KnownCfg)>;
+
+    fn program(stripped: &mut Program, module: &str, in_args: InArgs<'_>) {
         for item in &mut stripped.items {
             match item {
-                Item::ModInline { program: inner, .. } => program(inner),
-                Item::Function(func) => function(func),
-                Item::ImplBlock(block) => block.methods.iter_mut().for_each(function),
+                Item::ModInline {
+                    name,
+                    program: inner,
+                    ..
+                } => program(inner, &submodule(module, name), in_args),
+                Item::Function(func) => function(func, module, in_args),
+                Item::ImplBlock(block) => {
+                    let methods = block.methods.iter_mut();
+                    methods.for_each(|method| function(method, module, in_args));
+                }
                 _ => {}
             }
         }
     }
-    fn function(func: &mut FnDecl) {
+    fn function(func: &mut FnDecl, module: &str, in_args: InArgs<'_>) {
         blank_cfgs(&mut func.body, "", |text, found| {
             if let Ok(body) = parse_body(text, 1) {
                 found.visit_block(&body.block);
+            }
+            if let Some((macros, cfg)) = in_args {
+                let mut in_args = cfg_args::cfgs_in_standard_args(text, macros, module, cfg);
+                found.0.append(&mut in_args.0);
             }
         });
         let head = |text: &str, found: &mut CfgSpans| {
@@ -456,7 +504,9 @@ pub fn without_cfgs(mut stripped: Program) -> Program {
             head(&format!("{text} {{}}"), found);
         });
     }
-    program(&mut stripped);
+    let macros = macros_for_args(&mut stripped, cfg);
+    let in_args = macros.as_ref().map(|macros| (macros, cfg));
+    program(&mut stripped, "", in_args);
     stripped
 }
 
@@ -467,20 +517,32 @@ fn blank_cfgs(text: &mut String, before: &str, read: impl FnOnce(&str, &mut CfgS
     }
     let mut found = CfgSpans::default();
     read(text, &mut found);
+    let before = before.len();
+    let ranges = found.0.into_iter();
+    blank_ranges(
+        text,
+        ranges.map(|range| range.start - before..range.end - before),
+    );
+}
+
+/// Blanks these ranges of a text, except for the line breaks. A range starts and ends on a character
+/// boundary.
+pub fn blank_ranges(text: &mut String, ranges: impl Iterator<Item = Range<usize>>) {
     let mut out = std::mem::take(text).into_bytes();
-    for range in found.0 {
-        let position = out.get_mut(range.start - before.len()..range.end - before.len());
-        let bytes = position.into_iter().flatten();
-        bytes
-            .filter(|byte| **byte != b'\n')
-            .for_each(|byte| *byte = b' ');
-    }
+    ranges.for_each(|range| blank(&mut out, range));
     *text = String::from_utf8_lossy(&out).into_owned();
+}
+
+fn blank(text: &mut [u8], range: Range<usize>) {
+    let bytes = text.get_mut(range).into_iter().flatten();
+    bytes
+        .filter(|byte| **byte != b'\n')
+        .for_each(|byte| *byte = b' ');
 }
 
 /// The spans of the `#[cfg(..)]`s in some Rust.
 #[derive(Default)]
-struct CfgSpans(Vec<Range<usize>>);
+pub struct CfgSpans(Vec<Range<usize>>);
 
 impl<'ast> Visit<'ast> for CfgSpans {
     fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
@@ -509,7 +571,7 @@ struct Stripper<'a> {
 }
 
 impl Stripper<'_> {
-    /// Blanks the ranges that this configuration removes from a text that starts on line `first`.
+    /// Blanks the ranges whose predicate is false from a text that starts on line `first`.
     fn blank(
         &mut self,
         text: &mut String,
@@ -517,7 +579,19 @@ impl Stripper<'_> {
         file: Option<&str>,
         first: usize,
     ) {
-        let disabled = cfg_ranges.iter().filter(|(_, pred)| !pred.holds(self.on));
+        let on = self.on;
+        let disabled = cfg_ranges.iter().filter(|(_, pred)| !pred.holds(on));
+        self.remove(text, disabled, file, first);
+    }
+
+    /// Blanks these ranges of a text that starts on line `first`, and records their lines.
+    fn remove<'r>(
+        &mut self,
+        text: &mut String,
+        disabled: impl Iterator<Item = &'r (Range<usize>, Pred)>,
+        file: Option<&str>,
+        first: usize,
+    ) {
         let mut out = std::mem::take(text).into_bytes();
         for (range, pred) in disabled {
             let line = |at: usize| first + out[..at].iter().filter(|byte| **byte == b'\n').count();
@@ -528,10 +602,7 @@ impl Stripper<'_> {
             if !code.contains("compile_error") {
                 self.removed.set_own_cfg(from, pred, code);
             }
-            let bytes = out[range.clone()].iter_mut();
-            bytes
-                .filter(|byte| **byte != b'\n')
-                .for_each(|byte| *byte = b' ');
+            blank(&mut out, range.clone());
         }
         // A range starts and ends on a character boundary.
         *text = String::from_utf8_lossy(&out).into_owned();
@@ -639,9 +710,14 @@ mod tests {
         all.iter().map(atom).collect()
     }
 
+    /// The configuration with these options set, and every other one unset.
+    fn known(all: &[&str]) -> KnownCfg {
+        KnownCfg::complete(on(all))
+    }
+
     /// The items of the stripped program, without the blanks.
     fn remaining(source: &str, all: &[&str]) -> String {
-        let (stripped, _) = strip(&parse_program(source).unwrap(), &on(all));
+        let (stripped, _) = strip(&parse_program(source).unwrap(), &known(all));
         let mut out = String::new();
         fn write(program: &Program, out: &mut String) {
             for item in &program.items {
@@ -737,7 +813,7 @@ mod tests {
     fn remaining_code_keeps_its_position() {
         let source = "fn f() {\n    #[cfg(unix)]\n    let s = \"枝 🌳\";\n    g()\n}\n";
         let program = parse_program(source).unwrap();
-        let (stripped, removed) = strip(&program, &CfgSet::default());
+        let (stripped, removed) = strip(&program, &known(&[]));
         let body = |program: &Program| match &program.items[0] {
             Item::Function(func) => func.body.clone(),
             _ => String::new(),
@@ -750,7 +826,7 @@ mod tests {
         assert_eq!(lines, [(2, 3)]);
         // If nothing is removed, the program is unchanged.
         assert_eq!(
-            strip(&program, &on(&["unix"])),
+            strip(&program, &known(&["unix"])),
             (program, RemovedLines::default())
         );
     }
@@ -808,11 +884,11 @@ mod tests {
             let text = position.replace("yes", "Yes").replace("cfg(Yes", "cfg(yes");
             let text = text.replace("all(Yes", "all(yes");
             let program = parse_program(&format!("{text}\nfn last() {{}}\n")).unwrap();
-            let (stripped, removed) = strip(&program, &on(&["yes"]));
+            let (stripped, removed) = strip(&program, &known(&["yes"]));
             assert_eq!(lowered(&stripped), lowered(&program), "{text}");
             assert_eq!(removed, RemovedLines::default(), "{text}");
 
-            let (disabled, removed) = strip(&program, &on(&[]));
+            let (disabled, removed) = strip(&program, &known(&[]));
             assert!(!lowered(&disabled).contains("Yes"), "{text}: {disabled:?}");
             assert!(lowered(&disabled).contains("fn last"), "{text}");
             assert_eq!(disabled.items.len(), program.items.len(), "{text}");
@@ -829,7 +905,7 @@ mod tests {
         let text =
             "fn a() {}\n#[cfg(unix)]\nfn b() {\n}\nfn c() {\n    #[cfg(unix)]\n    d();\n}\n";
         let program = parse_program(text).unwrap();
-        let (_, removed) = strip(&program, &on(&[]));
+        let (_, removed) = strip(&program, &known(&[]));
         let is_removed = |line| removed.contains(&Diagnostic::new(RsfxCode::E0101, "", line));
         let lines: Vec<usize> = (1..=8).filter(|line| is_removed(*line)).collect();
         assert_eq!(lines, [2, 3, 4, 6, 7]);
@@ -839,10 +915,57 @@ mod tests {
     }
 
     #[test]
+    fn disabled_code_in_the_arguments_of_a_macro_is_removed_and_its_lines_are_recorded() {
+        let text =
+            "fn f() {\n    vec![\n        #[cfg(a)]\n        off(),\n        on(),\n    ];\n}\n";
+        let program = parse_program(text).unwrap();
+        let (stripped, removed) = strip(&program, &known(&[]));
+        let body = |program: &Program| match &program.items[0] {
+            Item::Function(func) => func.body.clone(),
+            _ => String::new(),
+        };
+        let (before, after) = (body(&program), body(&stripped));
+        assert!(!after.contains("off"), "{after}");
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before.find("on()"), after.find("on()"));
+        let lines: Vec<(usize, usize)> = removed.iter().map(|one| (one.first, one.last)).collect();
+        assert_eq!(lines, [(3, 4)]);
+        assert_eq!(
+            strip(&program, &known(&["a"])),
+            (program.clone(), RemovedLines::default())
+        );
+        // The value of `a` is unknown.
+        let unknown = KnownCfg::among(CfgSet::default(), BTreeSet::new());
+        assert_eq!(
+            strip(&program, &unknown),
+            (program, RemovedLines::default())
+        );
+    }
+
+    #[test]
+    fn a_true_cfg_in_the_arguments_of_a_standard_macro_can_be_removed_alone() {
+        let text = "macro_rules! id { ($e:expr) => { $e }; }\n\
+            fn f() { vec![#[cfg(a)] on(), vec![#[cfg(a)] deep()]]; }\n\
+            fn g() { id!({ #[cfg(a)] own(); 1 }); dep::m!({ #[cfg(a)] other(); 1 }); }\n";
+        let program = parse_program(text).unwrap();
+        let cfg = known(&["a"]);
+        let bare = without_cfgs(strip(&program, &cfg).0, &cfg);
+        let rust = lowered(&bare);
+        for kept in [
+            "[          on(), vec![          deep()]]",
+            "#[cfg(a)] own()",
+            "#[cfg(a)] other()",
+        ] {
+            assert!(rust.contains(kept), "{kept}: {rust}");
+        }
+    }
+
+    #[test]
     fn a_true_cfg_can_be_removed_alone() {
         let text = "pub fn f<#[cfg(a)] T>(#[cfg(a)] n: T) {\n    #[cfg(a)]\n    #[allow(unused)]\n    let cfg = cfg!(a);\n}\nimpl S { pub fn g(&self) { #[cfg(a)] h(); } }\n";
         let program = parse_program(text).unwrap();
-        let bare = without_cfgs(strip(&program, &on(&["a"])).0);
+        let cfg = known(&["a"]);
+        let bare = without_cfgs(strip(&program, &cfg).0, &cfg);
         let rust = lowered(&bare);
         assert!(!rust.contains("#[cfg"), "{rust}");
         for kept in [
