@@ -153,7 +153,7 @@ fn is_zero_sized(ty: &syn::Type, params: &[String], module: &str, symbols: &Symb
                 && match symbols.type_at(&names, module, None) {
                     TypeAt::Unit => true,
                     TypeAt::Linear(_, mark) => mark.ghost,
-                    TypeAt::Std(path) => path == "marker::PhantomData",
+                    TypeAt::PhantomData => true,
                     TypeAt::Other => false,
                 }
         }
