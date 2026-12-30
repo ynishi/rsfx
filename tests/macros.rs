@@ -1603,6 +1603,65 @@ fn a_cfg_in_the_expansion_of_a_body_call_is_evaluated_under_no_alloc() {
 }
 
 #[test]
+fn the_rule_that_matches_a_body_call_is_that_of_rustc() {
+    // With a `cfg`, only the code of the rule that matches is read.
+    let cfg = "#[cfg(debug_assertions)] let _c = 1; #[cfg(not(debug_assertions))] let _c = 0;";
+    for (name, macros, call) in [
+        (
+            "tt-operator",
+            format!(
+                "macro_rules! check {{\n\
+                 ($a:expr, $op:tt, $b:expr) => {{{{ {cfg} if $a $op $b {{ log(); }} }}}};\n\
+                 ($($t:tt)*) => {{{{ {cfg} }}}};\n\
+                 }}"
+            ),
+            "check!(a, ==, 1)",
+        ),
+        (
+            "tt-lifetime",
+            format!(
+                "macro_rules! check {{\n\
+                 ($l:tt $n:expr) => {{{{ {cfg} $l: loop {{ log(); break $l; }} }}}};\n\
+                 ($($t:tt)*) => {{{{ {cfg} }}}};\n\
+                 }}"
+            ),
+            "check!('a 1)",
+        ),
+        (
+            "forwarded-expr",
+            format!(
+                "macro_rules! inner {{\n\
+                 (0) => {{ () }};\n\
+                 ($e:expr) => {{{{ let _ = $e; log(); }}}};\n\
+                 }}\n\
+                 macro_rules! outer {{ ($e:expr) => {{{{ {cfg} inner!($e) }}}}; }}"
+            ),
+            "outer!(0)",
+        ),
+        (
+            "forwarded-expr-tt",
+            format!(
+                "macro_rules! inner {{\n\
+                 ($e:tt) => {{{{ let _ = $e; log(); }}}};\n\
+                 ($($e:tt)*) => {{ () }};\n\
+                 }}\n\
+                 macro_rules! outer {{ ($e:expr) => {{{{ {cfg} inner!($e) }}}}; }}"
+            ),
+            "outer!(a + b)",
+        ),
+    ] {
+        assert_errors_at(
+            &format!("rule-{name}"),
+            &format!(
+                "fn log() -> u32 with {{ Console }} {{ println!(\"x\"); 1 }}\n{macros}\n\
+                 fn f(a: u32, b: u32) with {{}} {{ {call} }} // SAID\nfn main() {{}}\n"
+            ),
+            "E0101",
+        );
+    }
+}
+
+#[test]
 fn a_cfg_in_the_expansion_of_a_macro_of_the_body_is_evaluated() {
     let of = |cfg: &str| {
         format!(

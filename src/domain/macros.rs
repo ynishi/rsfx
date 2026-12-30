@@ -71,6 +71,25 @@
 //! scope or the path of the call determines the macro. A name that only equals that of a macro
 //! elsewhere in the program may be a macro of another crate.
 //!
+//! ## Fragments
+//!
+//! The rules of a macro are applied as in rustc:
+//!
+//! ```text
+//! an operator (`==`), a lifetime (`'a`) --> one token, for `$x:tt` as for the tokens of a rule
+//! `$x:ident`, `$x:lifetime`, `$x:tt` -----> the tokens passed in
+//! any other `$x:kind` --------------------> one opaque unit, a group without delimiters. If it is
+//!                                           passed on to another macro, no token of a rule matches
+//!                                           it, `$y:tt` does, and any other `$y:kind` may
+//! ```
+//!
+//! The delimiters of such a unit are not in the text of an expansion. Parentheses are added to its
+//! code where the tokens around it would change what it means: `$e.len()`, with `*r` for `$e`, is
+//! `(*r).len()`.
+//!
+//! Whether some rule matches may not be certain, as syntax that rustc accepts may be unknown here.
+//! Then the call is not expanded ([`NotExpanded::Uncertain`]), rather than by the next rule.
+//!
 //! ## Differences from rustc
 //!
 //! * A macro that a `use` renames (`use a::say as shout;`) is not found by the new name.
@@ -84,6 +103,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::ops::Range;
+use std::rc::Rc;
 
 use proc_macro2::{Delimiter, Group, Ident, Literal, Punct, Spacing, TokenStream, TokenTree};
 use quote::{ToTokens, quote};
@@ -163,6 +183,8 @@ pub enum NotExpanded {
     Calls,
     /// None of the rules of the macro matches it.
     NoRule,
+    /// Which of the rules of the macro matches it, or how, is not certain.
+    Uncertain,
     /// The macro, or its expansion, has syntax that cannot be parsed here.
     Syntax,
     /// Its macro was found only in the last of `MAX_ROUNDS` passes.
@@ -175,6 +197,9 @@ impl fmt::Display for NotExpanded {
             Self::Depth => write!(f, "macro calls are nested more than {MAX_DEPTH} deep"),
             Self::Calls => write!(f, "it leads to more than {MAX_CALLS} macro calls"),
             Self::NoRule => f.write_str("no rule of the macro matches it"),
+            Self::Uncertain => {
+                f.write_str("rsfx cannot determine which rule of the macro matches it")
+            }
             Self::Syntax => f.write_str("the macro uses syntax that rsfx does not support"),
             Self::Rounds => write!(
                 f,
@@ -214,6 +239,8 @@ struct MacroDef {
     module: String,
     name: String,
     rules: TokenStream,
+    /// The rules without the units of [`opaque`]: those of an expansion may have some.
+    plain_rules: TokenStream,
     /// Its `#[cfg(..)]`s, with the enclosing ones. Trivially true if a configuration was given.
     cfg: Pred,
 }
@@ -248,9 +275,14 @@ impl Macros {
     /// Returns the rules of the macro that `path` resolves to in a function body of `module`
     /// (`None`: the program defines no macro of its last name). `$crate` is written as `crate`.
     pub fn rules(&self, path: &[String], module: &str) -> Option<&TokenStream> {
+        self.definition(path, module).map(|one| &one.plain_rules)
+    }
+
+    /// Returns the macro that `path` resolves to, as [`Self::rules`].
+    fn definition(&self, path: &[String], module: &str) -> Option<&MacroDef> {
         let at_end = |name: &str| self.at_end.get(module).and_then(|names| names.get(name));
         match self.look_up(path, module, |name| at_end(name).into_iter().collect()) {
-            Lookup::Found(all) | Lookup::Guess(all) => all.into_iter().next().map(|one| &one.rules),
+            Lookup::Found(all) | Lookup::Guess(all) => all.into_iter().next(),
             Lookup::Missing => None,
         }
     }
@@ -299,8 +331,8 @@ impl Macros {
     /// Returns the rules of the macro of a call in a function body (`None`: neither the body nor the
     /// program defines one of its name).
     pub fn rules_of_call<'a>(&'a self, call: &BodyCall<'a>) -> Option<&'a TokenStream> {
-        let walk = BodyWalk::new(self, call.module, call.local, false);
-        walk.definitions(call.path).into_iter().next()
+        let local = local_rules(call.local, call.path).next();
+        local.or_else(|| self.rules(call.path, call.module))
     }
 
     /// The code that a call in a function body generates, without what its `#[cfg(..)]`s remove.
@@ -343,6 +375,16 @@ impl Macros {
 
 /// The macros that a function body defines, in order: the name and the rules of each.
 pub type LocalMacros<'a> = &'a [(&'a str, &'a TokenStream)];
+
+/// The rules of the macros of a body that `path` may name, those of the last one first.
+fn local_rules<'a>(
+    local: LocalMacros<'a>,
+    path: &[String],
+) -> impl Iterator<Item = &'a TokenStream> {
+    let local = local.iter().rev();
+    let local = local.filter(move |(name, _)| matches!(path, [only] if only == name));
+    local.map(|(_, rules)| *rules)
+}
 
 /// A macro call in a function body, or in a contract.
 #[derive(Clone, Copy)]
@@ -404,15 +446,14 @@ impl<'a> BodyWalk<'a> {
     /// The rules of the macros that expand a call. A macro of the body shadows one of the program.
     fn definitions(&self, path: &[String]) -> Vec<&'a TokenStream> {
         let macros = self.macros;
-        let local = self.local.iter().rev();
-        let local = local.filter(|(name, _)| matches!(path, [only] if only == name));
-        let local = local.map(|(_, rules)| *rules);
+        let local = local_rules(self.local, path);
         if self.by_every_definition {
             let program = path.last().and_then(|name| macros.all.get(name));
             let program = program.into_iter().flatten().map(|one| &one.rules);
             local.chain(program).collect()
         } else {
-            let mut all = local.chain(macros.rules(path, self.module));
+            let program = macros.definition(path, self.module);
+            let mut all = local.chain(program.map(|one| &one.rules));
             all.next().into_iter().collect()
         }
     }
@@ -428,7 +469,7 @@ impl<'a> BodyWalk<'a> {
                 return true;
             }
             for tokens in left.drain(..) {
-                named.collect(tokens.clone());
+                named.collect(plain(tokens.clone()));
             }
             let next: Vec<Vec<String>> = named
                 .may_be_called()
@@ -450,7 +491,7 @@ impl<'a> BodyWalk<'a> {
         if definitions.is_empty() {
             return false;
         }
-        let call = (path.to_vec(), args.to_string());
+        let call = (path.to_vec(), with_kinds(args.clone()).to_string());
         if self.seen.contains(&call) {
             return true;
         }
@@ -471,7 +512,7 @@ impl<'a> BodyWalk<'a> {
                 Err(_) => {
                     self.generated.push(Generated {
                         args: TokenStream::new(),
-                        code: rules.clone(),
+                        code: plain(rules.clone()),
                     });
                     let (args, code) = (args.clone(), args.clone());
                     self.left.push_back((Generated { args, code }, depth));
@@ -497,7 +538,7 @@ impl<'a> BodyWalk<'a> {
     /// Expands the calls in the expansions, and those in their expansions in turn.
     fn expand_nested(&mut self) {
         while let Some((one, depth)) = self.left.pop_front() {
-            let code = self.without_calls(one.code, depth);
+            let code = plain(self.without_calls(one.code, depth));
             let args = one.args;
             self.generated.push(Generated { args, code });
         }
@@ -509,11 +550,23 @@ impl<'a> BodyWalk<'a> {
         let tokens: Vec<TokenTree> = tokens.into_iter().collect();
         let mut out = TokenStream::new();
         let mut at = 0;
+        let replaced = || TokenTree::Group(Group::new(Delimiter::Brace, TokenStream::new()));
         while let Some(token) = tokens.get(at) {
             let end = match token {
                 TokenTree::Group(group) => {
+                    // `$m!(..)`, where `$m` is a path.
+                    if let Some(path) = passed_path(group)
+                        && let Some(args) = args_at(&tokens, at + 1)
+                        && self.expand(&path, &args, depth + 1)
+                    {
+                        out.extend([replaced()]);
+                        at += 3;
+                        continue;
+                    }
                     let inside = self.without_calls(group.stream(), depth);
-                    out.extend([TokenTree::Group(Group::new(group.delimiter(), inside))]);
+                    let mut own = Group::new(group.delimiter(), inside);
+                    own.set_span(group.span());
+                    out.extend([TokenTree::Group(own)]);
                     at += 1;
                     continue;
                 }
@@ -526,10 +579,7 @@ impl<'a> BodyWalk<'a> {
                     if let Some(args) = args_at(&tokens, end)
                         && self.expand(&path, &args, depth + 1)
                     {
-                        out.extend([TokenTree::Group(Group::new(
-                            Delimiter::Brace,
-                            TokenStream::new(),
-                        ))]);
+                        out.extend([replaced()]);
                         at = end + 2;
                         continue;
                     }
@@ -604,6 +654,16 @@ fn path_at(tokens: &[TokenTree], at: usize) -> (Vec<String>, usize) {
     (path, end)
 }
 
+/// The path that a unit of [`opaque`] consists of (`None`: it is another group).
+fn passed_path(group: &Group) -> Option<Vec<String>> {
+    if group.delimiter() != Delimiter::None {
+        return None;
+    }
+    let tokens: Vec<TokenTree> = group.stream().into_iter().collect();
+    let (path, end) = path_at(&tokens, 0);
+    (!path.is_empty() && end == tokens.len()).then_some(path)
+}
+
 /// The arguments of the macro call whose path ends before the index `end` (`None`: it is not the
 /// path of a call).
 fn args_at(tokens: &[TokenTree], end: usize) -> Option<TokenStream> {
@@ -676,6 +736,7 @@ fn macro_def(item: &syn::Item, module: &str, enclosing: Option<&Pred>) -> Option
         module: module.to_string(),
         name: item.ident.as_ref()?.to_string(),
         rules: item.mac.tokens.clone(),
+        plain_rules: plain(item.mac.tokens.clone()),
         cfg: enclosing.map_or_else(always, |outer| outer.and(&Pred::of(&item.attrs))),
     })
 }
@@ -1536,10 +1597,10 @@ fn raw_rust(text: String, site: CallSite<'_>) -> Item {
     }
 }
 
-/// Returns the tokens without line breaks: a literal that contains one is written with `\n`, which
-/// keeps its value.
+/// Returns the tokens without line breaks, and without the units of [`opaque`]: a literal that
+/// contains a line break is written with `\n`, which keeps its value.
 fn on_one_line(tokens: TokenStream) -> TokenStream {
-    tokens
+    plain(tokens)
         .into_iter()
         .map(|token| match token {
             TokenTree::Group(group) => {
@@ -1593,11 +1654,9 @@ pub fn visibility_of(vis: &syn::Visibility) -> Visibility {
 }
 
 /// Expands `input` with the rules of a `macro_rules!`: the first rule whose matcher matches all of
-/// it is used.
+/// it is used. If it is not certain whether a rule matches, no later one is tried.
 fn expand(rules: TokenStream, input: TokenStream) -> Result<TokenStream, NotExpanded> {
     let rules: Vec<TokenTree> = rules.into_iter().collect();
-    let input: Vec<TokenTree> = input.into_iter().collect();
-    let mut why = NotExpanded::NoRule;
     for rule in rules.split(|token| is_punct(Some(token), ';')) {
         let [
             TokenTree::Group(matcher),
@@ -1611,27 +1670,141 @@ fn expand(rules: TokenStream, input: TokenStream) -> Result<TokenStream, NotExpa
         if !is_punct(Some(arrow), '=') || !is_punct(Some(end), '>') {
             continue;
         }
-        let mut bindings = Bindings::new();
-        let matcher = parts(matcher.stream()).ok_or(NotExpanded::Syntax)?;
-        if match_parts(&matcher, &input, &mut bindings) == Some(input.len()) {
-            let transcriber = parts(transcriber.stream());
-            let tokens = transcriber.and_then(|parts| transcribe(&parts, &bindings));
-            return tokens.map(without_comments).ok_or(NotExpanded::Syntax);
-        }
-        if has_unknown_kind(&matcher) {
-            why = NotExpanded::Syntax;
-        }
+        let matcher = parts(matcher.stream(), true).ok_or(NotExpanded::Syntax)?;
+        let mut steps = Vec::new();
+        add_steps(&matcher, 0, &mut steps)?;
+        let Some(bindings) = match_steps(&steps, input.clone())? else {
+            continue;
+        };
+        let transcriber = parts(transcriber.stream(), false);
+        let tokens = transcriber.and_then(|parts| transcribe(&parts, &bindings));
+        return tokens.map(separated).ok_or(NotExpanded::Syntax);
     }
-    Err(why)
+    Err(NotExpanded::NoRule)
 }
 
-/// The tokens, of which none start a comment when they are written as text: in `$a /$b`, with `*p`
-/// for `$b`, the `/` and the `*` would.
-fn without_comments(tokens: TokenStream) -> TokenStream {
+/// The kinds of fragments, by their specifiers.
+const KINDS: [(&str, Kind); 14] = [
+    ("block", Kind::Block),
+    ("expr", Kind::Expr),
+    ("ident", Kind::Ident),
+    ("item", Kind::Item),
+    ("lifetime", Kind::Lifetime),
+    ("literal", Kind::Literal),
+    ("meta", Kind::Meta),
+    ("pat", Kind::Pat),
+    ("pat_param", Kind::PatParam),
+    ("path", Kind::Path),
+    ("stmt", Kind::Stmt),
+    ("tt", Kind::Tt),
+    ("ty", Kind::Ty),
+    ("vis", Kind::Vis),
+];
+
+/// The kind of a fragment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Block,
+    Expr,
+    Ident,
+    Item,
+    Lifetime,
+    Literal,
+    Meta,
+    Pat,
+    PatParam,
+    Path,
+    Stmt,
+    Tt,
+    Ty,
+    Vis,
+}
+
+impl Kind {
+    fn named(name: &str) -> Option<Self> {
+        let mut all = KINDS.iter();
+        all.find(|(own, _)| *own == name).map(|(_, kind)| *kind)
+    }
+}
+
+thread_local! {
+    /// A span for each kind, whose source text is the specifier. Spans are valid in one thread.
+    static KIND_SPANS: Vec<(Kind, proc_macro2::Span)> = {
+        let of = |(name, kind): &(&str, Kind)| {
+            let tokens = name.parse::<TokenStream>().ok()?;
+            Some((*kind, tokens.into_iter().next()?.span()))
+        };
+        KINDS.iter().filter_map(of).collect()
+    };
+}
+
+/// The code of a fragment as one unit: a group without delimiters, which `syn` parses as one
+/// expression or type. Its span tells the kind ([`kind_of`]), as nothing else in a token can.
+fn opaque(kind: Kind, code: TokenStream) -> TokenTree {
+    let mut unit = Group::new(Delimiter::None, code);
+    KIND_SPANS.with(|spans| {
+        if let Some((_, span)) = spans.iter().find(|(own, _)| *own == kind) {
+            unit.set_span(*span);
+        }
+    });
+    TokenTree::Group(unit)
+}
+
+/// The kind of a unit of [`opaque`].
+fn kind_of(unit: &Group) -> Option<Kind> {
+    Kind::named(&unit.span().source_text()?)
+}
+
+/// The tokens with those of each unit of [`opaque`] in its place.
+fn plain(tokens: TokenStream) -> TokenStream {
+    let mut all = TokenStream::new();
+    for token in tokens {
+        match token {
+            TokenTree::Group(group) => {
+                let inside = plain(group.stream());
+                if group.delimiter() == Delimiter::None {
+                    all.extend(inside);
+                } else {
+                    let mut own = Group::new(group.delimiter(), inside);
+                    own.set_span(group.span());
+                    all.extend([TokenTree::Group(own)]);
+                }
+            }
+            token => all.extend([token]),
+        }
+    }
+    all
+}
+
+/// The tokens with a mark for each unit of [`opaque`], so that the text tells `0` from a `$e:expr`
+/// that is `0`: another rule may match it.
+fn with_kinds(tokens: TokenStream) -> TokenStream {
+    let of = |token| match token {
+        TokenTree::Group(group) => {
+            let inside = with_kinds(group.stream());
+            if group.delimiter() == Delimiter::None {
+                let kind = kind_of(&group).map(|kind| format!("{kind:?}"));
+                quote!({ $ #kind #inside }).into_iter().next()
+            } else {
+                Some(TokenTree::Group(Group::new(group.delimiter(), inside)))
+            }
+        }
+        token => Some(token),
+    };
+    tokens.into_iter().filter_map(of).collect()
+}
+
+/// The tokens, which mean the same when they are written as text, where the units of [`opaque`] are
+/// not visible. None of them start a comment there: in `$a /$b`, with `*p` for `$b`, the `/` and the
+/// `*` would.
+fn separated(tokens: TokenStream) -> TokenStream {
     let tokens: Vec<TokenTree> = tokens.into_iter().collect();
     let separate = |(at, token): (usize, &TokenTree)| match token {
+        TokenTree::Group(group) if group.delimiter() == Delimiter::None => {
+            separated_unit(group, &tokens[..at], tokens.get(at + 1))
+        }
         TokenTree::Group(group) => {
-            let inside = without_comments(group.stream());
+            let inside = separated(group.stream());
             let mut own = Group::new(group.delimiter(), inside);
             own.set_span(group.span());
             TokenTree::Group(own)
@@ -1646,26 +1819,173 @@ fn without_comments(tokens: TokenStream) -> TokenStream {
     tokens.iter().enumerate().map(separate).collect()
 }
 
-/// Whether a matcher has a metavariable whose fragment specifier is not one of [`is_kind`], such as
-/// `$e:expr_2021`: in a matcher, each has a specifier.
-fn has_unknown_kind(matcher: &[Part]) -> bool {
-    matcher.iter().any(|part| match part {
-        Part::Token(_) => false,
-        Part::Name(_, kind) => kind.is_empty(),
-        Part::Group(_, inner) | Part::Repeat { inner, .. } => has_unknown_kind(inner),
-    })
+/// A unit of [`opaque`] between other tokens, with the delimiters that it needs in text.
+fn separated_unit(unit: &Group, before: &[TokenTree], behind: Option<&TokenTree>) -> TokenTree {
+    let code = unit.stream();
+    let Some(kind) = kind_of(unit) else {
+        return TokenTree::Group(unit.clone());
+    };
+    let needs_parentheses = match kind {
+        Kind::Expr | Kind::Literal | Kind::Block => {
+            syn::parse2(code.clone()).is_ok_and(|expr| expr_is_split(&expr, before.last(), behind))
+        }
+        // `&$t`, with `dyn A + B`.
+        Kind::Ty => {
+            let is_bounded = match syn::parse2(code.clone()) {
+                Ok(syn::Type::TraitObject(ty)) => ty.bounds.len() > 1,
+                Ok(syn::Type::ImplTrait(ty)) => ty.bounds.len() > 1,
+                _ => false,
+            };
+            is_bounded && is_pointer(before)
+        }
+        // `&$p`, with `1 | 2`.
+        Kind::Pat | Kind::PatParam => {
+            let read = syn::Pat::parse_multi_with_leading_vert.parse2(code.clone());
+            matches!(read, Ok(syn::Pat::Or(_) | syn::Pat::Range(_)))
+        }
+        _ => false,
+    };
+    if needs_parentheses {
+        let group = Group::new(Delimiter::Parenthesis, code);
+        return opaque(kind, TokenStream::from(TokenTree::Group(group)));
+    }
+    // `$s $t`: rustc needs no `;` after such a statement.
+    let is_followed = match behind {
+        None => false,
+        Some(TokenTree::Punct(p)) => matches!(p.as_char(), '#' | '*' | '&'),
+        Some(_) => true,
+    };
+    if kind == Kind::Stmt && (is_followed || behind.is_none() && is_let(&code)) {
+        let ends = code.clone().into_iter().last();
+        if !is_punct(ends.as_ref(), ';') {
+            return opaque(kind, quote!(#code ;));
+        }
+    }
+    TokenTree::Group(unit.clone())
+}
+
+/// Whether the tokens around an expression may split it, or join its end.
+fn expr_is_split(expr: &syn::Expr, before: Option<&TokenTree>, behind: Option<&TokenTree>) -> bool {
+    use syn::Expr;
+    let is_any = |token, all: &[char]| all.iter().any(|ch| is_punct(token, *ch));
+    let is_first = before.is_none() || is_punct(before, ',');
+    let is_last = behind.is_none() || is_punct(behind, ',');
+    // `f($a, $b)`
+    if is_first && is_last && (before.is_some() || behind.is_some()) {
+        return false;
+    }
+    match expr {
+        Expr::Array(_)
+        | Expr::Await(_)
+        | Expr::Call(_)
+        | Expr::Field(_)
+        | Expr::Index(_)
+        | Expr::Lit(_)
+        | Expr::Macro(_)
+        | Expr::MethodCall(_)
+        | Expr::Paren(_)
+        | Expr::Path(_)
+        | Expr::Repeat(_)
+        | Expr::Try(_)
+        | Expr::Tuple(_) => false,
+        // `-1`, which may also be the argument of a type
+        Expr::Unary(unary)
+            if matches!(unary.op, syn::UnOp::Neg(_)) && matches!(*unary.expr, Expr::Lit(_)) =>
+        {
+            is_any(behind, &['.', '?'])
+        }
+        // As a statement, it ends at its `}`. It may also be the argument of a type, or a body.
+        Expr::Block(_) => {
+            let is_argument = is_any(before, &['<', ',']) && is_any(behind, &['>', ',']);
+            matches!(behind, Some(TokenTree::Punct(p)) if p.as_char() != ';') && !is_argument
+        }
+        _ => true,
+    }
+}
+
+/// Whether a type after these tokens is that of a reference or a pointer: `&'a mut`, `*const`.
+fn is_pointer(before: &[TokenTree]) -> bool {
+    match before {
+        [.., TokenTree::Punct(p)] => p.as_char() == '&',
+        [.., TokenTree::Ident(word)] if word == "mut" || word == "const" => true,
+        [.., quote, TokenTree::Ident(_)] => is_punct(Some(quote), '\''),
+        _ => false,
+    }
+}
+
+fn is_let(statement: &TokenStream) -> bool {
+    let read = |input: ParseStream<'_>| {
+        input.call(syn::Attribute::parse_outer)?;
+        let is_let = input.peek(syn::Token![let]);
+        input.parse::<TokenStream>()?;
+        Ok(is_let)
+    };
+    read.parse2(statement.clone()).unwrap_or(false)
+}
+
+/// The operators of more than one character. rustc reads each as one token.
+const OPERATORS: [&str; 25] = [
+    "==", "=>", "!=", "<=", "<-", "<<", "<<=", ">=", ">>", ">>=", "&&", "&=", "||", "|=", "+=",
+    "-=", "->", "*=", "/=", "%=", "^=", "::", "..", "...", "..=",
+];
+
+/// The number of tokens here that are the first token of rustc: of an operator, or of a lifetime.
+fn token_len(tokens: &[TokenTree]) -> usize {
+    let mut text = String::new();
+    let mut longest = 1;
+    for (at, token) in tokens.iter().take(3).enumerate() {
+        let TokenTree::Punct(p) = token else {
+            break;
+        };
+        if at == 0 && p.as_char() == '\'' {
+            return tokens.len().min(2);
+        }
+        text.push(p.as_char());
+        if OPERATORS.contains(&text.as_str()) {
+            longest = at + 1;
+        }
+        if p.spacing() == Spacing::Alone {
+            break;
+        }
+    }
+    longest
+}
+
+/// The text of a token of rustc.
+fn token_text(tokens: &[TokenTree]) -> String {
+    tokens.iter().map(ToString::to_string).collect()
+}
+
+/// The tokens, of which the last one is not joined with what follows it: rustc does not join the
+/// tokens of a macro with those of a fragment.
+fn detached(mut tokens: Vec<TokenTree>) -> Vec<TokenTree> {
+    if let Some(TokenTree::Punct(last)) = tokens.last_mut()
+        && last.as_char() != '\''
+    {
+        let mut own = Punct::new(last.as_char(), Spacing::Alone);
+        own.set_span(last.span());
+        *last = own;
+    }
+    tokens
 }
 
 /// A piece of the matcher or the transcriber of a rule.
 enum Part {
-    Token(TokenTree),
+    /// One token of rustc, or a unit of [`opaque`].
+    Token(Vec<TokenTree>),
     Group(Delimiter, Vec<Part>),
-    /// `$name:kind` in a matcher, and `$name` in a transcriber (the kind is empty).
-    Name(String, String),
+    /// `$name:kind` in a matcher, and `$name` in a transcriber.
+    Name {
+        name: String,
+        /// `None`, in a matcher: the specifier is unknown, such as `expr_2021`.
+        kind: Option<Kind>,
+        /// The tokens `$name`.
+        written: [TokenTree; 2],
+    },
     /// `$( .. ) , *`
     Repeat {
         inner: Vec<Part>,
-        separator: Option<TokenTree>,
+        separator: Option<Vec<TokenTree>>,
         operator: char,
     },
 }
@@ -1684,57 +2004,59 @@ fn is_punct(token: Option<&TokenTree>, ch: char) -> bool {
     matches!(token, Some(TokenTree::Punct(p)) if p.as_char() == ch)
 }
 
-fn parts(tokens: TokenStream) -> Option<Vec<Part>> {
+fn parts(tokens: TokenStream, is_matcher: bool) -> Option<Vec<Part>> {
     let tokens: Vec<TokenTree> = tokens.into_iter().collect();
     let mut all = Vec::new();
     let mut at = 0;
     while let Some(token) = tokens.get(at) {
         at += 1;
         match token {
-            TokenTree::Group(group) => {
-                all.push(Part::Group(group.delimiter(), parts(group.stream())?))
+            TokenTree::Group(group) if group.delimiter() != Delimiter::None => {
+                let inner = parts(group.stream(), is_matcher)?;
+                all.push(Part::Group(group.delimiter(), inner));
             }
             TokenTree::Punct(p) if p.as_char() == '$' => match tokens.get(at)? {
                 TokenTree::Ident(name) => {
                     at += 1;
+                    if name == "crate" {
+                        all.push(Part::Token(vec![TokenTree::Ident(name.clone())]));
+                        continue;
+                    }
                     let kind = match (tokens.get(at), tokens.get(at + 1)) {
-                        (Some(TokenTree::Punct(p)), Some(TokenTree::Ident(kind)))
-                            if p.as_char() == ':' && is_kind(kind) =>
+                        (Some(colon), Some(TokenTree::Ident(kind)))
+                            if is_matcher && is_punct(Some(colon), ':') =>
                         {
                             at += 2;
-                            kind.to_string()
-                        }
-                        _ => String::new(),
-                    };
-                    if name == "crate" {
-                        all.push(Part::Token(TokenTree::Ident(name.clone())));
-                    } else {
-                        all.push(Part::Name(name.to_string(), kind));
-                    }
-                }
-                TokenTree::Group(group) => {
-                    let inner = parts(group.stream())?;
-                    at += 1;
-                    let operator_of = |token: Option<&TokenTree>| match token {
-                        Some(TokenTree::Punct(p)) if matches!(p.as_char(), '*' | '+' | '?') => {
-                            Some(p.as_char())
+                            Kind::named(&kind.to_string())
                         }
                         _ => None,
                     };
-                    let (separator, operator) = match operator_of(tokens.get(at + 1)) {
-                        // `$( .. ),*`, and not `$( .. )* *`
-                        Some(after)
-                            if operator_of(tokens.get(at + 2)).is_some()
-                                || operator_of(tokens.get(at)).is_none() =>
-                        {
-                            at += 2;
-                            (tokens.get(at - 2).cloned(), after)
+                    all.push(Part::Name {
+                        name: name.to_string(),
+                        kind,
+                        written: [token.clone(), TokenTree::Ident(name.clone())],
+                    });
+                }
+                TokenTree::Group(group) => {
+                    let inner = parts(group.stream(), is_matcher)?;
+                    at += 1;
+                    // An operator directly after the group is not a separator: `$( .. )* *`.
+                    let operator_at = |at: usize| match tokens.get(at) {
+                        Some(TokenTree::Punct(p)) if matches!(p.as_char(), '*' | '+' | '?') => {
+                            (token_len(&tokens[at..]) == 1).then_some(p.as_char())
                         }
-                        _ => {
-                            at += 1;
-                            (None, operator_of(tokens.get(at - 1))?)
+                        _ => None,
+                    };
+                    let (separator, operator) = match operator_at(at) {
+                        Some(operator) => (None, operator),
+                        None => {
+                            let end = at + token_len(tokens.get(at..)?);
+                            let separator = tokens.get(at..end)?.to_vec();
+                            at = end;
+                            (Some(detached(separator)), operator_at(at)?)
                         }
                     };
+                    at += 1;
                     all.push(Part::Repeat {
                         inner,
                         separator,
@@ -1744,172 +2066,658 @@ fn parts(tokens: TokenStream) -> Option<Vec<Part>> {
                 // `${count(..)}` and the like
                 _ => return None,
             },
-            _ => all.push(Part::Token(token.clone())),
+            _ => {
+                let end = (at - 1 + token_len(&tokens[at - 1..])).min(tokens.len());
+                let mut own = tokens[at - 1..end].to_vec();
+                // What replaces the `$x` in `<$x` is not a part of the operator.
+                if is_punct(tokens.get(end), '$') {
+                    own = detached(own);
+                }
+                all.push(Part::Token(own));
+                at = end;
+            }
         }
     }
     Some(all)
 }
 
-/// Whether `name` is a fragment specifier. A transcriber may have a literal `:` after a
-/// metavariable (`$field: u64`).
-fn is_kind(name: &Ident) -> bool {
-    matches!(
-        name.to_string().as_str(),
-        "block"
-            | "expr"
-            | "ident"
-            | "item"
-            | "lifetime"
-            | "literal"
-            | "meta"
-            | "pat"
-            | "pat_param"
-            | "path"
-            | "stmt"
-            | "tt"
-            | "ty"
-            | "vis"
-    )
+/// A step of a matcher. Its groups and repetitions are flat, as rustc matches the alternatives of a
+/// repetition side by side: `$(a)* a b` matches `a a b`.
+enum Step {
+    /// The text of a token.
+    Token(String),
+    /// A unit of [`opaque`]: a macro in an expansion may have one in a matcher.
+    Unit,
+    Open(Delimiter),
+    Close,
+    Fragment {
+        name: String,
+        kind: Option<Kind>,
+        /// The number of enclosing repetitions.
+        depth: usize,
+    },
+    /// The start of a repetition. `behind` is the step after it.
+    Repeat {
+        names: Vec<String>,
+        depth: usize,
+        may_be_skipped: bool,
+        behind: usize,
+    },
+    /// The end of a repetition, whose first step is `first`.
+    Again {
+        first: usize,
+        separator: Option<String>,
+        is_once: bool,
+    },
 }
 
-/// Matches the parts against a prefix of `tokens`, and records the bindings. Returns the number of
-/// tokens matched.
-fn match_parts(parts: &[Part], tokens: &[TokenTree], bindings: &mut Bindings) -> Option<usize> {
-    let mut at = 0;
+/// Adds the steps of the parts of a matcher, in `depth` repetitions.
+fn add_steps(parts: &[Part], depth: usize, steps: &mut Vec<Step>) -> Result<(), NotExpanded> {
     for part in parts {
-        let rest = &tokens[at..];
-        at += match part {
-            Part::Token(token) => (rest.first()?.to_string() == token.to_string()).then_some(1)?,
+        match part {
+            Part::Token(tokens) => steps.push(match tokens.as_slice() {
+                [TokenTree::Group(_)] => Step::Unit,
+                tokens => Step::Token(token_text(tokens)),
+            }),
             Part::Group(delimiter, inner) => {
-                let TokenTree::Group(group) = rest.first()? else {
-                    return None;
-                };
-                let within: Vec<TokenTree> = group.stream().into_iter().collect();
-                let all = group.delimiter() == *delimiter
-                    && match_parts(inner, &within, bindings)? == within.len();
-                all.then_some(1)?
+                steps.push(Step::Open(*delimiter));
+                add_steps(inner, depth, steps)?;
+                steps.push(Step::Close);
             }
-            Part::Name(name, kind) => {
-                let count = fragment(kind, rest)?;
-                bindings.insert(
-                    name.clone(),
-                    Value::One(rest[..count].iter().cloned().collect()),
-                );
-                count
-            }
+            Part::Name { name, kind, .. } => steps.push(Step::Fragment {
+                name: name.clone(),
+                kind: *kind,
+                depth,
+            }),
             Part::Repeat {
                 inner,
                 separator,
                 operator,
             } => {
-                let mut matched = 0;
-                let mut repetitions = Vec::new();
-                loop {
-                    let skip = usize::from(separator.is_some() && !repetitions.is_empty());
-                    let separated = skip == 0 || is_separator(part, rest.get(matched));
-                    let mut repetition = Bindings::new();
-                    let next = rest.get(matched + skip..).filter(|_| separated);
-                    match next.and_then(|next| match_parts(inner, next, &mut repetition)) {
-                        Some(count) if count > 0 => matched += skip + count,
-                        _ => break,
-                    }
-                    repetitions.push(repetition);
-                    if *operator == '?' {
-                        break;
-                    }
-                }
-                if *operator == '+' && repetitions.is_empty() {
-                    return None;
+                // rustc rejects such a macro. It could be matched without end.
+                if separator.is_none() && may_be_empty(inner) {
+                    return Err(NotExpanded::Syntax);
                 }
                 let mut names = Vec::new();
                 names_in(inner, &mut names);
-                for name in names {
-                    let each = repetitions
-                        .iter()
-                        .filter_map(|repetition| repetition.get(&name).cloned())
-                        .collect();
-                    bindings.insert(name, Value::Each(each));
-                }
-                matched
+                let start = steps.len();
+                let repeat = |behind| Step::Repeat {
+                    names,
+                    depth,
+                    may_be_skipped: *operator != '+',
+                    behind,
+                };
+                steps.push(Step::Unit);
+                add_steps(inner, depth + 1, steps)?;
+                steps.push(Step::Again {
+                    first: start + 1,
+                    separator: separator.as_deref().map(token_text),
+                    is_once: *operator == '?',
+                });
+                steps[start] = repeat(steps.len());
             }
-        };
+        }
     }
-    Some(at)
+    Ok(())
 }
 
-fn is_separator(repeat: &Part, token: Option<&TokenTree>) -> bool {
-    match (repeat, token) {
-        (
-            Part::Repeat {
-                separator: Some(separator),
-                ..
-            },
-            Some(token),
-        ) => separator.to_string() == token.to_string(),
-        _ => false,
+/// Whether the parts of a matcher may match no tokens.
+fn may_be_empty(parts: &[Part]) -> bool {
+    parts.iter().all(|part| match part {
+        Part::Token(_) | Part::Group(..) => false,
+        Part::Name { kind, .. } => *kind == Some(Kind::Vis),
+        Part::Repeat {
+            inner, operator, ..
+        } => *operator != '+' || may_be_empty(inner),
+    })
+}
+
+/// The arguments of a call, and how far they are matched.
+struct Input {
+    tokens: Vec<TokenTree>,
+    at: usize,
+    /// The tokens around the current group, each with the position after it.
+    around: Vec<(Vec<TokenTree>, usize)>,
+}
+
+/// What follows in the arguments of a call.
+enum Next {
+    End,
+    Close,
+    Open(Delimiter),
+    /// The text of a token of rustc, and the number of its tokens here.
+    Token(String, usize),
+    /// A unit of [`opaque`].
+    Unit(Group),
+}
+
+impl Input {
+    fn rest(&self) -> &[TokenTree] {
+        self.tokens.get(self.at..).unwrap_or_default()
     }
+
+    fn next(&self) -> Next {
+        let rest = self.rest();
+        match rest.first() {
+            None if self.around.is_empty() => Next::End,
+            None => Next::Close,
+            Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::None => {
+                Next::Unit(group.clone())
+            }
+            Some(TokenTree::Group(group)) => Next::Open(group.delimiter()),
+            Some(_) => {
+                let len = token_len(rest);
+                Next::Token(token_text(&rest[..len]), len)
+            }
+        }
+    }
+
+    /// Moves behind `next`: into a group, or out of it.
+    fn advance(&mut self, next: &Next) {
+        match next {
+            Next::End => {}
+            Next::Close => {
+                if let Some((tokens, at)) = self.around.pop() {
+                    (self.tokens, self.at) = (tokens, at);
+                }
+            }
+            Next::Open(_) => {
+                if let Some(TokenTree::Group(group)) = self.rest().first() {
+                    let inside = group.stream().into_iter().collect();
+                    let outer = std::mem::replace(&mut self.tokens, inside);
+                    self.around.push((outer, self.at + 1));
+                    self.at = 0;
+                }
+            }
+            Next::Token(_, len) => self.at += len,
+            Next::Unit(_) => self.at += 1,
+        }
+    }
+
+    fn take(&mut self, count: usize) -> Vec<TokenTree> {
+        let taken = self.rest().iter().take(count).cloned().collect();
+        self.at += count;
+        taken
+    }
+}
+
+/// A way to match the input so far: the next step, and the bindings.
+struct Way {
+    step: usize,
+    bindings: Rc<Bindings>,
+}
+
+/// Matches all of the input (`None`: it does not match). As in rustc, a fragment is parsed only if
+/// nothing else can match there, and never again as another one. rustc rejects a call for which more
+/// than one way is left.
+fn match_steps(steps: &[Step], input: TokenStream) -> Result<Option<Bindings>, NotExpanded> {
+    let mut input = Input {
+        tokens: input.into_iter().collect(),
+        at: 0,
+        around: Vec::new(),
+    };
+    let mut ways = vec![Way {
+        step: 0,
+        bindings: Rc::default(),
+    }];
+    loop {
+        let next = input.next();
+        let is_end = matches!(next, Next::End | Next::Close);
+        let (mut moved, mut parsed, mut ended) = (Vec::new(), Vec::new(), Vec::new());
+        while let Some(mut way) = ways.pop() {
+            let Some(step) = steps.get(way.step) else {
+                if matches!(next, Next::End) {
+                    ended.push(way);
+                }
+                continue;
+            };
+            way.step += 1;
+            let is_next = match (step, &next) {
+                (Step::Token(text), Next::Token(own, _)) => text == own,
+                (Step::Open(delimiter), Next::Open(own)) => delimiter == own,
+                (Step::Close, Next::Close) => true,
+                _ => false,
+            };
+            if is_next {
+                moved.push(way);
+                continue;
+            }
+            match step {
+                Step::Token(_) | Step::Open(_) | Step::Close => {}
+                Step::Unit if is_end => {}
+                Step::Unit => return Err(NotExpanded::Uncertain),
+                Step::Fragment { .. } if is_end => {}
+                Step::Fragment { name, kind, depth } => {
+                    let kind = kind.ok_or(NotExpanded::Syntax)?;
+                    if let Some(count) = fragment(kind, &next, input.rest())? {
+                        parsed.push((way, name, *depth, kind, count));
+                    }
+                }
+                Step::Repeat {
+                    names,
+                    depth,
+                    may_be_skipped,
+                    behind,
+                } => {
+                    let bindings = Rc::make_mut(&mut way.bindings);
+                    for name in names {
+                        bind(bindings, name, *depth, Value::Each(Vec::new()));
+                    }
+                    if *may_be_skipped {
+                        ways.push(Way {
+                            step: *behind,
+                            bindings: Rc::clone(&way.bindings),
+                        });
+                    }
+                    ways.push(way);
+                }
+                Step::Again {
+                    first,
+                    separator,
+                    is_once,
+                } => {
+                    let again = Way {
+                        step: *first,
+                        bindings: Rc::clone(&way.bindings),
+                    };
+                    match (separator, &next) {
+                        _ if *is_once => {}
+                        (None, _) => ways.push(again),
+                        (Some(separator), Next::Token(own, _)) if separator == own => {
+                            moved.push(again);
+                        }
+                        _ => {}
+                    }
+                    ways.push(way);
+                }
+            }
+        }
+        if matches!(next, Next::End) {
+            return match (ended.pop(), ended.is_empty()) {
+                (None, _) => Ok(None),
+                (Some(way), true) => Ok(Some(Rc::unwrap_or_clone(way.bindings))),
+                (Some(_), false) => Err(NotExpanded::Uncertain),
+            };
+        }
+        match (parsed.pop(), moved.is_empty()) {
+            (None, true) => return Ok(None),
+            (None, false) => {
+                input.advance(&next);
+                ways = moved;
+            }
+            (Some((mut way, name, depth, kind, count)), true) if parsed.is_empty() => {
+                let code = captured(kind, input.take(count));
+                let bindings = Rc::make_mut(&mut way.bindings);
+                bind(bindings, name, depth, Value::One(code));
+                ways.push(way);
+            }
+            _ => return Err(NotExpanded::Uncertain),
+        }
+    }
+}
+
+/// Binds a name in the current one of `depth` nested repetitions.
+fn bind(bindings: &mut Bindings, name: &str, depth: usize, value: Value) {
+    if depth == 0 {
+        bindings.insert(name.to_string(), value);
+        return;
+    }
+    let mut current = bindings.get_mut(name);
+    for _ in 1..depth {
+        current = match current {
+            Some(Value::Each(all)) => all.last_mut(),
+            _ => None,
+        };
+    }
+    if let Some(Value::Each(all)) = current {
+        all.push(value);
+    }
+}
+
+/// The code that a fragment is bound to.
+fn captured(kind: Kind, tokens: Vec<TokenTree>) -> TokenStream {
+    let code = match (kind, tokens.as_slice()) {
+        (Kind::Ident | Kind::Lifetime | Kind::Tt, _) => {
+            return detached(tokens).into_iter().collect();
+        }
+        // A fragment that was passed on is not nested in another one.
+        (_, [TokenTree::Group(unit)]) if unit.delimiter() == Delimiter::None => unit.stream(),
+        _ => detached(tokens).into_iter().collect(),
+    };
+    TokenStream::from(opaque(kind, code))
 }
 
 fn names_in(parts: &[Part], names: &mut Vec<String>) {
     for part in parts {
         match part {
             Part::Token(_) => {}
-            Part::Name(name, _) => names.push(name.clone()),
+            Part::Name { name, .. } => names.push(name.clone()),
             Part::Group(_, inner) | Part::Repeat { inner, .. } => names_in(inner, names),
         }
     }
 }
 
-/// Returns the number of tokens that a fragment of this specifier matches.
-fn fragment(kind: &str, tokens: &[TokenTree]) -> Option<usize> {
+/// Returns the number of tokens that a fragment of this kind matches (`None`: rustc would not parse
+/// one here, and may use another rule). An error is syntax that rustc would parse, or reject, and
+/// that is not parsed here.
+fn fragment(kind: Kind, next: &Next, rest: &[TokenTree]) -> Result<Option<usize>, NotExpanded> {
+    let may_start = match (next, rest.split_first()) {
+        (Next::Unit(unit), Some((_, behind))) => match passed_on(kind, unit, behind) {
+            Passed::Refused => return Ok(None),
+            Passed::Empty => return Ok(Some(0)),
+            Passed::Whole => return Ok(Some(1)),
+            Passed::Parsed => true,
+            Passed::Unknown => return Err(NotExpanded::Uncertain),
+        },
+        (Next::Token(text, _), Some((first, _))) => may_start(kind, first, text),
+        (Next::Open(_), Some((first, _))) => may_start(kind, first, ""),
+        _ => false,
+    };
+    if !may_start {
+        return Ok(None);
+    }
+    match (kind, next) {
+        (Kind::Tt | Kind::Lifetime, Next::Token(_, len)) => Ok(Some(*len)),
+        (Kind::Tt | Kind::Ident, _) => Ok(Some(1)),
+        _ => parsed_len(kind, rest)
+            .map(Some)
+            .ok_or(NotExpanded::Uncertain),
+    }
+}
+
+/// The words that are not identifiers.
+const RESERVED: [&str; 53] = [
+    "_", "abstract", "as", "async", "await", "become", "box", "break", "const", "continue",
+    "crate", "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if",
+    "impl", "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub",
+    "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "try", "type",
+    "typeof", "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
+];
+
+/// Whether rustc parses a fragment of this kind if this token, which has this text, is next. The
+/// token is not a unit of [`opaque`].
+fn may_start(kind: Kind, first: &TokenTree, text: &str) -> bool {
+    let is_name = !RESERVED.contains(&text) || matches!(text, "crate" | "self" | "Self" | "super");
+    let is_lifetime = is_punct(Some(first), '\'');
+    let delimiter = match first {
+        TokenTree::Group(group) => Some(group.delimiter()),
+        _ => None,
+    };
+    let is_list = matches!(delimiter, Some(Delimiter::Parenthesis | Delimiter::Bracket));
+    let is_word = matches!(first, TokenTree::Ident(_));
+    let is_literal = matches!(first, TokenTree::Literal(_));
+    let starts_type = match first {
+        TokenTree::Group(_) => is_list,
+        TokenTree::Ident(_) => {
+            is_name
+                || matches!(
+                    text,
+                    "_" | "for" | "impl" | "fn" | "unsafe" | "extern" | "typeof" | "dyn"
+                )
+        }
+        TokenTree::Punct(_) => {
+            is_lifetime || matches!(text, "!" | "*" | "&" | "&&" | "?" | "<" | "<<" | "::")
+        }
+        TokenTree::Literal(_) => false,
+    };
+    match kind {
+        Kind::Tt | Kind::Item | Kind::Stmt => true,
+        Kind::Ident => is_word && text != "_",
+        Kind::Lifetime => is_lifetime,
+        Kind::Block => delimiter == Some(Delimiter::Brace),
+        Kind::Literal => is_literal || matches!(text, "-" | "true" | "false"),
+        Kind::Path | Kind::Meta => is_word || text == "::",
+        Kind::Ty => starts_type,
+        Kind::Vis => is_word && text != "priv" || text == "," || starts_type,
+        Kind::Pat | Kind::PatParam => {
+            is_list
+                || is_word
+                || is_literal
+                || matches!(text, "&" | "&&" | "-" | ".." | "..." | "::" | "<" | "<<")
+                || kind == Kind::Pat && text == "|"
+        }
+        Kind::Expr if is_word => {
+            is_name
+                || matches!(
+                    text,
+                    "_" | "async"
+                        | "break"
+                        | "const"
+                        | "continue"
+                        | "do"
+                        | "false"
+                        | "for"
+                        | "gen"
+                        | "if"
+                        | "loop"
+                        | "match"
+                        | "move"
+                        | "return"
+                        | "static"
+                        | "true"
+                        | "try"
+                        | "unsafe"
+                        | "while"
+                        | "yield"
+                )
+        }
+        Kind::Expr => {
+            is_literal
+                || is_lifetime
+                || delimiter.is_some()
+                || matches!(
+                    text,
+                    "!" | "-"
+                        | "*"
+                        | "|"
+                        | "||"
+                        | "&"
+                        | "&&"
+                        | ".."
+                        | "..."
+                        | "..="
+                        | "<"
+                        | "<<"
+                        | "::"
+                        | "#"
+                )
+        }
+    }
+}
+
+/// How a fragment matches where a fragment that was passed on is next.
+enum Passed {
+    /// It does not: rustc uses another rule.
+    Refused,
+    /// It matches no tokens.
+    Empty,
+    /// It is the one that was passed on.
+    Whole,
+    /// It is parsed, and starts with the one that was passed on.
+    Parsed,
+    /// rustc rejects it, or it depends on more than the kinds.
+    Unknown,
+}
+
+/// How a fragment of this kind matches a unit of [`opaque`] with these tokens behind it.
+fn passed_on(kind: Kind, unit: &Group, behind: &[TokenTree]) -> Passed {
+    let Some(passed) = kind_of(unit) else {
+        return match kind {
+            Kind::Tt => Passed::Whole,
+            _ => Passed::Unknown,
+        };
+    };
+    let next = token_text(&behind[..token_len(behind).min(behind.len())]);
+    let next = next.as_str();
+    let is_braced = matches!(behind.first(), Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Brace);
+    // It is complete: neither a segment nor the rest of a call or a `struct` can be added to it.
+    let is_complete = matches!(next, "::" | "!") || is_braced;
+    match (kind, passed) {
+        (Kind::Tt, _) => Passed::Whole,
+        (Kind::Vis, Kind::Vis) => Passed::Whole,
+        (Kind::Vis, _) => Passed::Empty,
+        (Kind::Ident | Kind::Lifetime, _) => Passed::Refused,
+
+        (Kind::Expr, Kind::Path) if is_complete => Passed::Whole,
+        (Kind::Expr, Kind::Expr | Kind::Literal | Kind::Path | Kind::Block) => Passed::Parsed,
+        (Kind::Expr, _) => Passed::Refused,
+
+        (Kind::Literal, Kind::Literal) => Passed::Whole,
+        (Kind::Literal, Kind::Expr) if syn::parse2::<syn::Lit>(unit.stream()).is_ok() => {
+            Passed::Whole
+        }
+        (Kind::Literal, _) => Passed::Refused,
+
+        (Kind::Ty, Kind::Ty) => Passed::Whole,
+        (Kind::Ty, Kind::Path) if matches!(next, "::" | "<" | "!") => Passed::Whole,
+        (Kind::Ty, Kind::Path) => Passed::Parsed,
+        (Kind::Ty, _) => Passed::Refused,
+
+        (Kind::Block, Kind::Block) => Passed::Whole,
+        (Kind::Block, Kind::Expr | Kind::Literal | Kind::Stmt) => Passed::Unknown,
+        (Kind::Block, _) => Passed::Refused,
+
+        (Kind::Path, Kind::Path) | (Kind::Meta, Kind::Meta) => Passed::Whole,
+        (Kind::Path, Kind::Ty) => {
+            let read = syn::parse2::<syn::TypePath>(unit.stream());
+            match read.is_ok_and(|ty| ty.qself.is_none()) {
+                true => Passed::Whole,
+                false => Passed::Unknown,
+            }
+        }
+        (Kind::Meta, Kind::Path) => Passed::Parsed,
+        (Kind::Meta, Kind::Ty) => {
+            let read = syn::Path::parse_mod_style.parse2(unit.stream());
+            match read.is_ok() {
+                true => Passed::Parsed,
+                false => Passed::Unknown,
+            }
+        }
+        (Kind::Path | Kind::Meta, Kind::Block | Kind::Item | Kind::Vis) => Passed::Refused,
+        (Kind::Path | Kind::Meta, _) => Passed::Unknown,
+
+        (Kind::PatParam, Kind::Pat | Kind::PatParam) => Passed::Whole,
+        (Kind::Pat, Kind::Pat | Kind::PatParam) => Passed::Parsed,
+        (Kind::Pat | Kind::PatParam, Kind::Expr) => {
+            match matches!(next, ".." | "..=" | "...") || kind == Kind::Pat && next == "|" {
+                true => Passed::Parsed,
+                false => Passed::Whole,
+            }
+        }
+        (Kind::Pat | Kind::PatParam, Kind::Path) if matches!(next, "::" | "!") => Passed::Unknown,
+        (Kind::Pat | Kind::PatParam, Kind::Literal | Kind::Path) => Passed::Parsed,
+        (Kind::Pat | Kind::PatParam, Kind::Ty | Kind::Meta) => Passed::Unknown,
+        (Kind::Pat | Kind::PatParam, _) => Passed::Refused,
+
+        (Kind::Stmt, Kind::Stmt | Kind::Item) | (Kind::Item, Kind::Item) => Passed::Whole,
+        (Kind::Stmt, Kind::Path) if is_complete => Passed::Unknown,
+        (Kind::Item, Kind::Path) if next == "::" => Passed::Unknown,
+        (Kind::Stmt, Kind::Expr | Kind::Literal | Kind::Path | Kind::Block | Kind::Vis)
+        | (Kind::Item, Kind::Vis | Kind::Path) => Passed::Parsed,
+        (Kind::Stmt | Kind::Item, _) => Passed::Unknown,
+    }
+}
+
+/// The number of tokens of the fragment that these start with (`None`: it cannot be parsed).
+fn parsed_len(kind: Kind, tokens: &[TokenTree]) -> Option<usize> {
     fn one<T: Parse>(input: ParseStream<'_>) -> syn::Result<()> {
         input.parse::<T>().map(drop)
     }
     let parse: fn(ParseStream<'_>) -> syn::Result<()> = match kind {
-        "tt" => return tokens.first().map(|_| 1),
-        // Any identifier or keyword except `_`.
-        "ident" => {
-            return matches!(tokens.first(), Some(TokenTree::Ident(name)) if name != "_")
-                .then_some(1);
-        }
-        "ty" => one::<syn::Type>,
-        "expr" => one::<syn::Expr>,
-        "literal" => one::<syn::Lit>,
-        "lifetime" => one::<syn::Lifetime>,
-        "vis" => one::<syn::Visibility>,
-        "path" => one::<syn::TypePath>,
-        "meta" => one::<syn::Meta>,
-        "block" => one::<syn::Block>,
-        "item" => one::<syn::Item>,
-        "stmt" => one::<syn::Stmt>,
-        "pat" => |input| syn::Pat::parse_multi_with_leading_vert(input).map(drop),
-        "pat_param" => |input| syn::Pat::parse_single(input).map(drop),
-        _ => return None,
+        Kind::Ty => one::<syn::Type>,
+        Kind::Expr => one::<syn::Expr>,
+        Kind::Literal => one::<syn::Lit>,
+        Kind::Vis => one::<syn::Visibility>,
+        Kind::Path => |input| {
+            let read = input.parse::<syn::TypePath>()?;
+            // `Fn(A) -> B`
+            let last = read.path.segments.last();
+            if input.peek(syn::token::Paren) && last.is_some_and(|one| one.arguments.is_none()) {
+                input.parse::<syn::ParenthesizedGenericArguments>()?;
+            }
+            Ok(())
+        },
+        Kind::Meta => one::<syn::Meta>,
+        Kind::Block => one::<syn::Block>,
+        Kind::Item => one::<syn::Item>,
+        Kind::Stmt => statement,
+        Kind::Pat => |input| syn::Pat::parse_multi_with_leading_vert(input).map(drop),
+        Kind::PatParam => |input| syn::Pat::parse_single(input).map(drop),
+        Kind::Ident | Kind::Lifetime | Kind::Tt => return None,
     };
     let parser = |input: ParseStream<'_>| {
         parse(input)?;
         input.parse::<TokenStream>()
     };
+    let is_unit = |token: &TokenTree| matches!(token, TokenTree::Group(group) if group.delimiter() == Delimiter::None);
+    let mut tokens = tokens.to_vec();
+    // `$p + B`: `syn` adds bounds to a path, but not to a unit of `opaque` that is one.
+    if kind == Kind::Ty
+        && let Some(first) = tokens.first_mut().filter(|first| is_unit(first))
+    {
+        *first = TokenTree::Ident(Ident::new("T", first.span()));
+    }
     let left = parser.parse2(tokens.iter().cloned().collect()).ok()?;
     let count = tokens.len().checked_sub(left.into_iter().count())?;
-    (count > 0 || kind == "vis").then_some(count)
+    if count == 0 && kind != Kind::Vis {
+        return None;
+    }
+    // `syn` may stop within a unit, so that what is left is not the tokens behind it.
+    let is_whole = !tokens.iter().any(is_unit)
+        || parse
+            .parse2(tokens[..count].iter().cloned().collect())
+            .is_ok();
+    is_whole.then_some(count)
 }
 
-/// Transcribes the parts, replacing each metavariable with its binding.
+/// Parses a statement as `$s:stmt` does: a `;` after a `let` or an expression is not a part of it.
+fn statement(input: ParseStream<'_>) -> syn::Result<()> {
+    if input.parse::<Option<syn::Token![;]>>()?.is_some() {
+        return Ok(());
+    }
+    let ahead = input.fork();
+    let is_item = match ahead.parse::<syn::Item>() {
+        Ok(syn::Item::Macro(call)) => call.ident.is_some(),
+        Ok(_) => true,
+        Err(_) => false,
+    };
+    if is_item {
+        return input.parse::<syn::Item>().map(drop);
+    }
+    input.call(syn::Attribute::parse_outer)?;
+    if input.parse::<Option<syn::Token![let]>>()?.is_none() {
+        return syn::Expr::parse_with_earlier_boundary_rule(input).map(drop);
+    }
+    syn::Pat::parse_multi_with_leading_vert(input)?;
+    if input.parse::<Option<syn::Token![:]>>()?.is_some() {
+        input.parse::<syn::Type>()?;
+    }
+    if input.parse::<Option<syn::Token![=]>>()?.is_some() {
+        input.parse::<syn::Expr>()?;
+        if input.parse::<Option<syn::Token![else]>>()?.is_some() {
+            input.parse::<syn::Block>()?;
+        }
+    }
+    Ok(())
+}
+
+/// Transcribes the parts, replacing each metavariable with its binding. A name that the matcher does
+/// not have stays: it may be one of a macro that the expansion defines.
 fn transcribe(parts: &[Part], bindings: &Bindings) -> Option<TokenStream> {
     let mut out = TokenStream::new();
     for part in parts {
         match part {
-            Part::Token(token) => out.extend([token.clone()]),
+            Part::Token(tokens) => out.extend(tokens.iter().cloned()),
             Part::Group(delimiter, inner) => {
                 out.extend([TokenTree::Group(Group::new(
                     *delimiter,
                     transcribe(inner, bindings)?,
                 ))]);
             }
-            Part::Name(name, _) => match bindings.get(name)? {
-                Value::One(tokens) => out.extend(tokens.clone()),
-                Value::Each(_) => return None,
+            Part::Name { name, written, .. } => match bindings.get(name) {
+                Some(Value::One(tokens)) => out.extend(tokens.clone()),
+                Some(Value::Each(_)) => return None,
+                None => out.extend(written.iter().cloned()),
             },
             Part::Repeat {
                 inner, separator, ..
@@ -1930,7 +2738,7 @@ fn transcribe(parts: &[Part], bindings: &Bindings) -> Option<TokenStream> {
                         here.insert((*name).clone(), each.get(repetition)?.clone());
                     }
                     if repetition > 0 {
-                        out.extend(separator.clone());
+                        out.extend(separator.iter().flatten().cloned());
                     }
                     out.extend(transcribe(inner, &here)?);
                 }
@@ -2615,6 +3423,701 @@ mod tests {
             "a::B<C>",
             "impl crate::T for a::B<C> {}",
         );
+    }
+
+    /// Which of two rules matches: the one with this matcher, or else the one with `$($x:tt)*`.
+    /// An error is a call of which that is not certain.
+    fn is_matched(matcher: &str, input: TokenStream) -> Result<bool, NotExpanded> {
+        let rules = format!("({matcher}) => {{ yes }}; ($($rest:tt)*) => {{ no }}");
+        let tokens = expand(rules.parse().unwrap(), input)?;
+        Ok(tokens.to_string() == "yes")
+    }
+
+    /// The arguments that a macro with this matcher, called with `given`, passes on as `passed`.
+    fn passed(matcher: &str, given: &str, passed: &str) -> TokenStream {
+        let rules = format!("({matcher}) => {{ {passed} }}");
+        expand(rules.parse().unwrap(), given.parse().unwrap())
+            .unwrap_or_else(|why| panic!("{matcher}: {given}: {why}"))
+    }
+
+    // The results in the following tests are those of rustc 1.95, edition 2024.
+
+    #[test]
+    fn a_rule_matches_the_tokens_that_it_matches_in_rustc() {
+        for operator in OPERATORS {
+            let one = operator.parse().unwrap();
+            assert_eq!(is_matched("$x:tt", one), Ok(true), "{operator}");
+            let one = operator.parse().unwrap();
+            assert_eq!(is_matched(operator, one), Ok(true), "{operator}");
+            let apart: String = operator.chars().flat_map(|ch| [ch, ' ']).collect();
+            let two = apart.parse().unwrap();
+            assert_eq!(is_matched("$x:tt", two), Ok(false), "{apart}");
+            let two = apart.parse().unwrap();
+            assert_eq!(is_matched(operator, two), Ok(false), "{apart}");
+            let one = operator.parse().unwrap();
+            assert_eq!(is_matched(&apart, one), Ok(false), "{operator}");
+        }
+        for (matcher, input, expected) in [
+            ("$x:tt", "=-", false),
+            ("$x:tt", "===", false),
+            ("$x:tt $y:tt", "===", true),
+            ("$x:tt", "&&=", false),
+            ("$x:tt", "?=", false),
+            ("$x:tt", "'a", true),
+            ("'a", "'a", true),
+            ("'a", "'b", false),
+            ("<$t:ty>", "<Vec<u8>>", true),
+            ("$t:ty > ;", "Vec<u8>> ;", true),
+            ("$(a)* a b", "a a b", true),
+            ("$(a)* a b", "a b", true),
+            ("$(a)? b", "b", true),
+            ("$(a)? b", "a a b", false),
+            ("$(a),+", "", false),
+            ("$(a),+", "a, a", true),
+            ("$(a),*", "a,", false),
+            ("$(a),+ , b", "a, b", true),
+            ("$($x:tt)=>*", "a => b", true),
+            ("$($x:tt)&&*", "a && b", true),
+            ("$($x:ident)+*", "a b *", true),
+            ("$($x:ident)* *", "a b *", true),
+            ("$($x:expr),* $(,)?", "1, 2,", true),
+            ("$($x:ident),* ; $($y:expr),*", "a, b ; 1, 2", true),
+            ("$($x:ident $(= $y:expr)?),*", "a, b = 1", true),
+            ("{ $($x:tt)* }", "{ a }", true),
+            ("{ $($x:tt)* }", "( a )", false),
+            ("$v:vis", "", false),
+            ("($v:vis)", "()", false),
+            ("$v:vis ,", ",", true),
+            ("$v:vis $n:ident", "x", true),
+            ("$v:vis struct", "struct", true),
+            ("$(#[$m:meta])* $v:vis $n:ident", "#[a] pub x", true),
+            ("$(#[$m:meta])* $v:vis $n:ident", "x", true),
+            ("$x:expr", "let a = 1", false),
+            ("$x:expr", "_", true),
+            ("$x:expr", "const { 1 }", true),
+            ("$x:expr", "fn", false),
+            ("$x:expr", "==", false),
+            ("$x:expr", "#[a] 1", true),
+            ("$x:expr", "..=5", true),
+            ("$x:expr", "1..", true),
+            ("$x:expr", "a b", false),
+            ("$x:expr", "a = b", true),
+            ("$x:expr", "|a| a", true),
+            ("$x:expr ; $y:expr", "S { a: 1 } ; 2", true),
+            ("$x:ident", "_", false),
+            ("$x:ident", "fn", true),
+            ("$x:ident", "r#fn", true),
+            ("fn", "r#fn", false),
+            ("$x:ident", "a b", false),
+            ("$x:lifetime", "'a", true),
+            ("$x:lifetime", "'a'", false),
+            ("$x:literal", "-1", true),
+            ("$x:literal", "true", true),
+            ("$x:literal", "x", false),
+            ("$x:ty", "dyn A + B", true),
+            ("$x:ty", "_", true),
+            ("$x:ty", "!", true),
+            ("$x:ty", "for<'a> fn(&'a u8)", true),
+            ("$x:ty", "*const u8", true),
+            ("$x:ty", "1", false),
+            ("$x:ty", "struct", false),
+            ("$x:path", "::a", true),
+            ("$x:path", "Vec<u8>", true),
+            ("$x:path", "Fn(A) -> B", true),
+            ("$x:path", "<A as B>::C", false),
+            ("$x:path", "1", false),
+            ("$x:pat", "| A", true),
+            ("$x:pat_param", "| A", false),
+            ("$x:pat_param | B", "A | B", true),
+            ("$x:pat", "1..=5", true),
+            ("$x:pat", "..=5", false),
+            ("$x:pat", "&&a", true),
+            ("$x:pat", "'a'", true),
+            ("$x:pat", "'a", false),
+            ("$x:pat", "#[a] x", false),
+            ("$x:block", "{ 1 }", true),
+            ("$x:block", "unsafe { 1 }", false),
+            ("$x:block", "(1)", false),
+            ("$x:stmt", "let a = 1", true),
+            ("$x:stmt", "let a = 1;", false),
+            ("$x:stmt ;", "let a = 1;", true),
+            ("$x:stmt", "let a: u8", true),
+            ("$x:stmt", "let Some(a) = b else { return }", true),
+            ("$x:stmt", "f(x)", true),
+            ("$x:stmt", "f(x);", false),
+            ("$x:stmt", "a + b", true),
+            ("$x:stmt", "return", true),
+            ("$x:stmt", ";", true),
+            ("$x:stmt", "struct S;", true),
+            ("$x:stmt", "use a::b;", true),
+            ("$x:stmt", "m!{ x }", true),
+            ("$($x:stmt;)*", "let a = 1; f(a); m!(x); a = 2;", true),
+            ("$x:item", "m!(x);", true),
+            ("$x:item", "macro_rules! a { () => {} }", true),
+            ("$($x:item)*", "fn a() {} pub const B: u8 = 1;", true),
+            ("[$($x:item)*]", "[]", true),
+            ("$x:meta", "a::b(c)", true),
+            ("$x:meta", "a = 1", true),
+            ("$x:meta", "a[b]", true),
+            ("$x:meta", "unsafe(no_mangle)", true),
+            ("$x:meta", "1", false),
+        ] {
+            let found = is_matched(matcher, input.parse().unwrap());
+            assert_eq!(found, Ok(expected), "{matcher}: {input}");
+        }
+    }
+
+    #[test]
+    fn a_later_rule_is_not_tried_if_an_earlier_one_may_match() {
+        for (matcher, input) in [
+            // rustc rejects these calls.
+            ("$($x:ident)* end", "a end"),
+            ("$x:expr", "1 +"),
+            ("$x:item", "x"),
+            ("$x:pat", "fn"),
+            ("$x:stmt", "="),
+        ] {
+            let found = is_matched(matcher, input.parse().unwrap());
+            assert_eq!(found, Err(NotExpanded::Uncertain), "{matcher}: {input}");
+        }
+        // This specifier is not supported, but the rules before it are.
+        for (matcher, input, expected) in [
+            ("$x:expr_2021", "1", Err(NotExpanded::Syntax)),
+            ("a $x:expr_2021", "1", Ok(false)),
+        ] {
+            let found = is_matched(matcher, input.parse().unwrap());
+            assert_eq!(found, expected, "{matcher}: {input}");
+        }
+        let program = parse_program(
+            "macro_rules! m { ($x:expr) => { struct A; }; ($($x:tt)*) => { struct B; }; }\n\
+             m!(1 +);\n",
+        )
+        .unwrap();
+        let unexpanded = Configured::of(&program, None).unexpanded;
+        assert_eq!(reasons(&unexpanded), [("m", NotExpanded::Uncertain, 2)]);
+    }
+
+    #[test]
+    fn a_fragment_that_is_passed_on_matches_as_in_rustc() {
+        const ALL: &str = "tt ident lifetime expr literal ty path pat pat_param block stmt item \
+                           meta vis";
+        // The kinds that match the fragment, and those that rustc rejects. A `vis` matches nothing
+        // before any other fragment, so what is behind it does not match.
+        for (kind, given, matching, rejected) in [
+            (
+                "expr",
+                "x",
+                "tt expr pat pat_param stmt",
+                "path block item meta",
+            ),
+            (
+                "expr",
+                "-1",
+                "tt expr literal pat pat_param stmt",
+                "path block item meta",
+            ),
+            (
+                "expr",
+                "a + b",
+                "tt expr pat pat_param stmt",
+                "path block item meta",
+            ),
+            (
+                "expr",
+                "f!(1)",
+                "tt expr pat pat_param stmt",
+                "path block item meta",
+            ),
+            (
+                "literal",
+                "1",
+                "tt expr literal pat pat_param stmt",
+                "path block item meta",
+            ),
+            ("ty", "T", "tt ty path meta", "pat pat_param stmt item"),
+            (
+                "ty",
+                "Vec<u8>",
+                "tt ty path",
+                "pat pat_param stmt item meta",
+            ),
+            ("ty", "&u8", "tt ty", "path pat pat_param stmt item meta"),
+            (
+                "path",
+                "a::b",
+                "tt expr ty path pat pat_param stmt meta",
+                "item",
+            ),
+            ("pat", "x", "tt pat pat_param", "path stmt item meta"),
+            ("pat", "A | B", "tt pat pat_param", "path stmt item meta"),
+            ("block", "{ 1 }", "tt expr block stmt", "item"),
+            ("stmt", "let a = 1", "tt stmt", "path block item meta"),
+            ("stmt", "a", "tt stmt", "path block item meta"),
+            ("item", "struct S;", "tt stmt item", ""),
+            ("meta", "a(b)", "tt meta", "path pat pat_param stmt item"),
+            (
+                "ident",
+                "x",
+                "tt ident expr ty path pat pat_param stmt meta",
+                "item",
+            ),
+            (
+                "tt",
+                "x",
+                "tt ident expr ty path pat pat_param stmt meta",
+                "item",
+            ),
+            ("tt", "==", "tt", "stmt item"),
+            ("lifetime", "'a", "tt lifetime", "expr ty block stmt item"),
+        ] {
+            let is_in = |all: &str, kind: &str| all.split(' ').any(|one| one == kind);
+            for target in ALL.split_whitespace() {
+                let input = passed(&format!("$x:{kind}"), given, "$x");
+                let found = is_matched(&format!("$x:{target}"), input);
+                let shown = format!("`{given}`, a `{kind}`, for a `{target}`: {found:?}");
+                if is_in(rejected, target) {
+                    assert_ne!(found, Ok(true), "{shown}");
+                } else {
+                    assert_eq!(found, Ok(is_in(matching, target)), "{shown}");
+                }
+            }
+            // The tokens of a rule match only what is not opaque.
+            let is_transparent = is_in("ident tt lifetime", kind);
+            let input = passed(&format!("$x:{kind}"), given, "$x");
+            assert_eq!(is_matched(given, input), Ok(is_transparent), "{given}");
+        }
+        for given in ["pub", "pub(crate)", ""] {
+            for (target, expected) in [
+                ("$x:tt", true),
+                ("$x:vis", true),
+                ("$x:ident", false),
+                ("$x:expr", false),
+                ("$x:ty", false),
+                ("", false),
+                ("pub", false),
+            ] {
+                let input = passed("$x:vis ,", &format!("{given},"), "$x");
+                assert_eq!(is_matched(target, input), Ok(expected), "{given}: {target}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fragment_that_is_passed_on_with_other_tokens_matches_as_in_rustc() {
+        for (matcher, given, code, target, expected) in [
+            ("$e:expr", "a", "$e + 1", "$x:expr", true),
+            ("$e:expr", "a", "$e.b", "$x:expr", true),
+            ("$e:expr", "1", "- $e", "$x:literal", true),
+            ("$e:expr", "a", "$e;", "$x:stmt ;", true),
+            ("$e:expr", "a", "($e)", "(a)", false),
+            ("$e:expr", "a", "($e)", "($x:tt)", true),
+            ("$v:vis $n:ident", "x", "$v $n", "$x:ident", false),
+            ("$v:vis $n:ident", "x", "$v $n", "$x:vis $y:ident", true),
+            ("$v:vis $n:ident", "x", "$v struct $n;", "$x:item", true),
+            (
+                "$v:vis $n:ident",
+                "x",
+                "$v struct $n;",
+                "struct $x:ident;",
+                false,
+            ),
+            (
+                "$v:vis $n:ident",
+                "pub x",
+                "$v struct $n;",
+                "$x:vis struct $y:ident;",
+                true,
+            ),
+            ("$t:ty", "A", "Vec<$t>", "$x:ty", true),
+            ("$t:ty", "A", "$t<B>", "$x:ty", false),
+            ("$t:ty", "A", "$t::new()", "$x:expr", false),
+            ("$t:ty", "A", "<$t>::new()", "$x:expr", true),
+            ("$t:path", "A", "$t::new()", "$x:expr", false),
+            ("$t:path", "A", "$t { a: 1 }", "$x:expr", false),
+            ("$t:path", "A", "$t(1)", "$x:expr", true),
+            ("$t:path", "m", "$t!(1)", "$x:expr", false),
+            ("$t:path", "m", "$t!(1);", "$x:item", true),
+            ("$t:path", "m", "$t = 1", "$x:meta", true),
+            ("$t:path", "A", "$t::B", "$x:path", false),
+            ("$t:path", "A", "$t(b)", "$x:pat", true),
+            ("$t:path", "A", "$t + B", "$x:ty", true),
+            ("$p:pat", "a", "$p | b", "$x:pat", true),
+            ("$p:pat", "a", "Some($p)", "$x:pat", true),
+            ("$m:meta", "a", "#[$m] struct S;", "$x:item", true),
+            ("$m:meta", "a", "#[$m] x", "#[a] $x:ident", false),
+            ("$b:block", "{ 1 }", "$b + 1", "$x:expr", true),
+            ("$b:block", "{ 1 }", "fn f() $b", "$x:item", true),
+            ("$b:block", "{ 1 }", "$b", "{ $($x:tt)* }", false),
+            ("$s:stmt", "a", "$s;", "$x:stmt ;", true),
+            ("$s:stmt", "a", "$s + 1", "$x:stmt", false),
+            ("$i:item", "struct S;", "$i struct T;", "$($x:item)*", true),
+            ("$l:literal", "1", "a = $l", "$x:meta", true),
+            ("$l:literal", "1", "$l..=2", "$x:pat", true),
+            ("$e:expr", "1", "$e..=2", "$x:pat", true),
+            ("$l:lifetime", "'a", "&$l u8", "$x:ty", true),
+            ("$l:lifetime", "'a", "$l: loop {}", "$x:expr", true),
+            ("$a:tt", "<", "$a-1", "<- 1", false),
+            ("$a:tt", "<", "$a - 1", "< - 1", true),
+            ("$a:tt", "=", "$a=", "==", false),
+            ("$a:tt", "=", "=$a", "==", false),
+            ("$a:tt $b:tt", ">=>", "$a", ">=", true),
+            ("$x:ident", "a", "$x:expr", "a : expr", true),
+            ("$x:ident", "a", "$y:expr", "$x:tt y : expr", true),
+            ("$($e:expr),*", "a, b", "$($e),*", "$($x:expr),*", true),
+            ("$($e:expr),*", "a, b", "$($e);*", "$a:tt ; $b:tt", true),
+            ("$($e:tt)*", "a + b", "$($e)*", "$x:expr", true),
+        ] {
+            // `$x` in the rule that receives them is written as a token.
+            let found = is_matched(target, passed(matcher, given, code));
+            assert_eq!(found, Ok(expected), "`{code}` for `{target}`");
+        }
+    }
+
+    #[test]
+    fn the_text_of_an_expansion_means_what_the_expansion_does() {
+        for (matcher, code, given, text) in [
+            ("$a:expr", "$a.f()", "*r", "(*r).f()"),
+            ("$a:expr", "$a.f()", "r", "r.f()"),
+            ("$a:expr", "$a.f()", "g(r)[0]", "g(r)[0].f()"),
+            ("$a:expr", "$a.f()", "{ r }", "({ r }).f()"),
+            ("$a:expr, $b:expr", "$a * $b", "1 + 2, 3", "(1 + 2) * 3"),
+            (
+                "$a:expr",
+                "if $a {}",
+                "S { a: 1 } == b",
+                "if (S { a: 1 } == b) {}",
+            ),
+            ("$a:expr", "f($a, 1)", "1 + 2", "f(1 + 2, 1)"),
+            ("$a:literal", "$a.abs()", "-1", "(-1).abs()"),
+            ("$a:literal", "S<$a>", "-1", "S< -1>"),
+            ("$a:expr", "S<$a>", "{ N }", "S<{ N }>"),
+            ("$t:ty", "&$t", "dyn A + B", "&(dyn A + B)"),
+            ("$t:ty", "&'a mut $t", "dyn A + B", "&'a mut (dyn A + B)"),
+            ("$t:ty", "Box<$t>", "dyn A + B", "Box<dyn A + B>"),
+            (
+                "$t:ty",
+                "impl T for $t {}",
+                "&'a u8",
+                "impl T for &'a u8 {}",
+            ),
+            ("$p:pat", "&$p", "1 | 2", "&(1 | 2)"),
+            ("$p:pat", "let $p = a", "(b, _)", "let (b, _) = a"),
+            ("$($s:stmt)*", "$($s)*", "let a = 1 f(a)", "let a = 1; f(a)"),
+            ("$s:stmt", "$s; 1", "let a = 1", "let a = 1; 1"),
+            ("$s:stmt", "{ $s }", "a", "{ a }"),
+            // Tokens that are not joined in rustc.
+            ("$a:tt", "$a-1", "<", "< -1"),
+            ("$a:expr, $b:expr", "$a /$b", "1, *p", "1 / (*p)"),
+            // Passed on once more, and with parentheses of its own.
+            ("$a:expr", "$a.f()", "(*r)", "(*r).f()"),
+        ] {
+            let rules = format!("({matcher}) => {{ {code} }}");
+            let found = expand(rules.parse().unwrap(), given.parse().unwrap()).unwrap();
+            let tokens = |text: &str| {
+                let tokens: TokenStream = text.parse().unwrap();
+                let mut all = Vec::new();
+                leaves(tokens, &mut all);
+                all
+            };
+            for found in [found.to_string(), plain(found.clone()).to_string()] {
+                assert_eq!(tokens(&found), tokens(text), "{code} of {given}: {found}");
+            }
+        }
+    }
+
+    /// The tokens of rustc, with the delimiters.
+    fn leaves(tokens: TokenStream, all: &mut Vec<String>) {
+        let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+        let mut at = 0;
+        while let Some(token) = tokens.get(at) {
+            let len = token_len(&tokens[at..]);
+            match token {
+                TokenTree::Group(group) => {
+                    all.push(format!("{:?}", group.delimiter()));
+                    leaves(group.stream(), all);
+                    all.push("end".to_string());
+                }
+                _ => all.push(token_text(&tokens[at..at + len])),
+            }
+            at += len;
+        }
+    }
+
+    #[test]
+    fn every_kind_of_fragment_is_expanded_in_a_module() {
+        for (matcher, code, given, text) in [
+            (
+                "$t:ty",
+                "impl T for $t {}",
+                "Vec<u8>",
+                "impl T for Vec<u8> {}",
+            ),
+            (
+                "$t:ty",
+                "impl $t { fn f() {} }",
+                "S",
+                "impl S { fn f() {} }",
+            ),
+            (
+                "$t:ty",
+                "struct S { a: $t }",
+                "&'static u8",
+                "struct S { a: &'static u8 }",
+            ),
+            (
+                "$t:ty",
+                "struct S($t);",
+                "dyn A + B",
+                "struct S(dyn A + B);",
+            ),
+            (
+                "$t:ty",
+                "fn f() { <$t>::new(); }",
+                "S",
+                "fn f() { <S>::new(); }",
+            ),
+            ("$t:path", "impl $t for S {}", "a::T", "impl a::T for S {}"),
+            ("$t:path", "fn f<A: $t>() {}", "a::T", "fn f<A: a::T>() {}"),
+            ("$t:path", "use $t;", "a::T", "use a::T;"),
+            ("$t:path", "$t!(1);", "other", "other!(1);"),
+            (
+                "$v:vis $n:ident",
+                "$v struct $n { $v a: u8 }",
+                "pub(crate) S",
+                "pub(crate) struct S { pub(crate) a: u8 }",
+            ),
+            (
+                "$v:vis $n:ident",
+                "$v struct $n($v u8);",
+                "S",
+                "struct S(u8);",
+            ),
+            (
+                "$v:vis $n:ident",
+                "impl T { $v fn $n() {} }",
+                "f",
+                "impl T { fn f() {} }",
+            ),
+            (
+                "$e:expr",
+                "const N: u8 = $e * 2;",
+                "1 + 1",
+                "const N: u8 = (1 + 1) * 2;",
+            ),
+            ("$e:expr", "enum E { A = $e }", "1", "enum E { A = 1 }"),
+            (
+                "$e:expr",
+                "struct S { a: [u8; $e] }",
+                "N",
+                "struct S { a: [u8; N] }",
+            ),
+            (
+                "$l:literal",
+                "#[doc = $l] struct S;",
+                "\"a\"",
+                "#[doc = \"a\"] struct S;",
+            ),
+            ("$l:literal", "type A = S<$l>;", "-1", "type A = S<-1>;"),
+            (
+                "$m:meta",
+                "#[$m] struct S;",
+                "derive(Clone)",
+                "#[derive(Clone)] struct S;",
+            ),
+            ("$b:block", "fn f() $b", "{ g() }", "fn f() { g() }"),
+            (
+                "$i:item",
+                "mod m { $i }",
+                "struct S;",
+                "mod m { struct S; }",
+            ),
+            (
+                "$($i:item)*",
+                "$($i)*",
+                "struct S; fn f() {}",
+                "struct S; fn f() {}",
+            ),
+            ("$i:item", "#[a] $i", "struct S;", "#[a] struct S;"),
+            (
+                "$p:pat",
+                "fn f($p: (u8, u8)) {}",
+                "(a, b)",
+                "fn f((a, b): (u8, u8)) {}",
+            ),
+            (
+                "$p:pat",
+                "fn f() { match a { &$p => {} } }",
+                "1 | 2",
+                "fn f() { match a { &(1 | 2) => {} } }",
+            ),
+            (
+                "$s:stmt",
+                "fn f() { $s; }",
+                "let a = 1",
+                "fn f() { let a = 1; }",
+            ),
+            (
+                "$a:lifetime",
+                "struct S<$a> { a: &$a u8 }",
+                "'a",
+                "struct S<'a> { a: &'a u8 }",
+            ),
+            ("$a:tt", "fn f() { a $a b; }", "==", "fn f() { a == b; }"),
+        ] {
+            // Once directly, and once passed on by another macro.
+            let by_another = "macro_rules! by { ($($t:tt)*) => { made!($($t)*); }; }\n";
+            for call in ["made", "by"] {
+                for cfg in [None, Some(known(&[], &[]))] {
+                    let program = parse_program(&format!(
+                        "macro_rules! made {{ ({matcher}) => {{ {code} }}; }}\n{by_another}{call}!({given});\n"
+                    ))
+                    .unwrap();
+                    let result = Configured::of(&program, cfg.as_ref());
+                    assert_eq!(reasons(&result.unexpanded), [], "{code}");
+                    let read = |text: &str| parse_program(text).unwrap();
+                    let written = read(text);
+                    let texts = |program: &Program| {
+                        let mut all = Vec::new();
+                        texts_of(program, &mut all);
+                        all.concat().split_whitespace().collect::<String>()
+                    };
+                    let expanded = Program {
+                        items: result.expanded.items[2..].to_vec(),
+                        ..written.clone()
+                    };
+                    let found = texts(&expanded);
+                    let close: String = text.split_whitespace().collect();
+                    assert_eq!(found, close, "{code}");
+                }
+            }
+        }
+    }
+
+    /// The texts of the raw Rust of a program, and of its modules.
+    fn texts_of(program: &Program, all: &mut Vec<String>) {
+        for item in &program.items {
+            match item {
+                Item::RawRust { text, .. } => all.push(text.clone()),
+                Item::ModInline { name, program, .. } => {
+                    all.push(format!("mod {name} {{"));
+                    texts_of(program, all);
+                    all.push("}".to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_fragment_stays_opaque_from_one_expansion_to_the_next() {
+        // The rule of `inner!` that matches tells whether `$e` is still a fragment.
+        let rules = "(0) => { struct Tokens; }; ($e:expr) => { struct Fragment; }; \
+                     ($($t:tt)*) => { struct Others; };";
+        for (outer, name) in [
+            ("($e:expr) => { inner!($e); };", "Fragment"),
+            ("($e:tt) => { inner!($e); };", "Tokens"),
+            (
+                "($e:expr) => { #[cfg(off)] struct Off; inner!($e); };",
+                "Fragment",
+            ),
+            ("($e:expr) => { impl T { inner!($e); } };", "Fragment"),
+        ] {
+            let program = parse_program(&format!(
+                "macro_rules! inner {{ {} }}\nmacro_rules! outer {{ {outer} }}\nouter!(0);\n",
+                if outer.contains("impl") {
+                    rules
+                        .replace("struct", "type")
+                        .replace(';', " = u8;")
+                        .replace("}; = u8;", "};")
+                        .replace("} = u8;", "};")
+                } else {
+                    rules.to_string()
+                }
+            ))
+            .unwrap();
+            for cfg in [None, Some(known(&[], &["off"]))] {
+                let result = Configured::of(&program, cfg.as_ref());
+                let mut texts = Vec::new();
+                texts_of(&result.expanded, &mut texts);
+                let text = texts[2..].concat();
+                assert!(text.contains(name), "{outer}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_macro_may_define_one_with_metavariables() {
+        let program = parse_program(
+            "macro_rules! outer { ($n:ident) => {\n\
+             macro_rules! $n { ($t:ty) => { struct Made($t); }; }\n\
+             }; }\n\
+             outer!(made);\n\
+             made!(u8);\n",
+        )
+        .unwrap();
+        let result = Configured::of(&program, None);
+        assert_eq!(reasons(&result.unexpanded), []);
+        let (text, _) = raw_rust(&result.expanded).last().copied().unwrap();
+        assert_eq!(text.replace(' ', ""), "structMade(u8);");
+    }
+
+    #[test]
+    fn a_body_call_is_told_from_one_with_the_same_text() {
+        // The two calls of `inner!` differ only in whether `0` is a fragment.
+        let program = parse_program(
+            "macro_rules! inner { (0) => { tokens() }; ($e:expr) => { fragment() }; }\n\
+             macro_rules! outer { ($e:expr) => { #[cfg(a)] { off(); } inner!(0); inner!($e); }; }\n\
+             macro_rules! by { ($m:path) => { #[cfg(a)] { off(); } $m!(0); }; }\n",
+        )
+        .unwrap();
+        let macros = Configured::of(&program, Some(&known(&[], &["a"]))).macros;
+        let text = generated(&macros, "outer", "0").unwrap();
+        assert!(
+            text.contains("tokens") && text.contains("fragment"),
+            "{text}"
+        );
+        let text = generated(&macros, "by", "inner").unwrap();
+        assert!(text.contains("tokens") && !text.contains("inner"), "{text}");
+    }
+
+    #[test]
+    fn an_expression_passed_to_a_body_call_stays_one_expression() {
+        let program = parse_program(
+            "macro_rules! dup { ($r:ident, $v:expr, $e:expr) => {{\n\
+             #[cfg(debug_assertions)] let _c = 1;\n\
+             #[cfg(not(debug_assertions))] let _c = 0;\n\
+             let $r: &Vec<u32> = $v; $e.clone().len()\n\
+             }}; }\n",
+        )
+        .unwrap();
+        let cfg = known(&[], &["debug_assertions"]);
+        let macros = Configured::of(&program, Some(&cfg)).macros;
+        let text = generated(&macros, "dup", "r, v, *r").unwrap();
+        let text: String = text.split_whitespace().collect();
+        assert_eq!(
+            text,
+            "{#[cfg(not(debug_assertions))]let_c=0;letr:&Vec<u32>=v;(*r).clone().len()}"
+        );
+    }
+
+    #[test]
+    fn a_cfg_in_a_fragment_is_evaluated() {
+        let program = parse_program(
+            "macro_rules! m { ([$($s:stmt;)*] $e:expr) => { $($s;)* f($e.g(), #[cfg(a)] off()); }; }\n\
+             macro_rules! items { ($($i:item)*) => { $($i)* struct Last; }; }\n\
+             items!(#[cfg(a)] struct Off; struct On;);\n",
+        )
+        .unwrap();
+        let cfg = known(&[], &["a"]);
+        let result = Configured::of(&program, Some(&cfg));
+        let mut texts = Vec::new();
+        texts_of(&result.expanded, &mut texts);
+        assert_eq!(texts[2..], ["struct On ; struct Last ;"]);
+        let args = "[let a = 1; #[cfg(a)] off(); b(a);] *r";
+        let text = generated(&result.macros, "m", args).unwrap();
+        assert!(!text.contains("off"), "{text}");
+        let text: String = text.split_whitespace().collect();
+        assert_eq!(text, "leta=1;b(a);f((*r).g(),);");
     }
 
     #[test]
