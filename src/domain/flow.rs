@@ -10,7 +10,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use anyhow::Result;
-use proc_macro2::{Span, TokenStream, TokenTree};
+use proc_macro2::{Ident, Span, TokenStream, TokenTree};
 use quote::ToTokens;
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
@@ -41,6 +41,7 @@ use crate::domain::types::{
     self, BodyTypes, Copies, copies, inserted_type_args, is_container, is_inserting, is_iterator,
     iteration_item,
 };
+use crate::domain::used_args::{Counted, start_of_path};
 
 /// Source edits for the generated Rust: each replaces a piece of the body's text. The key is the
 /// range of the piece and the byte the edit refers to (`0`: no byte, as for a capability). The
@@ -98,6 +99,7 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
         lowered: placed.lowered,
         scopes: Scopes::new(symbols, &placed.module, CodeText::of(placed, symbols)),
         members: OnceCell::new(),
+        counted: Counted::All,
         args_of: Vec::new(),
         state: State::start(func),
         loops: Vec::new(),
@@ -199,6 +201,7 @@ fn reading_of(placed: &Placed<'_>, symbols: &Symbols) -> BodyTypes {
     if let Some(with_args) = &placed.with_args {
         let with_args = read(with_args, symbols);
         reading.names = with_args.names;
+        reading.bindings = with_args.bindings;
         reading.given = with_args.given;
     }
     reading
@@ -389,6 +392,8 @@ struct Walk<'a> {
     scopes: Scopes<'a>,
     /// [`Self::members`], once it was asked for.
     members: OnceCell<Members>,
+    /// Which code counts at the current position: only a part of the arguments of a macro.
+    counted: Counted,
     /// The macro calls whose arguments the walk is in, by the position of their `!`.
     args_of: Vec<usize>,
     state: State,
@@ -3740,6 +3745,11 @@ impl Walk<'_> {
     /// Like [`Self::place`], but without checking the use: it was checked already, or nothing is
     /// used.
     fn place_unchecked(&mut self, expr: &Expr) -> (Option<Ty>, Place) {
+        // An argument of a macro that does not count ([`Counted::part_of`]) has no value, although
+        // the reading has a type for it.
+        if let Expr::Verbatim(_) = expr {
+            return (None, Place::Temp);
+        }
         let (ty, place) = self.place_of(expr);
         let read = self.reading.expr(expr.span());
         let ty = match place {
@@ -4716,25 +4726,19 @@ impl Walk<'_> {
 
     /// `position` is `None` for a call that is an expression.
     fn macro_call(&mut self, mac: &syn::Macro, position: Option<CallPosition>) -> Option<Ty> {
-        self.args_of.push(bang_of(mac));
-        let ty = self.macro_call_and_args(mac, position);
-        self.args_of.pop();
-        ty
-    }
-
-    fn macro_call_and_args(
-        &mut self,
-        mac: &syn::Macro,
-        position: Option<CallPosition>,
-    ) -> Option<Ty> {
         let path = names_of(&mac.path);
         let name = path.last().cloned().unwrap_or_default();
         let line = self.line(mac.path.span());
         let types = Rc::clone(&self.reading);
-        let (is_own, hidden) = self.read_code(|reader| reader.call(mac, position, types, line));
-        if is_own {
+        let counted = self.counted.clone();
+        let (args, hidden) =
+            self.read_code(|reader| reader.call(mac, counted, position, types, line));
+        let at = start_of_path(None, &mac.path);
+        // Of a call that does not count, only what counts among its arguments is walked.
+        let is_counted = self.counted.item(at);
+        if args.is_of_own_macro() {
             self.hidden(&name, hidden, line);
-        } else if name == "include" {
+        } else if is_counted && name == "include" {
             self.report(
                 RsfxCode::E0107,
                 format!(
@@ -4743,7 +4747,7 @@ impl Walk<'_> {
                 ),
                 line,
             );
-        } else if is_console_macro(&name) {
+        } else if is_counted && is_console_macro(&name) {
             self.require(&Effect::Console, false, "macro", &name, line);
             self.use_effect(
                 &Effect::Console,
@@ -4753,12 +4757,39 @@ impl Walk<'_> {
                 },
             );
         }
-        let Some(args) = macro_args(&name, mac) else {
-            self.opaque_macro(&name, mac, line);
+        let within = self.counted.within(at, args);
+        let around = std::mem::replace(&mut self.counted, within);
+        self.args_of.push(bang_of(mac));
+        let value = self.macro_args(mac, &name, is_counted, line);
+        self.args_of.pop();
+        self.counted = around;
+        value
+    }
+
+    /// Walks what counts of the arguments of a macro call, and then its exit from the function, if
+    /// the call itself counts.
+    fn macro_args(
+        &mut self,
+        mac: &syn::Macro,
+        name: &str,
+        is_counted: bool,
+        line: usize,
+    ) -> Option<Ty> {
+        let Some(args) = macro_args(name, mac) else {
+            self.opaque_macro(name, mac, line);
             return None;
         };
-        let read_only = read_only_macro(&name);
+        let read_only = read_only_macro(name);
         let only_reads = read_only.is_some();
+        let args = args.into_iter().map(|arg| match arg {
+            // `name = value` names an argument of a format.
+            Expr::Assign(mut named) if only_reads => {
+                *named.right = self.counted.part_of(*named.right);
+                Expr::Assign(named)
+            }
+            _ => self.counted.part_of(arg),
+        });
+        let args: Vec<Expr> = args.collect();
         let mut value = None;
         if only_reads {
             for text in args.iter().filter_map(text_of) {
@@ -4785,7 +4816,6 @@ impl Walk<'_> {
             None => {}
         }
         for (at, arg) in args.iter().enumerate() {
-            // `name = value` names an argument of a format.
             let arg = match arg {
                 Expr::Assign(named) if only_reads => &named.right,
                 _ => arg,
@@ -4800,12 +4830,16 @@ impl Walk<'_> {
                     }
                     _ => self.borrow_value(arg),
                 };
-                if at == 0 && matches!(name.as_str(), "write" | "writeln") {
+                if at == 0 && is_counted && matches!(name, "write" | "writeln") {
                     self.use_io_method(arg, ty.as_ref(), "write_fmt", &format!("{name}!"), line);
                 }
             } else {
                 value = self.value(arg, false);
             }
+        }
+        let value = value.filter(|_| name == "dbg");
+        if !is_counted {
+            return value;
         }
         // A panic is not an exit that is checked. An error is, so the linear values and the grades
         // are checked there.
@@ -4822,12 +4856,12 @@ impl Walk<'_> {
             }
             MacroExit::Continues => {}
         }
-        if matches!(name.as_str(), "assert" | "ensure")
+        if matches!(name, "assert" | "ensure")
             && let Some((idx, true)) = args.first().and_then(|arg| self.emptiness_test(arg))
         {
             self.take(Place::Var(idx));
         }
-        value.filter(|_| name == "dbg")
+        value
     }
 
     /// Reads code at this position as tokens. Returns also the effects that it may have.
@@ -4856,16 +4890,20 @@ impl Walk<'_> {
         (result, reader.finish().hidden)
     }
 
-    /// A macro whose arguments are not Rust expressions: it must contain nothing that the checks
-    /// track.
+    /// A macro whose arguments are not Rust expressions: what counts of them must contain nothing
+    /// that the checks track.
     fn opaque_macro(&mut self, name: &str, mac: &syn::Macro, line: usize) {
         let mut blocks = Vec::new();
         take_blocks(mac.tokens.clone(), &mut blocks);
         let types = Rc::clone(&self.reading);
-        let ((), mut hidden) = self.read_code(|reader| reader.args(mac, &blocks, types, line));
+        let counted = self.counted.clone();
+        let ((), mut hidden) =
+            self.read_code(|reader| reader.args(mac, counted, &blocks, types, line));
         let mut names = Vec::new();
         idents(mac.tokens.clone(), &mut names);
-        let linear = names.into_iter().find(|name| {
+        let names = names.into_iter();
+        let counted = names.filter(|name| self.counted.variable(name.span().byte_range().start));
+        let linear = counted.map(|name| name.to_string()).find(|name| {
             self.var_at(name)
                 .is_some_and(|idx| self.state.vars[idx].holds != Holds::Nothing)
         });
@@ -5570,11 +5608,11 @@ pub fn names_in_format(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn idents(tokens: TokenStream, out: &mut Vec<String>) {
+fn idents(tokens: TokenStream, out: &mut Vec<Ident>) {
     for token in tokens {
         match token {
             TokenTree::Group(group) => idents(group.stream(), out),
-            TokenTree::Ident(ident) => out.push(ident.to_string()),
+            TokenTree::Ident(ident) => out.push(ident),
             _ => {}
         }
     }

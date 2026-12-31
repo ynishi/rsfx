@@ -19,7 +19,7 @@ use crate::domain::ast::FnDecl;
 use crate::domain::body::{parse_body, take_blocks};
 use crate::domain::generated_items::CodeText;
 use crate::domain::macro_args::{Matches, macro_args, matches_args};
-use crate::domain::macros::Origin;
+use crate::domain::macros::{Origin, Written};
 use crate::domain::no_alloc::uses_and_names;
 use crate::domain::pattern::is_plain;
 use crate::domain::scopes::{Construction, LocalItem, Namespace, Resolved, Scopes};
@@ -79,12 +79,23 @@ impl NameUse {
     }
 }
 
+/// What binds a variable. It tells apart two variables of one name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Binding {
+    /// A token of the body or of the rules of a macro.
+    Token(Written),
+    /// The head of the function, which has only one variable of a name.
+    Param(String),
+}
+
 /// A variable in scope at a macro call.
 #[derive(Debug, Clone)]
 pub struct Variable {
     pub name: String,
     /// The origin of the token that binds it, as that of the tokens that refer to it.
     pub origin: Origin,
+    /// `None`: it is not known which token binds it.
+    pub binding: Option<Binding>,
     pub certainty: Certainty,
     pub ty: Option<Ty>,
 }
@@ -100,6 +111,8 @@ pub struct BodyTypes {
     /// The names of one segment that refer to no item, keyed by their position. A name that is not
     /// here refers to an item, or was not read.
     pub names: BTreeMap<usize, NameUse>,
+    /// What binds the variable of each [`NameUse::Variable`], as far as it is known.
+    pub bindings: BTreeMap<usize, Binding>,
     /// The variables in scope at each macro call that its arguments name, keyed by the position of
     /// its `!`, and those at each `macro_rules!` that its rules name, by the position of its name.
     pub given: BTreeMap<usize, Passed>,
@@ -165,6 +178,9 @@ pub fn infer_types(placed: &Placed<'_>, symbols: &Symbols, returns: &dyn ReturnT
     }
     // The head is a text of its own: a position in it is not one in the body.
     inferrer.reading.names.clear();
+    for var in &mut inferrer.vars {
+        var.binding = Some(Binding::Param(var.name.clone()));
+    }
     inferrer.block(&body.block);
     inferrer.reading
 }
@@ -185,7 +201,8 @@ pub struct GeneratedCode<'a> {
 
 /// What is known of the tokens of generated code, by their position.
 pub trait Within<'a> {
-    fn origin(&self, at: usize) -> Origin;
+    /// Where the token is written (`None`: it is not in a source text).
+    fn written(&self, at: usize) -> Option<Written>;
 
     /// The type of the macro call whose `!` is at this position, if it is known. `passed` are the
     /// variables that its arguments name.
@@ -204,6 +221,7 @@ pub fn infer_generated<'a>(
     let vars = code.variables.into_iter().map(|variable| Var {
         name: variable.name,
         origin: variable.origin,
+        binding: variable.binding,
         ty: variable.ty,
         certainty: variable.certainty,
     });
@@ -278,6 +296,8 @@ struct Var {
     name: String,
     /// The origin of the token that binds it.
     origin: Origin,
+    /// [`Variable::binding`]
+    binding: Option<Binding>,
     ty: Option<Ty>,
     certainty: Certainty,
 }
@@ -483,10 +503,18 @@ impl Inferrer<'_> {
         self.scopes.resolve(names, namespace).parts().0
     }
 
-    fn origin_of(&self, name: &Ident) -> Origin {
+    /// Where a name is written (`None`: it is not in a source text).
+    fn written(&self, name: &Ident) -> Option<Written> {
         let at = name.span().byte_range().start;
-        let within = self.within.map(|within| within.origin(at));
-        within.unwrap_or_default()
+        match self.within {
+            None => Some(Written::at_call_site(at)),
+            Some(within) => within.written(at),
+        }
+    }
+
+    fn origin_of(&self, name: &Ident) -> Origin {
+        let written = self.written(name);
+        written.map(|written| written.origin).unwrap_or_default()
     }
 
     /// The variable a name refers to: the innermost of that name and origin, unless a scope of the
@@ -507,11 +535,23 @@ impl Inferrer<'_> {
         self.reading.names.insert(at, is);
     }
 
+    /// Records a name that refers to this variable.
+    fn record_variable(&mut self, name: &syn::Ident, var: usize) {
+        let var = &self.vars[var];
+        let (certainty, binding) = (var.certainty, var.binding.clone());
+        self.record(name, NameUse::Variable(certainty));
+        let at = name.span().byte_range().start;
+        match binding {
+            Some(binding) => self.reading.bindings.insert(at, binding),
+            None => self.reading.bindings.remove(&at),
+        };
+    }
+
     /// The variable that an expression of one name refers to, which is recorded.
     fn variable(&mut self, path: &syn::ExprPath) -> Option<usize> {
         let name = path.path.get_ident()?;
         let at = self.var_named(name)?;
-        self.record(name, NameUse::Variable(self.vars[at].certainty));
+        self.record_variable(name, at);
         Some(at)
     }
 
@@ -521,6 +561,7 @@ impl Inferrer<'_> {
         self.vars.push(Var {
             name: name.to_string(),
             origin: self.origin_of(name),
+            binding: self.written(name).map(Binding::Token),
             ty,
             certainty: Certainty::Certain,
         });
@@ -532,10 +573,12 @@ impl Inferrer<'_> {
         let ty = self.owner.clone();
         let ty = ty.map(|ty| if by_ref { ty.referenced() } else { ty });
         let receiver = receiver.map(|word| Ident::new("self", word.span));
-        let origin = receiver.map(|name| self.origin_of(&name));
+        let written = receiver.and_then(|name| self.written(&name));
+        let origin = written.as_ref().map(|written| written.origin.clone());
         self.vars.push(Var {
             name: "self".to_string(),
             origin: origin.unwrap_or_default(),
+            binding: written.map(Binding::Token),
             ty,
             certainty: Certainty::Certain,
         });
@@ -947,6 +990,7 @@ impl Inferrer<'_> {
             let variable = Variable {
                 name: var.name.clone(),
                 origin: var.origin.clone(),
+                binding: var.binding.clone(),
                 certainty: var.certainty,
                 ty: var.ty.clone(),
             };
@@ -978,6 +1022,7 @@ impl Inferrer<'_> {
             .extend(bound.into_iter().map(|(name, origin)| Var {
                 name,
                 origin,
+                binding: None,
                 ty: None,
                 certainty: Certainty::Guessed,
             }));
@@ -1012,9 +1057,10 @@ impl Inferrer<'_> {
                 TokenTree::Ident(name) => {
                     let is_called = matches!(tokens.get(at + 1), Some(TokenTree::Group(args)) if args.delimiter() == Delimiter::Parenthesis);
                     let var = self.var_named(name);
-                    let certainty = var.map(|var| self.vars[var].certainty);
-                    if let Some(certainty) = certainty.filter(|one| one.is_variable(is_called)) {
-                        self.record(name, NameUse::Variable(certainty));
+                    let is_variable =
+                        |var: &usize| self.vars[*var].certainty.is_variable(is_called);
+                    if let Some(var) = var.filter(is_variable) {
+                        self.record_variable(name, var);
                     }
                 }
                 _ => {}

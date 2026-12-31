@@ -698,6 +698,18 @@ impl Macros {
         }
     }
 
+    /// Whether the arguments of a call are not code, where `call.local` are all the macros around it.
+    fn is_not_code(&self, call: &BodyCall<'_>) -> bool {
+        matches!(self.kind_of(call, &BTreeSet::new()), MacroKind::NotCode)
+    }
+
+    /// Whether a call is known to be one of the macro that [`Self::resolved`] returned for it,
+    /// where `call.local` are all the macros around it. Another one of the name may do anything
+    /// with its arguments.
+    fn is_known_as(&self, definition: &Definition, call: &BodyCall<'_>) -> bool {
+        matches!(self.kind_of(call, &BTreeSet::new()), MacroKind::Own(own) if own.id == definition.id)
+    }
+
     /// Whether a macro is defined or imported as `r#name`, which is the same name.
     fn may_be_raw(&self, name: &str, call: &BodyCall<'_>, hidden: &BTreeSet<String>) -> bool {
         let raw = format!("r#{name}");
@@ -1049,6 +1061,9 @@ impl CallsOfBody<'_> {
             local: &local,
         };
         let Some((definition, is_certain)) = self.macros.resolved(&call) else {
+            if self.macros.is_not_code(&call) {
+                self.calls.not_code.insert(bang);
+            }
             return;
         };
         let code = if self.unexpanded == Some(bang) {
@@ -1066,13 +1081,15 @@ impl CallsOfBody<'_> {
                 }),
             }
         };
+        let is_known = self.macros.is_known_as(&definition, &call);
         let call = CallInBody {
             definition,
             local,
             is_certain,
+            is_known,
             code,
         };
-        self.calls.0.insert(bang, call);
+        self.calls.own.insert(bang, call);
     }
 }
 
@@ -1284,8 +1301,8 @@ impl Comparison<'_> {
             }
             // The path is the same, and so is the code before the calls that may define a macro. So
             // both are calls of the same one.
-            (Some(Called::Rules { .. }), Some(Called::Rules { .. })) => Some(true),
-            (None, None) => Some(!matches!(kind(&[]), MacroKind::NotCode)),
+            (Some(Called::Rules { .. }), Some(Called::Rules { .. })) | (None, None) => Some(true),
+            (Some(Called::NotCode), Some(Called::NotCode)) => Some(false),
             _ => None,
         }
     }
@@ -1378,7 +1395,7 @@ impl Expansion {
     /// Whether every call in it is expanded.
     pub fn is_complete(&self) -> bool {
         let mut called = self.pieces.iter().flat_map(|piece| piece.calls.values());
-        called.all(|called| matches!(called, Called::Piece { .. }))
+        called.all(|called| !matches!(called, Called::Rules { .. }))
     }
 
     /// The macros that are in scope after the call because of it.
@@ -1396,7 +1413,7 @@ impl Expansion {
             for called in piece.calls.values() {
                 match called {
                     Called::Piece { number, .. } if followed.insert(*number) => left.push(*number),
-                    Called::Piece { .. } => {}
+                    Called::Piece { .. } | Called::NotCode => {}
                     Called::Rules { missing, .. } => names.extend(missing.names.iter().cloned()),
                 }
             }
@@ -1414,7 +1431,8 @@ pub struct Piece {
     /// The tokens of the code, by their position. Those that are neither in the rules nor in the
     /// arguments are not in it.
     pub tokens: BTreeMap<usize, Token>,
-    /// The calls of macros of the body or of the program, by the position of their `!`.
+    /// The calls of macros of the body or of the program, and of those whose arguments are not code,
+    /// by the position of their `!`.
     calls: BTreeMap<usize, Called>,
     /// The macros that the code defines, by the position of their name.
     definitions: BTreeMap<usize, Rc<Definition>>,
@@ -1474,7 +1492,7 @@ impl Piece {
     }
 
     /// What the call whose `!` is at this position leads to (`None`: neither the body nor the
-    /// program defines its macro).
+    /// program defines its macro, and its arguments may be code).
     pub fn called(&self, bang: usize) -> Option<&Called> {
         self.calls.get(&bang)
     }
@@ -1503,7 +1521,12 @@ pub enum TokenFrom {
 /// What a call in the code of a macro leads to.
 pub enum Called {
     /// The piece of this number, and the positions of the tokens in the arguments of the call.
-    Piece { number: usize, args: Vec<usize> },
+    /// `is_known` as in [`CallInBody`].
+    Piece {
+        number: usize,
+        args: Vec<usize>,
+        is_known: bool,
+    },
     /// It cannot be expanded: all the rules of its macro are to be read, and its arguments.
     /// `local` are the macros in scope at the call.
     Rules {
@@ -1511,6 +1534,8 @@ pub enum Called {
         local: Vec<Rc<Definition>>,
         missing: Missing,
     },
+    /// Its arguments are not code ([`MacroKind::NotCode`]).
+    NotCode,
 }
 
 /// What is known of the code that a call generates, if it cannot be expanded.
@@ -1526,17 +1551,27 @@ pub struct Missing {
 /// Every call of a macro of the body or of the program among the tokens of a function body or of a
 /// contract, by the position of its `!`: which macro each is a call of is decided once, here.
 #[derive(Default)]
-pub struct BodyCalls(BTreeMap<usize, CallInBody>);
+pub struct BodyCalls {
+    own: BTreeMap<usize, CallInBody>,
+    /// The calls whose arguments are not code ([`MacroKind::NotCode`]).
+    not_code: BTreeSet<usize>,
+}
 
 impl BodyCalls {
     /// The call whose `!` is at this position (`None`: neither the body nor the program defines its
     /// macro).
     pub fn at(&self, bang: usize) -> Option<&CallInBody> {
-        self.0.get(&bang)
+        self.own.get(&bang)
     }
 
+    /// Whether the arguments of the call whose `!` is at this position are not code.
+    pub fn takes_no_code(&self, bang: usize) -> bool {
+        self.not_code.contains(&bang)
+    }
+
+    /// Whether no call is one of a macro of the body or of the program.
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.own.is_empty()
     }
 }
 
@@ -1547,6 +1582,9 @@ pub struct CallInBody {
     pub local: Vec<Rc<Definition>>,
     /// Whether the scope or the path of the call determines the macro.
     pub is_certain: bool,
+    /// Whether [`Macros::kind_of`] tells that it is a call of this macro. If not, it is not known
+    /// what becomes of its arguments.
+    pub is_known: bool,
     pub code: CodeOfCall,
 }
 
@@ -1792,9 +1830,10 @@ impl<'a> Expander<'a> {
         Ok(())
     }
 
-    /// Expands the call in a piece whose `!` is at a position: `place` has both. Returns whether it
-    /// is a call of a macro of the body or of the program that can be expanded. An error is one
-    /// that concerns the whole expansion.
+    /// Expands the call in a piece whose `!` is at a position: `place` has both. Returns whether its
+    /// arguments are not to be read here: it is a call of a macro of the body or of the program that
+    /// can be expanded, or its arguments are not code. An error is one that concerns the whole
+    /// expansion.
     fn expand_call(
         &mut self,
         path: &[String],
@@ -1819,15 +1858,21 @@ impl<'a> Expander<'a> {
             }
             return Ok(is_expanded);
         }
-        let resolved = self.macros.resolved(&BodyCall {
+        let call = BodyCall {
             path,
             args,
             module: self.module,
             local: visible,
-        });
-        let Some((definition, is_certain)) = resolved else {
-            return Ok(false);
         };
+        let Some((definition, is_certain)) = self.macros.resolved(&call) else {
+            let is_not_code = self.macros.is_not_code(&call);
+            if is_not_code {
+                self.pieces[piece].calls.insert(bang, Called::NotCode);
+            }
+            // No call among such arguments is one.
+            return Ok(is_not_code);
+        };
+        let is_known = self.macros.is_known_as(&definition, &call);
         let tokens = args;
         let args = Args::of(args, written);
         let local = visible.len();
@@ -1835,6 +1880,7 @@ impl<'a> Expander<'a> {
             Ok(number) => Called::Piece {
                 number,
                 args: args.positions(),
+                is_known,
             },
             Err(
                 why @ (NotExpanded::Depth(_) | NotExpanded::Calls(_) | NotExpanded::Configuration),
@@ -2110,19 +2156,7 @@ fn collect_source_macros(
     }
 }
 
-/// Whether a module has an `#[owns(..)]`.
-fn has_owned(program: &Program) -> bool {
-    program.items.iter().any(|item| match item {
-        Item::ModInline {
-            contract, program, ..
-        } => contract.owns.is_some() || has_owned(program),
-        _ => false,
-    })
-}
-
-/// The `use`s of a program, for the program with the macro calls expanded. They matter only if there
-/// is a `cfg` in some code, or for the rule of `#[owns(..)]`: for a program without either, the
-/// result is empty.
+/// The `use`s of a program, for the program with the macro calls expanded.
 fn uses_of(program: &Program) -> ProgramUses {
     /// Calls `visit` with each text that may have a `use`, its module, and whether it is a function
     /// body.
@@ -2209,14 +2243,7 @@ fn uses_of(program: &Program) -> ProgramUses {
         }
     }
 
-    let mut has_cfg = false;
-    for_each_text(program, "", &mut |text, _, _| {
-        has_cfg = has_cfg || text.contains("cfg");
-    });
     let mut all = ProgramUses::default();
-    if !has_cfg && !has_owned(program) {
-        return all;
-    }
     for_each_text(program, "", &mut |text, module, is_body| {
         if !text.contains("use") {
             return;

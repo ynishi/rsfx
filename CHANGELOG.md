@@ -61,6 +61,7 @@ and this project adheres to
 
   Declare the effect, or change the code as if it were written without the macro (#88).
 - `W0408` now also warns about a call in a function body or in a contract that `rsfx` cannot expand, if it may generate an item: what uses that item is not checked (#88).
+- A `#[linear]` value in the arguments of a `macro_rules!` of the program, or of `stringify!`, is now consumed only if the expansion consumes it. A program that was accepted may now be rejected (`E0201`) if it passes such a value only to a macro that drops the argument (`ignore!(t.close())`), or that declares a variable of its own with the same name (`m!(t, t + 1)` with `let $n = 3; $e`): consume the value outside the macro (#100).
 
 ### Fixed
 
@@ -85,6 +86,8 @@ and this project adheres to
 - `#[owns(..)]` no longer mistakes a type for an owned type because it has the same name (`E0405`, `E0406`), nor a function of the type, such as `Item::new(1)`, for its construction (`E0405`) (#90).
 - An item that a call of a `macro_rules!` in a function body generates now shadows one of the same name in the module or in the standard library: a use of it is no longer rejected (`E0101`, `E0201`, `E0404`, `E0405`, `E0408`) for what the other one does. If `rsfx` cannot expand the call, a name that an item of it may have is no longer taken for that of an item outside the block (#88).
 - A macro called in a function body that declares an item and calls itself without end no longer makes `rsfx` overflow its stack (#88).
+- An argument of a macro call in a body or in a contract is no longer checked if the macro drops it, passes it to `stringify!`, or puts it under a `#[cfg(..)]` that does not hold, nor for what a name in it means outside the macro if it means something else in the expansion. Such an argument was rejected for an effect (`E0101`, `E0107`, `E0204`), a grade (`E0301`), an allocation (`E0404`), or a `return`, `?` or `.await` while a `#[linear]` value is held (`E0201`, `E0203`) (#100).
+- A call with a capability in the arguments of `stringify!`, or of a macro that drops it, is no longer rewritten: `stringify!(put(1))` was the text `put(1, &*__eff_Store)` (#100).
 
 ## [0.3.0] - 2026-12-29
 

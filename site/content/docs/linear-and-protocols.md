@@ -11,6 +11,8 @@ This also applies to a refutable or nested pattern, such as in a `match` with a 
 
 A closure that destructures a captured linear struct can be called only once (`FnOnce`).
 
+A linear value in the arguments of a `macro_rules!` of the program is consumed only if the expansion consumes it. A macro that drops the argument, passes it to `stringify!`, or declares a variable of its own with the same name (`m!(token, token + 1)` with `let $n = 3; $e`) leaves the value to be consumed elsewhere (`E0201`).
+
 `rsfx` leaves such a nested pattern unchanged in the generated Rust when it cannot tell that Rust would allow the move and that nothing would be dropped earlier: for example in the condition of a `while let`, behind a `ref mut`, or in an assignment (`Token { id: n } = token;`). There `rsfx check` rejects a second use itself (`E0206`), such as in the next iteration of the loop. Binding another part of the value, or `let _ = token;`, is not a use of the destructured struct, and a new value assigned to the variable may be used.
 
 Some patterns only inspect a value: patterns in `matches!(..)`, patterns on an indexed place (`v[0]`), on a `static`, or on data behind a pointer other than a `Box`, and, in a match guard, patterns on a binding of the arm. A value held by a variable is still there afterwards and must still be consumed once. A value in a `static` or behind such a pointer does not belong to the variable, so `rsfx` does not require it to be consumed. In these patterns, bind a field that is not `Copy` with `ref`, or skip it with `..`: a by-value binding in `matches!(..)` moves the field out of the value, and Rust rejects a move out of an indexed place (`E0508`).

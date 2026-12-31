@@ -718,30 +718,30 @@ fn a_compile_error_in_arguments_excludes_a_configuration_only_if_it_is_compiled(
     ]);
 }
 
-/// These programs are correct: `rsfx` checks an argument where it is written, even if the macro does
-/// not use it or does not take it as code.
+/// All of these programs are correct, but what a macro of another crate does with its arguments is
+/// not known.
 #[test]
-fn an_argument_that_is_not_compiled_is_still_checked_without_a_cfg() {
+fn an_argument_that_is_not_compiled_is_not_checked_if_the_macro_is_known() {
     assert_all(&[
         (
             "dropped",
             "macro_rules! ignore { ($($t:tt)*) => { 1u32 }; }\nfn f() -> u32 with {} { ignore!(now()) }",
-            "E0101",
+            "",
         ),
         (
             "dropped_alloc",
             "macro_rules! ignore { ($($t:tt)*) => { 1u32 }; }\n#[no_alloc] fn f() -> u32 { ignore!(vec![1]) }",
-            "E0404",
+            "",
         ),
         (
             "stringify",
             "fn f() -> usize with {} { stringify!(now()).len() }",
-            "E0101",
+            "",
         ),
         (
             "stringify_cfg",
             "fn f() -> usize with {} { stringify!({ #[cfg(any())] { now(); } 1 }).len() }",
-            "E0101",
+            "",
         ),
         (
             "quote_spanned",

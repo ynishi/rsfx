@@ -56,10 +56,10 @@ println!("{}", {
 ```
 
 - For a macro of the standard library that takes expressions, such as `println!`, `assert_eq!`, `vec!`, `matches!` or `pin!`, the excluded code is not checked.
-- For a `macro_rules!` of the program, `rsfx` expands the invocation with and without the excluded code. If both give the same result, that code is not checked. Otherwise, for example if the macro drops the attribute and keeps the code, all of the arguments are checked.
+- For a `macro_rules!` of the program, `rsfx` expands the invocation with and without the excluded code. If both give the same result, that code is not checked. Otherwise, for example if the macro drops the attribute and keeps the code, `rsfx` checks what [the expansion has](../effects/#macro-expansion) of the arguments.
 - For any other macro, all of the arguments are checked in every configuration. This includes a macro of another crate, and a name of the standard library that a `use` imports from elsewhere (`use other::assert;`). If a macro invocation or a `macro_rules!` has a `use` that `rsfx` cannot parse, such as `use $path;`, any name may be such an import, so write the path of the macro: `std::println!`. Otherwise, move the `#[cfg(...)]` out of the arguments: bind the value with `let` first.
 
-The arguments of a macro invocation in a contract are always checked in full.
+In a contract, the excluded code is not checked for a `macro_rules!` of the program that keeps the attribute or drops the code. For any other macro, all of the arguments are checked there.
 
 ## Configurations each command handles
 

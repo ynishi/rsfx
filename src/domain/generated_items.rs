@@ -211,7 +211,7 @@ impl Reader {
                     missing,
                     ..
                 }) => self.unexpanded(definition, Some(expansion), missing.clone()),
-                None => return false,
+                Some(Called::NotCode) | None => return false,
             },
             CodeText::Rules(_) => return false,
         }
@@ -392,7 +392,7 @@ impl UnexpandedCalls {
                 number,
             } => match expansion.piece(*number).called(bang) {
                 Some(Called::Piece { number, .. }) => Some((*call, Rc::clone(expansion), *number)),
-                Some(Called::Rules { .. }) | None => None,
+                Some(Called::Rules { .. } | Called::NotCode) | None => None,
             },
             CodeText::Rules(_) => None,
         };
