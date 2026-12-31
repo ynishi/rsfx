@@ -30,6 +30,7 @@ use crate::domain::scopes::{Namespace, Presence, TextId, Value};
 use crate::domain::std_effects::{
     is_cell, outside_effect, static_effect, std_effect, std_method_effect, std_namespace,
 };
+use crate::domain::trait_impls::{StdTrait, may_derive_clone};
 use crate::domain::types::{COLLECTED, ITERATOR, ReturnTypes, is_container, is_primitive};
 
 /// The module a type was declared in, as far as it is known. Two types may have the same name.
@@ -469,7 +470,11 @@ impl fmt::Display for Ty {
         }
         f.write_str(match self.name.as_str() {
             ITERATOR => "Iterator",
-            COLLECTED | LOCAL => "_",
+            COLLECTED => "_",
+            LOCAL => match &self.home {
+                Home::Body { name, .. } => name,
+                _ => "_",
+            },
             name => name,
         })?;
         if !args.is_empty() {
@@ -591,6 +596,13 @@ pub struct Symbols {
     field_decls: HashMap<(String, String), syn::Type>,
     /// The types with an `impl Drop`, by name only.
     drops: BTreeSet<String>,
+    /// The types that may implement `Clone`, by name only.
+    clones: BTreeSet<String>,
+    /// [`Implemented::has_clone_in_macro`] of any code of the program.
+    has_clone_in_macro: bool,
+    /// The attributes of each struct and `enum`, after its name and its module, until every import
+    /// is known.
+    written_attrs: Vec<(String, String, Vec<syn::Attribute>)>,
     pub types: BTreeSet<String>,
     /// The types and traits, by module and name.
     declared: BTreeMap<(String, String), Declaration>,
@@ -976,7 +988,8 @@ impl Symbols {
             ..Self::default()
         };
         symbols.collect_names(program, "", None);
-        symbols.collect_drops(program, "");
+        symbols.collect_impls(program, "");
+        symbols.resolve_derives();
         symbols.resolve_member_types();
         symbols.propagate_linear();
         symbols.collect_supers(program, "");
@@ -1154,9 +1167,9 @@ impl Symbols {
         }
     }
 
-    /// Records the types that have an `impl Drop`, including an `impl` inside a function or a
-    /// constant.
-    fn collect_drops(&mut self, program: &Program, module: &str) {
+    /// Records the types that have an `impl Drop` or an `impl Clone`, including an `impl` inside a
+    /// function or a constant.
+    fn collect_impls(&mut self, program: &Program, module: &str) {
         for item in &program.items {
             let mut all = Implemented::default();
             match item {
@@ -1173,20 +1186,51 @@ impl Symbols {
                     }
                 }
                 Item::ModInline { name, program, .. } => {
-                    self.collect_drops(program, &submodule(module, name));
+                    self.collect_impls(program, &submodule(module, name));
                 }
                 _ => {}
             }
-            for (of, name) in all.0 {
-                let found = self.expand(&of, module);
-                let is_drop = found
-                    .iter()
-                    .any(|found| found.path.last().is_some_and(|last| last == "Drop"));
-                if is_drop {
-                    self.drops.insert(name);
+            self.has_clone_in_macro |= all.has_clone_in_macro;
+            for (of, name) in &all.impls {
+                let found = self.expand(of, module);
+                let is_of = |of: StdTrait| {
+                    let mut last = found.iter().filter_map(|found| found.path.last());
+                    last.any(|last| last == of.name())
+                };
+                let is_renamed_clone = || {
+                    let behind = of.last().map(|last| all.names_behind(last));
+                    behind
+                        .is_some_and(|names| names.iter().any(|one| one == StdTrait::Clone.name()))
+                };
+                if is_of(StdTrait::Clone) || is_renamed_clone() {
+                    for name in all.names_behind(name) {
+                        // The name may be that of a `type Name = ..;` of the module.
+                        let resolved = self.resolve_type(Ty::named(&name), module).name;
+                        self.clones.extend([name, resolved]);
+                    }
+                }
+                if is_of(StdTrait::Drop) {
+                    self.drops.insert(name.clone());
                 }
             }
         }
+    }
+
+    /// Records the types whose attributes may give them an `impl Clone`, once all imports are
+    /// known.
+    fn resolve_derives(&mut self) {
+        for (name, module, attrs) in std::mem::take(&mut self.written_attrs) {
+            if may_derive_clone(&attrs, &|names| self.expand(names, &module)) {
+                self.clones.insert(name);
+            }
+        }
+    }
+
+    /// Whether a type of this name may implement `Clone`: it derives it, or has an `impl`
+    /// somewhere, or the code of a macro may have one. Only the name is compared, so it may also
+    /// return true for another type.
+    pub fn may_be_clone(&self, name: &str) -> bool {
+        self.has_clone_in_macro || self.clones.contains(name)
     }
 
     /// Whether a type of this name has an `impl Drop`, so that Rust does not allow moving out of
@@ -1217,6 +1261,8 @@ impl Symbols {
                     self.collect_params(&name, &decl.generics);
                     let declaration = Declaration::Struct(Fields::of(&decl.fields));
                     self.declare(name.clone(), module, &decl.vis, declaration);
+                    let attrs = (name.clone(), module.to_string(), decl.attrs);
+                    self.written_attrs.push(attrs);
                     self.types.insert(name);
                 }
                 syn::Item::Enum(decl) => {
@@ -1231,6 +1277,8 @@ impl Symbols {
                     self.collect_params(&name, &decl.generics);
                     let declaration = Declaration::of_enum(&decl);
                     self.declare(name.clone(), module, &decl.vis, declaration);
+                    let attrs = (name.clone(), module.to_string(), decl.attrs);
+                    self.written_attrs.push(attrs);
                     self.types.insert(name);
                 }
                 syn::Item::Union(decl) => {
@@ -3538,9 +3586,18 @@ fn choose(candidates: Vec<&FnSig>) -> Callee<'_> {
     }
 }
 
-/// The traits implemented in some code, each with the name of the type it is implemented for.
+/// What some code implements.
 #[derive(Default)]
-struct Implemented(Vec<(Vec<String>, String)>);
+struct Implemented {
+    /// The traits, each with the name of the type it is implemented for.
+    impls: Vec<(Vec<String>, String)>,
+    /// The other names that a `use .. as` or a `type` gives to a trait or a type, each with the name
+    /// it stands for.
+    renamed: Vec<(String, String)>,
+    /// Whether a macro definition or the arguments of a macro call name `Clone`: it is not known
+    /// for which type they may implement it.
+    has_clone_in_macro: bool,
+}
 
 impl Implemented {
     // The check of the code reports what cannot be parsed.
@@ -3555,15 +3612,52 @@ impl Implemented {
             self.visit_block(&body.block);
         }
     }
+
+    /// The name, and all those that it stands for. A name may be renamed in several blocks.
+    fn names_behind(&self, name: &str) -> Vec<String> {
+        let mut all = vec![name.to_string()];
+        let mut at = 0;
+        while at < all.len() {
+            for (name, of) in &self.renamed {
+                if *name == all[at] && !all.contains(of) {
+                    all.push(of.clone());
+                }
+            }
+            at += 1;
+        }
+        all
+    }
 }
 
 impl<'ast> Visit<'ast> for Implemented {
+    fn visit_use_rename(&mut self, item: &'ast syn::UseRename) {
+        let names = (item.rename.to_string(), item.ident.to_string());
+        self.renamed.push(names);
+    }
+
+    fn visit_item_type(&mut self, item: &'ast syn::ItemType) {
+        if let syn::Type::Path(of) = &*item.ty
+            && let Some(of) = of.path.segments.last()
+        {
+            let names = (item.ident.to_string(), of.ident.to_string());
+            self.renamed.push(names);
+        }
+        syn::visit::visit_item_type(self, item);
+    }
+
+    fn visit_macro(&mut self, one: &'ast syn::Macro) {
+        let mut names = Vec::new();
+        idents_of(one.tokens.clone(), &mut names);
+        let is_clone = |name: &String| name == StdTrait::Clone.name();
+        self.has_clone_in_macro |= names.iter().any(is_clone);
+    }
+
     fn visit_item_impl(&mut self, block: &'ast syn::ItemImpl) {
         if let Some((_, of, _)) = &block.trait_
             && let syn::Type::Path(ty) = &*block.self_ty
             && let Some(name) = ty.path.segments.last()
         {
-            self.0.push((names_of(of), name.ident.to_string()));
+            self.impls.push((names_of(of), name.ident.to_string()));
         }
         syn::visit::visit_item_impl(self, block);
     }

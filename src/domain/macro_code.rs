@@ -8,7 +8,8 @@
 //! body --parse--> syntax tree --> infer_types --> BodyTypes: which names are variables, and the
 //!                      |                          types of the receivers
 //!                      +--------> Braces:         which `{` starts a block, a `mod` or an `impl`
-//!                                                 --> Members: the functions of each type
+//!                                                 --> Members: the functions of each type, and the
+//!                                                     fields that its clone clones
 //! body --> tokens --> CodeReader: at a `{`, enters its scope; at a name
 //!                       a variable     --> nothing
 //!                       a path         --> Scopes::resolve --> NameVisitor::path
@@ -61,8 +62,9 @@ use crate::domain::macros::{
     BodyCall, Called, DEFINITION_LEN, Definition, Expansion, MacroId, Origin, Piece, Source,
     TokenFrom, Written, ends_definitions, local_definition,
 };
-use crate::domain::scopes::{BlockItems, Namespace, Resolved, Scopes, TextId};
-use crate::domain::symbols::{Found, Home, Symbols, Ty, is_for_any_type, is_std, names_of};
+use crate::domain::scopes::{BlockItems, Namespace, Resolved, Scopes, TextId, without_params};
+use crate::domain::symbols::{Fields, Found, Home, Symbols, Ty, is_for_any_type, is_std, names_of};
+use crate::domain::trait_impls::may_derive_clone;
 use crate::domain::types::{
     BodyTypes, Certainty, GeneratedCode, NameUse, Passed, ReturnTypes, Variable, Within,
     infer_generated,
@@ -150,8 +152,8 @@ pub(crate) fn written(path: Vec<String>) -> Ty {
     Ty::named(&name).at(Home::Written(path))
 }
 
-/// The functions that the `impl`s and the traits of a body declare. Their code is analyzed where it
-/// is written.
+/// The functions that the `impl`s and the traits of a body declare, and what a clone of a value of
+/// each type of the body clones. The code of the functions is analyzed where it is written.
 ///
 /// A method call on a value of a type of the body is resolved as in rustc:
 ///
@@ -168,7 +170,8 @@ pub(crate) struct Members {
     /// The names of the functions of every `impl`, for a type of which it is not known which one of
     /// the body it is.
     pub(crate) names: BTreeSet<String>,
-    /// What each type and each trait of the body has, by its [`Home::Body`].
+    /// What each type and each trait of the body has, by its [`Home::Body`], and what the body
+    /// declares for a type of a module, by its [`Home::Own`].
     of: HashMap<Home, Declared>,
     /// What every type has: the `impl<T> Trait for T` of the body.
     of_any: Declared,
@@ -181,18 +184,31 @@ struct Declared {
     /// The traits that the type implements, or the supertraits of the trait.
     traits: Vec<Ty>,
     /// What it dereferences to: several, if it depends on the type arguments or on `#[cfg(..)]`.
-    targets: Vec<Target>,
+    targets: Vec<Parametric>,
     is_trait: bool,
+    /// Whether the attributes of the type may give it an `impl Clone`, which clones each field.
+    derives_clone: bool,
+    /// Its fields, of all variants for an `enum`.
+    fields: Vec<LocalField>,
 }
 
-/// The `Target` of an `impl Deref for ..`.
+/// A type that is written with the type parameters of another one: the `Target` of an
+/// `impl Deref for ..`, or the type of a field.
 #[derive(Clone)]
-struct Target {
-    /// Each type parameter of the `impl` in it has the name that [`placeholder`] returns.
+struct Parametric {
+    /// Each type parameter in it has the name that [`placeholder`] returns.
     ty: Ty,
-    /// The type arguments of the type with the `impl`: the placeholder of each that is a type
-    /// parameter, and an empty text for another one.
+    /// The type arguments of the other type: the placeholder of each that is a type parameter, and
+    /// an empty text for another one.
     params: Vec<String>,
+}
+
+/// A field of a type of the body.
+#[derive(Clone)]
+struct LocalField {
+    /// With its owner, as in `Name.field` and `Enum::Variant.0`.
+    shown: String,
+    ty: Parametric,
 }
 
 /// Which function a type of a body has by a name.
@@ -218,7 +234,7 @@ pub(crate) enum Method<T> {
 
 /// The maximum number of times that a value is dereferenced for one method call: the default
 /// `recursion_limit` of rustc.
-const MAX_DEREFS: usize = 128;
+pub(crate) const MAX_DEREFS: usize = 128;
 
 impl Members {
     /// Those of a whole body, whose function is in `scopes`.
@@ -281,9 +297,31 @@ impl Members {
         Method::Of(Ty::unknown())
     }
 
+    /// Whether an `impl` of the body declares a method `name` of the type at `of`, one of the body
+    /// or of a module.
+    pub(crate) fn declares_method(&self, of: &Home, name: &str) -> bool {
+        let function = self.of.get(of).and_then(|own| own.functions.get(name));
+        function.is_some_and(|is_method| *is_method)
+    }
+
+    /// What a derived clone of a value of this type of the body clones: each field, as shown in a
+    /// message, with its type. Nothing if the type does not derive `Clone`.
+    pub(crate) fn cloned_fields(&self, ty: &Ty) -> Vec<(String, Ty)> {
+        let declared = self.of.get(&ty.home).filter(|own| own.derives_clone);
+        let fields = declared.into_iter().flat_map(|own| &own.fields);
+        fields
+            .map(|field| (field.shown.clone(), field.ty.for_value(ty)))
+            .collect()
+    }
+
+    /// Whether the attributes of this type of the body may give it an `impl Clone`.
+    pub(crate) fn derives_clone(&self, ty: &Ty) -> bool {
+        self.of.get(&ty.home).is_some_and(|own| own.derives_clone)
+    }
+
     /// The type that a value of this type of the body dereferences to (`None`: it does not implement
     /// `Deref`).
-    fn target_of(&self, ty: &Ty) -> Option<Ty> {
+    pub(crate) fn target_of(&self, ty: &Ty) -> Option<Ty> {
         match self.of.get(&ty.home)?.targets.as_slice() {
             [] => None,
             [target] => Some(target.for_value(ty)),
@@ -334,20 +372,25 @@ impl Declared {
     }
 
     /// Adds a `Target`, unless it is there: the same `impl` may be read more than once.
-    fn add_target(&mut self, target: Target) {
-        let is_same =
-            |held: &Target| held.params == target.params && is_same_type(&held.ty, &target.ty);
-        if !self.targets.iter().any(is_same) {
+    fn add_target(&mut self, target: Parametric) {
+        if !self.targets.iter().any(|held| held.is_same(&target)) {
             self.targets.push(target);
+        }
+    }
+
+    /// Adds a field, unless it is there: the same declaration may be read more than once.
+    fn add_field(&mut self, field: LocalField) {
+        let is_same = |held: &LocalField| held.shown == field.shown && held.ty.is_same(&field.ty);
+        if !self.fields.iter().any(is_same) {
+            self.fields.push(field);
         }
     }
 }
 
-impl Target {
-    /// That of an `impl Deref for ..`, as written.
-    fn of_impl(block: &syn::ItemImpl) -> Self {
-        let params = block.generics.type_params();
-        let params: Vec<String> = params.map(|param| param.ident.to_string()).collect();
+impl Parametric {
+    /// The `Target` of an `impl Deref for ..`, as written.
+    fn target_of_impl(block: &syn::ItemImpl) -> Self {
+        let params = type_params(&block.generics);
         let written = block.items.iter().find_map(|item| match item {
             syn::ImplItem::Type(item) if item.ident == "Target" => Some(Ty::full(&item.ty)),
             _ => None,
@@ -371,9 +414,14 @@ impl Target {
         }
     }
 
-    /// The type that a value of the type `of` dereferences to.
+    /// The type that it is for a value of the type `of`. A type argument that is not known gives an
+    /// unknown type.
     fn for_value(&self, of: &Ty) -> Ty {
         self.ty.clone().with_args(&self.params, &of.args, true)
+    }
+
+    fn is_same(&self, other: &Self) -> bool {
+        self.params == other.params && is_same_type(&self.ty, &other.ty)
     }
 }
 
@@ -385,10 +433,14 @@ fn placeholder(param: &str) -> String {
 
 fn with_placeholders(mut ty: Ty, params: &[String]) -> Ty {
     if let Home::Written(path) = &ty.home
-        && let [name] = path.as_slice()
+        && let Some((name, rest)) = path.split_first()
         && params.contains(name)
     {
-        let param = Ty::named(&placeholder(name));
+        // An associated type, as `T::Item`, is not known.
+        let param = match rest {
+            [] => Ty::named(&placeholder(name)),
+            _ => Ty::unknown(),
+        };
         return if ty.by_ref { param.referenced() } else { param };
     }
     let args = ty.args.into_iter();
@@ -401,8 +453,14 @@ fn named_function(sig: &syn::Signature) -> (String, bool) {
     (sig.ident.to_string(), sig.receiver().is_some())
 }
 
+/// The names of the type parameters.
+fn type_params(generics: &syn::Generics) -> Vec<String> {
+    let params = generics.type_params();
+    params.map(|param| param.ident.to_string()).collect()
+}
+
 /// Reads the `{`s of a text that have a meaning for names, in its macro calls as well, and what the
-/// `impl`s and the traits in it declare.
+/// types, the `impl`s and the traits in it declare.
 struct Braces<'s, 'a> {
     /// Keyed by the position of the `{`.
     starts: HashMap<usize, Brace>,
@@ -432,6 +490,43 @@ impl Braces<'_, '_> {
     fn add(&mut self, at: syn::token::Brace, brace: Brace) {
         let at = at.span.open().byte_range().start;
         self.starts.insert(at, brace);
+    }
+
+    /// Records the fields of a type that is declared here, each list with the text that names its
+    /// owner in a message.
+    fn add_type<'f>(
+        &mut self,
+        name: &Ident,
+        attrs: &[syn::Attribute],
+        generics: &syn::Generics,
+        fields: impl IntoIterator<Item = (String, &'f syn::Fields)>,
+    ) {
+        let params = type_params(generics);
+        let placeholders: Vec<String> = params.iter().map(|param| placeholder(param)).collect();
+        let mut of = written(vec![name.to_string()]);
+        of.args = placeholders.iter().map(|param| Ty::named(param)).collect();
+        // What `Self` refers to in the fields.
+        let of = self.scopes.resolve_type(of, None);
+        let found = |names: &[String]| self.scopes.resolve(names, Namespace::Type).parts().0;
+        let derives_clone = may_derive_clone(attrs, &found);
+        let mut all = Vec::new();
+        for (owner, fields) in fields {
+            for (name, field) in Fields::of(fields).names.iter().zip(fields) {
+                let ty = with_placeholders(Ty::full(&field.ty), &params);
+                all.push(LocalField {
+                    shown: format!("{owner}.{name}"),
+                    ty: Parametric {
+                        ty: self.scopes.resolve_type(ty, Some(&of)),
+                        params: placeholders.clone(),
+                    },
+                });
+            }
+        }
+        let declared = self.members.of.entry(of.home).or_default();
+        declared.derives_clone |= derives_clone;
+        for field in all {
+            declared.add_field(field);
+        }
     }
 
     /// Adds those among the tokens of a macro.
@@ -464,8 +559,32 @@ impl<'ast> Visit<'ast> for Braces<'_, '_> {
         self.scopes.leave();
     }
 
+    fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
+        let fields = [(item.ident.to_string(), &item.fields)];
+        self.add_type(&item.ident, &item.attrs, &item.generics, fields);
+        visit::visit_item_struct(self, item);
+    }
+
+    fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
+        let variants = item.variants.iter();
+        let fields = variants.map(|one| (format!("{}::{}", item.ident, one.ident), &one.fields));
+        self.add_type(&item.ident, &item.attrs, &item.generics, fields);
+        visit::visit_item_enum(self, item);
+    }
+
+    fn visit_item_union(&mut self, item: &'ast syn::ItemUnion) {
+        let fields = syn::Fields::Named(item.fields.clone());
+        let fields = [(item.ident.to_string(), &fields)];
+        self.add_type(&item.ident, &item.attrs, &item.generics, fields);
+        visit::visit_item_union(self, item);
+    }
+
     fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
-        let of = Ty::full(&item.self_ty);
+        let mut of = Ty::full(&item.self_ty);
+        // The type parameters of the `impl` are no types of these names.
+        let params = type_params(&item.generics);
+        let args = of.args.into_iter();
+        of.args = args.map(|arg| without_params(arg, &params)).collect();
         self.add(item.brace_token, Brace::Members(of.clone()));
         let of_trait = item.trait_.as_ref().map(|(_, path, _)| self.resolved(path));
         let functions = item.items.iter().filter_map(|item| match item {
@@ -478,15 +597,15 @@ impl<'ast> Visit<'ast> for Braces<'_, '_> {
         let deref = item.trait_.as_ref();
         let deref = deref.filter(|(_, path, _)| self.is_std_deref(path));
         let target = deref.map(|_| {
-            let written = Target::of_impl(item);
-            Target {
+            let written = Parametric::target_of_impl(item);
+            Parametric {
                 ty: self.scopes.resolve_type(written.ty, Some(&of)),
                 ..written
             }
         });
         let declared = if is_for_any_type(item) {
             Some(&mut self.members.of_any)
-        } else if let Home::Body { .. } = of.home {
+        } else if let Home::Body { .. } | Home::Own { .. } = of.home {
             Some(self.members.of.entry(of.home).or_default())
         } else {
             None
@@ -523,7 +642,7 @@ impl<'ast> Visit<'ast> for Braces<'_, '_> {
         declared.add_functions(functions.collect());
         declared.traits.extend(supertraits);
         if is_deref {
-            declared.add_target(Target::unknown());
+            declared.add_target(Parametric::unknown());
         }
         visit::visit_item_trait(self, item);
     }
@@ -1652,7 +1771,7 @@ fn is_read_as(there: Option<&Ty>, ty: Option<&Ty>) -> bool {
 }
 
 /// Whether the two are equal, also in where they are declared.
-fn is_same_type(one: &Ty, other: &Ty) -> bool {
+pub(crate) fn is_same_type(one: &Ty, other: &Ty) -> bool {
     let mut args = one.args.iter().zip(&other.args);
     one == other && one.home == other.home && args.all(|(one, other)| is_same_type(one, other))
 }

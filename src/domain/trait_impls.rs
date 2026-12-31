@@ -22,7 +22,8 @@ use syn::visit::Visit;
 use crate::domain::ast::{FnDecl, Item, LinearMark, MemberExpansion, Program};
 use crate::domain::body::parse_body;
 use crate::domain::symbols::{
-    Imports, MAX_STEPS, Symbols, TypeAt, is_param_alias, macro_at, names_of, submodule,
+    Found, Imports, MAX_STEPS, Symbols, TypeAt, idents_of, is_param_alias, macro_at, names_of,
+    submodule,
 };
 
 /// A standard library trait that affects whether a value is duplicated or dropped.
@@ -90,14 +91,50 @@ pub fn impls_for_linear(program: &Program, symbols: &Symbols) -> Vec<TraitImpl> 
     found
 }
 
-/// The trait whose derive macro a path names. A trait of the program does not shadow a macro, so
-/// the path names it if its last segment does, or if a `use` resolves it to the standard trait.
-pub fn derived(path: &syn::Path, module: &str, symbols: &Symbols) -> Option<StdTrait> {
-    let names = names_of(path);
-    let by_name = names.last().and_then(|last| StdTrait::by_name(last));
-    by_name.or_else(|| {
-        let found = symbols.expand(&names, module);
-        found.iter().find_map(|found| of_std(&found.path))
+/// The standard traits that an attribute derives, by itself or under a `cfg_attr`. `found` returns
+/// what a path resolves to where the attribute is. A trait of the program does not shadow a macro,
+/// so a path names the derive macro of a trait if its last segment does, or if a `use` resolves it
+/// to the standard trait.
+pub fn derived_by(attr: &syn::Meta, found: &impl Fn(&[String]) -> Vec<Found>) -> Vec<StdTrait> {
+    type Metas = syn::punctuated::Punctuated<syn::Meta, syn::Token![,]>;
+    let syn::Meta::List(list) = attr else {
+        return Vec::new();
+    };
+    let is_derive = list.path.is_ident("derive");
+    if !is_derive && !list.path.is_ident("cfg_attr") {
+        return Vec::new();
+    }
+    // rustc reports what cannot be parsed.
+    let Ok(given) = list.parse_args_with(Metas::parse_terminated) else {
+        return Vec::new();
+    };
+    if is_derive {
+        let of_path = |one: &syn::Meta| {
+            let names = names_of(one.path());
+            let by_name = names.last().and_then(|last| StdTrait::by_name(last));
+            by_name.or_else(|| found(&names).iter().find_map(|found| of_std(&found.path)))
+        };
+        given.iter().filter_map(of_path).collect()
+    } else {
+        // The first argument of a `cfg_attr` is its predicate.
+        let given = given.iter().skip(1);
+        given.flat_map(|one| derived_by(one, found)).collect()
+    }
+}
+
+/// Whether the attributes of a type may give it an `impl Clone`: one derives it, or one of another
+/// crate names the trait, as `#[derivative(Clone)]` does. `found` as in [`derived_by`].
+pub fn may_derive_clone(
+    attrs: &[syn::Attribute],
+    found: &impl Fn(&[String]) -> Vec<Found>,
+) -> bool {
+    attrs.iter().any(|attr| {
+        let mut names = Vec::new();
+        if let syn::Meta::List(list) = &attr.meta {
+            idents_of(list.tokens.clone(), &mut names);
+        }
+        names.iter().any(|name| name == StdTrait::Clone.name())
+            || derived_by(&attr.meta, found).contains(&StdTrait::Clone)
     })
 }
 

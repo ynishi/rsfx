@@ -260,7 +260,7 @@ impl TypeDecl {
 }
 
 /// The type with its type parameters unknown: their names mean nothing outside the declaration.
-fn without_params(mut ty: Ty, params: &[String]) -> Ty {
+pub(crate) fn without_params(mut ty: Ty, params: &[String]) -> Ty {
     if let Home::Written(path) = &ty.home
         && let [name] = path.as_slice()
         && params.contains(name)

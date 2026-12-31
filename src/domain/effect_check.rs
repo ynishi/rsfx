@@ -23,7 +23,7 @@ use crate::domain::no_swallow::check_no_swallow;
 use crate::domain::no_wildcard_match::check_no_wildcard_match;
 use crate::domain::seal_fields::check_seal_fields;
 use crate::domain::symbols::{Home, Open, Placed, Symbols, Ty, names_of, submodule};
-use crate::domain::trait_impls::{StdTrait, TraitImpl, derived, impls_for_linear};
+use crate::domain::trait_impls::{StdTrait, TraitImpl, derived_by, impls_for_linear};
 use crate::domain::type_decls::TypeDecls;
 
 /// Verify effect containment, STM isolation, linear resource consumption (1-to-1), that a
@@ -618,9 +618,13 @@ fn check_linear_not_derived(
             Item::LinearStruct(decl, _) => {
                 // rustc reports a struct that cannot be parsed.
                 let read = syn::parse_str::<syn::ItemStruct>(&decl.raw_struct);
+                let found = |names: &[String]| symbols.expand(names, module);
                 let has_derive = read.is_ok_and(|read| {
-                    let mut attrs = read.attrs.iter();
-                    attrs.any(|attr| derives_copy(&attr.meta, module, symbols))
+                    let mut derived = read
+                        .attrs
+                        .iter()
+                        .flat_map(|attr| derived_by(&attr.meta, &found));
+                    derived.any(StdTrait::duplicates_value)
                 });
                 if has_derive {
                     let diagnostic = Diagnostic::new(
@@ -756,27 +760,6 @@ fn check_vacuous_contracts(placed: &Placed<'_>, diagnostics: &mut Vec<Diagnostic
             ),
             contract.span.line,
         ));
-    }
-}
-
-/// Whether an attribute derives `Clone` or `Copy`, by itself or under a `cfg_attr`.
-fn derives_copy(attr: &syn::Meta, module: &str, symbols: &Symbols) -> bool {
-    type Metas = syn::punctuated::Punctuated<syn::Meta, syn::Token![,]>;
-    let syn::Meta::List(list) = attr else {
-        return false;
-    };
-    let Ok(given) = list.parse_args_with(Metas::parse_terminated) else {
-        return false;
-    };
-    if list.path.is_ident("derive") {
-        given.iter().any(|one| {
-            let of = derived(one.path(), module, symbols);
-            of.is_some_and(StdTrait::duplicates_value)
-        })
-    } else {
-        // The first argument of a `cfg_attr` is its predicate.
-        let mut given = given.iter().skip(1);
-        list.path.is_ident("cfg_attr") && given.any(|one| derives_copy(one, module, symbols))
     }
 }
 

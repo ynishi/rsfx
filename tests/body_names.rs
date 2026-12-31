@@ -1200,6 +1200,669 @@ fn f() with {{}} {{ {body} }}"
     assert_all(&cases);
 }
 
+/// The declaration of a type whose clone allocates.
+const LABEL: &str = "#[derive(Clone)] struct Label { text: Option<Box<u8>> }";
+
+/// Declarations, and code of a `#[no_alloc]` function that clones a value of one of the types.
+struct Cloned {
+    name: &'static str,
+    is_accepted: bool,
+    items: &'static str,
+    code: &'static str,
+}
+
+const CLONED: &[Cloned] = &[
+    Cloned {
+        name: "made",
+        is_accepted: false,
+        items: LABEL,
+        code: "let l = Label { text: None }; let _o = l.clone();",
+    },
+    Cloned {
+        name: "by-path",
+        is_accepted: false,
+        items: LABEL,
+        code: "let l = Label { text: None }; let _o = Label::clone(&l);",
+    },
+    Cloned {
+        name: "as-value",
+        is_accepted: false,
+        items: LABEL,
+        code: "fn f(l: Option<&Label>) { let _o = l.map(Label::clone); } f(None);",
+    },
+    Cloned {
+        name: "without-heap",
+        is_accepted: true,
+        items: "#[derive(Clone)] struct Label { text: u8 }",
+        code: "let l = Label { text: 1 }; let _o = l.clone(); let _p = Label::clone(&l);",
+    },
+    Cloned {
+        name: "noted",
+        is_accepted: false,
+        items: LABEL,
+        code: "let l: Label = Label { text: None }; let _o = l.clone();",
+    },
+    Cloned {
+        name: "parameter",
+        is_accepted: false,
+        items: LABEL,
+        code: "fn f(l: &Label) { let _o = l.clone(); } f(&Label { text: None });",
+    },
+    Cloned {
+        name: "returned",
+        is_accepted: false,
+        items: LABEL,
+        code: "fn mk() -> Label { Label { text: None } } let _o = mk().clone();",
+    },
+    Cloned {
+        name: "tuple",
+        is_accepted: false,
+        items: "#[derive(Clone)] struct L(Option<Box<u8>>);",
+        code: "let l = L(None); let _o = l.clone();",
+    },
+    Cloned {
+        name: "unit",
+        is_accepted: true,
+        items: "#[derive(Clone)] struct L;",
+        code: "let l = L; let _o = l.clone();",
+    },
+    Cloned {
+        name: "enum-named",
+        is_accepted: false,
+        items: "#[derive(Clone)] enum E { A(u8), B { v: Option<Box<u8>> } }",
+        code: "let e = E::B { v: None }; let _o = e.clone(); let _ = E::A(1);",
+    },
+    Cloned {
+        name: "enum-tuple",
+        is_accepted: false,
+        items: "#[derive(Clone)] enum E { A(u8), B(Option<Box<u8>>) }",
+        code: "let e = E::A(1); let _o = e.clone(); let _ = E::B(None);",
+    },
+    Cloned {
+        name: "enum-unit",
+        is_accepted: false,
+        items: "#[derive(Clone)] enum E { A, B(Option<Box<u8>>) }",
+        code: "let e = E::A; let _o = e.clone(); let _ = E::B(None);",
+    },
+    Cloned {
+        name: "enum-by-glob",
+        is_accepted: false,
+        items: "#[derive(Clone)] enum E { A, B(Option<Box<u8>>) } use E::*;",
+        code: "let e = A; let _o = e.clone(); let _ = B(None);",
+    },
+    Cloned {
+        name: "enum-without-heap",
+        is_accepted: true,
+        items: "#[derive(Clone)] enum E { A, B(u8) }",
+        code: "let e = E::A; let _o = e.clone(); let _ = E::B(1);",
+    },
+    Cloned {
+        name: "generic",
+        is_accepted: false,
+        items: "#[derive(Clone)] struct W<T> { v: T }",
+        code: "fn f(w: &W<String>) { let _o = w.clone(); } let _ = f;",
+    },
+    Cloned {
+        name: "generic-without-heap",
+        is_accepted: true,
+        items: "#[derive(Clone)] struct W<T> { v: T }",
+        code: "fn f(w: &W<u8>) { let _o = w.clone(); } let _ = f;",
+    },
+    Cloned {
+        name: "generic-of-another",
+        is_accepted: false,
+        items: "#[derive(Clone)] struct W<T> { v: T } #[derive(Clone)] struct L(String);",
+        code: "fn f(w: &W<L>) { let _o = w.clone(); } let _ = f;",
+    },
+    // The type arguments decide what the fields are.
+    Cloned {
+        name: "generic-twice",
+        is_accepted: false,
+        items: "#[derive(Clone)] struct W<T> { v: T }",
+        code: "fn f(p: &(W<u8>, W<String>)) { let _o = p.clone(); } let _ = f;",
+    },
+    Cloned {
+        name: "generic-twice-without-heap",
+        is_accepted: true,
+        items: "#[derive(Clone)] struct W<T> { v: T }",
+        code: "fn f(p: &(W<u8>, W<u16>, W<u8>)) { let _o = p.clone(); } let _ = f;",
+    },
+    Cloned {
+        name: "nested",
+        is_accepted: false,
+        items: "#[derive(Clone)] struct L { v: Vec<u8> } #[derive(Clone)] struct Outer { l: L }",
+        code: "fn f(o: &Outer) { let _o = o.clone(); } let _ = f;",
+    },
+    Cloned {
+        name: "second-of-two",
+        is_accepted: false,
+        items: "#[derive(Clone)] struct A { n: u8 } #[derive(Clone)] struct B { s: String }",
+        code: "fn f(p: &(A, B)) { let _o = p.clone(); } let _ = f;",
+    },
+    Cloned {
+        name: "recursive",
+        is_accepted: false,
+        items: "#[derive(Clone)] struct N { next: Option<Box<N>> }",
+        code: "let n = N { next: None }; let _o = n.clone();",
+    },
+    Cloned {
+        name: "in-an-option",
+        is_accepted: false,
+        items: LABEL,
+        code: "let o = Some(Label { text: None }); let _o = o.clone();",
+    },
+    Cloned {
+        name: "in-an-array",
+        is_accepted: false,
+        items: LABEL,
+        code: "let o = [Label { text: None }]; let _o = o.clone();",
+    },
+    Cloned {
+        name: "option-cloned",
+        is_accepted: false,
+        items: LABEL,
+        code: "let l = Label { text: None }; let o = Some(&l); let _o = o.cloned();",
+    },
+    Cloned {
+        name: "shared",
+        is_accepted: true,
+        items: "#[derive(Clone)] struct L { s: std::rc::Rc<String> }",
+        code: "fn f(l: &L) { let _o = l.clone(); } let _ = f;",
+    },
+    Cloned {
+        name: "reference-in-it",
+        is_accepted: true,
+        items: "#[derive(Clone)] struct L<'a> { s: &'a String }",
+        code: "fn f(l: &L<'_>) { let _o = l.clone(); } let _ = f;",
+    },
+    Cloned {
+        name: "in-a-mod",
+        is_accepted: false,
+        items: "mod m { use std::string::String as S; #[derive(Clone)] pub struct L { pub s: S } }",
+        code: "fn f(l: &m::L) { let _o = l.clone(); } let _ = f;",
+    },
+    Cloned {
+        name: "by-an-alias",
+        is_accepted: false,
+        items: "#[derive(Clone)] struct Label { text: Option<Box<u8>> } type A = Label;",
+        code: "let l = A { text: None }; let _o = l.clone();",
+    },
+    Cloned {
+        name: "self-made",
+        is_accepted: false,
+        items: LABEL,
+        code: "impl Label { fn f() { let l = Self { text: None }; let _o = l.clone(); } } Label::f();",
+    },
+    Cloned {
+        name: "self-variant",
+        is_accepted: false,
+        items: "#[derive(Clone)] enum E { A, B(Option<Box<u8>>) }",
+        code: "impl E { fn f() { let e = Self::A; let _o = e.clone(); let _ = Self::B(None); } } E::f();",
+    },
+    Cloned {
+        name: "self-in-a-signature",
+        is_accepted: false,
+        items: LABEL,
+        code: "impl Label { fn f(l: &Self) { let _o = l.clone(); } } Label::f(&Label { text: None });",
+    },
+    Cloned {
+        name: "self-by-path",
+        is_accepted: false,
+        items: LABEL,
+        code: "impl Label { fn f(&self) { let _o = Self::clone(self); } } Label { text: None }.f();",
+    },
+    Cloned {
+        name: "derived-by-path",
+        is_accepted: false,
+        items: "#[derive(std::clone::Clone)] struct L { s: String }",
+        code: "fn f(l: &L) { let _o = l.clone(); } let _ = f;",
+    },
+    Cloned {
+        name: "derived-by-a-use",
+        is_accepted: false,
+        items: "use std::clone::Clone as C; #[derive(C)] struct L { s: String }",
+        code: "fn f(l: &L) { let _o = l.clone(); } let _ = f;",
+    },
+    Cloned {
+        name: "derived-under-a-cfg-attr",
+        is_accepted: false,
+        items: "#[cfg_attr(all(), derive(Clone))] struct L { s: String }",
+        code: "fn f(l: &L) { let _o = l.clone(); } let _ = f;",
+    },
+    // `L` is not `Clone`, so this copies the reference.
+    Cloned {
+        name: "reference-to-one-without-clone",
+        is_accepted: true,
+        items: "#[derive(Debug)] struct L { s: String }",
+        code: "fn f(l: &L) { let _o = l.clone(); } let _ = f;",
+    },
+    // A constructor that is not called is a function.
+    Cloned {
+        name: "constructor",
+        is_accepted: true,
+        items: "#[derive(Clone)] struct L(String);",
+        code: "let mk = L; let _o = mk.clone();",
+    },
+    Cloned {
+        name: "constructor-that-is-called",
+        is_accepted: false,
+        items: "#[derive(Clone)] struct L(String);",
+        code: "fn f(s: Option<String>) { let l = s.map(L); let _o = l.clone(); } let _ = f;",
+    },
+];
+
+/// Where a type is declared changes neither whether its clone allocates nor what the message says.
+#[test]
+fn a_clone_allocates_alike_for_a_type_of_a_body_and_of_a_module() {
+    let mut problems = Vec::new();
+    for case in CLONED {
+        let Cloned {
+            name, items, code, ..
+        } = case;
+        let hot = |body: &str| format!("#[no_alloc]\nfn hot() {{ {body} }}\nfn main() {{}}\n");
+        let in_module = format!("{items}\n{}", hot(code));
+        let in_body = hot(&format!("{items} {code}"));
+        let expected: &[&str] = if case.is_accepted { &[] } else { &["E0404"] };
+        let mut messages = Vec::new();
+        for (place, src) in [("module", in_module), ("body", in_body)] {
+            let (ok, output, codes) = check(&format!("clone-{name}-{place}"), &src);
+            if ok != case.is_accepted || codes != expected {
+                problems.push(format!(
+                    "{name} in a {place}: {expected:?}\n{src}\n{output}"
+                ));
+            }
+            let errors = output.lines().filter(|line| line.starts_with("error["));
+            // After the place.
+            let texts = errors.filter_map(|line| line.split_once(": "));
+            let texts: Vec<String> = texts.map(|(_, text)| text.to_string()).collect();
+            messages.push(texts);
+        }
+        if messages[0] != messages[1] {
+            problems.push(format!("{name}: {messages:#?}"));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn the_message_of_a_clone_names_the_field_that_allocates() {
+    let cases = [
+        (
+            "field",
+            format!("{LABEL} let l = Label {{ text: None }}; let _o = l.clone();"),
+            "`.clone()` of `Label.text: Box<u8>`",
+        ),
+        (
+            "variant",
+            "#[derive(Clone)] enum E { A, B(Option<Box<u8>>) } let e = E::A; let _o = e.clone(); let _ = E::B(None);"
+                .to_string(),
+            "`.clone()` of `E::B.0: Box<u8>`",
+        ),
+        (
+            "type-of-the-body",
+            "#[derive(Clone)] struct L; #[derive(Clone)] struct Outer { all: Vec<L> } fn f(o: &Outer) { let _o = o.clone(); } let _ = f;"
+                .to_string(),
+            "`.clone()` of `Outer.all: Vec<L>`",
+        ),
+    ];
+    for (name, body, expected) in cases {
+        let src = format!("#[no_alloc] fn hot() {{ {body} }}\nfn main() {{}}\n");
+        let (_, output, codes) = check(&format!("clone-message-{name}"), &src);
+        assert_eq!(codes, ["E0404"], "{name}: {output}");
+        assert!(output.contains(expected), "{name}: {output}");
+    }
+}
+
+/// A clone is that of the very type of the value, with the `impl` that the body has for it.
+#[test]
+fn a_clone_in_a_body_is_that_of_the_type_of_the_value() {
+    let plain = "#[derive(Clone)] struct Label { text: u8 }";
+    let heap = "#[derive(Clone)] struct Label { text: String }";
+    let hot = |module: &str, body: &str| format!("{module}\n#[no_alloc] fn hot() {{ {body} }}");
+    let row = "struct Row { s: Option<Box<u8>> }";
+    let of_row = "impl Clone for Row { fn clone(&self) -> Self { Row { s: None } } }";
+    let cloning = "macro_rules! one { () => {{ #[derive(Clone)] struct L(u8); fn f(l: &L) { let _o = l.clone(); } let _ = f; }}; }";
+    let holding = "macro_rules! two { () => {{ #[derive(Clone)] struct L(String); fn f(_: &L) {} let _ = f; }}; }";
+    let both = "macro_rules! two { () => {{ #[derive(Clone)] struct L(String); fn f(l: &L) { let _o = l.clone(); } let _ = f; }}; }";
+    let mk = "macro_rules! mk { ($t:ty, $e:expr) => {{ #[derive(Clone)] struct Label { text: $t } let l = Label { text: $e }; let _o = l.clone(); }}; }";
+    let cases = [
+        (
+            "clone-beside-one-of-the-module",
+            None,
+            hot(
+                heap,
+                &format!("{plain} let l = Label {{ text: 1 }}; let _o = l.clone();"),
+            ),
+        ),
+        (
+            "clone-beside-one-of-the-module-without-heap",
+            E0404,
+            hot(
+                plain,
+                &format!("{LABEL} let l = Label {{ text: None }}; let _o = l.clone();"),
+            ),
+        ),
+        (
+            "clone-beside-one-of-another-block",
+            None,
+            hot(
+                "",
+                &format!(
+                    "{{ {LABEL} let _ = Label {{ text: None }}; }} {{ {plain} let l = Label {{ text: 1 }}; let _o = l.clone(); }}"
+                ),
+            ),
+        ),
+        (
+            "clone-beside-one-of-another-block-without-heap",
+            E0404,
+            hot(
+                "",
+                &format!(
+                    "{{ {LABEL} let l = Label {{ text: None }}; let _o = l.clone(); }} {{ {plain} let _ = Label {{ text: 1 }}; }}"
+                ),
+            ),
+        ),
+        (
+            "clone-out-of-its-block",
+            E0404,
+            hot(
+                "",
+                &format!("let l = {{ {LABEL} Label {{ text: None }} }}; let _o = l.clone();"),
+            ),
+        ),
+        (
+            "clone-with-a-type-named-as-one-of-std",
+            None,
+            hot(
+                "",
+                "#[derive(Clone)] struct String(u8); #[derive(Clone)] struct L { s: String } let l = L { s: String(1) }; let _o = l.clone();",
+            ),
+        ),
+        (
+            "clone-with-a-field-of-the-module",
+            E0404,
+            hot(
+                heap,
+                "#[derive(Clone)] struct Outer { l: Label } fn f(o: &Outer) { let _o = o.clone(); } let _ = f;",
+            ),
+        ),
+        (
+            "clone-in-a-type-of-the-module",
+            E0404,
+            hot(
+                "#[derive(Clone)] struct W<T> { v: T }",
+                &format!("{LABEL} fn f(w: &W<Label>) {{ let _o = w.clone(); }} let _ = f;"),
+            ),
+        ),
+        (
+            "clone-of-itself-in-a-field",
+            E0404,
+            hot(
+                "",
+                "#[derive(Clone)] struct N { next: Option<Box<Self>> } let n = N { next: None }; let _o = n.clone();",
+            ),
+        ),
+        // A type parameter is no type of its name.
+        (
+            "clone-with-a-parameter-named-as-a-type",
+            None,
+            hot(
+                "#[derive(Clone)] struct T { v: String }",
+                "#[derive(Clone)] struct W<T> { v: T } impl<T: Clone> W<T> { fn f(&self) { let _o = Self::clone(self); } } fn f(w: &W<u8>) { let _o = w.clone(); } let _ = f;",
+            ),
+        ),
+        (
+            "clone-with-an-associated-type-named-as-a-type",
+            None,
+            hot(
+                "#[derive(Clone)] struct Item { v: String }",
+                "#[derive(Clone)] struct W<T: Iterator> { v: Option<T::Item> } fn f(w: &W<std::ops::Range<u8>>) { let _o = w.clone(); } let _ = f;",
+            ),
+        ),
+        // It is not known which type of the body it is.
+        (
+            "clone-by-an-alias-of-a-reference",
+            None,
+            hot(
+                "",
+                &format!(
+                    "{LABEL} type R<'a> = &'a Label; fn f(l: R<'_>) {{ let _o = l.clone(); }} let _ = f;"
+                ),
+            ),
+        ),
+        (
+            "clone-written",
+            None,
+            hot(
+                "",
+                &format!(
+                    "{row} {of_row} let l = Row {{ s: None }}; let _o = l.clone(); let _p = Row::clone(&l);"
+                ),
+            ),
+        ),
+        (
+            "clone-written-in-a-field",
+            None,
+            hot(
+                "",
+                &format!(
+                    "{row} {of_row} #[derive(Clone)] struct O {{ l: Row }} let o = O {{ l: Row {{ s: None }} }}; let _o = o.clone();"
+                ),
+            ),
+        ),
+        (
+            "clone-written-that-allocates",
+            E0404,
+            hot(
+                "",
+                "struct L { s: u8 } impl Clone for L { fn clone(&self) -> Self { let _ = vec![1]; L { s: 1 } } } let l = L { s: 1 }; let _o = l.clone();",
+            ),
+        ),
+        (
+            "clone-written-for-a-type-of-the-module",
+            None,
+            hot(
+                row,
+                &format!("{of_row} let l = Row {{ s: None }}; let _o = l.clone();"),
+            ),
+        ),
+        (
+            "clone-written-for-a-type-of-the-module-by-path",
+            None,
+            hot(
+                row,
+                &format!("{of_row} let l = Row {{ s: None }}; let _o = Row::clone(&l);"),
+            ),
+        ),
+        (
+            "clone-written-in-the-module",
+            E0404,
+            hot(
+                "struct Row(u8); impl Clone for Row { fn clone(&self) -> Self { let _ = vec![1]; Row(1) } }",
+                "#[derive(Clone)] struct O { l: Row } fn f(o: &O) { let _o = o.clone(); } let _ = f;",
+            ),
+        ),
+        // The two types have one name, at one position of the code of two macros.
+        (
+            "clone-in-two-pieces",
+            None,
+            hot(&format!("{cloning}\n{holding}"), "two!(); one!();"),
+        ),
+        (
+            "clone-in-two-pieces-that-allocates",
+            E0404,
+            hot(&format!("{cloning}\n{both}"), "one!(); two!();"),
+        ),
+        (
+            "clone-in-one-macro-with-two-types",
+            None,
+            hot(mk, "mk!(u8, 1); mk!(u16, 1);"),
+        ),
+        (
+            "clone-in-one-macro-with-two-types-that-allocates",
+            E0404,
+            hot(mk, "mk!(u8, 1); mk!(Option<Box<u8>>, None);"),
+        ),
+        (
+            "clone-in-the-arguments-of-a-macro",
+            E0404,
+            hot(
+                "macro_rules! id { ($e:expr) => { $e }; }",
+                &format!("{LABEL} let l = Label {{ text: None }}; id!(l.clone());"),
+            ),
+        ),
+    ];
+    let cases: Vec<(&str, Option<&str>, &str)> = cases
+        .iter()
+        .map(|(name, refused, src)| (*name, *refused, src.as_str()))
+        .collect();
+    assert_all(&cases);
+}
+
+/// A type of a module that does not derive `Clone` may still have it, or lead to that of another
+/// type.
+#[test]
+fn a_clone_through_a_type_of_a_module_that_derives_none_is_found() {
+    let written = |of: &str| {
+        format!("impl Clone for {of} {{ fn clone(&self) -> Self {{ L(self.0.to_vec()) }} }}")
+    };
+    let (of_alias, of_type) = (written("R"), written("L"));
+    let by_reference = "fn hot(l: &L) { let _o = l.clone(); }";
+    let deref = "impl std::ops::Deref for L { type Target = Vec<u8>; fn deref(&self) -> &Vec<u8> { &self.0 } }";
+    let cases = [
+        (
+            "clone-by-an-alias-of-the-module",
+            E0404,
+            format!("struct L(Vec<u8>); type R = L; {of_alias}\n#[no_alloc] {by_reference}"),
+        ),
+        (
+            "clone-in-a-constant",
+            E0404,
+            format!(
+                "struct L(Vec<u8>); const _: () = {{ {of_type} }};\n#[no_alloc] {by_reference}"
+            ),
+        ),
+        (
+            "clone-by-a-renamed-type-in-a-constant",
+            E0404,
+            format!(
+                "struct L(Vec<u8>); const _: () = {{ use L as R; {of_alias} }};\n#[no_alloc] {by_reference}"
+            ),
+        ),
+        (
+            "clone-by-two-names-in-a-body",
+            E0404,
+            format!(
+                "struct L(Vec<u8>); fn g() {{ use L as Q; type R = Q; {of_alias} }}\n#[no_alloc] {by_reference}"
+            ),
+        ),
+        (
+            "clone-by-a-renamed-trait-in-a-body",
+            E0404,
+            format!(
+                "struct L(Vec<u8>); fn g() {{ use std::clone::Clone as C; {} }}\n#[no_alloc] {by_reference}",
+                of_type.replace("impl Clone", "impl C")
+            ),
+        ),
+        (
+            "clone-in-a-macro-that-a-body-calls",
+            E0404,
+            format!(
+                "struct L(Vec<u8>); macro_rules! imp {{ ($t:ident) => {{ {} }}; }} fn g() {{ imp!(L); }}\n#[no_alloc] {by_reference}",
+                written("$t")
+            ),
+        ),
+        (
+            "clone-in-the-arguments-of-a-macro-that-a-body-calls",
+            E0404,
+            format!(
+                "struct L(Vec<u8>); macro_rules! id {{ ($($t:tt)*) => {{ $($t)* }}; }} fn g() {{ id! {{ {of_type} }} }}\n#[no_alloc] {by_reference}"
+            ),
+        ),
+        (
+            "clone-of-another-type-by-an-alias",
+            None,
+            format!(
+                "struct L(Vec<u8>); struct M(Vec<u8>); fn g() {{ type R = M; {} }}\n#[no_alloc] {by_reference}",
+                of_alias.replace("L(", "M(")
+            ),
+        ),
+        (
+            "clone-behind-a-deref",
+            E0404,
+            format!(
+                "struct L(Vec<u8>); {deref}\n#[no_alloc] fn hot(l: L) {{ let _o = l.clone(); }}"
+            ),
+        ),
+        (
+            "clone-of-a-reference-beside-a-deref",
+            None,
+            format!("struct L(Vec<u8>); {deref}\n#[no_alloc] {by_reference}"),
+        ),
+    ];
+    let cases: Vec<(&str, Option<&str>, &str)> = cases
+        .iter()
+        .map(|(name, refused, src)| (*name, *refused, src.as_str()))
+        .collect();
+    assert_all(&cases);
+}
+
+/// `.clone()` on an owned value of a type without `Clone` is that of its `Deref` target.
+#[test]
+fn a_clone_behind_a_deref_is_found_alike_in_a_body_and_in_a_module() {
+    let deref = |name: &str, to: &str| {
+        format!(
+            "struct {name}({to}); impl std::ops::Deref for {name} {{ type Target = {to}; fn deref(&self) -> &{to} {{ &self.0 }} }}"
+        )
+    };
+    let to_heap = deref("L", "Vec<u8>");
+    let cases = [
+        ("owned", E0404, to_heap.clone(), "l: L"),
+        ("reference", None, to_heap.clone(), "l: &L"),
+        (
+            "twice",
+            E0404,
+            format!("{to_heap} {}", deref("N", "L")),
+            "l: N",
+        ),
+        ("no-heap", None, deref("L", "std::rc::Rc<u8>"), "l: L"),
+    ];
+    let mut problems = Vec::new();
+    for (name, refused, items, param) in cases {
+        let code = format!("fn hot({param}) {{ let _o = l.clone(); }}");
+        let in_module = format!("{items}\n#[no_alloc] {code}\nfn main() {{}}\n");
+        let in_body = format!("#[no_alloc] fn outer() {{ {items} {code} }}\nfn main() {{}}\n");
+        for (place, src) in [("module", in_module), ("body", in_body)] {
+            problems.extend(problem(
+                &format!("deref-clone-{name}-{place}"),
+                &src,
+                refused,
+            ));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// What a body and its contract declare are apart, also at one position of the two texts.
+#[test]
+fn a_clone_in_a_contract_is_not_that_of_a_type_of_the_body() {
+    let mut problems = Vec::new();
+    for at in 0..8 {
+        let pad = " ".repeat(at);
+        for (name, of_contract, refused) in [("plain", "u8", None), ("heap", "Vec<u8>", E0404)] {
+            let src = format!(
+                "#[no_alloc] fn hot(n: u8) -> u8 requires ({{ #[derive(Clone)] struct L({of_contract}); fn g(l: &L) -> bool {{ let _o = l.clone(); true }} let _ = g; n > 0 }}) {{{pad}#[derive(Clone)] struct L(String); fn g(_: &L) {{}} let _ = g; n }}\nfn main() {{}}\n"
+            );
+            problems.extend(problem(
+                &format!("clone-contract-{name}-{at}"),
+                &src,
+                refused,
+            ));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
 /// A type annotation adds nothing to an expression that makes a value.
 #[test]
 fn a_made_value_is_checked_as_with_an_annotation() {

@@ -108,4 +108,6 @@ A call of a function that allocates is also rejected, however deep in the call c
 error[E0404] main.rsfx:2: function `a` is marked `#[no_alloc]` and cannot call `super::slow`, which allocates: `slow` -> `vec!` (main.rsfx:3)
 ```
 
+Cloning a value whose type derives `Clone` counts as an allocation if cloning one of its fields allocates, also for a type declared in a function body.
+
 `rsfx` does not analyze the handler behind an effect, a closure passed as an argument, or an operator, and for other crates it recognizes only the common names of allocating functions.

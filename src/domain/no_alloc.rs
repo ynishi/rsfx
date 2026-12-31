@@ -20,6 +20,10 @@
 //!                         Provided  --> a default method of a trait of a module, or a member of an
 //!                                       `impl<T> Trait for T`
 //!                         Unknown   --> as if the type were not known
+//!   a clone, of a type of the body or of a module
+//!           `clone` is written      --> that function, as above
+//!                   is derived      --> the clone of each field
+//!                   is neither      --> nothing: it copies a reference
 //!   a macro that the program does not define
 //!                                   --> `vec!` and `format!` allocate
 //! ```
@@ -34,8 +38,8 @@ use crate::domain::ast::{Attr, ContractKind, Diagnostic, Effect, FnDecl, Program
 use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
 use crate::domain::macro_code::{
-    CodeReader, Context, Environment, Lines, Member, Members, NameVisitor, Place, Site, is_punct,
-    written,
+    CodeReader, Context, Environment, Lines, MAX_DEREFS, Member, Members, NameVisitor, Place, Site,
+    is_punct, is_same_type, written,
 };
 use crate::domain::rule_scope::RuleScope;
 use crate::domain::scopes::{LocalItem, Resolved, Scopes};
@@ -421,12 +425,13 @@ impl Bodies<'_> {
     }
 
     /// Returns the allocation that a clone of a value of this type performs: the type itself, or a
-    /// field that contains an allocating type. The `clone` methods of the program that the clone
-    /// calls are added to `calls`.
+    /// field that contains an allocating type. The `clone` methods of the modules that the clone
+    /// calls are added to `calls`. `seen` has the types of the program whose fields were read.
     fn clone_allocation(
         &self,
         ty: &Ty,
-        seen: &mut BTreeSet<String>,
+        members: &Members,
+        seen: &mut Vec<Ty>,
         calls: &mut Vec<usize>,
     ) -> Option<String> {
         // Cloning a reference copies the reference only.
@@ -434,40 +439,126 @@ impl Bodies<'_> {
             return None;
         }
         let name = ty.name.as_str();
-        if !self.symbols.types.contains(name) {
+        if !ty.is_local() && !self.symbols.types.contains(name) {
             return if ty.is_wrapper() || ty.is_tuple() || name == ARRAY {
                 ty.args
                     .iter()
-                    .find_map(|ty| self.clone_allocation(ty, seen, calls))
+                    .find_map(|ty| self.clone_allocation(ty, members, seen, calls))
             } else {
                 owns_heap(name).then(|| ty.to_string())
             };
         }
-        let own = self.returns.own_methods("clone", name);
-        if !own.is_empty() {
-            calls.extend(own);
+        match self.written_clone(ty, members) {
+            Member::InBody => return None,
+            Member::Provided(clones) => {
+                calls.extend(clones);
+                return None;
+            }
+            Member::Unknown => {}
+        }
+        if !is_to_read(seen, ty) {
             return None;
         }
-        // `#[derive(Clone)]`
-        if !seen.insert(name.to_string()) {
-            return None;
+        seen.push(ty.clone());
+        let fields = match ty.is_local() {
+            true => members.cloned_fields(ty),
+            false => self.fields_of_module_type(ty),
+        };
+        fields.into_iter().find_map(|(shown, ty)| {
+            let found = self.clone_allocation(&ty, members, seen, calls)?;
+            Some(format!("{shown}: {found}"))
+        })
+    }
+
+    /// The `clone` that the program writes for this type of it (`Unknown`: none, so the type
+    /// derives it, or has none).
+    fn written_clone(&self, ty: &Ty, members: &Members) -> Member<Vec<usize>> {
+        // Its code is analyzed where it is written.
+        if members.declares_method(&ty.home, "clone") {
+            return Member::InBody;
         }
-        let variants = self
-            .symbols
-            .variants_with_linearity(ty)
-            .into_iter()
-            .flatten()
-            .map(|(variant, _)| format!("{name}::{variant}"));
-        for owner in std::iter::once(name.to_string()).chain(variants) {
+        if !ty.is_local() {
+            let own = self.returns.own_methods("clone", &ty.name);
+            return match own.is_empty() {
+                true => Member::Unknown,
+                false => Member::Provided(own),
+            };
+        }
+        match ty.home {
+            Home::Body { .. } => self.returns.member(members, ty, "clone", true),
+            // It is not known which type of the body it is.
+            _ => Member::Unknown,
+        }
+    }
+
+    /// The fields of a type of a module, of all variants for an `enum`: each as shown in a message,
+    /// with its type in a value of the type `ty`.
+    fn fields_of_module_type(&self, ty: &Ty) -> Vec<(String, Ty)> {
+        let name = &ty.name;
+        let variants = self.symbols.variants_with_linearity(ty);
+        let variants = variants.into_iter().flatten();
+        let variants = variants.map(|(variant, _)| format!("{name}::{variant}"));
+        let mut all = Vec::new();
+        for owner in std::iter::once(name.clone()).chain(variants) {
             for field in self.symbols.fields_of(&owner) {
                 let ty = self.symbols.full_field(&owner, field, Some(ty));
-                if let Some(found) = ty.and_then(|ty| self.clone_allocation(&ty, seen, calls)) {
-                    return Some(format!("{owner}.{field}: {found}"));
-                }
+                all.extend(ty.map(|ty| (format!("{owner}.{field}"), ty)));
             }
         }
-        None
+        all
     }
+
+    /// The type whose `clone` `.clone()` calls on a value of this type: that of the `Deref` target
+    /// for an owned value of a type of the body that has none.
+    fn cloned_by_method(&self, ty: &Ty, members: &Members) -> Ty {
+        let mut ty = ty.clone();
+        for _ in 0..MAX_DEREFS {
+            let has_clone = || {
+                members.derives_clone(&ty)
+                    || !matches!(self.written_clone(&ty, members), Member::Unknown)
+            };
+            if ty.by_ref || !matches!(ty.home, Home::Body { .. }) || has_clone() {
+                break;
+            }
+            let Some(target) = members.target_of(&ty) else {
+                break;
+            };
+            ty = target;
+        }
+        ty
+    }
+
+    /// Whether `.clone()` on a value of this type copies a reference, because it is one to a type
+    /// of a module that has no `clone`. On an owned value of such a type, the method is that of its
+    /// `Deref` target.
+    fn copies_reference(&self, ty: &Ty) -> bool {
+        ty.by_ref
+            && self.symbols.types.contains(&ty.name)
+            && !self.symbols.may_be_clone(&ty.name)
+            && self.returns.own_methods("clone", &ty.name).is_empty()
+            && self.returns.provided("clone").is_empty()
+    }
+}
+
+/// The maximum number of parts, of all types together, for which one declaration is read with
+/// further type arguments: in a type such as `struct W<T>(Option<W<(T, T)>>)`, which rustc rejects,
+/// they grow without an end.
+const MAX_PARTS: usize = 256;
+
+/// Whether the fields of a type are still to be read: once for each list of type arguments, since
+/// these decide what the fields are.
+fn is_to_read(seen: &[Ty], ty: &Ty) -> bool {
+    let of_declaration = seen
+        .iter()
+        .filter(|one| one.name == ty.name && one.home == ty.home);
+    let held: Vec<&Ty> = of_declaration.collect();
+    let parts = held.iter().map(|one| parts_of(one)).sum::<usize>() + parts_of(ty);
+    held.is_empty() || (parts <= MAX_PARTS && !held.iter().any(|one| is_same_type(one, ty)))
+}
+
+/// The number of types that a type is written with.
+fn parts_of(ty: &Ty) -> usize {
+    1 + ty.args.iter().map(parts_of).sum::<usize>()
 }
 
 /// The body of a function as a syntax tree: nothing if it cannot be parsed, which is reported
@@ -560,6 +651,9 @@ impl NameVisitor for Allocations<'_> {
                         is_receiver_known: true,
                     },
                 ),
+                Member::Unknown if last == "clone" => {
+                    self.clone_of(&ty, context.members, shown, site);
+                }
                 Member::Unknown if method_allocates(last) => {
                     self.record_allocation(shown, site);
                 }
@@ -583,7 +677,7 @@ impl NameVisitor for Allocations<'_> {
         } else if let Some((ty, of)) = of_type {
             let ty = Ty::named(ty).at(Home::Written(of.to_vec()));
             let ty = context.scopes.resolve_type(ty, context.owner);
-            self.clone_of(&ty, shown, site);
+            self.clone_of(&ty, context.members, shown, site);
         } else if found.iter().any(|found| self.allocates(found)) {
             self.record_allocation(shown, site);
         }
@@ -595,8 +689,15 @@ impl NameVisitor for Allocations<'_> {
         if let Some(known) = &ty {
             // `Option::cloned` clones the referent of its payload.
             let inside = known.payload().filter(|_| name == "cloned");
-            if name == "clone" || inside.is_some() {
-                self.clone_of(inside.as_ref().unwrap_or(known), shown, site);
+            if name == "clone" {
+                let cloned = self.bodies.cloned_by_method(known, members);
+                if !self.bodies.copies_reference(&cloned) {
+                    self.clone_of(&cloned, members, shown, site);
+                }
+                return;
+            }
+            if let Some(inside) = inside {
+                self.clone_of(&inside, members, shown, site);
                 return;
             }
         }
@@ -658,12 +759,13 @@ impl Allocations<'_> {
     }
 
     /// Records the allocation or the calls of a clone, which depend only on the type.
-    fn clone_of(&mut self, ty: &Ty, shown: String, site: Site) {
+    fn clone_of(&mut self, ty: &Ty, members: &Members, shown: String, site: Site) {
         let mut clones = Vec::new();
-        if let Some(allocation) =
-            self.bodies
-                .clone_allocation(&ty.clone().owned(), &mut BTreeSet::new(), &mut clones)
-        {
+        let ty = ty.clone().owned();
+        let allocation = self
+            .bodies
+            .clone_allocation(&ty, members, &mut Vec::new(), &mut clones);
+        if let Some(allocation) = allocation {
             self.record_allocation(format!("{shown}` of `{allocation}"), site);
         } else if !clones.is_empty() {
             let call = Call {
@@ -1289,6 +1391,33 @@ fn hot(key: &Key, row: &Row, names: &[Name], at: At) {
                 let diags = check_effects(&parse_program(&src).unwrap());
                 let codes: Vec<String> = diags.iter().map(|d| d.code.to_string()).collect();
                 assert_eq!(codes, ["E0404"], "{diags:?}");
+            }
+        }
+    }
+
+    /// Checked without rustc, which rejects each of these programs: the types never end, or the
+    /// crate of the attribute is missing.
+    #[test]
+    fn the_clone_of_a_type_that_rustc_rejects_here_is_analyzed_too() {
+        let grows = "#[derive(Clone)] struct W<T> { v: T, next: Option<W<(T, T)>> }";
+        let in_turn = "#[derive(Clone)] struct W<T>(T, Option<B<(T, u8)>>, Option<B<(u8, T)>>); #[derive(Clone)] struct B<T>(Option<W<(T, T, T)>>);";
+        let by_another = "#[derive(Derivative)] #[derivative(Clone)] struct W<T> { v: T }";
+        for (items, arg, expected) in [
+            (grows, "u8", &[][..]),
+            (grows, "String", &["E0404"]),
+            (in_turn, "u8", &[]),
+            (in_turn, "String", &["E0404"]),
+            (by_another, "u8", &[]),
+            (by_another, "String", &["E0404"]),
+        ] {
+            let code = format!("fn f(w: &W<{arg}>) {{ let _o = w.clone(); }}");
+            for src in [
+                format!("{items}\n#[no_alloc]\nfn t() {{ {code} }}"),
+                format!("#[no_alloc]\nfn t() {{ {items} {code} }}"),
+            ] {
+                let diags = check_effects(&parse_program(&src).unwrap());
+                let codes: Vec<String> = diags.iter().map(|d| d.code.to_string()).collect();
+                assert_eq!(codes, expected, "{src}\n{diags:?}");
             }
         }
     }

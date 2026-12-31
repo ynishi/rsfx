@@ -41,6 +41,7 @@ and this project adheres to
 - `#[seal_fields(..)]` now resolves the names in a body by block scope, so it finds uses that it missed before. A program that was accepted may now be rejected (`E0412`) if a `use` in another block imports a type of the same name, or if a pattern names the sealed struct by a `type` alias of the body or, in an `impl` in a body, by `Self` (which was the warning `W0405`) (#93).
 - A method called on a value of a type declared in a body that does not have it is now that of the `Deref` target of the type, also if the variable has a type annotation. A program that was accepted may now be rejected (`E0101`) if that method has an effect that the function does not declare (#93).
 - Two types of one name that the code of two macro calls in a body declares are now told apart. A program that was accepted may now be rejected (`E0404`) if a method of one of them allocates and the other one has a method of the same name that does not (#93).
+- `#[no_alloc]` now finds the allocation in the clone of a type that is declared in a function body, as for a type of a module. A program that was accepted may now be rejected (`E0404`) if such a type derives `Clone` and has a field whose clone allocates (`#[derive(Clone)] struct Label { text: Option<Box<u8>> }`), if it has no `Clone` and its `Deref` target has one that allocates, or if a value contains one generic type several times and only the clone of a later one allocates (`(W<u8>, W<String>)`) (#94).
 
 ### Fixed
 
@@ -59,6 +60,7 @@ and this project adheres to
 - The type of a value that a body makes of a type declared in it is now known without an annotation (`let s = S;`, `S { .. }`, `S(..)`, `E::V`), so a method of the value is no longer mistaken for one of the same name elsewhere that allocates (`E0404`), has an effect (`E0101`), or discards an error (`E0408`) (#93).
 - `#[seal_fields(..)]` no longer mistakes a type or a variant declared in a function body for a sealed struct of the same name, neither as an error (`E0412`) nor as a warning (`W0405`), and a `use` in a block no longer applies outside of that block (#93).
 - `#[no_wildcard_match]` now tells enums of the same name apart by their declaration. An enum of another crate, such as `std::cmp::Ordering`, is no longer mistaken for one of the program (`E0410`), nor is a `const` of a body for a variant, and the message lists the variants of the enum that the `match` is on. `#[allow_wildcard_match]` on a function that matches on an enum of its body is no longer reported as unnecessary (`W0404`) (#93).
+- `#[no_alloc]` now recognizes an `impl Clone` that a body has for a type of a module, and no longer rejects (`E0404`) a `.clone()` on a reference to a type of a module that does not implement `Clone`, which copies the reference (#94).
 
 ## [0.3.0] - 2026-12-29
 
