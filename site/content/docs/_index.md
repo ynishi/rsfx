@@ -1,5 +1,6 @@
 ---
 title: Documentation
+description: The guide to rsfx, its language concepts and its workflow.
 weight: 1
 ---
 
@@ -8,6 +9,7 @@ Welcome to the **rsfx** guide. Use these pages to learn the language concepts an
 **Begin here**
 
 - [Getting Started](getting-started): install `rsfx`, and run your first program.
+- [Changelog](https://github.com/ynishi/rsfx/blob/main/CHANGELOG.md): new features, and the changes to make when you upgrade.
 
 **Function signatures**
 
@@ -21,7 +23,7 @@ Welcome to the **rsfx** guide. Use these pages to learn the language concepts an
 
 **Testing and verification**
 
-- [Contracts & Testing](contracts-and-testing): `requires`, `ensures`, `old(..)`, `covers`, `rsfx test`, and `#[mock]`.
+- [Contracts & Testing](contracts-and-testing): `requires`, `ensures`, `old(..)`, `covers`, `rsfx test`, `#[generator]`, `rsfx mutate`, and `#[mock]`.
 - [Verification with Verus](verification): proofs for all inputs, and the code Verus does not cover.
 
 **In a real project**
