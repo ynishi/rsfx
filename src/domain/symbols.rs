@@ -24,7 +24,7 @@ use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::is_no_contract;
 use crate::domain::effect_names::declared_as;
 use crate::domain::macros::{
-    BodyCall, Configured, Definition, Expansion, MacroKind, Macros, NotExpanded, visibility_of,
+    BodyCall, BodyCalls, Configured, Definition, MacroKind, Macros, visibility_of,
 };
 use crate::domain::parser::parses_function;
 use crate::domain::scopes::{Namespace, Presence, TextId, Value};
@@ -621,6 +621,10 @@ pub struct PortStruct {
     pub is_generic: bool,
 }
 
+/// What determines the macro calls in the body of a function or in a contract: the text, its module,
+/// and [`Placed::unexpanded`].
+type BodyText = (String, String, Option<usize>);
+
 #[derive(Default)]
 pub struct Symbols {
     pub effects: BTreeMap<String, Effect>,
@@ -694,6 +698,8 @@ pub struct Symbols {
     /// segment.
     #[allow(clippy::type_complexity)]
     reach_cache: RefCell<HashMap<(String, Vec<String>, usize, String, Last), Reach>>,
+    /// The cache of [`Symbols::calls_of_code`], which each check asks for the same code.
+    calls_cache: RefCell<HashMap<BodyText, Rc<BodyCalls>>>,
     /// The items that each module declares and a path can name, by module and name, with where each
     /// is visible.
     items: HashMap<(String, String), SeenIn>,
@@ -3328,13 +3334,29 @@ impl Symbols {
         self.macros.kind_of(call, &BTreeSet::new())
     }
 
-    /// Calls [`Macros::code_of_call`].
-    pub fn code_of_call(
+    /// The macro calls in the body of a function, in the value of a `const` or a `static`, or in a
+    /// contract.
+    pub fn calls_of_code(&self, placed: &Placed<'_>) -> Rc<BodyCalls> {
+        let body = &placed.func.body;
+        let key = (body.clone(), placed.module.clone(), placed.unexpanded);
+        if let Some(known) = self.calls_cache.borrow().get(&key) {
+            return Rc::clone(known);
+        }
+        // A body that cannot be parsed is reported elsewhere.
+        let tokens = body.parse().unwrap_or_default();
+        let calls = Rc::new(self.calls_of_body(tokens, &placed.module, placed.unexpanded));
+        self.calls_cache.borrow_mut().insert(key, Rc::clone(&calls));
+        calls
+    }
+
+    /// Calls [`Macros::calls_of_body`].
+    pub fn calls_of_body(
         &self,
-        definition: &Rc<Definition>,
-        call: &BodyCall<'_>,
-    ) -> Result<Rc<Expansion>, NotExpanded> {
-        self.macros.code_of_call(definition, call)
+        tokens: TokenStream,
+        module: &str,
+        unexpanded: Option<usize>,
+    ) -> BodyCalls {
+        self.macros.calls_of_body(tokens, module, unexpanded)
     }
 
     /// Adds the effects that a path in the code or in the arguments of a macro may have, which is

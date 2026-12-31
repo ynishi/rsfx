@@ -37,6 +37,7 @@ use crate::domain::ast::{Attr, Diagnostic, Program};
 use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::{ReasonAttr, parse_reason_attr};
+use crate::domain::generated_items::CodeText;
 use crate::domain::leaving::{MacroExit, macro_exit};
 use crate::domain::macro_code::{Members, Method};
 use crate::domain::no_alloc::ProgramReturns;
@@ -137,7 +138,8 @@ pub fn scan_swallows(
         reading,
         symbols,
         members: LazyCell::new(|| {
-            Members::of_body(&body.block, Scopes::new(symbols, &placed.module))
+            let text = CodeText::of(placed, symbols);
+            Members::of_body(&body.block, Scopes::new(symbols, &placed.module, text))
         }),
         hits: Vec::new(),
     };

@@ -17,6 +17,7 @@ use syn::{Expr, Pat, Stmt};
 
 use crate::domain::ast::FnDecl;
 use crate::domain::body::{parse_body, take_blocks};
+use crate::domain::generated_items::CodeText;
 use crate::domain::macro_args::{Matches, macro_args, matches_args};
 use crate::domain::macros::Origin;
 use crate::domain::no_alloc::uses_and_names;
@@ -148,7 +149,7 @@ pub fn infer_types(placed: &Placed<'_>, symbols: &Symbols, returns: &dyn ReturnT
         owner: placed.owner_type(),
         params: type_params.map(|name| (name.clone(), 0)).collect(),
         bounds,
-        scopes: Scopes::new(symbols, &placed.module),
+        scopes: Scopes::new(symbols, &placed.module, CodeText::of(placed, symbols)),
         symbols,
         returns,
         within: None,
@@ -823,6 +824,7 @@ impl Inferrer<'_> {
                     match item {
                         syn::ImplItem::Fn(item) => this.function(&item.sig, &item.block),
                         syn::ImplItem::Const(item) => this.value(&item.expr),
+                        syn::ImplItem::Macro(item) => this.member_call(&item.mac),
                         _ => {}
                     }
                 }
@@ -843,6 +845,7 @@ impl Inferrer<'_> {
                                 this.value(value);
                             }
                         }
+                        syn::TraitItem::Macro(item) => this.member_call(&item.mac),
                         _ => {}
                     }
                 }
@@ -898,6 +901,13 @@ impl Inferrer<'_> {
             this.block(block);
         };
         self.detached(|this| this.generic(&sig.generics, read));
+    }
+
+    /// Reads a macro call in the place of a member of an `impl` or a trait in a body.
+    fn member_call(&mut self, call: &syn::Macro) {
+        self.detached(|this| {
+            this.macro_call(call);
+        });
     }
 
     /// Reads the value of a `const` or a `static` in a body.

@@ -45,6 +45,7 @@ and this project adheres to
 - `#[no_alloc]` now finds the allocation in the clone of a type that is declared in a function body, as for a type of a module. A program that was accepted may now be rejected (`E0404`) if such a type derives `Clone` and has a field whose clone allocates (`#[derive(Clone)] struct Label { text: Option<Box<u8>> }`), if it has no `Clone` and its `Deref` target has one that allocates, or if a value contains one generic type several times and only the clone of a later one allocates (`(W<u8>, W<String>)`) (#94).
 - The type arguments that a `type` alias in a body gives (`type L<T> = W<u8, T>;`, `type O = Option<String>;`) are now those of the type behind it. A program that was accepted may now be rejected (`E0404`) if the clone of such a type allocates (#94).
 - `#[require_contracts]` now also applies to a public `extern "C"` function or method, which cannot have a contract. A program that was accepted may now be rejected (`E0403`): add `#[no_contract = "<reason>"]`, which such a function now accepts (#90).
+- `Self` in an `extern "C"` method now refers to the type of its `impl`. A program that was accepted may now be rejected (`E0101`) if such a method calls a function that has an effect through it (`Self::say()`), as in any other method (#90).
 - `#[owns(..)]` now finds the construction of an owned type in all the code of the program. A program that was accepted may now be rejected (`E0405`) if it constructs one outside the module
   - in an `impl` of a trait, a default method, an `extern "C"` function, a contract, the value of a `const` or a `static`, or an expression in a type,
   - in an expression that `rsfx` did not read, such as a tuple, an array, a `loop`, an `unsafe` block or the arguments of `vec!`,
@@ -52,6 +53,14 @@ and this project adheres to
   - as a unit struct, as any variant of an owned enum (`Status::Open`), or by a constructor that is passed on as a function (`.map(Line)`).
 
   Call a function of the module instead (#90).
+- The items that a call of a `macro_rules!` in a function body or in a contract generates are now in scope around the call, as if they were written there: in the whole block, or in the `mod`, the `impl`, the trait or the `extern` block in the body that has the call. A program that was accepted may now be rejected
+  - if it calls a function of a generated `extern` block, or uses a generated `static mut` or `thread_local!` (`E0101`),
+  - if a generated `use` or `type` leads to an item that has an effect (`E0101`), allocates (`E0404`) or is an owned type (`E0405`),
+  - if it discards the `Result` that a generated function returns (`E0408`), or hides variants of a generated `enum` behind a wildcard arm (`E0410`), or
+  - if a member or an item that a call in an `impl`, a trait or a `mod` in the body generates has an effect (`E0101`), which was not checked.
+
+  Declare the effect, or change the code as if it were written without the macro (#88).
+- `W0408` now also warns about a call in a function body or in a contract that `rsfx` cannot expand, if it may generate an item: what uses that item is not checked (#88).
 
 ### Fixed
 
@@ -74,6 +83,8 @@ and this project adheres to
 - A type parameter (`fn f<T>(t: &T)`) is no longer mistaken for a type of the same name in the module, whose clone may allocate (`E0404`) (#94).
 - `#[no_alloc]` no longer mistakes a trait that a type or a trait of a body names for another trait of the same name: neither `std::iter::Iterator` for an `Iterator` of the program, nor `b::Mk` for `a::Mk` (`E0404`) (#93).
 - `#[owns(..)]` no longer mistakes a type for an owned type because it has the same name (`E0405`, `E0406`), nor a function of the type, such as `Item::new(1)`, for its construction (`E0405`) (#90).
+- An item that a call of a `macro_rules!` in a function body generates now shadows one of the same name in the module or in the standard library: a use of it is no longer rejected (`E0101`, `E0201`, `E0404`, `E0405`, `E0408`) for what the other one does. If `rsfx` cannot expand the call, a name that an item of it may have is no longer taken for that of an item outside the block (#88).
+- A macro called in a function body that declares an item and calls itself without end no longer makes `rsfx` overflow its stack (#88).
 
 ## [0.3.0] - 2026-12-29
 

@@ -14,6 +14,7 @@ pub mod effect_check;
 pub mod effect_names;
 pub mod fitted;
 pub mod flow;
+pub mod generated_items;
 pub mod generators;
 pub mod ghost;
 pub mod judged;

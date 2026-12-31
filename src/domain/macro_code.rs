@@ -20,7 +20,11 @@
 //!
 //! The code that a call generates is an [`Expansion`]: pieces, each a text of its own. At a call in
 //! a piece, the piece of that call is read, in the scopes there. If a call cannot be expanded, all
-//! the rules of its macro are read instead.
+//! the rules of its macro are read instead. Which text is read, and so which code a call in it
+//! generates, is the [`CodeText`] of the scopes.
+//!
+//! The items that a call generates are read here in its code only. That they are in scope around
+//! the call as well is up to [`Scopes`], and for their members to [`Members`].
 //!
 //! ## Variables in generated code
 //!
@@ -42,7 +46,8 @@
 //! The arguments of a call are read where the call is. So a name from them is not reported again in
 //! the generated code, unless it was taken for a variable there, or refers to something else in the
 //! generated code: because the macro declares an item or imports one, or because the type of a
-//! receiver is known only there.
+//! receiver is known only there. The name of an item that the call declares (`counter!(HITS)`) is
+//! the other way round: it is no use of the item, so it is read in the generated code only.
 //!
 //! ## Roles
 //!
@@ -78,12 +83,15 @@ use quote::ToTokens;
 use syn::visit::{self, Visit};
 
 use crate::domain::body::take_blocks;
+use crate::domain::generated_items::{
+    CallPosition, CodeText, GeneratedItem, bang_of, generated_at, items_of,
+};
 use crate::domain::macro_args::{macro_args, std_macro};
 use crate::domain::macros::{
-    BodyCall, Called, DEFINITION_LEN, Definition, Expansion, MacroId, MacroKind, Origin, Piece,
-    Source, TokenFrom, Written, call_before, ends_definitions, local_definition,
+    BodyCall, Called, CodeOfCall, DEFINITION_LEN, Definition, Expansion, MacroId, MacroKind,
+    Origin, Piece, Source, TokenFrom, Written, call_before, ends_definitions, local_definition,
 };
-use crate::domain::scopes::{BlockItems, Construction, Namespace, Resolved, Scopes, TextId};
+use crate::domain::scopes::{BlockItems, Construction, Namespace, Resolved, Scopes};
 use crate::domain::symbols::{
     Callee, Fields, Found, Home, Symbols, Ty, idents_of, is_for_any_type, is_std, names_of,
     type_params,
@@ -478,13 +486,7 @@ impl Members {
             may_deref: macros_may_deref(block, &scopes),
             ..Self::default()
         };
-        let mut braces = Braces {
-            starts: HashMap::new(),
-            text: &TextId::Written,
-            scopes: &mut scopes,
-            members: &mut members,
-        };
-        braces.visit_block(block);
+        Braces::new(&mut scopes, &mut members).visit_block(block);
         members
     }
 
@@ -648,10 +650,10 @@ impl Declared {
 }
 
 impl Parametric {
-    /// The `Target` of an `impl Deref for ..`, as written. `of` is the type that it is for, as
-    /// [`Scopes::owner_in_impl`] has it.
-    fn target_of_impl(block: &syn::ItemImpl, of: &Ty) -> Self {
-        let written = block.items.iter().find_map(|item| match item {
+    /// The `Target` of an `impl Deref for ..` with these members, as written. `of` is the type that
+    /// it is for, as [`Scopes::owner_in_impl`] has it.
+    fn target_of_impl(block: &syn::ItemImpl, members: &[&syn::ImplItem], of: &Ty) -> Self {
+        let written = members.iter().find_map(|item| match item {
             syn::ImplItem::Type(item) if item.ident == "Target" => Some(Ty::full(&item.ty)),
             _ => None,
         });
@@ -845,17 +847,171 @@ fn is_macro_of_std(name: &str) -> bool {
 }
 
 /// Reads the `{`s of a text that have a meaning for names, in its macro calls as well, and what the
-/// types, the `impl`s and the traits in it declare.
+/// types, the `impl`s and the traits in it, and in what its macro calls generate around them,
+/// declare.
 struct Braces<'s, 'a> {
     /// Keyed by the position of the `{`.
     starts: HashMap<usize, Brace>,
-    text: &'s TextId,
-    /// The scopes around the current place.
+    /// The macro calls in the place of a member, by the position of their `!`.
+    member_calls: HashMap<usize, CallPosition>,
+    /// The scopes around the current place, in the text.
     scopes: &'s mut Scopes<'a>,
     members: &'s mut Members,
 }
 
-impl Braces<'_, '_> {
+impl<'s, 'a> Braces<'s, 'a> {
+    fn new(scopes: &'s mut Scopes<'a>, members: &'s mut Members) -> Self {
+        Self {
+            starts: HashMap::new(),
+            member_calls: HashMap::new(),
+            scopes,
+            members,
+        }
+    }
+
+    /// Adds the members of the types that a macro call declares around it.
+    fn declare_generated(&mut self, call: &syn::Macro, position: CallPosition) {
+        for (item, text) in generated_at(call, position, self.scopes.text()).items {
+            if let GeneratedItem::Item(item) = item {
+                let outer = self.scopes.in_text(text);
+                self.declare(&item);
+                self.scopes.in_text(outer);
+            }
+        }
+    }
+
+    /// Adds the members that an item declares: its `{`s are those of another text.
+    fn declare(&mut self, item: &syn::Item) {
+        match item {
+            syn::Item::Struct(item) => self.declare_struct(item),
+            syn::Item::Enum(item) => self.declare_enum(item),
+            syn::Item::Union(item) => self.declare_union(item),
+            syn::Item::Impl(item) => self.declare_impl(item),
+            syn::Item::Trait(item) => self.declare_trait(item),
+            syn::Item::Mod(syn::ItemMod {
+                content: Some((_, items)),
+                ..
+            }) => {
+                let inside = self.scopes.items_of_module(items);
+                self.scopes.enter(&inside, 0);
+                items.iter().for_each(|item| self.declare(item));
+                self.scopes.leave();
+            }
+            syn::Item::Macro(item) => self.declare_generated(&item.mac, CallPosition::Module),
+            _ => {}
+        }
+    }
+
+    /// The members that the macro calls among those of an `impl` or a trait generate.
+    fn generated_members<'t>(
+        &self,
+        calls: impl Iterator<Item = &'t syn::Macro>,
+        position: CallPosition,
+    ) -> Vec<GeneratedItem> {
+        let text = self.scopes.text();
+        let all = calls.flat_map(|call| generated_at(call, position, text).items);
+        all.map(|(item, _)| item).collect()
+    }
+
+    fn declare_struct(&mut self, item: &syn::ItemStruct) {
+        let fields = [(item.ident.to_string(), &item.fields)];
+        self.add_type(&item.ident, &item.attrs, &item.generics, fields);
+    }
+
+    fn declare_enum(&mut self, item: &syn::ItemEnum) {
+        let variants = item.variants.iter();
+        let fields = variants.map(|one| (format!("{}::{}", item.ident, one.ident), &one.fields));
+        self.add_type(&item.ident, &item.attrs, &item.generics, fields);
+    }
+
+    fn declare_union(&mut self, item: &syn::ItemUnion) {
+        let fields = syn::Fields::Named(item.fields.clone());
+        let fields = [(item.ident.to_string(), &fields)];
+        self.add_type(&item.ident, &item.attrs, &item.generics, fields);
+    }
+
+    fn declare_impl(&mut self, item: &syn::ItemImpl) {
+        let calls = item.items.iter().filter_map(|item| match item {
+            syn::ImplItem::Macro(item) => Some(&item.mac),
+            _ => None,
+        });
+        let generated = self.generated_members(calls, CallPosition::Impl);
+        let generated = generated.iter().filter_map(|item| match item {
+            GeneratedItem::Impl(item) => Some(item),
+            _ => None,
+        });
+        let members: Vec<&syn::ImplItem> = item.items.iter().chain(generated).collect();
+        let of_trait = item.trait_.as_ref().map(|(_, path, _)| self.resolved(path));
+        let functions = members.iter().filter_map(|item| match item {
+            syn::ImplItem::Fn(item) => Some(named_function(&item.sig)),
+            _ => None,
+        });
+        let functions: BTreeMap<String, bool> = functions.collect();
+        self.members.names.extend(functions.keys().cloned());
+        let of = self.scopes.owner_in_impl(item, None);
+        let deref = item.trait_.as_ref();
+        let deref = deref.filter(|(_, path, _)| self.is_std_deref(path));
+        let target = deref.map(|_| {
+            let written = Parametric::target_of_impl(item, &members, &of);
+            Parametric {
+                ty: self.scopes.resolve_type(written.ty, Some(&of)),
+                ..written
+            }
+        });
+        let declared = if is_for_any_type(item) {
+            Some(&mut self.members.of_any)
+        } else if let Home::Body { .. } | Home::Own { .. } = of.home {
+            Some(self.members.of.entry(of.home).or_default())
+        } else {
+            None
+        };
+        if let Some(declared) = declared {
+            declared.add_functions(functions);
+            declared.traits.extend(of_trait);
+            if let Some(target) = target {
+                declared.add_target(target);
+            }
+        }
+    }
+
+    fn declare_trait(&mut self, item: &syn::ItemTrait) {
+        let calls = item.items.iter().filter_map(|item| match item {
+            syn::TraitItem::Macro(item) => Some(&item.mac),
+            _ => None,
+        });
+        let generated = self.generated_members(calls, CallPosition::Trait);
+        let generated = generated.iter().filter_map(|item| match item {
+            GeneratedItem::Trait(item) => Some(item),
+            _ => None,
+        });
+        let supertraits = item.supertraits.iter().filter_map(|bound| match bound {
+            syn::TypeParamBound::Trait(bound) => Some(self.resolved(&bound.path)),
+            _ => None,
+        });
+        let supertraits: Vec<Ty> = supertraits.collect();
+        let is_deref = item.supertraits.iter().any(|bound| match bound {
+            syn::TypeParamBound::Trait(bound) => self.is_std_deref(&bound.path),
+            _ => false,
+        });
+        let members = item.items.iter().chain(generated);
+        let functions = members.filter_map(|item| match item {
+            syn::TraitItem::Fn(item) => Some(named_function(&item.sig)),
+            _ => None,
+        });
+        let of = self.scopes.owner_in_trait(item);
+        let declared = self.members.of.entry(of.home).or_default();
+        declared.is_trait = true;
+        declared.add_functions(functions.collect());
+        declared.traits.extend(supertraits);
+        if is_deref {
+            declared.add_target(Parametric::unknown());
+        }
+    }
+
+    fn add_member_call(&mut self, call: &syn::Macro, position: CallPosition) {
+        self.member_calls.insert(bang_of(call), position);
+    }
+
     /// The trait that a path names.
     fn resolved(&self, path: &syn::Path) -> Ty {
         let of_trait = self.scopes.resolve_type(written(names_of(path)), None);
@@ -941,9 +1097,14 @@ impl Braces<'_, '_> {
 
 impl<'ast> Visit<'ast> for Braces<'_, '_> {
     fn visit_block(&mut self, block: &'ast syn::Block) {
-        let items = BlockItems::of_block(block, self.text);
+        let items = self.scopes.items_of_block(block);
         self.scopes.enter(&items, 0);
         self.add(block.brace_token, Brace::Scope(items));
+        for stmt in &block.stmts {
+            if let syn::Stmt::Macro(call) = stmt {
+                self.declare_generated(&call.mac, CallPosition::Statement);
+            }
+        }
         visit::visit_block(self, block);
         self.scopes.leave();
     }
@@ -952,93 +1113,60 @@ impl<'ast> Visit<'ast> for Braces<'_, '_> {
         let Some((brace, items)) = &item.content else {
             return;
         };
-        let items = BlockItems::of_module(items, self.text);
-        self.scopes.enter(&items, 0);
-        self.add(*brace, Brace::Scope(items));
+        let inside = self.scopes.items_of_module(items);
+        self.scopes.enter(&inside, 0);
+        self.add(*brace, Brace::Scope(inside));
+        for item in items {
+            if let syn::Item::Macro(call) = item {
+                self.declare_generated(&call.mac, CallPosition::Module);
+            }
+        }
         visit::visit_item_mod(self, item);
         self.scopes.leave();
     }
 
     fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
-        let fields = [(item.ident.to_string(), &item.fields)];
-        self.add_type(&item.ident, &item.attrs, &item.generics, fields);
+        self.declare_struct(item);
         visit::visit_item_struct(self, item);
     }
 
     fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
-        let variants = item.variants.iter();
-        let fields = variants.map(|one| (format!("{}::{}", item.ident, one.ident), &one.fields));
-        self.add_type(&item.ident, &item.attrs, &item.generics, fields);
+        self.declare_enum(item);
         visit::visit_item_enum(self, item);
     }
 
     fn visit_item_union(&mut self, item: &'ast syn::ItemUnion) {
-        let fields = syn::Fields::Named(item.fields.clone());
-        let fields = [(item.ident.to_string(), &fields)];
-        self.add_type(&item.ident, &item.attrs, &item.generics, fields);
+        self.declare_union(item);
         visit::visit_item_union(self, item);
     }
 
     fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
         let of = self.scopes.owner_in_impl(item, None);
-        self.add(item.brace_token, Brace::Members(of.clone()));
-        let of_trait = item.trait_.as_ref().map(|(_, path, _)| self.resolved(path));
-        let functions = item.items.iter().filter_map(|item| match item {
-            syn::ImplItem::Fn(item) => Some(named_function(&item.sig)),
-            _ => None,
-        });
-        let functions: BTreeMap<String, bool> = functions.collect();
-        self.members.names.extend(functions.keys().cloned());
-        let deref = item.trait_.as_ref();
-        let deref = deref.filter(|(_, path, _)| self.is_std_deref(path));
-        let target = deref.map(|_| {
-            let written = Parametric::target_of_impl(item, &of);
-            Parametric {
-                ty: self.scopes.resolve_type(written.ty, Some(&of)),
-                ..written
-            }
-        });
-        let declared = if is_for_any_type(item) {
-            Some(&mut self.members.of_any)
-        } else if let Home::Body { .. } | Home::Own { .. } = of.home {
-            Some(self.members.of.entry(of.home).or_default())
-        } else {
-            None
-        };
-        if let Some(declared) = declared {
-            declared.add_functions(functions);
-            declared.traits.extend(of_trait);
-            if let Some(target) = target {
-                declared.add_target(target);
-            }
-        }
+        self.add(item.brace_token, Brace::Members(of));
+        self.declare_impl(item);
         visit::visit_item_impl(self, item);
     }
 
     fn visit_item_trait(&mut self, item: &'ast syn::ItemTrait) {
         let of = self.scopes.owner_in_trait(item);
-        self.add(item.brace_token, Brace::Members(of.clone()));
-        let supertraits = item.supertraits.iter().filter_map(|bound| match bound {
-            syn::TypeParamBound::Trait(bound) => Some(self.resolved(&bound.path)),
-            _ => None,
-        });
-        let supertraits: Vec<Ty> = supertraits.collect();
-        let is_deref = item.supertraits.iter().any(|bound| match bound {
-            syn::TypeParamBound::Trait(bound) => self.is_std_deref(&bound.path),
-            _ => false,
-        });
-        let functions = item.items.iter().filter_map(|item| match item {
-            syn::TraitItem::Fn(item) => Some(named_function(&item.sig)),
-            _ => None,
-        });
-        let declared = self.members.of.entry(of.home).or_default();
-        declared.is_trait = true;
-        declared.add_functions(functions.collect());
-        declared.traits.extend(supertraits);
-        if is_deref {
-            declared.add_target(Parametric::unknown());
-        }
+        self.add(item.brace_token, Brace::Members(of));
+        self.declare_trait(item);
         visit::visit_item_trait(self, item);
+    }
+
+    fn visit_impl_item_macro(&mut self, item: &'ast syn::ImplItemMacro) {
+        self.add_member_call(&item.mac, CallPosition::Impl);
+        visit::visit_impl_item_macro(self, item);
+    }
+
+    fn visit_trait_item_macro(&mut self, item: &'ast syn::TraitItemMacro) {
+        self.add_member_call(&item.mac, CallPosition::Trait);
+        visit::visit_trait_item_macro(self, item);
+    }
+
+    fn visit_foreign_item_macro(&mut self, item: &'ast syn::ForeignItemMacro) {
+        self.add_member_call(&item.mac, CallPosition::Extern);
+        visit::visit_foreign_item_macro(self, item);
     }
 
     fn visit_macro(&mut self, call: &'ast syn::Macro) {
@@ -1050,23 +1178,26 @@ impl<'ast> Visit<'ast> for Braces<'_, '_> {
 struct Text {
     /// Tells it from the other texts of this [`CodeReader`].
     id: usize,
-    kind: TextKind,
+    code: CodeText,
     types: Rc<BodyTypes>,
     /// For the code of a macro: the names that refer to a variable where they are written, as an
     /// argument or in the rules of a macro of the body.
     around: BTreeMap<usize, Certainty>,
     braces: HashMap<usize, Brace>,
+    /// [`Braces::member_calls`]
+    member_calls: HashMap<usize, CallPosition>,
     /// Those in the arguments of a macro of the standard library are added when its call is read.
     roles: RefCell<Roles>,
 }
 
-enum TextKind {
-    /// The body or a contract, or arguments of a macro call in one.
-    Body,
-    /// The piece of this number.
-    Piece(Rc<Expansion>, usize),
-    /// All the rules of a macro.
-    Rules(Rc<Definition>),
+/// The syntax tree of a text.
+enum Syntax<'t> {
+    /// The whole text as one block, or the blocks in it.
+    Blocks(&'t [syn::Block]),
+    /// The code of a macro call in the place of a member.
+    Members(Vec<GeneratedItem>),
+    /// Of the text, only this macro call is read.
+    Call(&'t syn::Macro, Option<CallPosition>),
 }
 
 impl Text {
@@ -1101,13 +1232,15 @@ impl Text {
 
     /// Where the token at this position is written (`None`: it is not in a source text).
     fn written(&self, at: usize) -> Option<Written> {
-        match &self.kind {
-            TextKind::Body => Some(Written::at_call_site(at)),
-            TextKind::Piece(expansion, number) => {
+        match &self.code {
+            CodeText::Body(_) => Some(Written::at_call_site(at)),
+            CodeText::Piece {
+                expansion, number, ..
+            } => {
                 let token = expansion.piece(*number).tokens.get(&at);
                 token.map(|token| token.written.clone())
             }
-            TextKind::Rules(definition) => definition.written(at, 0),
+            CodeText::Rules(definition) => definition.written(at, 0),
         }
     }
 }
@@ -1303,9 +1436,6 @@ pub(crate) struct Environment<'a> {
     pub(crate) returns: &'a dyn ReturnTypes,
     /// What the body declares that the code to read is a part of (empty: the code is a whole body).
     pub(crate) members: &'a Members,
-    /// The position of the `!` of a call in the body that is not to be expanded: that of an item,
-    /// which the [expansion of the program](crate::domain::macros::Configured) left as it is.
-    pub(crate) unexpanded: Option<usize>,
 }
 
 /// A place in which a macro is defined.
@@ -1386,7 +1516,7 @@ struct PieceTypes<'r> {
     environment: Environment<'r>,
     /// The position of the `!` of the call in the body.
     call: usize,
-    expansion: &'r Expansion,
+    expansion: &'r Rc<Expansion>,
     definitions: &'r Definitions,
     cache: &'r TypeCache,
 }
@@ -1411,16 +1541,19 @@ impl PieceTypes<'_> {
         self.cache.count.update(|count| count + 1);
         self.cache.depth.update(|depth| depth + 1);
         let within = InPiece { types: self, piece };
-        let text = TextId::Piece {
+        let around = scopes.items();
+        let mut scopes = scopes.clone();
+        scopes.in_text(CodeText::Piece {
             call: self.call,
+            expansion: Rc::clone(self.expansion),
             number,
-        };
+        });
         let code = GeneratedCode {
             block,
             module: self.environment.module,
             owner: defined.owner,
             bounds: defined.bounds,
-            scopes: scopes.clone().in_text(text),
+            scopes,
             variables,
             within: &within,
         };
@@ -1439,7 +1572,7 @@ impl PieceTypes<'_> {
                 marks,
                 variables: shown,
                 inferred: Rc::clone(&inferred),
-                _scopes: scopes.items(),
+                _scopes: around,
             });
         }
         inferred
@@ -1541,10 +1674,14 @@ pub(crate) struct CodeReader<'a, V> {
     ids: usize,
     /// The macros in scope that are none of the program. The last one of a name shadows the others.
     local: Vec<Rc<Definition>>,
+    /// The calls in the body whose arguments are read, by the position of their `!`.
+    args_of: Vec<usize>,
     definitions: Definitions,
     /// The call in the body, if the tokens are the code of a macro.
     call: Option<CallSite>,
     code_read: CodeRead,
+    /// The numbers of the pieces around the current token.
+    open: Vec<usize>,
     /// The texts read for it: their scopes are told apart by their address.
     kept: Vec<Rc<Text>>,
     types: TypeCache,
@@ -1553,14 +1690,12 @@ pub(crate) struct CodeReader<'a, V> {
 }
 
 impl<'a, V: NameVisitor> CodeReader<'a, V> {
-    /// A reader of code in `scopes`, where `Self` refers to `owner`, and `local` are the macros in
-    /// scope that the body defines.
+    /// A reader of code in `scopes`, where `Self` refers to `owner`.
     pub(crate) fn new(
         environment: Environment<'a>,
         owner: Option<Ty>,
         bounds: HashMap<String, Ty>,
         scopes: Scopes<'a>,
-        local: Vec<Rc<Definition>>,
         visitor: V,
     ) -> Self {
         let body = DefinedIn {
@@ -1573,25 +1708,28 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
             expanded_owner: owner.clone(),
             owner,
             generated: vec![false; scopes.depth()],
-            scopes,
             bounds,
             members: environment.members.clone(),
             text: Rc::new(Text {
                 id: 0,
-                kind: TextKind::Body,
+                code: scopes.text().clone(),
                 types: Rc::default(),
                 around: BTreeMap::new(),
                 braces: HashMap::new(),
+                member_calls: HashMap::new(),
                 roles: RefCell::default(),
             }),
+            scopes,
             ids: 0,
-            local,
+            local: Vec::new(),
+            args_of: Vec::new(),
             definitions: Definitions {
                 body,
                 all: BTreeMap::new(),
             },
             call: None,
             code_read: CodeRead::default(),
+            open: Vec::new(),
             kept: Vec::new(),
             types: TypeCache::default(),
             places: BTreeMap::new(),
@@ -1599,10 +1737,37 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
         }
     }
 
-    /// Reads a function body, a contract, or arguments of a macro call in one of them. `blocks` has
-    /// the syntax tree, or nothing if it cannot be parsed, and `types` those of the whole body. What
-    /// an earlier text declares is not in it.
+    /// Reads a function body or a contract, which is the text `code`. `blocks` has the syntax tree,
+    /// or nothing if it cannot be parsed. What an earlier text declares is not in it.
     pub(crate) fn read(
+        &mut self,
+        code: CodeText,
+        tokens: TokenStream,
+        blocks: &[syn::Block],
+        types: Rc<BodyTypes>,
+        lines: Lines,
+    ) {
+        self.scopes.in_text(code);
+        self.local.clear();
+        self.read_in_text(tokens, blocks, types, lines);
+    }
+
+    /// Reads the arguments of a macro call in the body, on `line`. `blocks` are the blocks in them,
+    /// and `types` those of the whole body.
+    pub(crate) fn args(
+        &mut self,
+        call: &syn::Macro,
+        blocks: &[syn::Block],
+        types: Rc<BodyTypes>,
+        line: usize,
+    ) {
+        self.args_of.push(bang_of(call));
+        self.read_in_text(call.tokens.clone(), blocks, types, Lines::At(line));
+        self.args_of.pop();
+    }
+
+    /// Reads tokens of the current text of the scopes, a body.
+    fn read_in_text(
         &mut self,
         tokens: TokenStream,
         blocks: &[syn::Block],
@@ -1615,15 +1780,26 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
             true => Roles::of_blocks(blocks),
             false => Roles::default(),
         };
-        self.text = self.new_text(TextKind::Body, types, BTreeMap::new(), blocks, roles);
+        let code = self.scopes.text().clone();
+        let syntax = Syntax::Blocks(blocks);
+        self.text = self.new_text(code, types, BTreeMap::new(), &syntax, roles);
         self.tokens(tokens, lines);
     }
 
     /// Reads the code that a macro call in a body on `line` leads to, without its arguments. `types`
-    /// are those of the body. Returns whether the body or the program defines the macro.
-    pub(crate) fn call(&mut self, call: &syn::Macro, types: Rc<BodyTypes>, line: usize) -> bool {
+    /// are those of the body, and `position` is `None` for a call that is an expression. Returns
+    /// whether the body or the program defines the macro.
+    pub(crate) fn call(
+        &mut self,
+        call: &syn::Macro,
+        position: Option<CallPosition>,
+        types: Rc<BodyTypes>,
+        line: usize,
+    ) -> bool {
         let roles = Roles::default();
-        self.text = self.new_text(TextKind::Body, types, BTreeMap::new(), &[], roles);
+        let code = self.scopes.text().clone();
+        let syntax = Syntax::Call(call, position);
+        self.text = self.new_text(code, types, BTreeMap::new(), &syntax, roles);
         let first = call.path.segments.first();
         let at = first.map_or(0, |first| first.ident.span().byte_range().start);
         let site = self.site(at, line);
@@ -1632,49 +1808,56 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
             args: call.tokens.clone(),
             read: Lines::At(line),
             at,
-            bang: call.bang_token.span.byte_range().start,
+            bang: bang_of(call),
             place: None,
             site,
         })
     }
 
-    /// Returns the visitor, with what it has gathered, and the macros that are in scope now.
-    pub(crate) fn finish(self) -> (V, Vec<Rc<Definition>>) {
-        (self.visitor, self.local)
+    /// Returns the visitor, with what it has gathered.
+    pub(crate) fn finish(self) -> V {
+        self.visitor
     }
 
     fn new_text(
         &mut self,
-        kind: TextKind,
+        code: CodeText,
         types: Rc<BodyTypes>,
         around: BTreeMap<usize, Certainty>,
-        blocks: &[syn::Block],
+        syntax: &Syntax<'_>,
         roles: Roles,
     ) -> Rc<Text> {
         self.ids += 1;
-        let in_text = match (&kind, &self.call) {
-            (TextKind::Piece(_, number), Some(call)) => TextId::Piece {
-                call: call.bang,
-                number: *number,
-            },
-            (TextKind::Rules(definition), _) => TextId::Rules(definition.id().clone()),
-            (TextKind::Body | TextKind::Piece(..), _) => TextId::Written,
-        };
-        let mut braces = Braces {
-            starts: HashMap::new(),
-            text: &in_text,
-            scopes: &mut self.scopes,
-            members: &mut self.members,
-        };
-        for block in blocks {
-            braces.visit_block(block);
+        let outer = self.scopes.in_text(code.clone());
+        let mut braces = Braces::new(&mut self.scopes, &mut self.members);
+        match syntax {
+            Syntax::Blocks(blocks) => blocks.iter().for_each(|block| braces.visit_block(block)),
+            Syntax::Members(members) => {
+                for member in members {
+                    match member {
+                        GeneratedItem::Item(item) => braces.visit_item(item),
+                        GeneratedItem::Impl(item) => braces.visit_impl_item(item),
+                        GeneratedItem::Trait(item) => braces.visit_trait_item(item),
+                        GeneratedItem::Extern(item) => braces.visit_foreign_item(item),
+                    }
+                }
+            }
+            Syntax::Call(call, Some(position)) => braces.add_member_call(call, *position),
+            Syntax::Call(_, None) => {}
         }
+        let Braces {
+            starts,
+            member_calls,
+            ..
+        } = braces;
+        self.scopes.in_text(outer);
         Rc::new(Text {
             id: self.ids,
-            kind,
+            code,
             types,
             around,
-            braces: braces.starts,
+            braces: starts,
+            member_calls,
             roles: RefCell::new(roles),
         })
     }
@@ -1771,7 +1954,7 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
                     role == Role::Unknown
                         && self.is_path_of_args(&tokens[at..*end], path, *may_call)
                 };
-                if is_variable || is_read() {
+                if is_variable || is_read() || self.is_declared_from_args(path) {
                     return *end;
                 }
                 let site = self.site(place, line);
@@ -1819,6 +2002,14 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
                 .resolves_alike(path, Namespace::Value, |scope| !self.generated[scope])
     }
 
+    /// Whether a path in the arguments of a call in the body is the name of an item that the call
+    /// generates: it is read in the generated code only.
+    fn is_declared_from_args(&self, path: &[String]) -> bool {
+        let mut calls = self.args_of.iter();
+        matches!(self.text.code, CodeText::Body(_))
+            && calls.any(|call| self.scopes.is_generated_by(path, *call))
+    }
+
     /// The same for a method call, whose receiver has the type `ty`.
     fn is_method_of_args(&self, tokens: &[TokenTree], at: usize, ty: Option<&Ty>) -> bool {
         let with_dot = &tokens[at.saturating_sub(1)..=at];
@@ -1835,18 +2026,20 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
     /// Adds a macro that the text defines. Which macro a call in the rules of another macro refers
     /// to is not always known, so the rules of one that is defined there are read here.
     fn define(&mut self, name: &Ident, rules: TokenStream, lines: Lines) {
-        let definition = match &self.text.kind {
-            TextKind::Body => {
+        let definition = match &self.text.code {
+            CodeText::Body(_) => {
                 let definition = Rc::new(Definition::in_body(name, &rules));
                 self.local.push(Rc::clone(&definition));
                 Some(definition)
             }
             // The calls of it are in the expansion.
-            TextKind::Piece(expansion, number) => {
+            CodeText::Piece {
+                expansion, number, ..
+            } => {
                 let at = name.span().byte_range().start;
                 expansion.piece(*number).defined(at).cloned()
             }
-            TextKind::Rules(_) => {
+            CodeText::Rules(_) => {
                 self.tokens(rules, lines);
                 let read = Definition::without_rules(name.to_string());
                 self.local.push(Rc::new(read));
@@ -1864,9 +2057,9 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
         }
     }
 
-    /// Reads the code that a macro call leads to. Returns the index at which to continue: the
-    /// arguments are read with the rest of the tokens, unless the call is in generated code and is
-    /// expanded there.
+    /// Reads the code that a macro call leads to. Returns the index at which to continue: those of a
+    /// call in the body are read here, and others with the rest of the tokens, unless the call is in
+    /// generated code and is expanded there.
     fn macro_call(&mut self, tokens: &[TokenTree], at: usize, name: &Name, lines: Lines) -> usize {
         let Name { path, end, .. } = name;
         let place = start_of(&tokens[at]);
@@ -1884,21 +2077,31 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
         };
         call.place = self.place_of(&call);
         let text = Rc::clone(&self.text);
-        match &text.kind {
-            TextKind::Body => {
+        match &text.code {
+            CodeText::Body(_) => {
                 self.outermost_call(&call);
+                if let Some(TokenTree::Group(args)) = tokens.get(end + 1) {
+                    self.args_of.push(bang);
+                    self.group(args, lines);
+                    self.args_of.pop();
+                    return end + 2;
+                }
             }
-            TextKind::Rules(_) => {
+            CodeText::Rules(_) => {
                 let before = at.checked_sub(1).map(|before| &tokens[before]);
                 let is_crate = path.first().is_some_and(|first| first == "crate");
                 self.call_in_rules(&call, is_punct(before, '$') && !is_crate);
             }
-            TextKind::Piece(expansion, number) => match expansion.piece(*number).called(bang) {
+            CodeText::Piece {
+                expansion, number, ..
+            } => match expansion.piece(*number).called(bang) {
                 Some(Called::Piece { number, args }) => {
                     self.nested_call(&call, expansion, *number, args);
                     return end + 2;
                 }
-                Some(Called::Rules { definition, local }) => {
+                Some(Called::Rules {
+                    definition, local, ..
+                }) => {
                     let outer = std::mem::replace(&mut self.local, local.clone());
                     self.rules(definition);
                     self.local = outer;
@@ -1924,16 +2127,21 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
     fn place_of(&self, call: &MacroCall<'_>) -> Option<CallPlace> {
         let known = self.text.roles.borrow().calls.get(&call.bang).cloned();
         let (place, mac) = known?;
-        let definition = match &self.text.kind {
-            TextKind::Body => self.definition_of(call),
-            TextKind::Piece(expansion, number) => {
+        let definition = match &self.text.code {
+            CodeText::Body(calls) => {
+                let called = calls.at(call.bang);
+                called.map(|called| Rc::clone(&called.definition))
+            }
+            CodeText::Piece {
+                expansion, number, ..
+            } => {
                 let called = expansion.piece(*number).called(call.bang);
                 called.map(|called| match called {
                     Called::Piece { number, .. } => Rc::clone(&expansion.piece(*number).definition),
                     Called::Rules { definition, .. } => Rc::clone(definition),
                 })
             }
-            TextKind::Rules(_) => None,
+            CodeText::Rules(_) => None,
         };
         let is_of_body = |one: &Rc<Definition>| !matches!(one.id(), MacroId::Program(_));
         if definition.as_ref().is_some_and(is_of_body) {
@@ -1965,31 +2173,19 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
         }
     }
 
-    fn definition_of(&self, call: &MacroCall<'_>) -> Option<Rc<Definition>> {
-        self.environment.symbols.definition_of(&BodyCall {
-            path: call.path,
-            args: &call.args,
-            module: self.environment.module,
-            local: &self.local,
-        })
-    }
-
     /// Reads the code that a call in the body leads to. Returns whether the body or the program
     /// defines its macro.
     fn outermost_call(&mut self, call: &MacroCall<'_>) -> bool {
-        let Some(definition) = self.definition_of(call) else {
+        let text = Rc::clone(&self.text);
+        let called = match &text.code {
+            CodeText::Body(calls) => calls.at(call.bang),
+            CodeText::Piece { .. } | CodeText::Rules(_) => None,
+        };
+        let Some(called) = called else {
             self.visitor.unknown_macro(call.path, call.site);
             return false;
         };
-        let is_expanded = self.environment.unexpanded != Some(call.bang);
-        let body_call = BodyCall {
-            path: call.path,
-            args: &call.args,
-            module: self.environment.module,
-            local: &self.local,
-        };
-        let symbols = self.environment.symbols;
-        let code = is_expanded.then(|| symbols.code_of_call(&definition, &body_call));
+        self.local.clone_from(&called.local);
         let mut args = ReadArgs::default();
         args.add(call.args.clone(), call.read);
         self.definitions.body.text = Some(Rc::clone(&self.text));
@@ -2000,16 +2196,16 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
             line: call.site.line,
             bang: call.bang,
         });
-        match code {
-            Some(Ok(expansion)) => {
+        match &called.code {
+            CodeOfCall::Expanded(expansion) => {
                 let (number, args) = expansion.outermost();
-                self.piece(&expansion, number, args, call);
+                self.piece(expansion, number, args, call);
                 if std::mem::take(&mut self.code_read).is_cut {
-                    self.rules(&definition);
+                    self.rules(&called.definition);
                 }
                 self.local.extend(expansion.defines().iter().cloned());
             }
-            Some(Err(_)) | None => self.rules(&definition),
+            CodeOfCall::Rules(_) | CodeOfCall::Left => self.rules(&called.definition),
         }
         self.call = None;
         self.code_read = CodeRead::default();
@@ -2036,9 +2232,12 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
                 && read.path == call.path
             {
                 // It is read among the arguments as well.
-                let there = self.definition_of(call);
+                let there = match &outer.body.code {
+                    CodeText::Body(calls) => calls.at(read.bang),
+                    CodeText::Piece { .. } | CodeText::Rules(_) => None,
+                };
                 let id = expansion.piece(number).definition.id();
-                let is_same_macro = there.is_some_and(|there| there.id() == id);
+                let is_same_macro = there.is_some_and(|there| there.definition.id() == id);
                 let around = self.scopes.marks_among(|scope| !self.generated[scope]);
                 // There, no role in it was known.
                 if call.place.is_none()
@@ -2114,6 +2313,11 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
         let Some(call) = self.call.clone() else {
             return;
         };
+        // A macro that calls itself without end, which rustc rejects. The scopes of the items that
+        // it generates tell each of its calls from the one before.
+        if self.open.contains(&number) {
+            return;
+        }
         let piece = expansion.piece(number);
         let defined = self.definitions.of(&piece.definition);
         let given = self.text.types.given.get(&from.bang);
@@ -2143,11 +2347,23 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
             cache: &self.types,
         };
         let inferred = types.of(number, &self.scopes, variables);
-        let kind = TextKind::Piece(Rc::clone(expansion), number);
+        let code = CodeText::Piece {
+            call: call.bang,
+            expansion: Rc::clone(expansion),
+            number,
+        };
         let types = Rc::clone(&inferred.types);
         let roles = Roles::of_piece(piece, from.place);
-        let text = self.new_text(kind, types, around, piece.blocks(), roles);
+        // The members of a type are not in scope in one another.
+        let members = match self.text.member_calls.get(&from.bang) {
+            Some(CallPosition::Statement | CallPosition::Module) | None => None,
+            Some(position) => items_of(piece, *position),
+        };
+        let syntax = members.map_or_else(|| Syntax::Blocks(piece.blocks()), Syntax::Members);
+        let text = self.new_text(code, types, around, &syntax, roles);
+        self.open.push(number);
         self.code_of_macro(piece.code.clone(), text, defined, call.line);
+        self.open.pop();
     }
 
     /// The names in a piece that refer to a variable where they are written. `args` are the
@@ -2198,10 +2414,11 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
         // What its `impl`s are for depends on the scopes around the call.
         let mut blocks = Vec::new();
         take_blocks(definition.plain.clone(), &mut blocks);
-        let kind = TextKind::Rules(Rc::clone(definition));
+        let code = CodeText::Rules(Rc::clone(definition));
         // Which of the rules applies is not known, so no role is.
         let roles = Roles::default();
-        let text = self.new_text(kind, Rc::new(types), BTreeMap::new(), &blocks, roles);
+        let syntax = Syntax::Blocks(&blocks);
+        let text = self.new_text(code, Rc::new(types), BTreeMap::new(), &syntax, roles);
         self.code_of_macro(definition.plain.clone(), text, defined, call.line);
     }
 
@@ -2213,7 +2430,13 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
                 self.rules(&one);
             }
         }
-        match self.definition_of(call) {
+        let definition = self.environment.symbols.definition_of(&BodyCall {
+            path: call.path,
+            args: &call.args,
+            module: self.environment.module,
+            local: &self.local,
+        });
+        match definition {
             Some(definition) => self.rules(&definition),
             None => self.visitor.unknown_macro(call.path, call.site),
         }
@@ -2228,12 +2451,14 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
         line: usize,
     ) {
         self.kept.push(Rc::clone(&text));
+        let outer = self.scopes.in_text(text.code.clone());
         let text = std::mem::replace(&mut self.text, text);
         let owner = std::mem::replace(&mut self.owner, defined.owner);
         let bounds = std::mem::replace(&mut self.bounds, defined.bounds);
         let macros = self.local.len();
         self.tokens(code, Lines::At(line));
         self.local.truncate(macros);
+        self.scopes.in_text(outer);
         self.text = text;
         self.owner = owner;
         self.bounds = bounds;

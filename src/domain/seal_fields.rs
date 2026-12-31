@@ -47,6 +47,7 @@ use syn::{Expr, Pat};
 use crate::domain::ast::{About, Diagnostic, FnDecl, Item, Program, SealedField, Span};
 use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
+use crate::domain::generated_items::CodeText;
 use crate::domain::macro_args::{MacroArgs, Matches, macro_args, matches_args, std_macro};
 use crate::domain::macros::is_quote;
 use crate::domain::no_alloc::ProgramReturns;
@@ -252,7 +253,7 @@ fn check_code(
         symbols,
         module: &placed.module,
         owner: placed.owner_type(),
-        scopes: Scopes::new(symbols, &placed.module),
+        scopes: Scopes::new(symbols, &placed.module, CodeText::of(placed, symbols)),
         reading: types::infer_types(placed, symbols, returns),
         line_of: Lines::Of(func.span.line),
         subject: if placed.nameless {
@@ -297,7 +298,7 @@ fn check_macros(
                         symbols,
                         module,
                         owner: None,
-                        scopes: Scopes::new(symbols, module),
+                        scopes: Scopes::new(symbols, module, CodeText::without_calls()),
                         reading: BodyTypes::default(),
                         line_of: Lines::From(span.line),
                         subject: format!("macro `{name}`"),

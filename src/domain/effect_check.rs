@@ -8,11 +8,13 @@ use crate::domain::ast::{
     About, ContractKind, Diagnostic, Effect, EffectSet, EffectTraitDecl, Item, Mark, Misused,
     MockOf, Olds, Program, StateTransition, StructDecl, UnresolvedEffect,
 };
+use crate::domain::body::parse_body;
 use crate::domain::cfg::KnownCfg;
 use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::{ContractSubstance, VacuousReason, classify_contract};
 use crate::domain::deps::check_deps;
 use crate::domain::flow::analyze;
+use crate::domain::generated_items::{CodeText, unexpanded_in};
 use crate::domain::generators::{Generators, has_generator};
 use crate::domain::ghost::check_ghosts;
 use crate::domain::lower::{CoversIn, body_in_closure, checked_after};
@@ -104,6 +106,7 @@ pub fn check_with(configured: &Configured<'_>, symbols: &Symbols) -> Vec<Diagnos
         check_ensures(&placed, &mut diagnostics);
         check_vacuous_contracts(&placed, &mut diagnostics);
         check_port_params(&placed, symbols, &ceilings, &mut diagnostics);
+        check_unexpanded(&placed, symbols, &mut diagnostics);
 
         // STM isolation: STM cannot mix external IO effects.
         let declared = |built_in: Effect| func.effects.iter().find(|e| e.has_name_of(&built_in));
@@ -183,6 +186,28 @@ fn not_expanded(call: &Unexpanded) -> Diagnostic {
     let expanded_from = call.expanded_from.as_deref();
     diagnostic.name_macro(expanded_from.filter(|name| *name != call.name));
     diagnostic
+}
+
+/// Warns ([`W0408`](crate::domain::code::RsfxCode::W0408)) about each macro call in a body in the
+/// place of an item that is not expanded, if it may generate an item.
+fn check_unexpanded(placed: &Placed<'_>, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
+    let func = &*placed.func;
+    // A body that cannot be parsed is reported elsewhere.
+    let Ok(body) = parse_body(&func.body, func.body_span.line) else {
+        return;
+    };
+    for (call, line) in unexpanded_in(&body.block, &CodeText::of(placed, symbols)) {
+        let message = format!(
+            "the call of `{}!` is not expanded, because {}: what uses an item that it generates is not checked",
+            call.name, call.why
+        );
+        let line = func.body_span.line + line - 1;
+        let mut diagnostic = Diagnostic::new(RsfxCode::W0408, message, line);
+        // The message already names a macro that calls itself.
+        let expanded_from = call.expanded_from.as_deref();
+        diagnostic.name_macro(expanded_from.filter(|name| *name != call.name));
+        diagnostics.push(diagnostic);
+    }
 }
 
 /// Reports two different `#[effect]` declarations with the same name

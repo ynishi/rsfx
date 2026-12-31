@@ -8,9 +8,15 @@
 //!            from the innermost scope outwards, up to a `mod` declared in the body
 //!              1. an item                         --> Resolved::Local
 //!              2. a `use`, or a `type` alias      --> resolve its target from that scope
-//!              3. a `use ..::*` that imports it   --> resolve it in the module of the glob
+//!              3. a name that an item of a macro call may have, if the call cannot be expanded
+//!                                                 --> Resolved::Outside, with no candidate
+//!              4. a `use ..::*` that imports it   --> resolve it in the module of the glob
 //!          no scope of the body has the name      --> Resolved::Outside
 //! ```
+//!
+//! The items and `use`s that a macro call among the statements or the items generates are of the
+//! scope as well, like written ones ([`generated_at`]): every scope is made in the
+//! [text](CodeText) that its code is in, which determines what the call generates.
 //!
 //! Values (`fn`, `static`, `const`, the constructor of a unit or tuple struct) and types (types,
 //! traits, `mod`s) are two [namespaces](Namespace), and an item, a `use` or a glob shadows a name
@@ -37,6 +43,9 @@ use std::rc::Rc;
 
 use syn::{Item, Stmt};
 
+use crate::domain::generated_items::{
+    CallPosition, CodeText, GeneratedItem, GeneratedItems, bang_of, generated_at,
+};
 use crate::domain::macros::MacroId;
 use crate::domain::symbols::{
     Callee, Declaration, Fields, FnSig, Form, Found, Home, Imports, Shape, Symbols, Ty, bare,
@@ -216,10 +225,10 @@ struct TypeDecl {
 
 impl TypeDecl {
     /// A type or a trait of this name in `text`, without what is in it.
-    fn named(name: &syn::Ident, text: &TextId) -> Self {
+    fn named(name: &syn::Ident, text: &CodeText) -> Self {
         Self {
             home: Home::Body {
-                text: text.clone(),
+                text: text.id(),
                 name: name.to_string(),
                 at: name.span().byte_range().start,
             },
@@ -229,7 +238,7 @@ impl TypeDecl {
 
     fn of<'f>(
         name: &syn::Ident,
-        text: &TextId,
+        text: &CodeText,
         generics: &syn::Generics,
         fields: impl IntoIterator<Item = &'f syn::Field>,
         declaration: Declaration,
@@ -337,23 +346,31 @@ struct BlockScope {
     /// Those of [`Self::uses`] that are not private to the `mod`.
     public_uses: Imports,
     aliases: HashMap<String, Alias>,
+    /// The names of what macro calls generate here, each with the calls in the body that lead to
+    /// it, by the position of their `!`.
+    generated: HashMap<String, BTreeSet<usize>>,
+    /// The names that the items of macro calls that cannot be expanded may have.
+    unexpanded: BTreeSet<String>,
     is_module: bool,
 }
 
 impl BlockScope {
-    fn of_block(block: &syn::Block, text: &TextId) -> Self {
+    fn of_block(block: &syn::Block, text: &CodeText) -> Self {
         let mut scope = Self::default();
         for stmt in &block.stmts {
             match stmt {
                 Stmt::Item(item) => scope.add(item, text),
-                Stmt::Macro(stmt) => scope.add_thread_locals(&stmt.mac),
+                Stmt::Macro(stmt) => {
+                    scope.add_thread_locals(&stmt.mac);
+                    scope.add_generated(&stmt.mac, CallPosition::Statement, text);
+                }
                 _ => {}
             }
         }
         scope
     }
 
-    fn of_module(items: &[Item], text: &TextId) -> Self {
+    fn of_module(items: &[Item], text: &CodeText) -> Self {
         let mut scope = Self {
             is_module: true,
             ..Self::default()
@@ -385,10 +402,46 @@ impl BlockScope {
             && self.uses.names.is_empty()
             && self.uses.globs.is_empty()
             && self.aliases.is_empty()
+            && self.unexpanded.is_empty()
+    }
+
+    /// Whether it declares or imports something by this name, in any namespace.
+    fn has(&self, name: &str) -> bool {
+        self.values.contains_key(name)
+            || self.types.contains_key(name)
+            || self.aliases.contains_key(name)
+            || self.uses.named(name).is_some()
+    }
+
+    /// Adds what a macro call in `text` generates in this scope.
+    fn add_generated(&mut self, call: &syn::Macro, position: CallPosition, text: &CodeText) {
+        let GeneratedItems { items, unexpanded } = generated_at(call, position, text);
+        let names = unexpanded.into_iter().flat_map(|call| call.names);
+        self.unexpanded.extend(names);
+        let mut generated = Self::default();
+        for (item, text) in &items {
+            match item {
+                GeneratedItem::Item(item) => generated.add(item, text),
+                GeneratedItem::Extern(item) => generated.add_foreign(item, text),
+                // The members of a type are no names of a scope.
+                GeneratedItem::Impl(_) | GeneratedItem::Trait(_) => {}
+            }
+        }
+        if let Some(call) = text.call_in_body(bang_of(call)) {
+            let names = generated.values.keys().chain(generated.types.keys());
+            let names = names.chain(generated.aliases.keys());
+            let imported = generated.uses.names.keys().map(|name| bare(name));
+            let names = names.map(String::as_str).chain(imported);
+            for name in names {
+                let calls = self.generated.entry(name.to_string()).or_default();
+                calls.insert(call);
+            }
+        }
+        self.merge(generated);
     }
 
     /// Records what an item in `text` declares.
-    fn add(&mut self, item: &Item, text: &TextId) {
+    fn add(&mut self, item: &Item, text: &CodeText) {
         let opaque = || Decl::Type(Rc::default());
         match item {
             Item::Fn(item) => {
@@ -455,20 +508,7 @@ impl BlockScope {
             }
             Item::ForeignMod(block) => {
                 for item in &block.items {
-                    match &*foreign_item(item) {
-                        syn::ForeignItem::Fn(item) => {
-                            let name = &item.sig.ident;
-                            declare(&mut self.values, name, Decl::Foreign, &item.vis);
-                        }
-                        syn::ForeignItem::Static(item) => {
-                            let state = Decl::Static(vec![None]);
-                            declare(&mut self.values, &item.ident, state, &item.vis);
-                        }
-                        syn::ForeignItem::Type(item) => {
-                            declare(&mut self.types, &item.ident, opaque(), &item.vis);
-                        }
-                        _ => {}
-                    }
+                    self.add_foreign(item, text);
                 }
             }
             Item::Use(item) => {
@@ -477,7 +517,32 @@ impl BlockScope {
                     self.public_uses.add(&item.tree, &mut Vec::new());
                 }
             }
-            Item::Macro(item) => self.add_thread_locals(&item.mac),
+            Item::Macro(item) => {
+                self.add_thread_locals(&item.mac);
+                self.add_generated(&item.mac, CallPosition::Module, text);
+            }
+            _ => {}
+        }
+    }
+
+    /// Records what an item of an `extern` block in `text` declares.
+    fn add_foreign(&mut self, item: &syn::ForeignItem, text: &CodeText) {
+        match &*foreign_item(item) {
+            syn::ForeignItem::Fn(item) => {
+                let name = &item.sig.ident;
+                declare(&mut self.values, name, Decl::Foreign, &item.vis);
+            }
+            syn::ForeignItem::Static(item) => {
+                let state = Decl::Static(vec![None]);
+                declare(&mut self.values, &item.ident, state, &item.vis);
+            }
+            syn::ForeignItem::Type(item) => {
+                let opaque = Decl::Type(Rc::default());
+                declare(&mut self.types, &item.ident, opaque, &item.vis);
+            }
+            syn::ForeignItem::Macro(item) => {
+                self.add_generated(&item.mac, CallPosition::Extern, text);
+            }
             _ => {}
         }
     }
@@ -530,7 +595,7 @@ impl BlockScope {
         }
     }
 
-    /// Adds what another declaration of the same `mod` declares.
+    /// Adds what another declaration of the same `mod`, or a macro call in this scope, declares.
     fn merge(&mut self, other: Self) {
         for (name, declared) in other.values {
             put(&mut self.values, name, declared);
@@ -543,6 +608,10 @@ impl BlockScope {
         self.public_uses.names.extend(other.public_uses.names);
         self.public_uses.globs.extend(other.public_uses.globs);
         self.aliases.extend(other.aliases);
+        for (name, calls) in other.generated {
+            self.generated.entry(name).or_default().extend(calls);
+        }
+        self.unexpanded.extend(other.unexpanded);
     }
 }
 
@@ -606,7 +675,8 @@ enum End {
     /// Not in the body: the path to resolve from the module of the function.
     Written(Vec<String>),
     Imported(Import),
-    /// A `mod` declared in the body has nothing of the name.
+    /// A `mod` declared in the body has nothing of the name, or it may be that of an item that a
+    /// macro call generates which cannot be expanded.
     Nothing,
 }
 
@@ -651,26 +721,14 @@ enum TypeHead {
 #[derive(Debug, Clone)]
 pub struct BlockItems(Rc<BlockScope>);
 
-impl BlockItems {
-    /// Those of a block in `text`.
-    pub fn of_block(block: &syn::Block, text: &TextId) -> Self {
-        Self(Rc::new(BlockScope::of_block(block, text)))
-    }
-
-    /// Those of a `mod` in `text`.
-    pub fn of_module(items: &[Item], text: &TextId) -> Self {
-        Self(Rc::new(BlockScope::of_module(items, text)))
-    }
-}
-
 /// The scopes that enclose the current place in the body of a function of `module`, the innermost
 /// last.
 #[derive(Clone)]
 pub struct Scopes<'a> {
     symbols: &'a Symbols,
     module: &'a str,
-    /// The text of the blocks that are entered by their syntax tree.
-    text: TextId,
+    /// The text of the blocks and the `mod`s that are entered.
+    text: CodeText,
     frames: Vec<Frame>,
     /// The types of the scopes entered so far, by their [`Home::Body`]: a value may leave the block
     /// that declares its type.
@@ -678,31 +736,66 @@ pub struct Scopes<'a> {
 }
 
 impl<'a> Scopes<'a> {
-    pub fn new(symbols: &'a Symbols, module: &'a str) -> Self {
+    /// Those of code in `text`, outside of every block.
+    pub fn new(symbols: &'a Symbols, module: &'a str, text: CodeText) -> Self {
         Self {
             symbols,
             module,
-            text: TextId::default(),
+            text,
             frames: Vec::new(),
             declared: Rc::default(),
         }
     }
 
-    /// The same scopes, where the blocks that [`Self::enter_block`] and [`Self::enter_module`] enter
-    /// from here on are in this text.
-    pub fn in_text(self, text: TextId) -> Self {
-        Self { text, ..self }
+    /// The text of the code that is read.
+    pub fn text(&self) -> &CodeText {
+        &self.text
+    }
+
+    /// From here on, the code that is read is in this text. Returns the one before.
+    pub fn in_text(&mut self, text: CodeText) -> CodeText {
+        std::mem::replace(&mut self.text, text)
+    }
+
+    /// The items and `use`s of a block in the current text.
+    pub fn items_of_block(&self, block: &syn::Block) -> BlockItems {
+        BlockItems(Rc::new(BlockScope::of_block(block, &self.text)))
+    }
+
+    /// Those of a `mod` in the current text.
+    pub fn items_of_module(&self, items: &[Item]) -> BlockItems {
+        BlockItems(Rc::new(BlockScope::of_module(items, &self.text)))
     }
 
     /// Enters a block, around which `bound` variables are bound.
     pub fn enter_block(&mut self, block: &syn::Block, bound: usize) {
-        self.enter(&BlockItems::of_block(block, &self.text), bound);
+        self.enter(&self.items_of_block(block), bound);
     }
 
     /// Enters a `mod` in a body, around which `bound` variables are bound: none of them is in scope
     /// in it.
     pub fn enter_module(&mut self, items: &[Item], bound: usize) {
-        self.enter(&BlockItems::of_module(items, &self.text), bound);
+        self.enter(&self.items_of_module(items), bound);
+    }
+
+    /// Whether `path` is the name of an item or of a `use` that the call in the body whose `!` is
+    /// at `call` generates in a scope around it. In the arguments of that call, the name is that of
+    /// the item to declare, and what the item is used for shows only in the generated code.
+    pub fn is_generated_by(&self, path: &[String], call: usize) -> bool {
+        let [name] = path else {
+            return false;
+        };
+        let name = bare(name);
+        for frame in self.frames.iter().rev() {
+            if frame.scope.has(name) {
+                let calls = frame.scope.generated.get(name);
+                return calls.is_some_and(|calls| calls.contains(&call));
+            }
+            if frame.scope.is_module {
+                return false;
+            }
+        }
+        false
     }
 
     /// Enters the block or the `mod` that has these items, around which `bound` variables are
@@ -1252,6 +1345,13 @@ impl<'a> Scopes<'a> {
                 };
             }
         }
+        if scope.unexpanded.contains(bare(name)) {
+            // It is not known in which namespace, so it does not hide a variable.
+            return Named {
+                end: Some(End::Nothing),
+                ..Named::default()
+            };
+        }
         let mut possible = Vec::new();
         for glob in &uses.globs {
             let named = self.through_glob(chain, glob, name, namespace, lookup);
@@ -1558,8 +1658,11 @@ fn entered(chain: &[Rc<BlockScope>], inside: &Rc<BlockScope>) -> Chain {
 
 #[cfg(test)]
 mod tests {
-    use super::{Construction, LocalItem, Namespace, Resolved, Scopes, TextId};
-    use crate::domain::macros::Configured;
+    use std::rc::Rc;
+
+    use super::{Construction, LocalItem, Namespace, Resolved, Scopes};
+    use crate::domain::generated_items::CodeText;
+    use crate::domain::macros::{CodeOfCall, Configured};
     use crate::domain::parser::parse_program;
     use crate::domain::symbols::{Declaration, Home, Shape, Symbols, Ty};
 
@@ -1583,6 +1686,11 @@ mod tests {
         Symbols::of(&Configured::of(&program, None))
     }
 
+    /// Those of code at the root without a macro call of the program.
+    fn scopes_of(symbols: &Symbols) -> Scopes<'_> {
+        Scopes::new(symbols, "", CodeText::without_calls())
+    }
+
     fn names(path: &str) -> Vec<String> {
         path.split("::").map(str::to_string).collect()
     }
@@ -1591,12 +1699,12 @@ mod tests {
     /// module that does.
     fn in_both(test: impl Fn(&str, &Scopes<'_>)) {
         let none = Symbols::default();
-        let mut scopes = Scopes::new(&none, "");
+        let mut scopes = scopes_of(&none);
         let block = syn::parse_str(&format!("{{ {TYPES} }}")).unwrap();
         scopes.enter_block(&block, 0);
         test("body", &scopes);
         let of_module = symbols_of(TYPES);
-        let mut scopes = Scopes::new(&of_module, "");
+        let mut scopes = scopes_of(&of_module);
         scopes.enter_block(&syn::parse_str("{}").unwrap(), 0);
         test("module", &scopes);
     }
@@ -1616,7 +1724,7 @@ mod tests {
     /// What the value `path` is inside these blocks, the innermost last.
     fn resolved(blocks: &[&str], path: &str) -> Resolved {
         let symbols = Symbols::default();
-        let mut scopes = Scopes::new(&symbols, "");
+        let mut scopes = scopes_of(&symbols);
         for block in blocks {
             scopes.enter_block(&syn::parse_str(block).unwrap(), 0);
         }
@@ -1636,7 +1744,7 @@ mod tests {
     /// Whether a block with these statements shadows a variable `name` bound outside it.
     fn hides(block: &str, name: &str) -> bool {
         let symbols = Symbols::default();
-        let mut scopes = Scopes::new(&symbols, "");
+        let mut scopes = scopes_of(&symbols);
         scopes.enter_block(&syn::parse_str(block).unwrap(), 1);
         scopes.hides_variable(name, 0)
     }
@@ -1825,7 +1933,7 @@ mod tests {
     #[test]
     fn a_type_is_known_after_its_block() {
         let none = Symbols::default();
-        let mut scopes = Scopes::new(&none, "");
+        let mut scopes = scopes_of(&none);
         let block = "{ enum E { B(u8), A } mod m { pub struct Q { a: u8 } } }";
         scopes.enter_block(&syn::parse_str(block).unwrap(), 0);
         let homes = ["E", "m::Q"].map(|name| type_named(&scopes, name).home);
@@ -1844,15 +1952,29 @@ mod tests {
     fn a_type_of_a_body_is_told_by_its_text_and_keeps_its_arguments() {
         let none = Symbols::default();
         let block = syn::parse_str("{ struct W<T> { v: T } }").unwrap();
-        let ty_in = |text: TextId| {
-            let mut scopes = Scopes::new(&none, "").in_text(text);
+        let ty_in = |text: CodeText| {
+            let mut scopes = scopes_of(&none);
+            scopes.in_text(text);
             scopes.enter_block(&block, 0);
             type_named(&scopes, "W<String>")
         };
-        let written = ty_in(TextId::Written);
+        let written = ty_in(CodeText::without_calls());
         assert_eq!(written.args, [Ty::named("String")]);
-        assert_eq!(written.home, ty_in(TextId::Written).home);
-        let piece = |call, number| ty_in(TextId::Piece { call, number }).home;
+        assert_eq!(written.home, ty_in(CodeText::without_calls()).home);
+        let symbols = symbols_of("macro_rules! m { () => {}; }");
+        let calls = symbols.calls_of_body("m!()".parse().unwrap(), "", None);
+        let CodeOfCall::Expanded(expansion) = &calls.at(1).unwrap().code else {
+            panic!("not expanded");
+        };
+        let piece = |call, number| {
+            let expansion = Rc::clone(expansion);
+            let text = CodeText::Piece {
+                call,
+                expansion,
+                number,
+            };
+            ty_in(text).home
+        };
         assert_ne!(written.home, piece(0, 0));
         assert_ne!(piece(0, 0), piece(1, 0));
         assert_ne!(piece(0, 0), piece(0, 1));
@@ -1867,7 +1989,7 @@ mod tests {
         };
         assert_eq!(symbols.enums_named("E"), [of("a"), of("b")]);
         assert!(symbols.enums_named("F").is_empty());
-        let scopes = Scopes::new(&symbols, "");
+        let scopes = scopes_of(&symbols);
         let shape = scopes.shape(&names("b::E::B"), Namespace::Value, None);
         let expected = Shape::Variant {
             of: of("b"),
@@ -1881,7 +2003,7 @@ mod tests {
     #[test]
     fn a_mod_sees_none_of_the_blocks_around_it() {
         let symbols = Symbols::default();
-        let mut scopes = Scopes::new(&symbols, "");
+        let mut scopes = scopes_of(&symbols);
         scopes.enter_block(&syn::parse_str("{ fn abs() {} }").unwrap(), 0);
         scopes.enter_module(&[], 1);
         let abs = ["abs".to_string()];

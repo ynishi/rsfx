@@ -37,6 +37,7 @@ use proc_macro2::{TokenStream, TokenTree};
 use crate::domain::ast::{Attr, ContractKind, Diagnostic, Effect, FnDecl, Program};
 use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
+use crate::domain::generated_items::CodeText;
 use crate::domain::macro_code::{
     CodeReader, Context, Environment, Lines, MAX_DEREFS, Member, Members, NameVisitor, Place, Role,
     Site, is_punct, is_same_type, written,
@@ -385,23 +386,24 @@ impl Bodies<'_> {
             module: &placed.module,
             returns: &self.returns,
             members: &none,
-            unexpanded: placed.unexpanded,
         };
         let owner = placed.owner_type();
-        let scopes = Scopes::new(self.symbols, &placed.module);
-        let mut reader =
-            CodeReader::new(environment, owner, bounds, scopes, Vec::new(), allocations);
+        let text = CodeText::of(placed, self.symbols);
+        let scopes = Scopes::new(self.symbols, &placed.module, text.clone());
+        let mut reader = CodeReader::new(environment, owner, bounds, scopes, allocations);
         let lines = Lines::From(func.body_span.line);
-        reader.read(tokens, &blocks_of(func), self.types(placed), lines);
+        reader.read(text, tokens, &blocks_of(func), self.types(placed), lines);
         // The `requires` are checked on each call, so they count too.
         let contracts = func.contracts.iter().zip(contracts_with_args(placed));
         for (contract, code) in contracts.filter(|(one, _)| one.kind == ContractKind::Requires) {
             if let Ok(tokens) = code.func.body.parse() {
                 let lines = Lines::At(contract.span.line);
-                reader.read(tokens, &blocks_of(&code.func), self.types(&code), lines);
+                let text = CodeText::of(&code, self.symbols);
+                let blocks = blocks_of(&code.func);
+                reader.read(text, tokens, &blocks, self.types(&code), lines);
             }
         }
-        reader.finish().0.facts
+        reader.finish().facts
     }
 
     fn types(&self, placed: &Placed<'_>) -> Rc<BodyTypes> {

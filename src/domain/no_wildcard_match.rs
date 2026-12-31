@@ -61,6 +61,7 @@ use crate::domain::ast::{Attr, Diagnostic, Program};
 use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::{ReasonAttr, parse_reason_attr};
+use crate::domain::generated_items::CodeText;
 use crate::domain::no_alloc::ProgramReturns;
 use crate::domain::opt_out::{self, OptOut, OptOutRule};
 use crate::domain::pattern::{is_irrefutable, is_plain};
@@ -170,7 +171,7 @@ fn scan_matches(placed: &Placed<'_>, symbols: &Symbols, returns: &dyn ReturnType
         first_line: func.body_span.line,
         symbols,
         owner: placed.owner_type(),
-        scopes: Scopes::new(symbols, &placed.module),
+        scopes: Scopes::new(symbols, &placed.module, CodeText::of(placed, symbols)),
         reading,
         hits: Vec::new(),
     };

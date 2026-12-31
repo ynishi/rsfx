@@ -53,6 +53,7 @@ use syn::visit::{self, Visit};
 
 use crate::domain::ast::{Diagnostic, FnDecl, Item, Program};
 use crate::domain::code::RsfxCode;
+use crate::domain::generated_items::CodeText;
 use crate::domain::macro_code::{
     CodeReader, Context, Environment, Lines, Members, NameVisitor, Place, Role, Site,
 };
@@ -351,24 +352,17 @@ fn check_code(
         module: &placed.module,
         returns,
         members: &members,
-        unexpanded: placed.unexpanded,
     };
     let constructions = Constructions::new(owners, &placed.module);
-    let scopes = Scopes::new(symbols, &placed.module);
+    let scopes = Scopes::new(symbols, &placed.module, CodeText::without_calls());
     let owner = placed.owner_type();
-    let mut reader = CodeReader::new(
-        environment,
-        owner,
-        bounds,
-        scopes,
-        Vec::new(),
-        constructions,
-    );
+    let mut reader = CodeReader::new(environment, owner, bounds, scopes, constructions);
     let mut read = |func: &FnDecl, placed: &Placed<'_>, lines: Lines| {
         // A body that cannot be parsed is reported elsewhere.
         if let Ok(tokens) = func.body.parse::<TokenStream>() {
             let types = Rc::new(infer_types(placed, symbols, returns));
-            reader.read(tokens, &blocks_of(func), types, lines);
+            let text = CodeText::of(placed, symbols);
+            reader.read(text, tokens, &blocks_of(func), types, lines);
         }
     };
     read(func, placed, Lines::From(func.body_span.line));
@@ -381,7 +375,7 @@ fn check_code(
     } else {
         format!("function `{}`", func.name)
     };
-    let found = reader.finish().0.found;
+    let found = reader.finish().found;
     let file = symbols.file_of(&placed.module);
     let expanded_from = placed.expanded_from.as_deref();
     report(found, &subject, file, expanded_from, diagnostics);
@@ -433,28 +427,21 @@ fn check_declarations(
                     module,
                     returns,
                     members: &members,
-                    unexpanded: None,
                 };
                 let constructions = Constructions::new(owners, module);
-                let scopes = Scopes::new(symbols, module);
-                let bounds = HashMap::new();
-                let mut reader = CodeReader::new(
-                    environment,
-                    owner,
-                    bounds,
-                    scopes,
-                    Vec::new(),
-                    constructions,
-                );
                 let expanded_from = expanded_from(expr.span());
                 let tokens = expr.to_token_stream();
+                let text = CodeText::of_tokens(tokens.clone(), module, symbols);
+                let scopes = Scopes::new(symbols, module, text.clone());
+                let bounds = HashMap::new();
+                let mut reader = CodeReader::new(environment, owner, bounds, scopes, constructions);
                 let block = syn::Block {
                     brace_token: syn::token::Brace::default(),
                     stmts: vec![syn::Stmt::Expr(expr, None)],
                 };
                 // No variable is in scope there.
-                reader.read(tokens, &[block], Rc::default(), lines);
-                let found = reader.finish().0.found;
+                reader.read(text, tokens, &[block], Rc::default(), lines);
+                let found = reader.finish().found;
                 let file = symbols.file_of(module);
                 report(found, &subject, file, expanded_from.as_deref(), diagnostics);
             }

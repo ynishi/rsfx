@@ -23,12 +23,12 @@ use crate::domain::ast::{
 use crate::domain::body::{Body, parse_body, take_blocks};
 use crate::domain::cfg;
 use crate::domain::code::RsfxCode;
+use crate::domain::generated_items::{CallPosition, CodeText, bang_of};
 use crate::domain::leaving::{MacroExit, macro_exit};
 use crate::domain::macro_args::{MacroArgs, macro_args, matches_args, std_macro};
 use crate::domain::macro_code::{
-    CodeReader, Context, Environment, Lines, Members, Method, NameVisitor, Role, Site as NameSite,
+    CodeReader, Context, Environment, Members, Method, NameVisitor, Role, Site as NameSite,
 };
-use crate::domain::macros::Definition;
 use crate::domain::pattern::{field_at, is_irrefutable, is_plain, is_rest};
 use crate::domain::scopes::{LocalItem, Namespace, Resolved, Scopes};
 use crate::domain::spent::{Destructured, Step, Use};
@@ -96,10 +96,9 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
         unrestricted: placed.handles.is_some(),
         in_async: false,
         lowered: placed.lowered,
-        unexpanded: placed.unexpanded,
-        scopes: Scopes::new(symbols, &placed.module),
+        scopes: Scopes::new(symbols, &placed.module, CodeText::of(placed, symbols)),
         members: OnceCell::new(),
-        local_macros: Vec::new(),
+        args_of: Vec::new(),
         state: State::start(func),
         loops: Vec::new(),
         floor: None,
@@ -386,14 +385,12 @@ struct Walk<'a> {
     in_async: bool,
     /// Whether rsfx lowers the function: then each capability it uses must be a parameter.
     lowered: bool,
-    /// As in [`Placed::unexpanded`].
-    unexpanded: Option<usize>,
     /// The items and `use`s of the enclosing blocks and `mod`s of the body.
     scopes: Scopes<'a>,
     /// [`Self::members`], once it was asked for.
     members: OnceCell<Members>,
-    /// The macros in scope that the body defines, to find the effects they may use.
-    local_macros: Vec<Rc<Definition>>,
+    /// The macro calls whose arguments the walk is in, by the position of their `!`.
+    args_of: Vec<usize>,
     state: State,
     loops: Vec<Loop>,
     /// Inside a closure: the index of its first variable. `return` and `?` exit only the closure.
@@ -2856,9 +2853,7 @@ impl Walk<'_> {
     /// `tail`: the block's value is the function's return value.
     fn block(&mut self, block: &syn::Block, tail: bool) -> Option<Ty> {
         self.scopes.enter_block(block, self.state.vars.len());
-        let macros = self.local_macros.len();
         let value = self.statements(block, tail);
-        self.local_macros.truncate(macros);
         self.scopes.leave();
         value
     }
@@ -2904,7 +2899,7 @@ impl Walk<'_> {
                     self.discard(ty.as_ref(), self.line(expr.span()));
                 }
                 Stmt::Macro(stmt) => {
-                    let ty = self.macro_call(&stmt.mac);
+                    let ty = self.macro_call(&stmt.mac, Some(CallPosition::Statement));
                     self.discard(ty.as_ref(), self.line(stmt.mac.span()));
                 }
                 Stmt::Item(item) => self.inner_item(item),
@@ -2919,19 +2914,26 @@ impl Walk<'_> {
     }
 
     /// An item in a body: its code is checked with the function's, and may use no effect unless it
-    /// is in a handler.
+    /// is in a handler. The same applies to the code of a macro call in the place of an item or of
+    /// a member.
     fn inner_item(&mut self, item: &syn::Item) {
         let mut blocks = Vec::new();
         let mut values = Vec::new();
+        let mut calls = Vec::new();
         let mut handler = false;
         match item {
             syn::Item::Fn(item) => blocks.push((&item.sig, &*item.block, None)),
             syn::Item::Const(item) => values.push(&*item.expr),
             syn::Item::Static(item) => values.push(&*item.expr),
-            syn::Item::Macro(item) => {
-                if let Some(name) = &item.ident {
-                    let definition = Definition::in_body(name, &item.mac.tokens);
-                    self.local_macros.push(Rc::new(definition));
+            // The rules of a `macro_rules!` are read where it is called.
+            syn::Item::Macro(item) if item.ident.is_none() => {
+                calls.push((&item.mac, CallPosition::Module));
+            }
+            syn::Item::ForeignMod(block) => {
+                for item in &block.items {
+                    if let syn::ForeignItem::Macro(item) = item {
+                        calls.push((&item.mac, CallPosition::Extern));
+                    }
                 }
             }
             syn::Item::Impl(item) => {
@@ -2947,27 +2949,30 @@ impl Walk<'_> {
                     match item {
                         syn::ImplItem::Fn(item) => blocks.push((&item.sig, &item.block, owner)),
                         syn::ImplItem::Const(item) => values.push(&item.expr),
+                        syn::ImplItem::Macro(item) => calls.push((&item.mac, CallPosition::Impl)),
                         _ => {}
                     }
                 }
             }
             syn::Item::Trait(item) => {
                 for item in &item.items {
-                    if let syn::TraitItem::Fn(item) = item {
-                        blocks.extend(item.default.iter().map(|block| (&item.sig, block, None)));
+                    match item {
+                        syn::TraitItem::Fn(item) => {
+                            let default = item.default.iter();
+                            blocks.extend(default.map(|block| (&item.sig, block, None)));
+                        }
+                        syn::TraitItem::Macro(item) => calls.push((&item.mac, CallPosition::Trait)),
+                        _ => {}
                     }
                 }
             }
             syn::Item::Mod(item) => {
                 if let Some((_, items)) = &item.content {
-                    // A `macro_rules!` of a `mod` ends with it.
-                    let macros = self.local_macros.len();
                     self.scopes.enter_module(items, self.state.vars.len());
                     for item in items {
                         self.inner_item(item);
                     }
                     self.scopes.leave();
-                    self.local_macros.truncate(macros);
                 }
             }
             _ => {}
@@ -2994,6 +2999,20 @@ impl Walk<'_> {
                 walk.frames.push(Frame::Bare);
                 walk.value(value, false);
                 walk.frames.pop();
+            }
+            for (call, position) in calls {
+                // No variable is in scope there.
+                let inner = InnerFn {
+                    base: walk.state.vars.len(),
+                    frame: walk.frames.len(),
+                    depth: walk.scopes.depth(),
+                    params: Vec::new(),
+                };
+                walk.inner_fns.push(inner);
+                walk.frames.push(Frame::Bare);
+                walk.macro_call(call, Some(position));
+                walk.frames.pop();
+                walk.inner_fns.pop();
             }
         });
         self.unrestricted = was_unrestricted;
@@ -3789,7 +3808,7 @@ impl Walk<'_> {
             }
             Expr::Call(call) => self.call(call),
             Expr::MethodCall(call) => self.method_call(call),
-            Expr::Macro(call) => self.macro_call(&call.mac),
+            Expr::Macro(call) => self.macro_call(&call.mac, None),
             Expr::Try(inner) => {
                 let ty = self.value(&inner.expr, false);
                 self.early_exit(true);
@@ -3974,6 +3993,12 @@ impl Walk<'_> {
             && let Some(idx) = self.var_at(name)
         {
             return (self.state.vars[idx].ty.clone(), Place::Var(idx));
+        }
+        // The name of an item that the macro declares: it is used only in the code that the macro
+        // generates, which is read there.
+        let mut calls = self.args_of.iter();
+        if calls.any(|call| self.scopes.is_generated_by(&names, *call)) {
+            return (None, Place::Temp);
         }
         let value = self.scopes.value(&names);
         let line = self.line(path.span());
@@ -4460,7 +4485,8 @@ impl Walk<'_> {
     /// The functions of the types that the body declares.
     fn members(&self) -> &Members {
         self.members.get_or_init(|| {
-            let scopes = Scopes::new(self.symbols, self.module);
+            let text = self.scopes.text().clone();
+            let scopes = Scopes::new(self.symbols, self.module, text);
             Members::of_body(&self.body.block, scopes)
         })
     }
@@ -4688,12 +4714,24 @@ impl Walk<'_> {
         }
     }
 
-    fn macro_call(&mut self, mac: &syn::Macro) -> Option<Ty> {
+    /// `position` is `None` for a call that is an expression.
+    fn macro_call(&mut self, mac: &syn::Macro, position: Option<CallPosition>) -> Option<Ty> {
+        self.args_of.push(bang_of(mac));
+        let ty = self.macro_call_and_args(mac, position);
+        self.args_of.pop();
+        ty
+    }
+
+    fn macro_call_and_args(
+        &mut self,
+        mac: &syn::Macro,
+        position: Option<CallPosition>,
+    ) -> Option<Ty> {
         let path = names_of(&mac.path);
         let name = path.last().cloned().unwrap_or_default();
         let line = self.line(mac.path.span());
         let types = Rc::clone(&self.reading);
-        let (is_own, hidden) = self.read_code(|reader| reader.call(mac, types, line));
+        let (is_own, hidden) = self.read_code(|reader| reader.call(mac, position, types, line));
         if is_own {
             self.hidden(&name, hidden, line);
         } else if name == "include" {
@@ -4802,7 +4840,6 @@ impl Walk<'_> {
             module: self.module,
             returns: self.symbols,
             members: self.members(),
-            unexpanded: self.unexpanded,
         };
         let effects = HiddenEffects {
             symbols: self.symbols,
@@ -4813,24 +4850,19 @@ impl Walk<'_> {
             self.owner_type.clone(),
             self.bounds.clone(),
             self.scopes.clone(),
-            self.local_macros.clone(),
             effects,
         );
         let result = read(&mut reader);
-        let (effects, local) = reader.finish();
-        self.local_macros = local;
-        (result, effects.hidden)
+        (result, reader.finish().hidden)
     }
 
     /// A macro whose arguments are not Rust expressions: it must contain nothing that the checks
     /// track.
     fn opaque_macro(&mut self, name: &str, mac: &syn::Macro, line: usize) {
-        let tokens = mac.tokens.clone();
         let mut blocks = Vec::new();
-        take_blocks(tokens.clone(), &mut blocks);
+        take_blocks(mac.tokens.clone(), &mut blocks);
         let types = Rc::clone(&self.reading);
-        let ((), mut hidden) =
-            self.read_code(|reader| reader.read(tokens, &blocks, types, Lines::At(line)));
+        let ((), mut hidden) = self.read_code(|reader| reader.args(mac, &blocks, types, line));
         let mut names = Vec::new();
         idents(mac.tokens.clone(), &mut names);
         let linear = names.into_iter().find(|name| {
