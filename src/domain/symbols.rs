@@ -23,7 +23,7 @@ use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::is_no_contract;
 use crate::domain::effect_names::declared_as;
-use crate::domain::expanded_body::ExpandedBody;
+use crate::domain::expanded_body::{ExpandedBody, macros_behind_calls};
 use crate::domain::macros::{
     BodyCall, BodyCalls, Configured, Definition, MacroKind, Macros, visibility_of,
 };
@@ -3370,6 +3370,28 @@ impl Symbols {
         let mut cache = self.expanded_cache.borrow_mut();
         cache.insert(key, expanded.clone());
         expanded
+    }
+
+    /// Calls [`ExpandedBody::macros_of_calls`].
+    pub fn macros_of_calls(&self, code: &ExpandedBody, module: &str) -> Vec<Rc<Definition>> {
+        code.macros_of_calls(&self.macros, module)
+    }
+
+    /// The same for tokens that are no body and no contract, such as an expression in a type
+    /// ([`macros_behind_calls`]).
+    pub fn macros_of_tokens(&self, tokens: TokenStream, module: &str) -> Vec<Rc<Definition>> {
+        let calls = self.calls_of_body(tokens.clone(), module, None);
+        macros_behind_calls(tokens, &calls, &self.macros, module)
+    }
+
+    /// Calls [`Macros::definitions_at`].
+    pub fn definitions_at(
+        &self,
+        module: &str,
+        name: &str,
+        rules: &TokenStream,
+    ) -> Vec<Rc<Definition>> {
+        self.macros.definitions_at(module, name, rules)
     }
 
     /// Calls [`Macros::calls_of_body`].

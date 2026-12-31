@@ -795,6 +795,118 @@ fn an_allocation_in_a_macro_of_a_body_is_reported_once() {
     }
 }
 
+/// The variables of two calls of one macro are different ones, and the rules of a macro of the body
+/// see those where it is defined.
+#[test]
+fn no_alloc_tells_the_variables_of_the_calls_of_a_macro_apart() {
+    let boxes = "fn boxes() -> usize { vec![1].len() }";
+    let two = "macro_rules! two { (def) => { let boxes = || 1usize; }; (get) => { boxes() }; }";
+    let sibling = format!("{boxes}\n{two}\n#[no_alloc] fn t() -> usize {{ two!(def); two!(get) }}");
+    let outer = format!(
+        "{boxes}\n#[no_alloc] fn t() -> usize {{ let boxes = || 1usize; macro_rules! g {{ () => {{ boxes() }}; }} let boxes = 2usize; let _ = boxes; g!() }}"
+    );
+    assert_all(&[
+        ("variables-of-two-calls", E0404, &sibling),
+        ("variable-where-the-macro-is-defined", None, &outer),
+    ]);
+}
+
+/// As in rustc, `Self` in the rules of a macro is the type of the `impl` with the call.
+#[test]
+fn no_alloc_resolves_self_in_a_macro_as_at_its_call() {
+    let program = |of_type: &str, of_module: &str| {
+        format!(
+            "macro_rules! begin {{ () => {{ Self::start() }}; }}
+fn start() -> usize {{ {of_module} }}
+struct Watch;
+impl Watch {{
+    fn start() -> usize {{ {of_type} }}
+    #[no_alloc] fn through_a_macro() -> usize {{ begin!() }}
+}}"
+        )
+    };
+    let allocates = "vec![1].len()";
+    assert_all(&[
+        ("self-in-a-macro", E0404, &program(allocates, "1")),
+        ("self-in-a-macro-not", None, &program("1", allocates)),
+    ]);
+}
+
+#[test]
+fn no_alloc_knows_the_type_of_the_value_of_a_macro() {
+    let label = |text: &str| {
+        format!(
+            "#[derive(Clone)] struct Label {{ text: Option<{text}> }}
+macro_rules! label {{ () => {{ Label {{ text: None }} }}; }}
+#[no_alloc] fn of_a_macro() {{ let label = label!(); let _copy = label.clone(); }}"
+        )
+    };
+    assert_all(&[
+        ("value-of-a-macro", E0404, &label("Box<u8>")),
+        ("value-of-a-macro-not", None, &label("u8")),
+    ]);
+}
+
+/// The line is that of the code in an argument, and else that of the call, whose macro is named.
+#[test]
+fn an_allocation_names_the_macro_with_the_code_in_its_rules() {
+    let src = "fn sum() -> usize { vec![1].len() }
+macro_rules! buf { () => { vec![1].len() }; }
+macro_rules! through { () => { buf!() }; }
+macro_rules! call { () => { sum() }; }
+macro_rules! twice { ($e:expr) => { $e + $e }; }
+macro_rules! odd { (a) => { sum() }; }
+#[no_alloc]
+fn t() -> usize {
+    buf!() // HIT buf
+        + through!() // HIT through
+        + call!() // HIT call
+        + twice!(
+            sum() // HIT
+        )
+        + twice!(buf!()) // HIT buf
+        + odd!(b) // HIT odd
+}
+fn main() {}
+";
+    let (_, output, codes) = check("named-macros", src);
+    let found = output.lines().filter_map(|line| {
+        let (at, message) = line.split_once("main.rsfx:")?.1.split_once(": ")?;
+        let by = message.split_once(" (in the expansion of `");
+        let by = by.map_or("", |(_, by)| by.trim_end_matches("!`)"));
+        Some((at.parse::<usize>().ok()?, by))
+    });
+    let mut found: Vec<(usize, &str)> = found.collect();
+    found.sort_unstable();
+    let marked = src.lines().enumerate().filter_map(|(at, line)| {
+        let (_, by) = line.split_once("// HIT")?;
+        Some((at + 1, by.trim()))
+    });
+    assert_eq!(found, marked.collect::<Vec<_>>(), "{output}");
+    assert!(codes.iter().all(|code| code == "E0404"), "{output}");
+}
+
+/// In the text with the code of the other calls, the macro has another position than in the body as
+/// written: what its rules name is still what it is where the macro is defined.
+#[test]
+fn no_alloc_reads_the_rules_of_a_macro_of_the_body_that_a_generated_call_does_not_match() {
+    let program = |before: &str| {
+        format!(
+            "fn sum() -> usize {{ vec![1].len() }}
+macro_rules! long {{ () => {{ let a_long_name = 1usize; let _ = a_long_name; }}; }}
+#[no_alloc] fn t() -> usize {{ long!(); {before} macro_rules! own {{ (a) => {{ sum() }}; }} macro_rules! top {{ () => {{ own!(b) }}; }} top!() }}"
+        )
+    };
+    let (_, output, codes) = check("rules-of-a-moved-macro", &program(""));
+    assert_eq!(codes, ["E0404"], "{output}");
+    // It is a variable there. `rustc` rejects the call.
+    let (_, output, _) = check(
+        "rules-of-a-moved-macro-variable",
+        &program("let sum = || 1usize;"),
+    );
+    assert!(!output.contains("E0404"), "{output}");
+}
+
 #[test]
 fn no_alloc_on_a_mod_holds_for_each_function() {
     let src = r#"

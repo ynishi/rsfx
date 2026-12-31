@@ -68,7 +68,7 @@ use syn::visit::Visit;
 use crate::domain::ast::{Attr, Diagnostic, Program};
 use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::{ReasonAttr, parse_reason_attr};
-use crate::domain::expanded_body::{CodeOfFn, Location, warn_unread};
+use crate::domain::expanded_body::{CodeOfFn, Location, TextKind, warn_unread};
 use crate::domain::no_alloc::ProgramReturns;
 use crate::domain::opt_out::{self, OptOut, OptOutRule};
 use crate::domain::pattern::{is_irrefutable, is_plain};
@@ -184,7 +184,7 @@ fn scan_matches(placed: &Placed<'_>, symbols: &Symbols, returns: &dyn ReturnType
         return Vec::new();
     };
     let mut scanner = MatchScanner {
-        code: CodeOfFn::new(placed, Rc::clone(&code)),
+        code: CodeOfFn::new(placed, Rc::clone(&code), TextKind::Body),
         symbols,
         owner: placed.owner_type(),
         scopes: Scopes::new(symbols, &placed.module, code.text()),
@@ -202,7 +202,7 @@ struct Variant {
 }
 
 struct MatchScanner<'a> {
-    code: CodeOfFn<'a>,
+    code: CodeOfFn,
     symbols: &'a Symbols,
     /// The type that `Self` refers to.
     owner: Option<Ty>,

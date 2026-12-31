@@ -29,7 +29,10 @@
 //! Checked is all the code of the program: the bodies of functions and methods, with or without an
 //! ABI, in an `impl` of a trait and in a trait, the values of a `const` and a `static`, also in
 //! `thread_local!`, the contracts, and the expressions in types and in the discriminants of an
-//! `enum`. The code that a macro of the program generates counts as written at the call.
+//! `enum`. The code that a macro of the program generates counts as written at the call: a body and a
+//! contract are read with it in the place of the call
+//! ([`ExpandedBody`](crate::domain::expanded_body::ExpandedBody)). The message names the macro for
+//! code in its rules.
 //!
 //! ## Diagnostics
 //!
@@ -46,7 +49,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
-use proc_macro2::{Span, TokenStream};
+use proc_macro2::Span;
 use quote::ToTokens;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
@@ -54,17 +57,18 @@ use syn::visit::{self, Visit};
 use crate::domain::ast::{Diagnostic, FnDecl, Item, Program};
 use crate::domain::changes::in_impl;
 use crate::domain::code::RsfxCode;
+use crate::domain::expanded_body::{CodeOfFn, TextKind};
 use crate::domain::generated_items::CodeText;
 use crate::domain::macro_code::{
     CodeReader, Context, Environment, Lines, Members, NameVisitor, Place, Role, Site,
 };
-use crate::domain::no_alloc::{ProgramReturns, blocks_of};
+use crate::domain::no_alloc::ProgramReturns;
 use crate::domain::scopes::{Construction, Resolved, Scopes};
 use crate::domain::symbols::{
     Home, Imports, Placed, Symbols, Ty, contracts_with_args, head_of, is_within, macro_at,
     names_of, params_of, submodule,
 };
-use crate::domain::types::infer_types;
+use crate::domain::types::infer_expanded;
 
 /// The declaration of a type: its module and its name.
 type Key = (String, String);
@@ -358,18 +362,16 @@ fn check_code(
     let scopes = Scopes::new(symbols, &placed.module, CodeText::without_calls());
     let owner = placed.owner_type();
     let mut reader = CodeReader::new(environment, owner, bounds, scopes, constructions);
-    let mut read = |func: &FnDecl, placed: &Placed<'_>, lines: Lines| {
-        // A body that cannot be parsed is reported elsewhere.
-        if let Ok(tokens) = func.body.parse::<TokenStream>() {
-            let types = Rc::new(infer_types(placed, symbols, returns));
-            let text = CodeText::of(placed, symbols);
-            reader.read(text, tokens, &blocks_of(func), types, lines);
+    let mut read = |placed: &Placed<'_>, kind: TextKind| {
+        // A text that cannot be parsed is reported elsewhere.
+        if let Some(code) = symbols.expanded_body(placed) {
+            let types = Rc::new(infer_expanded(&code, placed, symbols, returns));
+            reader.read_expanded(&Rc::new(CodeOfFn::new(placed, code, kind)), types);
         }
     };
-    read(func, placed, Lines::From(func.body_span.line));
-    for contract in contracts_with_args(placed) {
-        let line = contract.func.span.line;
-        read(&contract.func, &contract, Lines::At(line));
+    read(placed, TextKind::Body);
+    for (number, contract) in contracts_with_args(placed).iter().enumerate() {
+        read(contract, TextKind::Contract(number));
     }
     let subject = if placed.nameless {
         format!("the value of `{}`", func.name)
@@ -378,10 +380,11 @@ fn check_code(
     };
     let found = reader.finish().found;
     let file = symbols.file_of(&placed.module);
-    let expanded_from = placed.expanded_from.as_deref();
-    report(found, &subject, file, expanded_from, diagnostics);
+    report(found, &subject, file, None, diagnostics);
 }
 
+/// `expanded_from` is the macro that the whole code is expanded from, as far as the reader of the code
+/// does not know it.
 fn report(
     found: Vec<Construct<'_>>,
     subject: &str,
@@ -389,15 +392,15 @@ fn report(
     expanded_from: Option<&str>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    for Construct { name, by, line } in found {
+    for Construct { name, by, site } in found {
         let by: Vec<String> = by.iter().map(|module| format!("`{module}`")).collect();
         let modules = if by.len() == 1 { "module" } else { "modules" };
         let message = format!(
             "{subject} constructs owned type `{name}` outside its owning {modules} {}",
             by.join(", ")
         );
-        let mut diagnostic = Diagnostic::new(RsfxCode::E0405, message, line).in_file(file);
-        diagnostic.name_macro(expanded_from);
+        let mut diagnostic = Diagnostic::new(RsfxCode::E0405, message, site.line).in_file(file);
+        diagnostic.name_macro(expanded_from.or(site.macro_name.as_deref()));
         diagnostics.push(diagnostic);
     }
 }
@@ -414,39 +417,40 @@ fn check_declarations(
     returns: &ProgramReturns<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let mut check =
-        |all: Declarations<'_>, lines: Lines, expanded_from: &dyn Fn(Span) -> Option<String>| {
-            for Declared {
-                subject,
-                owner,
-                expr,
-            } in all.found
-            {
-                let members = Members::default();
-                let environment = Environment {
-                    symbols,
-                    module,
-                    returns,
-                    members: &members,
-                };
-                let constructions = Constructions::new(owners, module);
-                let expanded_from = expanded_from(expr.span());
-                let tokens = expr.to_token_stream();
-                let text = CodeText::of_tokens(tokens.clone(), module, symbols);
-                let scopes = Scopes::new(symbols, module, text.clone());
-                let bounds = HashMap::new();
-                let mut reader = CodeReader::new(environment, owner, bounds, scopes, constructions);
-                let block = syn::Block {
-                    brace_token: syn::token::Brace::default(),
-                    stmts: vec![syn::Stmt::Expr(expr, None)],
-                };
-                // No variable is in scope there.
-                reader.read(text, tokens, &[block], Rc::default(), lines);
-                let found = reader.finish().found;
-                let file = symbols.file_of(module);
-                report(found, &subject, file, expanded_from.as_deref(), diagnostics);
-            }
-        };
+    let mut check = |all: Declarations<'_>,
+                     lines: Lines<'_>,
+                     expanded_from: &dyn Fn(Span) -> Option<String>| {
+        for Declared {
+            subject,
+            owner,
+            expr,
+        } in all.found
+        {
+            let members = Members::default();
+            let environment = Environment {
+                symbols,
+                module,
+                returns,
+                members: &members,
+            };
+            let constructions = Constructions::new(owners, module);
+            let expanded_from = expanded_from(expr.span());
+            let tokens = expr.to_token_stream();
+            let text = CodeText::of_tokens(tokens.clone(), module, symbols);
+            let scopes = Scopes::new(symbols, module, text.clone());
+            let bounds = HashMap::new();
+            let mut reader = CodeReader::new(environment, owner, bounds, scopes, constructions);
+            let block = syn::Block {
+                brace_token: syn::token::Brace::default(),
+                stmts: vec![syn::Stmt::Expr(expr, None)],
+            };
+            // No variable is in scope there.
+            reader.read(text, tokens, &[block], Rc::default(), lines);
+            let found = reader.finish().found;
+            let file = symbols.file_of(module);
+            report(found, &subject, file, expanded_from.as_deref(), diagnostics);
+        }
+    };
     for item in &program.items {
         let mut all = Declarations::new(symbols, module);
         match item {
@@ -642,7 +646,7 @@ struct Construct<'a> {
     /// The name of the type.
     name: &'a str,
     by: &'a BTreeSet<String>,
-    line: usize,
+    site: Site,
 }
 
 /// Gathers the constructions of owned types from the names in some code of `module`.
@@ -703,8 +707,7 @@ impl NameVisitor for Constructions<'_> {
             return;
         }
         if self.places.insert(site.place) {
-            let line = site.line;
-            self.found.push(Construct { name, by, line });
+            self.found.push(Construct { name, by, site });
         }
     }
 

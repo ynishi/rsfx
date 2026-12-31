@@ -9,8 +9,34 @@
 //! Attr { text: s }          as an expression, constructs a value, and is allowed everywhere
 //! ```
 //!
-//! Checked are the bodies of functions and methods, contracts, the values of `const` and `static`,
-//! and `macro_rules!`: the tokens of a macro belong to the module that defines it.
+//! Checked are the bodies of functions and methods, contracts, and the values of `const` and
+//! `static`.
+//!
+//! ## Macros
+//!
+//! The tokens in the rules of a macro belong to the module that defines it. They are checked where
+//! the macro is called, with the types known there:
+//!
+//! ```text
+//! body --> ExpandedBody --> Scan: each field, for the module that its token belongs to --> E0412,
+//!               |                                                                          W0405
+//!               +--> Judged: the tokens that a call has in its place, and the macros of the calls
+//!                      |     that stay
+//!                      v
+//! rules of a macro --> the tokens that are left, without types --> W0405
+//! ```
+//!
+//! A field of a tuple struct is selected by its position, so the module that uses it is that of the
+//! parentheses around the parts, and not that of the part in its place.
+//!
+//! So the rules are read where they are written only as far as no call tells what they do:
+//!
+//! - a rule that no call in a body uses,
+//! - all the rules of a macro that a call among the items of a module leads to: the functions that
+//!   it generates are not checked here,
+//! - all the rules of a macro that a call which cannot be expanded leads to,
+//! - all the rules of a macro that a call outside every body, contract and value leads to, as in a
+//!   type, a discriminant or a signature.
 //!
 //! ## Which struct a field belongs to
 //!
@@ -37,26 +63,30 @@
 //! The expansions of `#[derive(..)]` are not checked: they copy, compare or format the field, and
 //! do not interpret it.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use proc_macro2::{Delimiter, Span as ProcSpan, TokenStream, TokenTree};
+use quote::ToTokens;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{Expr, Pat};
 
 use crate::domain::ast::{About, Diagnostic, FnDecl, Item, Program, SealedField, Span};
-use crate::domain::body::parse_body;
+use crate::domain::changes::in_impl;
 use crate::domain::code::RsfxCode;
+use crate::domain::expanded_body::{CodeOfFn, Location, SourcePlace, TextKind};
 use crate::domain::generated_items::CodeText;
 use crate::domain::macro_args::{MacroArgs, Matches, macro_args, matches_args, std_macro};
-use crate::domain::macros::is_quote;
+use crate::domain::macros::{Definition, MacroId, Source, is_quote};
 use crate::domain::no_alloc::ProgramReturns;
 use crate::domain::parser::{is_seal_fields, seal_fields};
 use crate::domain::pattern::field_at;
 use crate::domain::scopes::{Namespace, Scopes};
 use crate::domain::symbols::{
-    Declaration, Home, Imports, Placed, Shape, Symbols, Ty, contracts_with_args, is_within,
-    names_of, params_of, submodule,
+    Declaration, Home, Imports, Placed, Shape, Symbols, Ty, contracts_with_args, head_of,
+    is_within, names_of, params_of, submodule,
 };
 use crate::domain::types::{self, BodyTypes, RANGE, member};
 
@@ -90,13 +120,21 @@ pub fn check_seal_fields(program: &Program, symbols: &Symbols, diagnostics: &mut
     }
     let (code, _) = symbols.code_of(program);
     let returns = ProgramReturns::new(code.clone(), symbols);
+    let mut check = Check {
+        seals: &seals,
+        symbols,
+        returns: &returns,
+        judged: Judged::default(),
+        diagnostics,
+    };
     for placed in code.iter().filter(|placed| !placed.is_contract) {
-        check_code(placed, &seals, symbols, &returns, diagnostics);
-        for contract in contracts_with_args(placed) {
-            check_code(&contract, &seals, symbols, &returns, diagnostics);
+        check.code(placed, TextKind::Body);
+        for (number, contract) in contracts_with_args(placed).iter().enumerate() {
+            check.code(contract, TextKind::Contract(number));
         }
     }
-    check_macros(program, "", &seals, symbols, diagnostics);
+    check.declarations(program, "");
+    check.macros(program, "");
 }
 
 // ---- the attribute ----
@@ -233,100 +271,251 @@ fn misplaced(item: &Item) -> Vec<usize> {
 
 // ---- the code ----
 
-fn check_code(
-    placed: &Placed<'_>,
-    seals: &Seals,
-    symbols: &Symbols,
-    returns: &ProgramReturns<'_>,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    if can_access_all(&placed.module, seals) {
-        return;
-    }
-    let func = &*placed.func;
-    // A body that does not parse is reported elsewhere.
-    let Ok(body) = parse_body(&func.body, func.body_span.line) else {
-        return;
-    };
-    let mut scan = Scan {
-        seals,
-        symbols,
-        module: &placed.module,
-        owner: placed.owner_type(),
-        scopes: Scopes::new(symbols, &placed.module, CodeText::of(placed, symbols)),
-        reading: types::infer_types(placed, symbols, returns),
-        line_of: Lines::Of(func.span.line),
-        subject: if placed.nameless {
-            format!("the value of `{}`", func.name)
-        } else {
-            format!("function `{}`", func.name)
-        },
-        reported: BTreeSet::new(),
-    };
-    if !placed.is_contract {
-        // The signature is reassembled before it is parsed: its lines are not those of the file.
-        // What the body declares is not in scope in it.
-        for param in &params_of(func).typed {
-            scan.visit_pat(&param.pat);
-        }
-    }
-    scan.line_of = Lines::From(func.body_span.line);
-    scan.visit_block(&body.block);
-    scan.finish(diagnostics);
+/// What the bodies tell of the rules of the macros of modules.
+#[derive(Default)]
+struct Judged {
+    /// The tokens in them that are checked in the place of a call, each as [`Source::Rules`].
+    tokens: BTreeSet<Source>,
+    /// The macros whose rules the code of a call that stays, or of one that no body, contract or
+    /// value has, may be from.
+    unexpanded: BTreeSet<MacroId>,
 }
 
-/// Checks the tokens of each `macro_rules!` as code of the module that defines it, wherever it is
-/// called. A macro defined inside a function is checked with the function.
-fn check_macros(
-    program: &Program,
-    module: &str,
-    seals: &Seals,
-    symbols: &Symbols,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    for item in &program.items {
-        match item {
-            Item::RawRust { text, span, .. } if !can_access_all(module, seals) => {
-                let items = syn::parse_str::<syn::File>(text).map(|file| file.items);
-                for item in items.unwrap_or_default() {
-                    let syn::Item::Macro(item) = item else {
-                        continue;
-                    };
-                    let Some(name) = &item.ident else { continue };
-                    let mut scan = Scan {
-                        seals,
-                        symbols,
-                        module,
-                        owner: None,
-                        scopes: Scopes::new(symbols, module, CodeText::without_calls()),
-                        reading: BodyTypes::default(),
-                        line_of: Lines::From(span.line),
-                        subject: format!("macro `{name}`"),
-                        reported: BTreeSet::new(),
-                    };
-                    scan.tokens(item.mac.tokens.clone());
-                    scan.finish(diagnostics);
+impl Judged {
+    /// The tokens in the rules of a macro that need no further check, by their position in the text
+    /// that defines it. `definitions` are the ones that it may be.
+    fn in_rules(&self, definitions: &[Rc<Definition>]) -> BTreeSet<usize> {
+        let mut all = BTreeSet::new();
+        for definition in definitions {
+            if self.unexpanded.contains(definition.id()) {
+                return BTreeSet::new();
+            }
+            for (at, defined_at) in definition.positions() {
+                let written = definition.written(at, 0);
+                if written.is_some_and(|written| self.tokens.contains(&written.source())) {
+                    all.insert(defined_at);
                 }
             }
-            Item::ModInline { name, program, .. } => {
-                let inner = submodule(module, name);
-                check_macros(program, &inner, seals, symbols, diagnostics);
+        }
+        all
+    }
+}
+
+/// The check of the code of a program.
+struct Check<'c, 'p> {
+    seals: &'c Seals,
+    symbols: &'c Symbols,
+    returns: &'c ProgramReturns<'p>,
+    judged: Judged,
+    diagnostics: &'c mut Vec<Diagnostic>,
+}
+
+impl Check<'_, '_> {
+    /// Checks a function body, the value of a `const` or a `static`, or a contract.
+    fn code(&mut self, placed: &Placed<'_>, kind: TextKind) {
+        let (seals, symbols) = (self.seals, self.symbols);
+        // A text that cannot be parsed is reported elsewhere.
+        let Some(code) = symbols.expanded_body(placed) else {
+            return;
+        };
+        let module = &placed.module;
+        let unexpanded = symbols.macros_of_calls(&code, module);
+        let unexpanded: BTreeSet<MacroId> = unexpanded.iter().map(|one| one.id().clone()).collect();
+        self.judged.unexpanded.extend(unexpanded.iter().cloned());
+        self.judged.tokens.extend(code.map.tokens_of_macros());
+        let mut of_macros = code.map.macros().filter_map(|one| one.module.as_deref());
+        if can_access_all(module, seals) && of_macros.all(|one| can_access_all(one, seals)) {
+            return;
+        }
+        let func = &*placed.func;
+        let text = CodeOfFn::new(placed, Rc::clone(&code), kind);
+        let mut scan = Scan {
+            seals,
+            symbols,
+            module,
+            owner: placed.owner_type(),
+            scopes: Scopes::new(symbols, module, code.text()),
+            reading: types::infer_expanded(&code, placed, symbols, self.returns),
+            text: Text::Head(&text),
+            subject: if placed.nameless {
+                format!("the value of `{}`", func.name)
+            } else {
+                format!("function `{}`", func.name)
+            },
+            unexpanded: &unexpanded,
+            sources: OnceCell::new(),
+            judged: BTreeSet::new(),
+            reported: BTreeMap::new(),
+        };
+        if !placed.is_contract {
+            // What the body declares is not in scope in the signature.
+            for param in &params_of(func).typed {
+                scan.visit_pat(&param.pat);
             }
-            _ => {}
+        }
+        scan.text = Text::Code(&text);
+        scan.visit_block(&code.body.block);
+        scan.finish(self.diagnostics);
+    }
+
+    /// Records the macros that the calls outside every body, contract and value lead to, as in a
+    /// type, a discriminant or a signature: no rule is checked at such a call.
+    fn declarations(&mut self, program: &Program, module: &str) {
+        for item in &program.items {
+            let texts = match item {
+                Item::Function(func) => vec![head_of(func)],
+                Item::ImplBlock(block) => {
+                    let header = format!("{} {{}}", block.header);
+                    let methods = block.methods.iter().map(head_of);
+                    let members = block.raw_items.iter().map(|member| in_impl(&member.text));
+                    std::iter::once(header)
+                        .chain(methods)
+                        .chain(members)
+                        .collect()
+                }
+                Item::RawRust { text, .. } => vec![text.clone()],
+                Item::EffectTrait(decl) => vec![decl.raw_trait.clone()],
+                Item::LinearStruct(decl, _) | Item::EffectStruct(decl) => {
+                    vec![decl.raw_struct.clone()]
+                }
+                Item::ModInline { name, program, .. } => {
+                    self.declarations(program, &submodule(module, name));
+                    continue;
+                }
+                Item::ModDecl { .. } | Item::EffectAlias(_) => continue,
+            };
+            for text in texts {
+                // A text that cannot be parsed is reported elsewhere.
+                let Ok(file) = syn::parse_str::<syn::File>(&text) else {
+                    continue;
+                };
+                let mut outside = OutsideCode::default();
+                outside.visit_file(&file);
+                for tokens in outside.0 {
+                    let macros = self.symbols.macros_of_tokens(tokens, module);
+                    let ids = macros.iter().map(|one| one.id().clone());
+                    self.judged.unexpanded.extend(ids);
+                }
+            }
         }
     }
+
+    /// Checks the rules of each macro of a module as code of that module, as far as no body has them
+    /// in the place of a call. A macro defined inside a function is checked with the function.
+    fn macros(&mut self, program: &Program, module: &str) {
+        let (seals, symbols) = (self.seals, self.symbols);
+        for item in &program.items {
+            match item {
+                Item::RawRust { text, span, .. } if !can_access_all(module, seals) => {
+                    let items = syn::parse_str::<syn::File>(text).map(|file| file.items);
+                    for item in items.unwrap_or_default() {
+                        let syn::Item::Macro(item) = item else {
+                            continue;
+                        };
+                        let Some(name) = &item.ident else { continue };
+                        let rules = &item.mac.tokens;
+                        let definitions = symbols.definitions_at(module, &name.to_string(), rules);
+                        let mut scan = Scan {
+                            seals,
+                            symbols,
+                            module,
+                            owner: None,
+                            scopes: Scopes::new(symbols, module, CodeText::without_calls()),
+                            reading: BodyTypes::default(),
+                            text: Text::Rules(span.line),
+                            subject: format!("macro `{name}`"),
+                            unexpanded: &self.judged.unexpanded,
+                            sources: OnceCell::new(),
+                            judged: self.judged.in_rules(&definitions),
+                            reported: BTreeMap::new(),
+                        };
+                        scan.tokens(rules.clone());
+                        scan.finish(self.diagnostics);
+                    }
+                }
+                Item::ModInline { name, program, .. } => {
+                    let inner = submodule(module, name);
+                    self.macros(program, &inner);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The expressions of some items that are in no body, contract or value, and the macro calls in
+/// their types and patterns. A call among the items is not among them: it is checked as code.
+#[derive(Default)]
+struct OutsideCode(Vec<TokenStream>);
+
+impl<'ast> Visit<'ast> for OutsideCode {
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        self.0.push(expr.to_token_stream());
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        self.0.push(mac.to_token_stream());
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        self.visit_signature(&item.sig);
+    }
+
+    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+        self.visit_signature(&item.sig);
+    }
+
+    fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
+        self.visit_signature(&item.sig);
+    }
+
+    fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
+        self.visit_type(&item.ty);
+    }
+
+    fn visit_item_static(&mut self, item: &'ast syn::ItemStatic) {
+        self.visit_type(&item.ty);
+    }
+
+    fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
+        self.visit_type(&item.ty);
+    }
+
+    fn visit_trait_item_const(&mut self, item: &'ast syn::TraitItemConst) {
+        self.visit_type(&item.ty);
+    }
+
+    fn visit_item_macro(&mut self, _: &'ast syn::ItemMacro) {}
+
+    fn visit_impl_item_macro(&mut self, _: &'ast syn::ImplItemMacro) {}
+
+    fn visit_trait_item_macro(&mut self, _: &'ast syn::TraitItemMacro) {}
+
+    fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
 }
 
 fn can_access_all(module: &str, seals: &Seals) -> bool {
     seals.values().all(|owner| is_within(module, owner))
 }
 
+/// The module of some code, as the diagnostics show it.
+fn shown_module(module: &str) -> String {
+    if module.is_empty() {
+        "the crate root".to_string()
+    } else {
+        format!("module `{module}`")
+    }
+}
+
+/// The text that is scanned.
 #[derive(Clone, Copy)]
-enum Lines {
-    /// All of the text is attributed to this line.
-    Of(usize),
-    /// Its first line is this one.
-    From(usize),
+enum Text<'a> {
+    /// The parameters of the function.
+    Head(&'a CodeOfFn),
+    /// Its body, or a contract or a value.
+    Code(&'a CodeOfFn),
+    /// The rules of a macro of a module, in a text that starts on this line.
+    Rules(usize),
 }
 
 /// Whether an accessed field is sealed against this module.
@@ -348,6 +537,27 @@ enum Unsure {
     Macro,
 }
 
+/// A field that a pattern, or a destructuring assignee, uses.
+struct Used {
+    field: String,
+    /// Where a diagnostic about it points.
+    at: ProcSpan,
+    /// The token that selects the field, whose module is the one that uses it: the name of the
+    /// field, or for one that is selected by its position, the `(` around the parts.
+    by: ProcSpan,
+}
+
+impl Used {
+    fn by_name(name: &syn::Member) -> Self {
+        let span = name.span();
+        Self {
+            field: member(name),
+            at: span,
+            by: span,
+        }
+    }
+}
+
 struct Scan<'a> {
     seals: &'a Seals,
     symbols: &'a Symbols,
@@ -357,67 +567,136 @@ struct Scan<'a> {
     /// The blocks and the `mod`s of the body around the current place.
     scopes: Scopes<'a>,
     reading: BodyTypes,
-    line_of: Lines,
+    text: Text<'a>,
     /// The name of the code, as the diagnostics show it.
     subject: String,
-    /// The diagnostics to report, once per line: line, whether it is an error, and message.
-    reported: BTreeSet<(usize, bool, String)>,
+    /// The macros whose rules the code of a call that stays may be from.
+    unexpanded: &'a BTreeSet<MacroId>,
+    /// [`ExpandedBody::sources_of_code`](crate::domain::expanded_body::ExpandedBody::sources_of_code)
+    sources: OnceCell<BTreeSet<Source>>,
+    /// The positions of the tokens in the rules of a macro that are checked in the place of a call.
+    judged: BTreeSet<usize>,
+    /// The diagnostics to report, each with the places that it is about.
+    reported: BTreeMap<Report, BTreeSet<(TextKind, SourcePlace)>>,
+}
+
+/// A diagnostic. Equal ones are reported once per line.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Report {
+    line: usize,
+    /// Whether it is an error.
+    is_sure: bool,
+    message: String,
+    /// The macro to name, if the message does not.
+    macro_name: Option<String>,
 }
 
 impl<'a> Scan<'a> {
     fn finish(self, diagnostics: &mut Vec<Diagnostic>) {
         let file = self.symbols.file_of(self.module);
-        for (line, is_sure, message) in self.reported {
-            let diagnostic = if is_sure {
-                Diagnostic::new(RsfxCode::E0412, message, line)
-            } else {
-                Diagnostic::new(RsfxCode::W0405, message, line)
+        let sure = self.reported.iter().filter(|(report, _)| report.is_sure);
+        let sure: BTreeSet<_> = sure.flat_map(|(_, places)| places).copied().collect();
+        for (report, places) in self.reported {
+            // The error at the same place says more than the warning.
+            if !report.is_sure && places.is_subset(&sure) {
+                continue;
+            }
+            let code = match report.is_sure {
+                true => RsfxCode::E0412,
+                false => RsfxCode::W0405,
             };
-            diagnostics.push(diagnostic.in_file(file));
+            let diagnostic = Diagnostic::new(code, report.message, report.line);
+            let mut diagnostic = diagnostic.in_file(file);
+            diagnostic.name_macro(report.macro_name.as_deref());
+            diagnostics.push(diagnostic);
         }
     }
 
-    fn line(&self, span: ProcSpan) -> usize {
-        match self.line_of {
-            Lines::Of(line) => line,
-            Lines::From(first) => first + span.start().line.saturating_sub(1),
+    fn location(&self, span: ProcSpan) -> Location {
+        let at = span.byte_range().start;
+        match self.text {
+            Text::Head(code) => code.location_in_head(at),
+            Text::Code(code) => code.location(at),
+            Text::Rules(first_line) => Location {
+                line: first_line + span.start().line.saturating_sub(1),
+                macro_name: None,
+                place: (TextKind::Body, SourcePlace::Body(at)),
+            },
         }
     }
 
-    /// The module of the code, as the diagnostics show it.
-    fn place(&self) -> String {
-        if self.module.is_empty() {
-            "the crate root".to_string()
-        } else {
-            format!("module `{}`", self.module)
+    /// The macro of a module whose rules have this token of a body.
+    fn macro_of(&self, span: ProcSpan) -> Option<&'a Definition> {
+        match self.text {
+            Text::Code(code) => code.code().map.macro_of(span.byte_range().start),
+            Text::Head(_) | Text::Rules(_) => None,
         }
     }
 
-    /// The seals that forbid access from this code.
-    fn inaccessible(&self) -> impl Iterator<Item = (&'a FieldKey, &'a str)> {
-        let module = self.module;
+    /// The module that this token belongs to.
+    fn module_of(&self, span: ProcSpan) -> &'a str {
+        let module = match self.text {
+            Text::Code(code) => code.code().map.module_of(span.byte_range().start),
+            Text::Head(_) | Text::Rules(_) => None,
+        };
+        module.unwrap_or(self.module)
+    }
+
+    /// The seals that forbid access from this module.
+    fn inaccessible(&self, module: &str) -> impl Iterator<Item = (&'a FieldKey, &'a str)> {
         self.seals
             .iter()
             .map(|(key, owner)| (key, owner.as_str()))
             .filter(move |(_, owner)| !is_within(module, owner))
     }
 
-    fn report_sealed(&mut self, key: &FieldKey, owner: &str, span: ProcSpan) {
-        let message = format!(
-            "{} in {} uses the field `{}::{}`, which `#[seal_fields(..)]` restricts to module `{owner}`",
-            self.subject,
-            self.place(),
-            key.type_name,
-            key.field
+    /// Records a diagnostic about a field that is used at `at`, by the token at `by`
+    /// ([`Used`]): its code, and then `problem`.
+    fn report(&mut self, is_sure: bool, problem: &str, at: ProcSpan, by: ProcSpan) {
+        let Location {
+            line,
+            macro_name,
+            place,
+        } = self.location(at);
+        let macro_name = match self.text {
+            Text::Code(code) => code.selector_macro(by.byte_range().start),
+            Text::Head(_) | Text::Rules(_) => macro_name,
+        };
+        let (message, macro_name) = match self.macro_of(by) {
+            Some(one) => {
+                let (name, module) = (one.name(), shown_module(self.module_of(by)));
+                let subject = &self.subject;
+                let message = format!("macro `{name}` in {module}, called in {subject}, {problem}");
+                (message, None)
+            }
+            None => {
+                let module = shown_module(self.module);
+                let message = format!("{} in {module} {problem}", self.subject);
+                (message, macro_name)
+            }
+        };
+        let report = Report {
+            line,
+            is_sure,
+            message,
+            macro_name,
+        };
+        self.reported.entry(report).or_default().insert(place);
+    }
+
+    fn report_sealed(&mut self, key: &FieldKey, owner: &str, at: ProcSpan, by: ProcSpan) {
+        let problem = format!(
+            "uses the field `{}::{}`, which `#[seal_fields(..)]` restricts to module `{owner}`",
+            key.type_name, key.field
         );
-        self.reported.insert((self.line(span), true, message));
+        self.report(true, &problem, at, by);
     }
 
     /// Records a warning for a field that has the name of a sealed one, of a struct that is
     /// unknown.
-    fn unsure(&mut self, field: &str, why: Unsure, span: ProcSpan) {
+    fn unsure(&mut self, field: &str, why: Unsure, at: ProcSpan, by: ProcSpan) {
         let all: Vec<_> = self
-            .inaccessible()
+            .inaccessible(self.module_of(by))
             .filter(|(key, _)| key.field == field)
             .collect();
         for (key, owner) in all {
@@ -432,20 +711,26 @@ impl<'a> Scan<'a> {
                     "rsfx cannot determine how the macro uses it; move the field access out of the macro"
                 }
             };
-            let message = format!(
-                "{} in {} may use the field `{}::{field}`, which `#[seal_fields(..)]` restricts to module `{owner}`: {hint}",
-                self.subject,
-                self.place(),
+            let problem = format!(
+                "may use the field `{}::{field}`, which `#[seal_fields(..)]` restricts to module `{owner}`: {hint}",
                 key.type_name
             );
-            self.reported.insert((self.line(span), false, message));
+            self.report(false, &problem, at, by);
         }
     }
 
-    fn sealing_in(&self, home: &Home, field: &str) -> Sealing<'a> {
+    /// The same for a field among tokens that are not parsed as code.
+    fn unsure_in_tokens(&mut self, field: &str, span: ProcSpan) {
+        if !self.judged.contains(&span.byte_range().start) {
+            self.unsure(field, Unsure::Macro, span, span);
+        }
+    }
+
+    /// Whether `field` of the type that is declared at `home` is sealed against the module `from`.
+    fn sealing_in(&self, home: &Home, field: &str, from: &str) -> Sealing<'a> {
         match home {
             Home::Own { module, name } => {
-                let mut inaccessible = self.inaccessible();
+                let mut inaccessible = self.inaccessible(from);
                 if let Some((key, owner)) = inaccessible.find(|(key, _)| {
                     key.module == *module && key.type_name == *name && key.field == field
                 }) {
@@ -465,8 +750,8 @@ impl<'a> Scan<'a> {
         }
     }
 
-    /// Whether `field` of a value of this type is sealed against this module.
-    fn sealing_of(&self, ty: Option<&Ty>, field: &str) -> Sealing<'a> {
+    /// Whether `field` of a value of this type is sealed against the module `from`.
+    fn sealing_of(&self, ty: Option<&Ty>, field: &str, from: &str) -> Sealing<'a> {
         let Some(ty) = ty.map(Ty::pointee) else {
             return Sealing::Unknown;
         };
@@ -474,15 +759,19 @@ impl<'a> Scan<'a> {
             return Sealing::Other;
         }
         // A type of another crate may dereference to its type argument, as a lock guard does.
-        if ty.home == Home::Outside && ty.args.iter().any(|arg| self.holds_sealed(arg, field)) {
+        let holds_sealed = |arg| self.holds_sealed(arg, field, from);
+        if ty.home == Home::Outside && ty.args.iter().any(holds_sealed) {
             return Sealing::Unknown;
         }
-        self.sealing_in(&ty.home, field)
+        self.sealing_in(&ty.home, field, from)
     }
 
-    fn holds_sealed(&self, ty: &Ty, field: &str) -> bool {
-        matches!(self.sealing_in(&ty.home, field), Sealing::Sealed(..))
-            || ty.args.iter().any(|arg| self.holds_sealed(arg, field))
+    fn holds_sealed(&self, ty: &Ty, field: &str, from: &str) -> bool {
+        matches!(self.sealing_in(&ty.home, field, from), Sealing::Sealed(..))
+            || ty
+                .args
+                .iter()
+                .any(|arg| self.holds_sealed(arg, field, from))
     }
 
     /// The struct or the variant that a pattern of this path destructures.
@@ -492,43 +781,41 @@ impl<'a> Scan<'a> {
     }
 
     /// Checks the fields that a pattern of `path`, which names `shape`, destructures.
-    fn check_destructured(
-        &mut self,
-        path: &syn::Path,
-        shape: &Shape,
-        fields: Vec<(String, ProcSpan)>,
-    ) {
-        for (field, span) in fields {
+    fn check_destructured(&mut self, path: &syn::Path, shape: &Shape, fields: Vec<Used>) {
+        for Used { field, at, by } in fields {
+            let from = self.module_of(by);
             match shape {
                 Shape::Struct(home) => {
-                    if let Sealing::Sealed(key, owner) = self.sealing_in(home, &field) {
-                        self.report_sealed(key, owner, span);
+                    if let Sealing::Sealed(key, owner) = self.sealing_in(home, &field, from) {
+                        self.report_sealed(key, owner, at, by);
                     }
                 }
-                Shape::Unknown if self.may_be_sealed(path, &field) => {
-                    self.unsure(&field, Unsure::Pattern, span);
+                Shape::Unknown if self.may_be_sealed(path, &field, from) => {
+                    self.unsure(&field, Unsure::Pattern, at, by);
                 }
                 Shape::Variant { .. } | Shape::Other | Shape::Unknown => {}
             }
         }
     }
 
-    /// Whether an unresolved path has the name of the struct of a sealed field.
-    fn may_be_sealed(&self, path: &syn::Path, field: &str) -> bool {
+    /// Whether an unresolved path has the name of the struct of a field that is sealed against the
+    /// module `from`.
+    fn may_be_sealed(&self, path: &syn::Path, field: &str, from: &str) -> bool {
         let names = names_of(path);
         let Some(last) = names.last() else {
             return false;
         };
-        let mut inaccessible = self.inaccessible();
+        let mut inaccessible = self.inaccessible(from);
         inaccessible
             .any(|(key, _)| key.field == field && (*last == key.type_name || last == "Self"))
     }
 
     /// Checks the fields that a pattern of a tuple struct uses, by position; a position after `..`
-    /// is counted from the end.
+    /// is counted from the end. `paren` is the `(` around the parts.
     fn check_positional<'p, T: Spanned + 'p>(
         &mut self,
         path: &syn::Path,
+        paren: ProcSpan,
         parts: impl Iterator<Item = &'p T>,
         kind: impl Fn(&T) -> Part,
     ) {
@@ -546,7 +833,11 @@ impl<'a> Scan<'a> {
         let used = parts.iter().enumerate();
         let used = used
             .filter(|(_, (kind, _))| *kind == Part::Used)
-            .map(|(at, (_, span))| (field_at(at, rest, parts.len(), count).to_string(), *span))
+            .map(|(at, (_, span))| Used {
+                field: field_at(at, rest, parts.len(), count).to_string(),
+                at: *span,
+                by: paren,
+            })
             .collect();
         self.check_destructured(path, &shape, used);
     }
@@ -560,7 +851,7 @@ impl<'a> Scan<'a> {
                     .fields
                     .iter()
                     .filter(|f| !matches!(f.expr, Expr::Infer(_)));
-                let used = used.map(|f| (member(&f.member), f.member.span()));
+                let used = used.map(|f| Used::by_name(&f.member));
                 let shape = self.shape(&literal.path, Namespace::Type);
                 self.check_destructured(&literal.path, &shape, used.collect());
                 literal
@@ -570,13 +861,15 @@ impl<'a> Scan<'a> {
             }
             Expr::Call(call) => {
                 if let Expr::Path(path) = &*call.func {
-                    self.check_positional(&path.path, call.args.iter(), |arg| match arg {
+                    let paren = call.paren_token.span.open();
+                    let kind = |arg: &Expr| match arg {
                         Expr::Infer(_) => Part::Wild,
                         Expr::Range(range) if range.start.is_none() && range.end.is_none() => {
                             Part::Rest
                         }
                         _ => Part::Used,
-                    });
+                    };
+                    self.check_positional(&path.path, paren, call.args.iter(), kind);
                 }
                 call.args.iter().for_each(|arg| self.check_assignee(arg));
             }
@@ -591,6 +884,26 @@ impl<'a> Scan<'a> {
             Expr::Paren(inner) => self.check_assignee(&inner.expr),
             _ => self.visit_expr(expr),
         }
+    }
+
+    /// Checks the rules of a macro that is defined in the text, as far as no call has them in its
+    /// place.
+    fn rules(&mut self, name: &syn::Ident, rules: &TokenStream) {
+        let definition = Definition::in_body(name, rules);
+        if let Text::Code(code) = self.text
+            && !self.unexpanded.contains(definition.id())
+        {
+            let code = code.code();
+            let sources = self.sources.get_or_init(|| code.sources_of_code());
+            let is_judged = |at: &usize| {
+                let written = code.map.written(*at);
+                written.is_some_and(|written| sources.contains(&written.source()))
+            };
+            let positions = definition.positions().map(|(_, at)| at);
+            self.judged = positions.filter(is_judged).collect();
+        }
+        self.tokens(rules.clone());
+        self.judged.clear();
     }
 
     /// Checks tokens that are not parsed as code, for `.field` and `Type { .. field .. }`.
@@ -609,12 +922,12 @@ impl<'a> Scan<'a> {
                         || matches!((tokens.get(at + 2), tokens.get(at + 3)), (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b))) if a.as_char() == ':' && b.as_char() == ':');
                     match next {
                         Some(TokenTree::Ident(field)) if !is_call => {
-                            self.unsure(&field.to_string(), Unsure::Macro, field.span());
+                            self.unsure_in_tokens(&field.to_string(), field.span());
                         }
                         // The lexer reads the `0.1` of `x.0.1` as one literal.
                         Some(TokenTree::Literal(number)) => {
                             for field in number.to_string().split('.') {
-                                self.unsure(field, Unsure::Macro, number.span());
+                                self.unsure_in_tokens(field, number.span());
                             }
                         }
                         _ => {}
@@ -628,10 +941,10 @@ impl<'a> Scan<'a> {
                         for token in group.stream() {
                             if let TokenTree::Ident(field) = token
                                 && self
-                                    .inaccessible()
+                                    .inaccessible(self.module_of(field.span()))
                                     .any(|(key, _)| field == key.field && name == &key.type_name)
                             {
-                                self.unsure(&field.to_string(), Unsure::Macro, field.span());
+                                self.unsure_in_tokens(&field.to_string(), field.span());
                             }
                         }
                     }
@@ -685,14 +998,22 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         self.owner = outer;
     }
 
+    fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
+        match &item.ident {
+            Some(name) => self.rules(name, &item.mac.tokens),
+            None => syn::visit::visit_item_macro(self, item),
+        }
+    }
+
     fn visit_expr_field(&mut self, expr: &'ast syn::ExprField) {
         // First, so that the blocks in it are entered: one may declare the type of its value.
         syn::visit::visit_expr_field(self, expr);
         let field = member(&expr.member);
         let span = expr.member.span();
-        match self.sealing_of(self.reading.expr(expr.base.span()), &field) {
-            Sealing::Sealed(key, owner) => self.report_sealed(key, owner, span),
-            Sealing::Unknown => self.unsure(&field, Unsure::Value, span),
+        let ty = self.reading.expr(expr.base.span());
+        match self.sealing_of(ty, &field, self.module_of(span)) {
+            Sealing::Sealed(key, owner) => self.report_sealed(key, owner, span, span),
+            Sealing::Unknown => self.unsure(&field, Unsure::Value, span, span),
             Sealing::Other => {}
         }
     }
@@ -700,18 +1021,20 @@ impl<'ast> Visit<'ast> for Scan<'_> {
     fn visit_pat_struct(&mut self, pat: &'ast syn::PatStruct) {
         let used = pat.fields.iter();
         let used = used.filter(|field| !matches!(*field.pat, Pat::Wild(_)));
-        let used = used.map(|field| (member(&field.member), field.member.span()));
+        let used = used.map(|field| Used::by_name(&field.member));
         let shape = self.shape(&pat.path, Namespace::Type);
         self.check_destructured(&pat.path, &shape, used.collect());
         syn::visit::visit_pat_struct(self, pat);
     }
 
     fn visit_pat_tuple_struct(&mut self, pat: &'ast syn::PatTupleStruct) {
-        self.check_positional(&pat.path, pat.elems.iter(), |part| match part {
+        let paren = pat.paren_token.span.open();
+        let kind = |part: &Pat| match part {
             Pat::Wild(_) => Part::Wild,
             Pat::Rest(_) => Part::Rest,
             _ => Part::Used,
-        });
+        };
+        self.check_positional(&pat.path, paren, pat.elems.iter(), kind);
         syn::visit::visit_pat_tuple_struct(self, pat);
     }
 
@@ -743,7 +1066,7 @@ impl<'ast> Visit<'ast> for Scan<'_> {
             guard.iter().for_each(|guard| self.visit_expr(guard));
             return;
         }
-        match macro_args(&name, mac).filter(|_| name != "macro_rules") {
+        match macro_args(&name, mac) {
             Some(args) if takes_values(&name) => args.iter().for_each(|arg| self.visit_expr(arg)),
             Some(args) => {
                 for arg in &args {
@@ -752,7 +1075,7 @@ impl<'ast> Visit<'ast> for Scan<'_> {
                     if let Expr::Struct(literal) = arg
                         && literal.dot2_token.is_none()
                     {
-                        self.tokens(quote::ToTokens::to_token_stream(literal));
+                        self.tokens(literal.to_token_stream());
                     }
                 }
             }

@@ -1196,3 +1196,57 @@ fn a_macro_in_a_contract_is_checked_by_the_code_that_it_generates() {
         }
     }
 }
+
+/// The lines of `output` that report a call of `sum` under `#[no_alloc]`.
+fn calls_of_sum(output: &str) -> Vec<&str> {
+    let lines = output
+        .lines()
+        .filter(|line| line.starts_with("error[E0404]"));
+    lines
+        .filter(|line| line.contains("cannot call `sum`"))
+        .collect()
+}
+
+/// Of `odd!`, only the name is known where `outer!` calls it, so the call stays in the code of
+/// `outer!`, which is what the body has.
+#[test]
+fn a_call_that_stays_in_generated_code_is_named_by_the_call_in_the_body() {
+    let src = "fn sum() -> usize { vec![1u32].len() }
+mod n {
+    macro_rules! odd { () => { sum() }; }
+    pub(crate) use odd;
+}
+use n::odd;
+macro_rules! outer { () => { odd!() }; }
+#[no_alloc]
+fn f() -> usize { outer!() }
+fn main() {}
+";
+    let (output, _) = check("name-of-a-staying-call", src);
+    let found = calls_of_sum(&output);
+    assert_eq!(found.len(), 1, "{output}");
+    assert!(
+        found[0].contains("(in the expansion of `outer!`)"),
+        "{output}"
+    );
+}
+
+/// `shadow!` has more code than is put in its place. The argument means another function in it than at
+/// the call, so it is reported in that code, but it is written in the body and not by the macro.
+#[test]
+fn an_argument_of_a_call_that_stays_is_not_named_by_its_macro() {
+    let src = format!(
+        "fn sum() -> usize {{ 1 }}
+mod heap {{ pub fn sum() -> usize {{ vec![1u32].len() }} }}
+macro_rules! shadow {{ ($e:expr) => {{{{ use crate::heap::sum; let _ = \"{}\"; $e }}}}; }}
+#[no_alloc]
+fn f() -> usize {{ shadow!(sum()) }}
+fn main() {{}}
+",
+        "x".repeat(61_000)
+    );
+    let (output, _) = check("name-of-an-argument-of-a-staying-call", &src);
+    let found = calls_of_sum(&output);
+    assert_eq!(found.len(), 1, "{output}");
+    assert!(!found[0].contains("in the expansion of"), "{output}");
+}

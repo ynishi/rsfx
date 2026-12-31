@@ -708,6 +708,52 @@ fn the_message_names_the_code_and_the_modules_that_own_the_type() {
     );
 }
 
+/// The line is that of the code in an argument, and else that of the call, whose macro is named.
+#[test]
+fn the_message_names_the_macro_with_the_code_in_its_rules() {
+    let src = after_order(
+        "macro_rules! twice { ($e:expr) => { ($e, $e) }; }
+macro_rules! low { () => { order::Line(1) }; }
+macro_rules! through { () => { low!() }; }
+fn in_the_rules() {
+    let _ = item!(1); // HIT item
+    let _ = through!(); // HIT through
+    let _ = id!(low!()); // HIT low
+    macro_rules! own { () => { order::Line(1) }; }
+    let _ = own!(); // HIT own
+}
+fn in_an_argument() {
+    let _ = twice!(
+        order::Line(1) // HIT
+    );
+}
+fn in_a_contract() -> u32
+    ensures through!().0 == result // HIT through
+{
+    1
+}",
+    );
+    let (_, output) = check("message-macro", &src);
+    let found = errors(&output).into_iter().map(|line| {
+        let (at, message) = line
+            .split_once("main.rsfx:")
+            .unwrap()
+            .1
+            .split_once(": ")
+            .unwrap();
+        let by = message.split_once(" (in the expansion of `");
+        let by = by.map_or("", |(_, by)| by.trim_end_matches("!`)"));
+        (at.parse::<usize>().unwrap(), by)
+    });
+    let mut found: Vec<(usize, &str)> = found.collect();
+    found.sort_unstable();
+    let marked = src.lines().enumerate().filter_map(|(at, line)| {
+        let (_, by) = line.split_once("// HIT")?;
+        Some((at + 1, by.trim()))
+    });
+    assert_eq!(found, marked.collect::<Vec<_>>(), "{output}");
+}
+
 /// Two modules may own types of one name, and one type.
 #[test]
 fn two_modules_own_types() {
@@ -776,4 +822,21 @@ fn an_aggregate_contains_types_by_their_declaration() {
             && found[0].ends_with("found 2 (Cart, Line)"),
         "{output}"
     );
+}
+
+/// A contract and the body are two texts: the same position in them is not the same place.
+#[test]
+fn a_construction_in_a_contract_and_one_in_the_body_are_both_reported() {
+    let code = "fn f() -> bool
+    ensures order::Line(1).0 == 1 && result
+{ order::Line(1).0 == 1 }";
+    let first = ORDER.lines().count() + 1;
+    let (_, output) = check("contract-and-body", &after_order(code));
+    let mut found: Vec<&str> = errors(&output);
+    found.sort_unstable();
+    let starts = [first + 1, first + 2].map(|line| format!("error[E0405] main.rsfx:{line}: "));
+    assert_eq!(found.len(), starts.len(), "{output}");
+    for (line, start) in found.iter().zip(&starts) {
+        assert!(line.starts_with(start), "{output}");
+    }
 }
