@@ -178,23 +178,22 @@ impl<'a> ProgramReturns<'a> {
     fn provided_by(&self, traits: &[Ty], name: &str) -> Vec<usize> {
         self.named(name, |entry| {
             let placed = &entry.placed;
-            let is_of = |of: &Ty| {
-                let is_same_module = match (&of.home, &placed.owner_home) {
-                    (of @ Home::Own { .. }, owner @ Home::Own { .. }) => of == owner,
-                    _ => true,
-                };
-                placed.owner.as_deref() == Some(of.name.as_str()) && is_same_module
-            };
             placed.is_provided
                 && placed.handles.is_none()
-                && (placed.of_trait || traits.iter().any(is_of))
+                && (placed.of_trait || traits.iter().any(|of| is_in_trait(placed, of)))
         })
     }
 
     /// The functions of this name of these traits of the modules, in every `impl` of them.
     fn of_traits(&self, traits: &[Ty], name: &str) -> Vec<usize> {
         self.named(name, |entry| {
-            traits.iter().any(|of| of_placed(&entry.placed, &of.name))
+            let placed = &entry.placed;
+            let implemented = placed.trait_name.as_ref();
+            let implemented = implemented.filter(|_| placed.handles.is_none());
+            traits.iter().any(|of| {
+                is_in_trait(placed, of)
+                    || implemented.is_some_and(|name| of.is_trait(name, &placed.trait_home))
+            })
         })
     }
 
@@ -552,13 +551,8 @@ fn is_to_read(seen: &[Ty], ty: &Ty) -> bool {
         .iter()
         .filter(|one| one.name == ty.name && one.home == ty.home);
     let held: Vec<&Ty> = of_declaration.collect();
-    let parts = held.iter().map(|one| parts_of(one)).sum::<usize>() + parts_of(ty);
+    let parts = held.iter().map(|one| one.parts()).sum::<usize>() + ty.parts();
     held.is_empty() || (parts <= MAX_PARTS && !held.iter().any(|one| is_same_type(one, ty)))
-}
-
-/// The number of types that a type is written with.
-fn parts_of(ty: &Ty) -> usize {
-    1 + ty.args.iter().map(parts_of).sum::<usize>()
 }
 
 /// The body of a function as a syntax tree: nothing if it cannot be parsed, which is reported
@@ -573,6 +567,12 @@ fn blocks_of(func: &FnDecl) -> Vec<syn::Block> {
 fn of_placed(placed: &Placed<'_>, owner: &str) -> bool {
     placed.owner.as_deref() == Some(owner)
         || (placed.handles.is_none() && placed.trait_name.as_deref() == Some(owner))
+}
+
+/// Whether it is in the declaration of this trait, which a body names.
+fn is_in_trait(placed: &Placed<'_>, of: &Ty) -> bool {
+    let owner = placed.owner.as_ref().filter(|_| !placed.of_trait);
+    owner.is_some_and(|owner| of.is_trait(owner, &placed.owner_home))
 }
 
 impl ProgramReturns<'_> {

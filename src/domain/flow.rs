@@ -34,8 +34,8 @@ use crate::domain::scopes::{LocalItem, Namespace, Resolved, Scopes};
 use crate::domain::spent::{Destructured, Step, Use};
 use crate::domain::std_effects::{io_function, outside, outside_effect, static_effect};
 use crate::domain::symbols::{
-    ARRAY, Callee, FnSig, Found, Hidden, Open, Placed, Receiver, Shadowing, Symbols, Ty, any_of,
-    is_console_macro, names_of, names_of_expr, params_of,
+    self, ARRAY, Callee, FnSig, Found, Hidden, Open, Placed, Receiver, Shadowing, Symbols, Ty,
+    any_of, is_console_macro, names_of, names_of_expr, params_of,
 };
 use crate::domain::types::{
     self, BodyTypes, Copies, copies, inserted_type_args, is_container, is_inserting, is_iterator,
@@ -457,7 +457,7 @@ impl NameVisitor for HiddenEffects<'_> {
             symbols.hide_method(name, ty.as_ref(), &mut self.hidden);
             return;
         };
-        match method_of_body(symbols, members, local, name) {
+        match members.callee(symbols, local, name) {
             Method::OfBody => {}
             Method::Provided(callee) => symbols.hide_callee(name, &callee, &mut self.hidden),
             Method::Of(ty) => symbols.hide_method(name, Some(&ty), &mut self.hidden),
@@ -469,18 +469,6 @@ impl NameVisitor for HiddenEffects<'_> {
             self.hidden.effects.insert(Effect::Console);
         }
     }
-}
-
-/// The method `name` of a value of the type `ty`, which a body with these members declares.
-fn method_of_body<'s>(
-    symbols: &'s Symbols,
-    members: &Members,
-    ty: &Ty,
-    name: &str,
-) -> Method<Callee<'s>> {
-    members.method(ty, name, |traits, is_trait| {
-        symbols.method_of_traits(traits, is_trait, name)
-    })
 }
 
 /// The method `name` of a value of the type `ty`, or if that has none, of the `Deref` target of the
@@ -4231,6 +4219,7 @@ impl Walk<'_> {
                 open: Open::new(),
                 handler: true,
                 trait_name: None,
+                trait_home: symbols::Home::Unknown,
                 is_provided: false,
             });
             self.args(&call.args, sig.as_ref());
@@ -4414,7 +4403,7 @@ impl Walk<'_> {
             return self.container_call(call, &name, on, place, line);
         }
         let local = on.as_ref().map(Ty::pointee).filter(|on| on.is_local());
-        let of_body = local.map(|on| method_of_body(symbols, self.members(), on, &name));
+        let of_body = local.map(|on| self.members().callee(symbols, on, &name));
         let callee = match of_body {
             Some(Method::OfBody) => Callee::Unknown,
             Some(Method::Provided(callee)) => callee,

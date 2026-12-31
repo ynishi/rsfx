@@ -542,6 +542,10 @@ impl Definition {
         &self.id
     }
 
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     /// Where the token at this position of the rules is written, as seen in an expansion of this
     /// [level](Origin).
     pub fn written(&self, at: usize, level: usize) -> Option<Written> {
@@ -1054,7 +1058,7 @@ impl Comparison<'_> {
 
 /// The path and the arguments of the macro call whose `!` is at this index (`None`: it is none of a
 /// call).
-fn call_before(tokens: &[TokenTree], bang: usize) -> Option<(Vec<String>, TokenStream)> {
+pub fn call_before(tokens: &[TokenTree], bang: usize) -> Option<(Vec<String>, TokenStream)> {
     let args = args_at(tokens, bang)?;
     let mut start = bang.checked_sub(1)?;
     while let [

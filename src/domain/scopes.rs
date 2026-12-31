@@ -40,7 +40,7 @@ use syn::{Item, Stmt};
 use crate::domain::macros::MacroId;
 use crate::domain::symbols::{
     Callee, Declaration, Fields, FnSig, Form, Found, Home, Imports, Shape, Symbols, Ty, bare,
-    foreign_item, names_of, static_type, thread_locals,
+    foreign_item, names_of, static_type, thread_locals, type_params,
 };
 
 /// The text in which a type of a body is declared: positions in two texts are not comparable.
@@ -234,14 +234,11 @@ impl TypeDecl {
         fields: impl IntoIterator<Item = &'f syn::Field>,
         declaration: Declaration,
     ) -> Self {
-        let params: Vec<String> = generics
-            .type_params()
-            .map(|param| param.ident.to_string())
-            .collect();
+        let params = type_params(generics);
         let fields = fields.into_iter();
         Self {
             fields: fields
-                .map(|field| without_params(Ty::full(&field.ty), &params))
+                .map(|field| Ty::full(&field.ty).mark_params(&params))
                 .collect(),
             declaration,
             ..Self::named(name, text)
@@ -259,17 +256,38 @@ impl TypeDecl {
     }
 }
 
-/// The type with its type parameters unknown: their names mean nothing outside the declaration.
-pub(crate) fn without_params(mut ty: Ty, params: &[String]) -> Ty {
-    if let Home::Written(path) = &ty.home
-        && let [name] = path.as_slice()
-        && params.contains(name)
-    {
-        return Ty::unknown();
+/// `type Name<T> = path::Target<Args>;`, which resolves to that path.
+#[derive(Debug, Clone)]
+struct Alias {
+    target: Vec<String>,
+    /// The type arguments of the target, as written, with each type parameter of the alias as
+    /// [`Ty::param`].
+    args: Vec<Ty>,
+    /// The names of these parameters.
+    params: Vec<String>,
+    /// Whether it is not private.
+    is_public: bool,
+}
+
+/// The type arguments that a type has through an alias, by those that the alias is given.
+#[derive(Debug, Clone)]
+struct AliasArgs {
+    args: Vec<Ty>,
+    params: Vec<String>,
+}
+
+/// The maximum number of parts of the type arguments that an alias gives. Beyond it, they are not
+/// known: each of a list of aliases may double those of the one before.
+const MAX_ALIAS_PARTS: usize = 256;
+
+impl AliasArgs {
+    /// The type arguments of the target, where the alias has these. One that depends on an
+    /// argument that is not known is not known.
+    fn given(&self, args: &[Ty]) -> Vec<Ty> {
+        let own = self.args.iter().cloned();
+        own.map(|own| own.with_args(&self.params, args, true))
+            .collect()
     }
-    let args = ty.args.into_iter();
-    ty.args = args.map(|arg| without_params(arg, params)).collect();
-    ty
 }
 
 impl Decl {
@@ -318,8 +336,7 @@ struct BlockScope {
     uses: Imports,
     /// Those of [`Self::uses`] that are not private to the `mod`.
     public_uses: Imports,
-    /// `type Name = path;`, which resolves to that path, each with whether it is not private.
-    aliases: HashMap<String, (Vec<String>, bool)>,
+    aliases: HashMap<String, Alias>,
     is_module: bool,
 }
 
@@ -487,9 +504,24 @@ impl BlockScope {
             !params.any(|param| target.first().is_some_and(|first| param.ident == *first))
         });
         match target {
-            Some(path) => {
+            Some(target) => {
                 let name = bare(&item.ident.to_string()).to_string();
-                self.aliases.insert(name, (path, is_public(&item.vis)));
+                let params = type_params(&item.generics);
+                // The name of a `const` parameter reads as a type, but is no type argument.
+                let consts = item.generics.const_params();
+                let consts: Vec<String> = consts.map(|param| param.ident.to_string()).collect();
+                let mut args = Ty::full(&item.ty).args;
+                args.retain(|arg| {
+                    !matches!(&arg.home, Home::Written(path) if path.len() == 1 && consts.contains(&path[0]))
+                });
+                let args = args.into_iter().map(|arg| arg.mark_params(&params));
+                let alias = Alias {
+                    target,
+                    args: args.collect(),
+                    params: params.iter().map(|param| Ty::param(param).name).collect(),
+                    is_public: is_public(&item.vis),
+                };
+                self.aliases.insert(name, alias);
             }
             None => {
                 let decl = Decl::Type(Rc::default());
@@ -583,6 +615,8 @@ struct Walked {
     end: End,
     /// What a `use ..::*` may import by the name from a crate that rsfx does not read.
     possible: Vec<Import>,
+    /// If the path is an alias of the body, or a `use` of one: the type arguments that it gives.
+    args: Option<AliasArgs>,
 }
 
 /// What one scope provides by a name.
@@ -594,6 +628,8 @@ struct Named {
     is_declared: bool,
     /// [`Walked::possible`].
     possible: Vec<Import>,
+    /// [`Walked::args`].
+    args: Option<AliasArgs>,
 }
 
 /// One lookup: what each scope provides by each name so far, by the address of the scope, the name,
@@ -810,11 +846,20 @@ impl<'a> Scopes<'a> {
         self.type_within(&self.chain(), ty, owner)
     }
 
+    pub fn symbols(&self) -> &'a Symbols {
+        self.symbols
+    }
+
+    /// The module of the function.
+    pub fn module(&self) -> &'a str {
+        self.module
+    }
+
     /// The type that `Self` refers to in an `impl` written here.
+    /// Each type parameter of the `impl` in it is a [`Ty::param`].
     pub fn owner_in_impl(&self, item: &syn::ItemImpl, outer: Option<&Ty>) -> Ty {
-        let params = item.generics.type_params();
-        let params: Vec<String> = params.map(|param| param.ident.to_string()).collect();
-        self.resolve_type(without_params(Ty::full(&item.self_ty), &params), outer)
+        let params = type_params(&item.generics);
+        self.resolve_type(Ty::full(&item.self_ty).mark_params(&params), outer)
     }
 
     /// The type that `Self` refers to in a trait declared here.
@@ -936,6 +981,16 @@ impl<'a> Scopes<'a> {
     /// The same for a parameter of a function in a body, which is bound where there were `depth`
     /// scopes.
     pub fn hides_since(&self, name: &str, depth: usize) -> bool {
+        self.hides_in(name, depth, Namespace::Value)
+    }
+
+    /// Whether `name` as a type is not the type parameter that an item declares where there were
+    /// `depth` scopes: a block entered since shadows it, or a `mod` was entered.
+    pub fn hides_param(&self, name: &str, depth: usize) -> bool {
+        self.hides_in(name, depth, Namespace::Type)
+    }
+
+    fn hides_in(&self, name: &str, depth: usize, namespace: Namespace) -> bool {
         if depth >= self.frames.len() {
             return false;
         }
@@ -945,7 +1000,7 @@ impl<'a> Scopes<'a> {
             let within = &chain[..=at];
             chain[at].is_module
                 || self
-                    .named(within, name, Namespace::Value, false, &mut lookup)
+                    .named(within, name, namespace, false, &mut lookup)
                     .is_declared
         })
     }
@@ -986,11 +1041,13 @@ impl<'a> Scopes<'a> {
         let written = |path: &[String]| Walked {
             end: End::Written(path.to_vec()),
             possible: Vec::new(),
+            args: None,
         };
         let Some((first, rest)) = path.split_first() else {
             return Walked {
                 end: End::Nothing,
                 possible: Vec::new(),
+                args: None,
             };
         };
         match first.as_str() {
@@ -1005,6 +1062,7 @@ impl<'a> Scopes<'a> {
             walked.possible.extend(named.possible);
             if let Some(end) = named.end {
                 walked.end = end;
+                walked.args = named.args;
                 break;
             }
             if chain[at].is_module {
@@ -1037,8 +1095,12 @@ impl<'a> Scopes<'a> {
             Some(&at) => {
                 let inside = Decl::Module(Rc::clone(&chain[at]));
                 let end = End::Local(inside, chain[..at].to_vec());
-                let possible = Vec::new();
-                return self.onward(Walked { end, possible }, rest, namespace, lookup);
+                let inside = Walked {
+                    end,
+                    possible: Vec::new(),
+                    args: None,
+                };
+                return self.onward(inside, rest, namespace, lookup);
             }
             // From the module of the function on, `Symbols` resolves the path.
             None => {
@@ -1052,6 +1114,7 @@ impl<'a> Scopes<'a> {
         Walked {
             end,
             possible: Vec::new(),
+            args: None,
         }
     }
 
@@ -1066,7 +1129,9 @@ impl<'a> Scopes<'a> {
         let Some((name, behind)) = rest.split_first() else {
             return walked;
         };
-        let Walked { end, mut possible } = walked;
+        let Walked {
+            end, mut possible, ..
+        } = walked;
         for one in &mut possible {
             one.path.extend_from_slice(rest);
         }
@@ -1085,6 +1150,7 @@ impl<'a> Scopes<'a> {
                 let next = Walked {
                     end: named.end.unwrap_or(End::Nothing),
                     possible: named.possible,
+                    args: named.args,
                 };
                 let mut next = self.onward(next, behind, namespace, lookup);
                 next.possible.append(&mut possible);
@@ -1101,7 +1167,11 @@ impl<'a> Scopes<'a> {
             }
             End::Nothing => End::Nothing,
         };
-        Walked { end, possible }
+        Walked {
+            end,
+            possible,
+            args: None,
+        }
     }
 
     /// What the last scope of `chain` itself provides by a name. `public_only`: as seen by a
@@ -1141,7 +1211,7 @@ impl<'a> Scopes<'a> {
         let declared = |end: End| Named {
             end: Some(end),
             is_declared: true,
-            possible: Vec::new(),
+            ..Named::default()
         };
         let table = match namespace {
             Namespace::Value => &scope.values,
@@ -1152,11 +1222,13 @@ impl<'a> Scopes<'a> {
             return declared(End::Local(item.decl.clone(), chain.to_vec()));
         }
         let alias = scope.aliases.get(bare(name));
-        let alias = alias.filter(|(_, is_public)| *is_public || !public_only);
-        if let Some((target, _)) = alias.filter(|_| namespace == Namespace::Type) {
-            let walked = self.walk(chain, target, namespace, lookup);
+        let alias = alias.filter(|alias| alias.is_public || !public_only);
+        if let Some(alias) = alias.filter(|_| namespace == Namespace::Type) {
+            let walked = self.walk(chain, &alias.target, namespace, lookup);
+            let args = self.args_of_alias(chain, alias, &walked, lookup);
             return Named {
                 possible: walked.possible,
+                args: Some(args),
                 ..declared(walked.end)
             };
         }
@@ -1173,6 +1245,7 @@ impl<'a> Scopes<'a> {
                     end: Some(walked.end),
                     is_declared: presence == Presence::Declared,
                     possible: walked.possible,
+                    args: walked.args,
                 };
             }
         }
@@ -1185,12 +1258,51 @@ impl<'a> Scopes<'a> {
                     end: named.end,
                     is_declared: named.is_declared,
                     possible,
+                    args: named.args,
                 };
             }
         }
         Named {
             possible,
             ..Named::default()
+        }
+    }
+
+    /// The type arguments that an alias in the last scope of `chain`, whose target resolves to
+    /// `walked`, gives to the type at the end of it. The target may be an alias as well: one of the
+    /// body gives its own arguments, and what one of a module does with those that it is given is
+    /// not known.
+    fn args_of_alias(
+        &self,
+        chain: &[Rc<BlockScope>],
+        alias: &Alias,
+        walked: &Walked,
+        lookup: &mut Lookup,
+    ) -> AliasArgs {
+        let written = alias.args.iter().cloned();
+        let written: Vec<Ty> = written
+            .map(|arg| self.type_in(chain, arg, None, lookup))
+            .collect();
+        let is_of_module = match &walked.end {
+            _ if written.is_empty() => false,
+            End::Written(path) => self.symbols.leads_through_alias(None, path, self.module),
+            End::Imported(one) => {
+                let glob = Some(one.glob.as_slice());
+                self.symbols
+                    .leads_through_alias(glob, &one.path, self.module)
+            }
+            End::Local(..) | End::Nothing => false,
+        };
+        let mut args = match &walked.args {
+            Some(of_target) => of_target.given(&written),
+            None => written,
+        };
+        if is_of_module || args.iter().map(Ty::parts).sum::<usize>() > MAX_ALIAS_PARTS {
+            args.fill_with(Ty::unknown);
+        }
+        AliasArgs {
+            args,
+            params: alias.params.clone(),
         }
     }
 
@@ -1256,7 +1368,7 @@ impl<'a> Scopes<'a> {
                 return variant.map_or_else(Named::default, |variant| Named {
                     end: Some(End::Local(variant, within)),
                     is_declared: true,
-                    possible: Vec::new(),
+                    ..Named::default()
                 });
             }
             End::Local(..) | End::Nothing => return Named::default(),
@@ -1277,7 +1389,7 @@ impl<'a> Scopes<'a> {
             presence => Named {
                 end: Some(end),
                 is_declared: presence == Presence::Declared,
-                possible: Vec::new(),
+                ..Named::default()
             },
         }
     }
@@ -1313,7 +1425,7 @@ impl<'a> Scopes<'a> {
             args: Vec::new(),
             ..ty.clone()
         };
-        match self.type_head(chain, head, None) {
+        match self.type_head(chain, head, None, &mut Lookup::default()).0 {
             TypeHead::Local(Decl::Type(decl), within) => {
                 seen.insert(Rc::as_ptr(&decl).addr())
                     && decl
@@ -1327,13 +1439,29 @@ impl<'a> Scopes<'a> {
     }
 
     /// [`Self::resolve_type`], for a type written in the last scope of `chain`.
-    fn type_within(&self, chain: &[Rc<BlockScope>], mut ty: Ty, owner: Option<&Ty>) -> Ty {
+    fn type_within(&self, chain: &[Rc<BlockScope>], ty: Ty, owner: Option<&Ty>) -> Ty {
+        self.type_in(chain, ty, owner, &mut Lookup::default())
+    }
+
+    /// The same, as a part of a lookup.
+    fn type_in(
+        &self,
+        chain: &[Rc<BlockScope>],
+        mut ty: Ty,
+        owner: Option<&Ty>,
+        lookup: &mut Lookup,
+    ) -> Ty {
         let args: Vec<Ty> = std::mem::take(&mut ty.args)
             .into_iter()
-            .map(|arg| self.type_within(chain, arg, owner))
+            .map(|arg| self.type_in(chain, arg, owner, lookup))
             .collect();
         let by_ref = ty.by_ref;
-        let mut resolved = match self.type_head(chain, ty, owner) {
+        let (head, of_alias) = self.type_head(chain, ty, owner, lookup);
+        let args = match of_alias {
+            Some(of_alias) => of_alias.given(&args),
+            None => args,
+        };
+        let mut resolved = match head {
             TypeHead::Local(decl, _) => {
                 let home = match decl {
                     Decl::Type(decl) => decl.home.clone(),
@@ -1351,14 +1479,23 @@ impl<'a> Scopes<'a> {
         resolved
     }
 
-    fn type_head(&self, chain: &[Rc<BlockScope>], mut ty: Ty, owner: Option<&Ty>) -> TypeHead {
+    /// The type without its type arguments, and if an alias of the body leads to it, those that the
+    /// alias gives.
+    fn type_head(
+        &self,
+        chain: &[Rc<BlockScope>],
+        mut ty: Ty,
+        owner: Option<&Ty>,
+        lookup: &mut Lookup,
+    ) -> (TypeHead, Option<AliasArgs>) {
+        let outside = |ty: Ty| (TypeHead::Outside(ty), None);
         let (path, is_bound) = match &ty.home {
             Home::Written(path) if ty.is_known() => (path.clone(), false),
             Home::Bound(path) if ty.is_known() => (path.clone(), true),
-            _ => return TypeHead::Outside(self.symbols.resolve_type(ty, self.module)),
+            _ => return outside(self.symbols.resolve_type(ty, self.module)),
         };
         if path.as_slice() == ["Self"] {
-            return TypeHead::Outside(match owner {
+            return outside(match owner {
                 Some(owner) => {
                     let mut of = self.own_type(owner);
                     of.by_ref |= ty.by_ref;
@@ -1367,15 +1504,16 @@ impl<'a> Scopes<'a> {
                 None => self.symbols.resolve_type(ty, self.module),
             });
         }
-        let walked = self.walk(chain, &path, Namespace::Type, &mut Lookup::default());
+        let walked = self.walk(chain, &path, Namespace::Type, lookup);
         let found = self.candidates(&walked);
+        let args = walked.args;
         let (name, module) = match walked.end {
-            End::Local(decl, within) => return TypeHead::Local(decl, within),
+            End::Local(decl, within) => return (TypeHead::Local(decl, within), args),
             End::Written(written) if written == path => (None, self.module),
             // The body has another name for it, or another item of its name.
             _ => {
                 let Some(first) = found.first() else {
-                    return TypeHead::Outside(Ty::unknown());
+                    return outside(Ty::unknown());
                 };
                 (first.path.last().cloned(), first.module.as_str())
             }
@@ -1390,11 +1528,12 @@ impl<'a> Scopes<'a> {
             ty.name = name;
         }
         // The name of a type of another crate means nothing in a module of the program.
-        TypeHead::Outside(if is_outside {
+        let head = TypeHead::Outside(if is_outside {
             ty
         } else {
             self.symbols.resolve_type(ty, module)
-        })
+        });
+        (head, args)
     }
 }
 

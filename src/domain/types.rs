@@ -24,7 +24,7 @@ use crate::domain::pattern::is_plain;
 use crate::domain::scopes::{Construction, LocalItem, Namespace, Resolved, Scopes};
 use crate::domain::symbols::{
     ARRAY, Found, Home, Imports, Placed, Receiver, SLICE, Shape, Symbols, Ty, bounds_of, names_of,
-    names_of_expr, params_of,
+    names_of_expr, params_of, type_params,
 };
 
 /// The return types of the functions of the program.
@@ -142,9 +142,11 @@ pub fn infer_types(placed: &Placed<'_>, symbols: &Symbols, returns: &dyn ReturnT
     let params = params_of(func);
     let mut bounds = placed.bounds.clone();
     bounds.extend(params.bounds);
+    let type_params = placed.type_params.iter().chain(&params.type_params);
     let mut inferrer = Inferrer {
         module: &placed.module,
         owner: placed.owner_type(),
+        params: type_params.map(|name| (name.clone(), 0)).collect(),
         bounds,
         scopes: Scopes::new(symbols, &placed.module),
         symbols,
@@ -207,6 +209,7 @@ pub fn infer_generated<'a>(
     let mut inferrer = Inferrer {
         module: code.module,
         owner: code.owner,
+        params: Vec::new(),
         bounds: code.bounds,
         scopes,
         symbols,
@@ -293,7 +296,10 @@ struct Inferrer<'a> {
     module: &'a str,
     /// The type that `Self` refers to.
     owner: Option<Ty>,
-    /// The trait bounding each type parameter.
+    /// The type parameters in scope, each with the number of scopes around the item that declares
+    /// it.
+    params: Vec<(String, usize)>,
+    /// The trait bounding each of them that has a bound.
     bounds: HashMap<String, Ty>,
     /// The items and `use`s of the enclosing blocks and `mod`s of the body.
     scopes: Scopes<'a>,
@@ -545,7 +551,11 @@ impl Inferrer<'_> {
 
     /// Resolves a type annotation written in this body.
     fn annotated(&self, ty: &syn::Type) -> Option<Ty> {
-        let ty = self.scopes.resolve_type(Ty::full(ty), self.owner.as_ref());
+        let params = self.params.iter();
+        let params = params.filter(|(name, depth)| !self.scopes.hides_param(name, *depth));
+        let params: Vec<String> = params.map(|(name, _)| name.clone()).collect();
+        let ty = Ty::full(ty).mark_params(&params);
+        let ty = self.scopes.resolve_type(ty, self.owner.as_ref());
         Some(self.bounded(ty))
     }
 
@@ -615,9 +625,11 @@ impl Inferrer<'_> {
         }
     }
 
-    /// Replaces a type parameter with its bound, which is all that is known of it.
+    /// Replaces a type parameter with its bound, which is all that is known of it. Nothing is known
+    /// of one without a bound.
     fn bounded(&self, mut ty: Ty) -> Ty {
-        if let Some(bound) = self.bounds.get(&ty.name) {
+        let name = ty.param_name().unwrap_or(&ty.name);
+        if let Some(bound) = self.bounds.get(name) {
             let bound = self.symbols.resolve_type(bound.clone(), self.module);
             (ty.name, ty.also, ty.home) = (bound.name, bound.also, bound.home);
         }
@@ -803,44 +815,39 @@ impl Inferrer<'_> {
             syn::Item::Fn(item) => self.function(&item.sig, &item.block),
             syn::Item::Const(item) => self.value(&item.expr),
             syn::Item::Static(item) => self.value(&item.expr),
-            syn::Item::Impl(item) => {
-                let bounds = self.bounds.clone();
-                self.add_bounds(&item.generics);
-                let owner = self.annotated(&item.self_ty).filter(Ty::is_known);
-                let outer = std::mem::replace(&mut self.owner, owner);
+            syn::Item::Impl(item) => self.generic(&item.generics, |this| {
+                let owner = this.scopes.owner_in_impl(item, this.owner.as_ref());
+                let owner = Some(this.bounded(owner)).filter(Ty::is_known);
+                let outer = std::mem::replace(&mut this.owner, owner);
                 for item in &item.items {
                     match item {
-                        syn::ImplItem::Fn(item) => self.function(&item.sig, &item.block),
-                        syn::ImplItem::Const(item) => self.value(&item.expr),
+                        syn::ImplItem::Fn(item) => this.function(&item.sig, &item.block),
+                        syn::ImplItem::Const(item) => this.value(&item.expr),
                         _ => {}
                     }
                 }
-                self.owner = outer;
-                self.bounds = bounds;
-            }
-            syn::Item::Trait(item) => {
-                let bounds = self.bounds.clone();
-                self.add_bounds(&item.generics);
-                let of = self.scopes.owner_in_trait(item);
-                let outer = self.owner.replace(of);
+                this.owner = outer;
+            }),
+            syn::Item::Trait(item) => self.generic(&item.generics, |this| {
+                let of = this.scopes.owner_in_trait(item);
+                let outer = this.owner.replace(of);
                 for item in &item.items {
                     match item {
                         syn::TraitItem::Fn(item) => {
                             if let Some(block) = &item.default {
-                                self.function(&item.sig, block);
+                                this.function(&item.sig, block);
                             }
                         }
                         syn::TraitItem::Const(item) => {
                             if let Some((_, value)) = &item.default {
-                                self.value(value);
+                                this.value(value);
                             }
                         }
                         _ => {}
                     }
                 }
-                self.owner = outer;
-                self.bounds = bounds;
-            }
+                this.owner = outer;
+            }),
             syn::Item::Macro(item) => match &item.ident {
                 // The rules of a `macro_rules!` may name the variables around it.
                 Some(name) => {
@@ -875,9 +882,7 @@ impl Inferrer<'_> {
 
     /// Reads a function or a method in a body.
     fn function(&mut self, sig: &syn::Signature, block: &syn::Block) {
-        self.detached(|this| {
-            let bounds = this.bounds.clone();
-            this.add_bounds(&sig.generics);
+        let read = |this: &mut Self| {
             for input in &sig.inputs {
                 match input {
                     syn::FnArg::Receiver(receiver) => {
@@ -891,8 +896,8 @@ impl Inferrer<'_> {
                 }
             }
             this.block(block);
-            this.bounds = bounds;
-        });
+        };
+        self.detached(|this| this.generic(&sig.generics, read));
     }
 
     /// Reads the value of a `const` or a `static` in a body.
@@ -902,15 +907,22 @@ impl Inferrer<'_> {
         });
     }
 
-    /// Adds the type parameters of an item in a body. Each shadows an outer one of its name.
-    fn add_bounds(&mut self, generics: &syn::Generics) {
-        for param in generics.type_params() {
-            self.bounds.remove(&param.ident.to_string());
+    /// Reads an item in a body that has these type parameters. Each shadows an outer one of its
+    /// name.
+    fn generic(&mut self, generics: &syn::Generics, read: impl FnOnce(&mut Self)) {
+        let (bounds, params) = (self.bounds.clone(), self.params.len());
+        let depth = self.scopes.depth();
+        for name in type_params(generics) {
+            self.bounds.remove(&name);
+            self.params.push((name, depth));
         }
         for (name, bound) in bounds_of(generics) {
             let bound = self.scopes.resolve_type(bound, self.owner.as_ref());
             self.bounds.insert(name, bound);
         }
+        read(self);
+        self.params.truncate(params);
+        self.bounds = bounds;
     }
 
     // ---- macros ----

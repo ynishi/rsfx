@@ -55,16 +55,20 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use proc_macro2::{Delimiter, Group, Ident, TokenStream, TokenTree};
+use quote::ToTokens;
 use syn::visit::{self, Visit};
 
 use crate::domain::body::take_blocks;
 use crate::domain::macros::{
-    BodyCall, Called, DEFINITION_LEN, Definition, Expansion, MacroId, Origin, Piece, Source,
-    TokenFrom, Written, ends_definitions, local_definition,
+    BodyCall, Called, DEFINITION_LEN, Definition, Expansion, MacroId, MacroKind, Origin, Piece,
+    Source, TokenFrom, Written, call_before, ends_definitions, local_definition,
 };
-use crate::domain::scopes::{BlockItems, Namespace, Resolved, Scopes, TextId, without_params};
-use crate::domain::symbols::{Fields, Found, Home, Symbols, Ty, is_for_any_type, is_std, names_of};
-use crate::domain::trait_impls::may_derive_clone;
+use crate::domain::scopes::{BlockItems, Namespace, Resolved, Scopes, TextId};
+use crate::domain::symbols::{
+    Callee, Fields, Found, Home, Symbols, Ty, idents_of, is_for_any_type, is_std, names_of,
+    type_params,
+};
+use crate::domain::trait_impls::{derived_methods, derives_in, may_derive_clone};
 use crate::domain::types::{
     BodyTypes, Certainty, GeneratedCode, NameUse, Passed, ReturnTypes, Variable, Within,
     infer_generated,
@@ -142,7 +146,7 @@ impl Lines {
 enum Brace {
     /// A block, or a `mod` in the body, with its items.
     Scope(BlockItems),
-    /// The members of an `impl` for this type, or of this trait, as written.
+    /// The members of an `impl` or a trait, with the type that `Self` refers to in them.
     Members(Ty),
 }
 
@@ -161,10 +165,20 @@ pub(crate) fn written(path: Vec<String>) -> Ty {
 /// Members::method(type, name)
 ///   1. the body declares it for the type  --> Method::OfBody
 ///   2. a trait of a module provides it    --> Method::Provided
-///   3. the type implements `Deref`        --> its `Target`: again from 1 if it is a type of the
+///   3. the type derives it                --> Method::OfBody
+///   4. the type implements `Deref`        --> its `Target`: again from 1 if it is a type of the
 ///                                             body, otherwise Method::Of
-///   4. nothing of these                   --> Method::OfBody
+///   5. a macro may implement `Deref`      --> Method::Of, of a type that is not known
+///   6. nothing of these                   --> Method::OfBody
 /// ```
+///
+/// A macro may implement `Deref` for a type of the body if
+///
+/// - the type derives a trait that is not of the standard library, or an attribute of it names
+///   `Deref`,
+/// - a macro call in the body names `Deref`, in its arguments or in the rules that it leads to, or
+/// - the body calls a macro that neither the program nor the standard library defines, in the place
+///   of a statement or an item.
 #[derive(Clone, Default)]
 pub(crate) struct Members {
     /// The names of the functions of every `impl`, for a type of which it is not known which one of
@@ -175,6 +189,8 @@ pub(crate) struct Members {
     of: HashMap<Home, Declared>,
     /// What every type has: the `impl<T> Trait for T` of the body.
     of_any: Declared,
+    /// Whether a macro call of the body may implement `Deref` for any of its types.
+    may_deref: bool,
 }
 
 #[derive(Clone, Default)]
@@ -188,6 +204,10 @@ struct Declared {
     is_trait: bool,
     /// Whether the attributes of the type may give it an `impl Clone`, which clones each field.
     derives_clone: bool,
+    /// The methods that the derive macros of the standard library give to it.
+    derived: BTreeSet<&'static str>,
+    /// Whether the attributes of the type may give it an `impl Deref`.
+    may_deref: bool,
     /// Its fields, of all variants for an `enum`.
     fields: Vec<LocalField>,
 }
@@ -196,10 +216,10 @@ struct Declared {
 /// `impl Deref for ..`, or the type of a field.
 #[derive(Clone)]
 struct Parametric {
-    /// Each type parameter in it has the name that [`placeholder`] returns.
+    /// Each type parameter in it is a [`Ty::param`].
     ty: Ty,
-    /// The type arguments of the other type: the placeholder of each that is a type parameter, and
-    /// an empty text for another one.
+    /// The type arguments of the other type: the name of each that is a type parameter
+    /// ([`Ty::param`]), and an empty text for another one.
     params: Vec<String>,
 }
 
@@ -239,7 +259,10 @@ pub(crate) const MAX_DEREFS: usize = 128;
 impl Members {
     /// Those of a whole body, whose function is in `scopes`.
     pub(crate) fn of_body(block: &syn::Block, mut scopes: Scopes<'_>) -> Self {
-        let mut members = Self::default();
+        let mut members = Self {
+            may_deref: macros_may_deref(block, &scopes),
+            ..Self::default()
+        };
         let mut braces = Braces {
             starts: HashMap::new(),
             text: &TextId::Written,
@@ -289,12 +312,34 @@ impl Members {
                 Member::Provided(provided) => return Method::Provided(provided),
                 Member::Unknown => {}
             }
-            let Some(target) = self.target_of(&ty) else {
+            let own = self.of.get(&ty.home);
+            if own.is_some_and(|own| own.derived.contains(name)) {
                 return Method::OfBody;
+            }
+            let Some(target) = self.target_of(&ty) else {
+                // A trait has no `impl Deref` that its supertraits do not show.
+                let may_deref = self.may_deref || own.is_some_and(|own| own.may_deref);
+                let is_trait = own.is_some_and(|own| own.is_trait);
+                return match may_deref && !is_trait {
+                    true => Method::Of(Ty::unknown()),
+                    false => Method::OfBody,
+                };
             };
             ty = target.pointee().clone();
         }
         Method::Of(Ty::unknown())
+    }
+
+    /// [`Self::method`], where the modules provide what `symbols` has.
+    pub(crate) fn callee<'s>(
+        &self,
+        symbols: &'s Symbols,
+        ty: &Ty,
+        name: &str,
+    ) -> Method<Callee<'s>> {
+        self.method(ty, name, |traits, is_trait| {
+            symbols.method_of_traits(traits, is_trait, name)
+        })
     }
 
     /// Whether an `impl` of the body declares a method `name` of the type at `of`, one of the body
@@ -388,20 +433,21 @@ impl Declared {
 }
 
 impl Parametric {
-    /// The `Target` of an `impl Deref for ..`, as written.
-    fn target_of_impl(block: &syn::ItemImpl) -> Self {
-        let params = type_params(&block.generics);
+    /// The `Target` of an `impl Deref for ..`, as written. `of` is the type that it is for, as
+    /// [`Scopes::owner_in_impl`] has it.
+    fn target_of_impl(block: &syn::ItemImpl, of: &Ty) -> Self {
         let written = block.items.iter().find_map(|item| match item {
             syn::ImplItem::Type(item) if item.ident == "Target" => Some(Ty::full(&item.ty)),
             _ => None,
         });
-        let args = Ty::full(&block.self_ty).args.into_iter();
+        let written = written.unwrap_or_else(Ty::unknown);
+        let args = of.args.iter();
         Self {
-            ty: with_placeholders(written.unwrap_or_else(Ty::unknown), &params),
+            ty: written.mark_params(&type_params(&block.generics)),
             params: args
-                .map(|arg| match params.contains(&arg.name) {
-                    true => placeholder(&arg.name),
-                    false => String::new(),
+                .map(|arg| match arg.param_name() {
+                    Some(_) => arg.name.clone(),
+                    None => String::new(),
                 })
                 .collect(),
         }
@@ -425,38 +471,162 @@ impl Parametric {
     }
 }
 
-/// The name that stands for a type parameter: that of no type, so that resolving it changes
-/// nothing.
-fn placeholder(param: &str) -> String {
-    format!("{{{param}}}")
-}
-
-fn with_placeholders(mut ty: Ty, params: &[String]) -> Ty {
-    if let Home::Written(path) = &ty.home
-        && let Some((name, rest)) = path.split_first()
-        && params.contains(name)
-    {
-        // An associated type, as `T::Item`, is not known.
-        let param = match rest {
-            [] => Ty::named(&placeholder(name)),
-            _ => Ty::unknown(),
-        };
-        return if ty.by_ref { param.referenced() } else { param };
-    }
-    let args = ty.args.into_iter();
-    ty.args = args.map(|arg| with_placeholders(arg, params)).collect();
-    ty
-}
-
 /// The name of a function, with whether it takes `self`.
 fn named_function(sig: &syn::Signature) -> (String, bool) {
     (sig.ident.to_string(), sig.receiver().is_some())
 }
 
-/// The names of the type parameters.
-fn type_params(generics: &syn::Generics) -> Vec<String> {
-    let params = generics.type_params();
-    params.map(|param| param.ident.to_string()).collect()
+/// Whether the code that the macro calls of a body lead to may have an `impl Deref`
+/// ([`Members`]).
+fn macros_may_deref(block: &syn::Block, scopes: &Scopes<'_>) -> bool {
+    let tokens = block.to_token_stream();
+    let mut local = Vec::new();
+    definitions_in(tokens.clone(), &mut local);
+    let mut search = DerefSearch {
+        symbols: scopes.symbols(),
+        module: scopes.module(),
+        local,
+        read: BTreeSet::new(),
+    };
+    search.is_in(tokens, false, false)
+}
+
+/// Collects the `macro_rules!`s of a body, at any depth.
+fn definitions_in(tokens: TokenStream, all: &mut Vec<Rc<Definition>>) {
+    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    for (at, token) in tokens.iter().enumerate() {
+        if let Some((name, rules)) = local_definition(&tokens[at..]) {
+            all.push(Rc::new(Definition::in_body(name, &rules)));
+        }
+        if let TokenTree::Group(group) = token {
+            definitions_in(group.stream(), all);
+        }
+    }
+}
+
+/// The search of [`macros_may_deref`].
+struct DerefSearch<'a> {
+    symbols: &'a Symbols,
+    module: &'a str,
+    /// The macros of the body.
+    local: Vec<Rc<Definition>>,
+    /// Those whose rules were searched.
+    read: BTreeSet<MacroId>,
+}
+
+impl DerefSearch<'_> {
+    /// Whether these tokens, or the rules that the calls among them lead to, may give an `impl
+    /// Deref`. `of_macro`: they are arguments or rules of a macro. `is_code`: they are in a `{ .. }`,
+    /// so the first of them starts a statement or an item.
+    fn is_in(&mut self, tokens: TokenStream, of_macro: bool, is_code: bool) -> bool {
+        let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+        let mut at = 0;
+        while let Some(token) = tokens.get(at) {
+            // The rules of a macro of the body count where it is called.
+            if !of_macro && local_definition(&tokens[at..]).is_some() {
+                at += DEFINITION_LEN;
+                continue;
+            }
+            let is_found = match token {
+                TokenTree::Ident(name) => of_macro && name == "Deref",
+                TokenTree::Punct(p) if p.as_char() == '!' => self.is_in_call(&tokens, at, is_code),
+                TokenTree::Group(group) => {
+                    let is_call = at.checked_sub(1).is_some_and(|bang| {
+                        is_punct(tokens.get(bang), '!') && call_before(&tokens, bang).is_some()
+                    });
+                    // `$(..)*` repeats what is in it.
+                    let is_repeated = is_punct(before(&tokens, at), '$');
+                    let is_code = group.delimiter() == Delimiter::Brace || (is_repeated && is_code);
+                    self.is_in(group.stream(), of_macro || is_call, is_code)
+                }
+                _ => false,
+            };
+            if is_found {
+                return true;
+            }
+            at += 1;
+        }
+        false
+    }
+
+    /// The same, for the rules of the macro of the call whose `!` is at `bang`.
+    fn is_in_call(&mut self, tokens: &[TokenTree], bang: usize, is_code: bool) -> bool {
+        let Some((path, args)) = call_before(tokens, bang) else {
+            return false;
+        };
+        // The names, and `::` before each but the first.
+        let mut start = bang - (3 * path.len() - 2);
+        if is_punct(before(tokens, start), '$') {
+            start -= 1;
+            // `$name!(..)` calls a macro that an argument names.
+            if path.first().is_none_or(|first| first != "crate") {
+                return true;
+            }
+        }
+        let call = BodyCall {
+            path: &path,
+            args: &args,
+            module: self.module,
+            local: &self.local,
+        };
+        // Which of the macros of the body of one name it is depends on the place of the call.
+        let named = self.local.iter().filter(|one| path == [one.name()]);
+        let mut called: Vec<Rc<Definition>> = named.cloned().collect();
+        if called.is_empty() {
+            called.extend(self.symbols.definition_of(&call));
+        }
+        if called.is_empty() {
+            let is_known = matches!(
+                self.symbols.kind_of_macro(&call),
+                MacroKind::Standard | MacroKind::NotCode
+            ) || path.last().is_some_and(|name| is_macro_of_std(name));
+            return !is_known && starts_statement(tokens, start, is_code);
+        }
+        called.into_iter().any(|one| {
+            self.read.insert(one.id().clone()) && self.is_in(one.plain.clone(), true, false)
+        })
+    }
+}
+
+fn before(tokens: &[TokenTree], at: usize) -> Option<&TokenTree> {
+    at.checked_sub(1).and_then(|before| tokens.get(before))
+}
+
+/// Whether a statement or an item may start at this index. `is_code` as in [`DerefSearch::is_in`].
+fn starts_statement(tokens: &[TokenTree], at: usize, is_code: bool) -> bool {
+    match before(tokens, at) {
+        None => is_code,
+        Some(TokenTree::Punct(p)) => p.as_char() == ';',
+        Some(TokenTree::Group(group)) => match group.delimiter() {
+            Delimiter::Brace => true,
+            // An attribute.
+            Delimiter::Bracket => is_punct(before(tokens, at - 1), '#'),
+            Delimiter::Parenthesis | Delimiter::None => false,
+        },
+        Some(TokenTree::Ident(_) | TokenTree::Literal(_)) => false,
+    }
+}
+
+/// Whether it is the name of a macro of the standard library that generates no `impl`, other than
+/// those whose [arguments are known](MacroKind::Standard).
+fn is_macro_of_std(name: &str) -> bool {
+    matches!(
+        name,
+        "asm"
+            | "cfg"
+            | "column"
+            | "compile_error"
+            | "concat"
+            | "env"
+            | "file"
+            | "include_bytes"
+            | "include_str"
+            | "is_x86_feature_detected"
+            | "line"
+            | "module_path"
+            | "option_env"
+            | "thread_local"
+    )
 }
 
 /// Reads the `{`s of a text that have a meaning for names, in its macro calls as well, and what the
@@ -471,8 +641,10 @@ struct Braces<'s, 'a> {
 }
 
 impl Braces<'_, '_> {
+    /// The trait that a path names.
     fn resolved(&self, path: &syn::Path) -> Ty {
-        self.scopes.resolve_type(written(names_of(path)), None)
+        let of_trait = self.scopes.resolve_type(written(names_of(path)), None);
+        of_trait.or_of_prelude()
     }
 
     /// Whether a path of a trait names `Deref` of the standard library.
@@ -502,28 +674,41 @@ impl Braces<'_, '_> {
         fields: impl IntoIterator<Item = (String, &'f syn::Fields)>,
     ) {
         let params = type_params(generics);
-        let placeholders: Vec<String> = params.iter().map(|param| placeholder(param)).collect();
         let mut of = written(vec![name.to_string()]);
-        of.args = placeholders.iter().map(|param| Ty::named(param)).collect();
+        of.args = params.iter().map(|param| Ty::param(param)).collect();
+        let names: Vec<String> = of.args.iter().map(|param| param.name.clone()).collect();
         // What `Self` refers to in the fields.
         let of = self.scopes.resolve_type(of, None);
         let found = |names: &[String]| self.scopes.resolve(names, Namespace::Type).parts().0;
         let derives_clone = may_derive_clone(attrs, &found);
+        let derives = attrs.iter().flat_map(|attr| derives_in(&attr.meta));
+        let derives: Vec<_> = derives
+            .map(|path| path.last().and_then(|name| derived_methods(name)))
+            .collect();
+        let names_deref = |attr: &syn::Attribute| {
+            let mut names = Vec::new();
+            idents_of(attr.meta.to_token_stream(), &mut names);
+            names.iter().any(|name| name == "Deref")
+        };
+        let may_deref = derives.contains(&None) || attrs.iter().any(names_deref);
         let mut all = Vec::new();
         for (owner, fields) in fields {
             for (name, field) in Fields::of(fields).names.iter().zip(fields) {
-                let ty = with_placeholders(Ty::full(&field.ty), &params);
+                let ty = Ty::full(&field.ty).mark_params(&params);
                 all.push(LocalField {
                     shown: format!("{owner}.{name}"),
                     ty: Parametric {
                         ty: self.scopes.resolve_type(ty, Some(&of)),
-                        params: placeholders.clone(),
+                        params: names.clone(),
                     },
                 });
             }
         }
         let declared = self.members.of.entry(of.home).or_default();
         declared.derives_clone |= derives_clone;
+        declared.may_deref |= may_deref;
+        let derived = derives.into_iter().flatten().flatten();
+        declared.derived.extend(derived.copied());
         for field in all {
             declared.add_field(field);
         }
@@ -580,11 +765,7 @@ impl<'ast> Visit<'ast> for Braces<'_, '_> {
     }
 
     fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
-        let mut of = Ty::full(&item.self_ty);
-        // The type parameters of the `impl` are no types of these names.
-        let params = type_params(&item.generics);
-        let args = of.args.into_iter();
-        of.args = args.map(|arg| without_params(arg, &params)).collect();
+        let of = self.scopes.owner_in_impl(item, None);
         self.add(item.brace_token, Brace::Members(of.clone()));
         let of_trait = item.trait_.as_ref().map(|(_, path, _)| self.resolved(path));
         let functions = item.items.iter().filter_map(|item| match item {
@@ -593,11 +774,10 @@ impl<'ast> Visit<'ast> for Braces<'_, '_> {
         });
         let functions: BTreeMap<String, bool> = functions.collect();
         self.members.names.extend(functions.keys().cloned());
-        let of = self.scopes.resolve_type(of, None);
         let deref = item.trait_.as_ref();
         let deref = deref.filter(|(_, path, _)| self.is_std_deref(path));
         let target = deref.map(|_| {
-            let written = Parametric::target_of_impl(item);
+            let written = Parametric::target_of_impl(item, &of);
             Parametric {
                 ty: self.scopes.resolve_type(written.ty, Some(&of)),
                 ..written
@@ -621,7 +801,7 @@ impl<'ast> Visit<'ast> for Braces<'_, '_> {
     }
 
     fn visit_item_trait(&mut self, item: &'ast syn::ItemTrait) {
-        let of = written(vec![item.ident.to_string()]);
+        let of = self.scopes.owner_in_trait(item);
         self.add(item.brace_token, Brace::Members(of.clone()));
         let supertraits = item.supertraits.iter().filter_map(|bound| match bound {
             syn::TypeParamBound::Trait(bound) => Some(self.resolved(&bound.path)),
@@ -636,7 +816,6 @@ impl<'ast> Visit<'ast> for Braces<'_, '_> {
             syn::TraitItem::Fn(item) => Some(named_function(&item.sig)),
             _ => None,
         });
-        let of = self.scopes.resolve_type(of, None);
         let declared = self.members.of.entry(of.home).or_default();
         declared.is_trait = true;
         declared.add_functions(functions.collect());
@@ -1319,8 +1498,7 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
                 self.scopes.leave();
             }
             Some(Brace::Members(of)) => {
-                let of = self.scopes.resolve_type(of.clone(), self.owner.as_ref());
-                let outer = self.owner.replace(of);
+                let outer = self.owner.replace(of.clone());
                 self.tokens(group.stream(), lines);
                 self.owner = outer;
             }

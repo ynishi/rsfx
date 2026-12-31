@@ -96,6 +96,16 @@ pub fn impls_for_linear(program: &Program, symbols: &Symbols) -> Vec<TraitImpl> 
 /// so a path names the derive macro of a trait if its last segment does, or if a `use` resolves it
 /// to the standard trait.
 pub fn derived_by(attr: &syn::Meta, found: &impl Fn(&[String]) -> Vec<Found>) -> Vec<StdTrait> {
+    let of_path = |names: Vec<String>| {
+        let by_name = names.last().and_then(|last| StdTrait::by_name(last));
+        by_name.or_else(|| found(&names).iter().find_map(|found| of_std(&found.path)))
+    };
+    let derived = derives_in(attr).into_iter();
+    derived.filter_map(of_path).collect()
+}
+
+/// The paths of the derive macros that an attribute names, by itself or under a `cfg_attr`.
+pub fn derives_in(attr: &syn::Meta) -> Vec<Vec<String>> {
     type Metas = syn::punctuated::Punctuated<syn::Meta, syn::Token![,]>;
     let syn::Meta::List(list) = attr else {
         return Vec::new();
@@ -109,17 +119,26 @@ pub fn derived_by(attr: &syn::Meta, found: &impl Fn(&[String]) -> Vec<Found>) ->
         return Vec::new();
     };
     if is_derive {
-        let of_path = |one: &syn::Meta| {
-            let names = names_of(one.path());
-            let by_name = names.last().and_then(|last| StdTrait::by_name(last));
-            by_name.or_else(|| found(&names).iter().find_map(|found| of_std(&found.path)))
-        };
-        given.iter().filter_map(of_path).collect()
+        given.iter().map(|one| names_of(one.path())).collect()
     } else {
         // The first argument of a `cfg_attr` is its predicate.
-        let given = given.iter().skip(1);
-        given.flat_map(|one| derived_by(one, found)).collect()
+        given.iter().skip(1).flat_map(derives_in).collect()
     }
+}
+
+/// The methods that the derive macro of the standard library of this name gives to a type (`None`:
+/// the standard library has no derive macro of the name).
+pub fn derived_methods(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "Clone" => &["clone", "clone_from"],
+        "Debug" => &["fmt"],
+        "Hash" => &["hash", "hash_slice"],
+        "PartialEq" => &["eq", "ne"],
+        "PartialOrd" => &["partial_cmp", "lt", "le", "gt", "ge"],
+        "Ord" => &["cmp", "max", "min", "clamp"],
+        "Copy" | "Default" | "Eq" => &[],
+        _ => return None,
+    })
 }
 
 /// Whether the attributes of a type may give it an `impl Clone`: one derives it, or one of another
