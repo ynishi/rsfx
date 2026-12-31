@@ -11,6 +11,7 @@ and this project adheres to
 ### Added
 
 - `rsfx test` generates `u128` and `i128` values over their full range, so a function that takes one, or a type that contains one, is no longer `SKIPPED` and may now fail (#82).
+- `#[generator]` marks a function with which `rsfx test` constructs the values of a type, such as one whose values come only from a method of another type. Its arguments are generated and shrunk, and it may return the type, an `Option` or a `Result` of it. `E0415` reports a generator that cannot be used (#83).
 
 ### Changed
 

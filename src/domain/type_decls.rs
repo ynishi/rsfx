@@ -1,8 +1,7 @@
 //! The declarations of the program's structs, enums, and type aliases, by module and name.
 //!
 //! [`TypeDecls::of`] reads the program of one configuration with its macro calls expanded. A type
-//! in a `mod` that a macro expands to is collected, and [`TypeDecl::has_place`] tells it apart. An
-//! alias in such a `mod` is not collected.
+//! or an alias in a `mod` that a macro expands to is collected, and its `has_place` tells it apart.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -35,7 +34,11 @@ pub struct TypeDecl {
 pub struct Alias {
     /// The names of its generic parameters, in order.
     pub params: Vec<String>,
+    /// The types that its parameters stand for where an argument is omitted, by parameter.
+    pub defaults: HashMap<String, syn::Type>,
     pub ty: syn::Type,
+    /// As in [`TypeDecl`].
+    pub has_place: bool,
 }
 
 #[derive(Default)]
@@ -111,9 +114,8 @@ impl TypeDecls {
                     (decl.ident, declared)
                 }
                 syn::Item::Type(decl) => {
-                    if has_place {
-                        self.alias((module.to_string(), decl.ident.to_string()), decl);
-                    }
+                    let key = (module.to_string(), decl.ident.to_string());
+                    self.alias(key, decl, has_place);
                     continue;
                 }
                 _ => continue,
@@ -125,7 +127,12 @@ impl TypeDecls {
         }
     }
 
-    fn alias(&mut self, key: Key, decl: syn::ItemType) {
+    fn alias(&mut self, key: Key, decl: syn::ItemType, has_place: bool) {
+        let defaults = decl.generics.type_params().filter_map(|param| {
+            let default = param.default.clone()?;
+            Some((param.ident.to_string(), default))
+        });
+        let defaults = defaults.collect();
         let params = decl.generics.params.iter().map(|param| match param {
             syn::GenericParam::Lifetime(param) => param.lifetime.to_token_stream().to_string(),
             syn::GenericParam::Type(param) => param.ident.to_string(),
@@ -133,7 +140,9 @@ impl TypeDecls {
         });
         let alias = Alias {
             params: params.collect(),
+            defaults,
             ty: *decl.ty,
+            has_place,
         };
         if alias.params.is_empty() {
             self.aliases.insert(key, alias);

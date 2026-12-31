@@ -104,6 +104,9 @@ struct __RsfxInputs<'n> {
     previous_values: Vec<(&'static str, __RsfxTree)>,
     /// The nesting depth of the value being generated.
     depth: usize,
+    /// Up to this depth, a list is as long as an argument of the property: 1 for the arguments of a
+    /// `#[generator]` that is called at depth 0.
+    unnested_depth: usize,
     /// Whether texts should have formats that programs often require: digests, dates, paths.
     formatted: bool,
     /// The text format to reuse, if one was used before, and the one used last.
@@ -111,13 +114,13 @@ struct __RsfxInputs<'n> {
     last_format: Option<u64>,
     /// How many more constructor attempts this case may make.
     budget: usize,
-    /// The type whose constructors all failed.
-    failed_type: &'static str,
+    /// The calls that all failed: "constructor call of `Name`".
+    failed_call: &'static str,
 }
 
 impl<'n> __RsfxInputs<'n> {
     fn new(seed: u64, ints: &'n [i128], wide_ints: &'n [u128], floats: &'n [f64]) -> Self {
-        Self { rng: __RsfxRng::new(seed), ints, wide_ints, floats, previous_ints: Vec::new(), previous_wide_ints: Vec::new(), previous_floats: Vec::new(), previous_texts: Vec::new(), previous_values: Vec::new(), depth: 0, formatted: false, format: None, last_format: None, budget: 2000, failed_type: "" }
+        Self { rng: __RsfxRng::new(seed), ints, wide_ints, floats, previous_ints: Vec::new(), previous_wide_ints: Vec::new(), previous_floats: Vec::new(), previous_texts: Vec::new(), previous_values: Vec::new(), depth: 0, unnested_depth: 0, formatted: false, format: None, last_format: None, budget: 2000, failed_call: "" }
     }
 
     fn below(&mut self, n: u64) -> u64 {
@@ -425,7 +428,10 @@ impl __RsfxInputs<'_> {
     /// Generates a value of the program's own type: tries constructors until a call succeeds.
     fn construct<T: __RsfxGen>(
         &mut self,
-        name: &'static str,
+        // As in `failed_call`.
+        call: &'static str,
+        // Whether the only constructor is a `#[generator]`.
+        has_generator: bool,
         attempt: usize,
         ranks: &[usize],
         // The number of constructors that are not methods; they come first.
@@ -442,6 +448,8 @@ impl __RsfxInputs<'_> {
             }
         }
         let (was_formatted, was_format) = (self.formatted, self.format);
+        let was_unnested_depth = self.unnested_depth;
+        if has_generator && self.depth == 0 { self.unnested_depth = 1; }
         self.depth += 1;
         let mut found = None;
         for again in 0..32 {
@@ -473,9 +481,10 @@ impl __RsfxInputs<'_> {
                 found = Some(tree);
                 break;
             }
-            self.failed_type = name;
+            self.failed_call = call;
         }
         self.depth -= 1;
+        self.unnested_depth = was_unnested_depth;
         (self.formatted, self.format, self.last_format) = (was_formatted, was_format, None);
         let found = found?;
         self.previous_values.push((of, found.clone()));
@@ -484,18 +493,19 @@ impl __RsfxInputs<'_> {
 
     /// Returns the length of a list: shorter in deeply nested values.
     fn len(&mut self, attempt: usize) -> usize {
+        let depth = if self.depth <= self.unnested_depth { 0 } else { self.depth };
         match attempt {
             0 => 0,
             1 => 1,
-            _ if self.depth > 4 => 0,
+            _ if depth > 4 => 0,
             // Some constructors require a length.
-            _ if self.formatted && self.depth < 4 && self.below(4) == 0 => 8 + self.below(33) as usize,
+            _ if self.formatted && depth < 4 && self.below(4) == 0 => 8 + self.below(33) as usize,
             // Many values are already generated.
             _ if self.previous_values.len() > 40 => self.below(2) as usize,
             // Sometimes long, for a list that is not nested: a property may need many steps to reach
             // a state.
-            _ if self.depth == 0 && self.below(4) == 0 => self.below(33) as usize,
-            _ => self.below((9 >> self.depth).max(2)) as usize,
+            _ if depth == 0 && self.below(4) == 0 => self.below(33) as usize,
+            _ => self.below((9 >> depth).max(2)) as usize,
         }
     }
 
@@ -573,6 +583,13 @@ trait __RsfxGen: Sized {
     fn build(tree: &__RsfxTree) -> Option<Self>;
     fn show(tree: &__RsfxTree) -> String;
 }
+
+/// Names the type `T` of a `#[generator]` by its return type, `Option<T>` or `Result<T, E>`: the
+/// module of the generator may have no other name for it. In the type of a function, the return
+/// type may omit its lifetimes.
+trait __RsfxMade { type Value; }
+impl<T> __RsfxMade for fn(&'static ()) -> Option<T> { type Value = T; }
+impl<T, E> __RsfxMade for fn(&'static ()) -> Result<T, E> { type Value = T; }
 
 /// A value of an integer type of up to 64 bits.
 macro_rules! __rsfx_narrow_int {
@@ -1105,11 +1122,11 @@ fn __rsfx_test(property: &__RsfxProperty<'_>) -> Result<bool, String> {
     __RSFX_SIMPLEST.with(|all| all.borrow_mut().clear());
     let mut rng = __RsfxRng::new(seed);
     let mut passed = 0usize;
-    // The cases for which inputs were generated, and the type that could not be constructed.
+    // The cases for which inputs were generated, and the calls that failed in the others.
     let mut generated = 0usize;
     // The cases that the property discarded.
     let mut discarded = 0usize;
-    let mut failed_type = "";
+    let mut failed_call = "";
     let mut hits = std::collections::BTreeMap::new();
     // The number of cases that returned `Err` or `None`, and which of the two.
     let mut failures = (0usize, "");
@@ -1120,7 +1137,7 @@ fn __rsfx_test(property: &__RsfxProperty<'_>) -> Result<bool, String> {
         let mut inputs = __RsfxInputs::new(case, property.ints, property.wide_ints, property.floats);
         let trees: Option<Vec<__RsfxTree>> = property.args.iter().map(|arg| (arg.sample)(&mut inputs, attempt)).collect();
         let Some(mut trees) = trees else {
-            failed_type = inputs.failed_type;
+            failed_call = inputs.failed_call;
             continue;
         };
         generated += 1;
@@ -1157,8 +1174,8 @@ fn __rsfx_test(property: &__RsfxProperty<'_>) -> Result<bool, String> {
     if passed == 0 {
         let reason = if cases == 0 {
             "0 cases were requested".to_string()
-        } else if generated == 0 && !failed_type.is_empty() {
-            format!("every constructor call of `{failed_type}` failed on the generated inputs")
+        } else if generated == 0 && !failed_call.is_empty() {
+            format!("every {failed_call} failed on the generated inputs")
         } else if discarded > 0 {
             format!("the property discarded all {discarded} inputs it was called with (it returned `None`)")
         } else {

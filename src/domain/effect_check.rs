@@ -13,6 +13,7 @@ use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::{ContractSubstance, VacuousReason, classify_contract};
 use crate::domain::deps::check_deps;
 use crate::domain::flow::analyze;
+use crate::domain::generators::{Generators, has_generator};
 use crate::domain::ghost::check_ghosts;
 use crate::domain::lower::{CoversIn, body_in_closure, checked_after};
 use crate::domain::macros::{Configured, Unexpanded};
@@ -23,6 +24,7 @@ use crate::domain::no_wildcard_match::check_no_wildcard_match;
 use crate::domain::seal_fields::check_seal_fields;
 use crate::domain::symbols::{Home, Open, Placed, Symbols, Ty, names_of, submodule};
 use crate::domain::trait_impls::{StdTrait, TraitImpl, derived, impls_for_linear};
+use crate::domain::type_decls::TypeDecls;
 
 /// Verify effect containment, STM isolation, linear resource consumption (1-to-1), that a
 /// `#[linear(ghost)]` holds nothing at run time ([`ghost`](crate::domain::ghost)),
@@ -30,6 +32,7 @@ use crate::domain::trait_impls::{StdTrait, TraitImpl, derived, impls_for_linear}
 /// the static contract attributes ([`no_alloc`](crate::domain::no_alloc),
 /// [`no_swallow`](crate::domain::no_swallow),
 /// [`no_wildcard_match`](crate::domain::no_wildcard_match)),
+/// that each `#[generator]` can be used ([`generators`](crate::domain::generators)),
 /// and vacuous contract warnings ([`W0401`](crate::domain::code::RsfxCode::W0401):
 /// `requires`/`ensures`/`covers` that are always `true`,
 /// `requires false` and `covers false`, those that reference no parameter, `self`, `const` generic,
@@ -63,6 +66,10 @@ pub fn check_with(configured: &Configured<'_>, symbols: &Symbols) -> Vec<Diagnos
     check_ghosts(program, symbols, &impls, &mut diagnostics);
     check_declared_names(program, None, &mut diagnostics);
     check_mocks(program, None, symbols, &mut diagnostics);
+    if configured.written.items.iter().any(has_generator) {
+        let decls = TypeDecls::of(configured);
+        diagnostics.extend(Generators::of(configured, &decls, symbols).problems());
+    }
     check_module_contracts(program, symbols, &mut diagnostics);
     // These two read a macro as code of the module that defines it.
     check_deps(configured.written, symbols, &mut diagnostics);

@@ -71,7 +71,26 @@ rsfx test examples/pbt_chemistry.rsfx
 
 Every run generates the same inputs, 1000 for each function. A value in the code (`cases = 200`, `seed = 42`) or on the command line (`--cases`, `--seed`) changes that, and `--only <text>` tests only the functions whose names contain the text.
 
-A `#[property]` passes when it returns `true`, or, if it returns nothing, when it completes. To discard some inputs, return an `Option<bool>` and return `None` for them. `rsfx test` constructs values of the types of the program the way other code would: with their functions, or from their fields where the fields are visible.
+A `#[property]` passes when it returns `true`, or, if it returns nothing, when it completes. To discard some inputs, return an `Option<bool>` and return `None` for them. `rsfx test` constructs a value of a type of the program with its [`#[generator]`](#generators-generator) if it has one, and otherwise the way other code would: with its functions, or from its fields where the fields are visible.
+
+## Generators (`#[generator]`)
+
+The values of some types come only from another type, so `rsfx test` finds no constructor and reports `SKIPPED`. `#[generator]` marks a function that constructs such a value from arguments that `rsfx test` can generate:
+
+{{< file-example "custom_generator.rsfx" >}}
+
+A counterexample shows the call with the smallest arguments that fail. If `doubled` returns `of.total / 2`:
+
+```text
+FAILED ledger::doubled (seed=13757245211066428519, minimal counterexample: of=snapshot([1])): rsfx ensures failed: result >= of.total
+```
+
+- For a type with a generator, `rsfx test` uses only the generator, wherever it needs a value of the type: not the constructors, and not the fields, even if they are visible.
+- To reject some arguments, return an `Option` or a `Result`: `rsfx test` generates others for a `None`, an `Err`, or a panic.
+- Construct the value through the functions of the type. A generator in a module that sees the private fields can also construct a value that the program never could, and a test may then fail on it.
+- Put a generator that is only for tests in a `#[cfg(test)]` module.
+
+A generator is a function of a module, not a method. It has no effects, is neither `async` nor `unsafe`, and has no type or `const` parameter. It returns a struct or an enum of the program that has no such parameter either, and a type has at most one generator. An `impl Trait` may be the error of a `Result`, but not an argument of a `type` that contains the struct or the enum. `rsfx check` reports any other `#[generator]` as `E0415`. Write the function outside of a macro: rustc rejects a `#[generator]` that a macro generates.
 
 ## Test results
 

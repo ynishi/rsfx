@@ -1,0 +1,54 @@
+// A type whose values only another type creates, and the generator that `rsfx test` uses for it.
+
+mod ledger {
+    pub struct Ledger {
+        total: u64,
+    }
+
+    impl Ledger {
+        pub fn new() -> Self {
+            Ledger { total: 0 }
+        }
+
+        pub fn add(&mut self, amount: u32) {
+            self.total += u64::from(amount);
+        }
+
+        pub fn snapshot(&self) -> Snapshot {
+            Snapshot { total: self.total }
+        }
+    }
+
+    /// The total of a `Ledger` at one moment. It has no constructor of its own, so that no code can
+    /// create a total that no `Ledger` had.
+    pub struct Snapshot {
+        total: u64,
+    }
+
+    pub fn doubled(of: &Snapshot) -> u64
+        ensures result >= of.total
+    {
+        of.total * 2
+    }
+
+    #[cfg(test)]
+    mod generators {
+        use super::{Ledger, Snapshot};
+
+        /// `rsfx test` generates `amounts` and calls this for each `Snapshot` that it needs.
+        #[generator]
+        fn snapshot(amounts: Vec<u32>) -> Snapshot {
+            let mut ledger = Ledger::new();
+            for amount in amounts {
+                ledger.add(amount);
+            }
+            ledger.snapshot()
+        }
+    }
+}
+
+fn main() with { Console } {
+    let mut ledger = ledger::Ledger::new();
+    ledger.add(21);
+    println!("{}", ledger::doubled(&ledger.snapshot()));
+}
