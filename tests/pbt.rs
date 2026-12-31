@@ -549,8 +549,9 @@ pub fn mixed(a: u64, b: u128) -> bool
 #[test]
 fn values_at_the_ends_of_i128_do_not_overflow() {
     let src = "pub fn order(a: i128, b: i128, c: i64) -> bool ensures result { let _ = c; a <= b || a > b }\n";
-    let (ok, output) = run_test("wide_order", src, &[]);
-    assert!(ok && output.contains("PASS order (1000 cases"), "{output}");
+    // An overflow needs a value at an end, repeated with one more or one less: 1000 cases have none.
+    let (ok, output) = run_test("wide_order", src, &["--cases", "5000"]);
+    assert!(ok && output.contains("PASS order (5000 cases"), "{output}");
     assert!(!output.contains("internal error in"), "{output}");
 }
 
