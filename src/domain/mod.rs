@@ -18,6 +18,7 @@ pub mod generated_items;
 pub mod generators;
 pub mod ghost;
 pub mod judged;
+pub mod layout;
 pub mod leaving;
 pub mod lower;
 pub mod macro_args;

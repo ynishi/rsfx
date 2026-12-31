@@ -52,6 +52,17 @@ rsfx run hello.rsfx
 rsfx emit-rust hello.rsfx
 ```
 
+## Format
+
+`rsfx fmt` formats a file and the module files that it includes. `rustfmt` lays out the Rust, with the `rustfmt.toml` that applies to the file, and `rsfx` lays out its own syntax.
+
+```sh
+rsfx fmt hello.rsfx           # format in place
+rsfx fmt hello.rsfx --check   # change nothing, and fail if a file is not formatted
+```
+
+A lone `with` stays on the line of the signature if it fits. Otherwise each clause is on a line of its own. If one file cannot be formatted, no file is changed. An expression with a comment inside it, or with a string that does not fit on a line, may stay as written, as `rustfmt` does for Rust.
+
 ## Running property and contract tests
 
 `rsfx test` runs deterministic property-based tests (`#[property]`) and automatically tests functions that declare `ensures` or `covers` contracts:

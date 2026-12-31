@@ -33,19 +33,13 @@ struct Worker {
 }
 
 impl Worker {
-    pub fn write_once(&self) -> Result<u64, &'static str>
-        with { Clock, mut Journal }
-    {
+    pub fn write_once(&self) -> Result<u64, &'static str> with { Clock, mut Journal } {
         let at = Clock::now();
         Journal::try_append(&self.stream, at)
     }
 
-    pub fn write_with_retry(&self) -> Result<u64, &'static str>
-        with { Clock, mut Journal }
-    {
-        retry_on_conflict(3, with || {
-            self.write_once()
-        })
+    pub fn write_with_retry(&self) -> Result<u64, &'static str> with { Clock, mut Journal } {
+        retry_on_conflict(3, with || self.write_once())
     }
 }
 

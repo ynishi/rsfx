@@ -1,3 +1,4 @@
+pub mod fmt;
 mod mutants_toml;
 pub mod mutate;
 pub mod port;

@@ -17,7 +17,11 @@ pub struct Findings {
 pub fn finish(findings: Findings) -> Result<(), Findings>
     ensures result.is_ok() == old(findings.all.is_empty())
 {
-    if findings.all.is_empty() { Ok(()) } else { Err(findings) }
+    if findings.all.is_empty() {
+        Ok(())
+    } else {
+        Err(findings)
+    }
 }
 
 /// `rsfx test` fails if no passing case removes any element.

@@ -134,6 +134,7 @@ use crate::domain::cfg_strip::{
 };
 use crate::domain::changes::in_impl;
 use crate::domain::macro_args::{std_macro, takes_no_code};
+use crate::domain::parser::KEYWORDS;
 use crate::domain::symbols::{Imports, bare, idents_of, is_std, module_at, names_of, submodule};
 
 /// The maximum depth of nested macro expansion.
@@ -1178,7 +1179,7 @@ fn collect_imported(tree: &[TokenTree], given: &[String], names: &mut BTreeSet<S
 
 /// Adds the name of an item, without `r#`, unless it is a keyword (`const fn`).
 fn add_name(name: &str, names: &mut BTreeSet<String>) {
-    if !RESERVED.contains(&name) {
+    if !is_reserved(name) {
         names.insert(bare(name).to_string());
     }
 }
@@ -3977,19 +3978,15 @@ fn fragment(kind: Kind, next: &Next, rest: &[TokenTree]) -> Result<Option<usize>
     }
 }
 
-/// The words that are not identifiers.
-const RESERVED: [&str; 53] = [
-    "_", "abstract", "as", "async", "await", "become", "box", "break", "const", "continue",
-    "crate", "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if",
-    "impl", "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub",
-    "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "try", "type",
-    "typeof", "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
-];
+/// Whether a word is not an identifier.
+fn is_reserved(word: &str) -> bool {
+    matches!(word, "_" | "Self") || KEYWORDS.contains(&word)
+}
 
 /// Whether rustc parses a fragment of this kind if this token, which has this text, is next. The
 /// token is not a unit of [`opaque`].
 fn may_start(kind: Kind, first: &TokenTree, text: &str) -> bool {
-    let is_name = !RESERVED.contains(&text) || matches!(text, "crate" | "self" | "Self" | "super");
+    let is_name = !is_reserved(text) || matches!(text, "crate" | "self" | "Self" | "super");
     let is_lifetime = is_punct(Some(first), '\'');
     let delimiter = match first {
         TokenTree::Group(group) => Some(group.delimiter()),

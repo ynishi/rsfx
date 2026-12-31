@@ -21,13 +21,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use toml::{Table, Value};
 
+use crate::adapter::EDITION;
 use crate::domain::cfg_ways::Package;
 
 /// The name of the target that compiles the generated file.
 pub const UNIT: &str = "rsfx_unit";
-
-/// The edition of the Rust that rsfx generates.
-const EDITION: &str = "2024";
 
 /// What a generated file is compiled as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

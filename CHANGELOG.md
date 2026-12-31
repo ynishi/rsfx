@@ -8,6 +8,10 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- `rsfx fmt <file>..` formats `.rsfx` files in place, with the module files that they include. `rustfmt`, which must be in your `PATH`, lays out the Rust, with the `rustfmt.toml` that applies to the file, and `rsfx` lays out its own syntax: clauses, effect rows, `using`, and its attributes. `--check` changes nothing, prints the name of each file that is not formatted, and exits non-zero if there is one (#113).
+
 ## [0.4.0] - 2026-12-31
 
 ### Upgrading from 0.3

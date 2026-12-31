@@ -860,6 +860,13 @@ pub struct SealedField {
     pub field: String,
 }
 
+impl SealedField {
+    /// The path as it is written in the attribute, with normal spacing.
+    pub fn path(&self) -> String {
+        format!("{}::{}", self.of.join("::"), self.field)
+    }
+}
+
 /// Architecture-level contract attached to a `mod` declaration:
 /// `#[allow_effects(...)]`, `#[deps(...)]`, `#[seal_fields(...)]`, and `#[require_contracts]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
