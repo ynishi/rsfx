@@ -178,8 +178,8 @@ impl<'a> Parser<'a> {
             }
             // An inner doc comment documents the enclosing item and stays in place.
             if self.doc_style() == Some(DocStyle::Inner) {
-                let line = self.current_line();
-                items.push(raw_item(Vec::new(), self.consume_inner_doc(), line));
+                let (at, line) = (self.pos, self.current_line());
+                items.push(raw_item(Vec::new(), self.consume_inner_doc(), at, line));
                 continue;
             }
             // Outer doc comments belong to the item that follows them.
@@ -188,7 +188,7 @@ impl<'a> Parser<'a> {
             if self.is_eof() || (in_module && self.peek_char() == Some('}')) {
                 // Keep them, so that rustc reports that they document nothing.
                 if let Some(line) = docs.first().map(|doc| doc.span.line) {
-                    items.push(raw_item(docs, String::new(), line));
+                    items.push(raw_item(docs, String::new(), self.pos, line));
                 }
                 return Ok(items);
             }
@@ -213,7 +213,8 @@ impl<'a> Parser<'a> {
             } else if self.looks_like_fn_decl() {
                 Item::Function(self.parse_fn_decl(start_line)?)
             } else {
-                raw_item(Vec::new(), self.consume_raw_item(), start_line)
+                let at = self.pos;
+                raw_item(Vec::new(), self.consume_raw_item(), at, start_line)
             };
             if let Some(doc) = self.misplaced.first() {
                 bail!("line {}: {}", doc.span.line, doc.kind.message());
@@ -681,6 +682,7 @@ impl<'a> Parser<'a> {
             effect: Effect::Custom(name.clone()),
             name,
             raw_trait,
+            raw_at: trait_start,
             methods,
             blanked,
             members_from: Vec::new(),
@@ -1102,7 +1104,7 @@ impl<'a> Parser<'a> {
         }
 
         self.skip_ws_and_comments();
-        let body_start_line = self.line;
+        let (body_at, body_start_line) = (self.pos, self.line);
         let mut body = self.consume_balanced('{', '}')?;
         let (inner_docs, inner_attrs) = take_inner(&mut body, body_start_line);
         attrs.extend(inner_attrs);
@@ -1125,6 +1127,7 @@ impl<'a> Parser<'a> {
             alias_uses: Vec::new(),
             contracts,
             body,
+            body_at,
             params_span: Span::new(params_line),
             return_span: Span::new(return_line),
             where_span: where_line.map(Span::new),
@@ -1488,11 +1491,12 @@ fn sealed_field(input: ParseStream<'_>) -> syn::Result<SealedField> {
     }
 }
 
-/// Creates an item that rsfx passes through unchanged.
-fn raw_item(docs: Vec<DocComment>, text: String, line: usize) -> Item {
+/// Creates an item that rsfx passes through unchanged. Its text starts at the byte offset `text_at`.
+fn raw_item(docs: Vec<DocComment>, text: String, text_at: usize, line: usize) -> Item {
     Item::RawRust {
         docs,
         text,
+        text_at,
         blanked: BTreeSet::new(),
         expanded_from: None,
         members_from: Vec::new(),

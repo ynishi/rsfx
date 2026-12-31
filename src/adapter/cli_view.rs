@@ -1,4 +1,6 @@
+use crate::app::mutate::{MutantReport, MutateReport};
 use crate::app::{CheckReport, TestReport, VerifyReport};
+use crate::domain::mutants::Outcome;
 
 pub fn render_check_report(report: &CheckReport, json: bool) -> String {
     if json {
@@ -89,4 +91,73 @@ pub fn render_test_report(report: &TestReport, json: bool) -> String {
         lines.push(report.stderr.trim_end().to_string());
     }
     lines.join("\n")
+}
+
+/// The line about one mutant. `None`: it was detected, or not run, and only the summary counts it.
+pub fn render_mutant(report: &MutantReport) -> Option<String> {
+    let mut end = String::new();
+    match &report.outcome {
+        Outcome::Detected { .. } | Outcome::NotRun => return None,
+        Outcome::Survived if report.not_run > 0 => {
+            end = format!(" ({} more on this line)", report.not_run);
+        }
+        Outcome::CompileError {
+            diagnostics,
+            stderr,
+        } => {
+            let error = diagnostics.iter().find(|one| one.is_error());
+            let error = error.map(|error| error.to_string());
+            let error = error.or_else(|| stderr.lines().next().map(str::to_string));
+            end = error.map_or(end, |error| format!(": {error}"));
+        }
+        Outcome::Survived | Outcome::NoCoverage | Outcome::Timeout => {}
+    }
+    let change = match report.replacement.is_empty() {
+        true => format!("`{}` deleted", on_one_line(&report.original)),
+        false => format!(
+            "`{}` -> `{}`",
+            on_one_line(&report.original),
+            on_one_line(&report.replacement)
+        ),
+    };
+    Some(format!(
+        "{} {}:{} {}: {change}{end}",
+        report.outcome.name(),
+        report.file,
+        report.line,
+        report.function
+    ))
+}
+
+/// Source code on one line; the end of a long one is cut off.
+fn on_one_line(code: &str) -> String {
+    const MOST: usize = 80;
+    let line = code.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(MOST) {
+        Some((end, _)) => format!("{}..", &line[..end]),
+        None => line,
+    }
+}
+
+/// The end of the output, after the lines of [`render_mutant`], or all of it as JSON.
+pub fn render_mutate_report(report: &MutateReport, json: bool) -> String {
+    if json {
+        return serde_json::to_string_pretty(report).unwrap_or_else(|_| "{}".to_string());
+    }
+    if let Some(baseline) = &report.baseline {
+        return render_test_report(baseline, false);
+    }
+    if report.mutants.is_empty() {
+        return "NO MUTANTS".to_string();
+    }
+    let counts = Outcome::NAMES.iter().filter_map(|name| {
+        let outcomes = report.mutants.iter().map(|mutant| mutant.outcome.name());
+        let count = outcomes.filter(|outcome| outcome == name).count();
+        (count > 0).then(|| format!("{count} {name}"))
+    });
+    format!(
+        "{} MUTANT(S): {}",
+        report.mutants.len(),
+        counts.collect::<Vec<_>>().join(", ")
+    )
 }

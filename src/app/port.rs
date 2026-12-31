@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::Result;
 
@@ -17,6 +18,8 @@ pub struct ExecOutput {
     pub success: bool,
     pub stdout: String,
     pub stderr: String,
+    /// How long it ran.
+    pub elapsed: Duration,
 }
 
 /// Port for delegating ownership/type checking, native codegen, and execution to `rustc`.

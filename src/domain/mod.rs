@@ -24,6 +24,7 @@ pub mod macro_args;
 pub mod macro_code;
 pub mod macros;
 pub mod module_contract;
+pub mod mutants;
 pub mod no_alloc;
 pub mod no_swallow;
 pub mod no_wildcard_match;

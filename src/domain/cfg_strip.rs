@@ -635,6 +635,7 @@ impl Stripper<'_> {
                 *item = Item::RawRust {
                     docs: Vec::new(),
                     text: String::new(),
+                    text_at: 0,
                     blanked: BTreeSet::new(),
                     expanded_from: None,
                     members_from: Vec::new(),

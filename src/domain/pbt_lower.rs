@@ -34,8 +34,16 @@
 //! same holds for the checks that [`lower`](crate::domain::lower) writes; these use `::core`, which
 //! a `#![no_std]` program has, too. A `macro_rules!` of the program is in scope in a later module,
 //! so the runtime calls the macros of the standard library by path.
+//!
+//! # What `rsfx mutate` adds
+//!
+//! [`RunnerOptions`] add a time limit, the inputs of another run, and a report of the functions that
+//! were called. Without them, the generated code is that of `rsfx test`. The runner prints a line
+//! that starts with [`ENTERED`] or [`TIMED_OUT`]; [`entered_functions`] and [`has_timed_out`] read
+//! them.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use proc_macro2::{TokenStream, TokenTree};
@@ -53,8 +61,8 @@ use crate::domain::fitted::Instantiation;
 use crate::domain::lower::{CoversIn, LoweredRust, checking_name, cover_id, lower_with, renamed};
 use crate::domain::macros::Configured;
 use crate::domain::own_types::{OwnTypes, ParamGen};
-use crate::domain::reach::{Site, Sites, marked};
-use crate::domain::symbols::{Open, Placed, Symbols, head_of, submodule};
+use crate::domain::reach::{MarkedFunctions, PANICKED_IN, Site, Sites, mark_functions, marked};
+use crate::domain::symbols::{Open, Placed, Symbols, function_name, head_of, submodule};
 use crate::domain::type_decls::{Head, TypeScope};
 
 /// Whether a PBT target verifies a substantive property or only checks for absence of panics.
@@ -116,6 +124,52 @@ pub struct LoweredPbt {
     /// The lowered program inside `code`, with its line numbers in `code`.
     pub base: LoweredRust,
     pub properties: Vec<String>,
+    /// The numeric literals from which the inputs of each property are generated.
+    pub literals: LiteralsByName,
+}
+
+/// The literals of the properties by name. Methods of several `impl` blocks may have the same name:
+/// they are in the order of the program.
+pub type LiteralsByName = BTreeMap<String, Vec<Literals>>;
+
+/// What `rsfx mutate` adds to the runner.
+#[derive(Debug, Default)]
+pub struct RunnerOptions<'a> {
+    /// The runner ends its process after this time.
+    pub time_limit: Option<Duration>,
+    /// Literals to generate inputs from, in addition to those of the program: a mutant may have lost
+    /// the literal that leads to the input that detects it.
+    pub literals: Option<&'a LiteralsByName>,
+    /// The functions whose calls the runner reports.
+    pub marked: Option<MarkedFunctions<'a>>,
+}
+
+/// Starts the line with the numbers of the functions that were called.
+pub const ENTERED: &str = "__RSFX_ENTERED ";
+/// The line that a runner prints when it has reached its time limit.
+pub const TIMED_OUT: &str = "__RSFX_TIMED_OUT";
+
+/// Returns the functions that a runner reports as called, by their numbers. `None`: it reports
+/// nothing, because it did not run to its end.
+pub fn entered_functions(stdout: &str) -> Option<BTreeSet<usize>> {
+    let line = stdout
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix(ENTERED))?;
+    line.split_whitespace()
+        .map(|number| number.parse().ok())
+        .collect()
+}
+
+pub fn has_timed_out(stderr: &str) -> bool {
+    stderr.lines().any(|line| line == TIMED_OUT)
+}
+
+/// Returns the properties that a runner reports as failed.
+pub fn failed_tests(stderr: &str, properties: &[String]) -> Vec<String> {
+    let failed = stderr.lines().filter_map(|line| line.strip_prefix("FAIL "));
+    let failed = failed.filter(|name| properties.iter().any(|property| property == name));
+    failed.map(str::to_string).collect()
 }
 
 /// The options of a test run.
@@ -185,10 +239,7 @@ impl LeftOut {
 
 /// The name of a property, as used in output.
 fn name_of(placed: &Placed<'_>) -> String {
-    let owner = placed.owner.as_deref().unwrap_or("");
-    let parts = [placed.module.as_str(), owner, &placed.func.name];
-    let parts = parts.into_iter().filter(|part| !part.is_empty());
-    parts.collect::<Vec<_>>().join("::")
+    function_name(&placed.module, placed.owner.as_deref(), &placed.func.name)
 }
 
 /// Lower an `.rsfx` program into a deterministic PBT runner binary with SplitMix64 PRNG,
@@ -200,8 +251,13 @@ pub fn lower_to_pbt(
     cfg: Option<&KnownCfg>,
     left_out: &LeftOut,
     asked: &TestOptions,
+    runner: &RunnerOptions<'_>,
 ) -> Result<LoweredPbt> {
-    let (program, sites) = &marked(program);
+    let with_marks = runner
+        .marked
+        .as_ref()
+        .map(|functions| mark_functions(program, functions));
+    let (program, sites) = &marked(with_marks.as_ref().unwrap_or(program));
     let configured = Configured::of(program, cfg);
     let symbols = Symbols::of(&configured);
     let changes = Changes::of(program, &symbols);
@@ -212,8 +268,10 @@ pub fn lower_to_pbt(
         own: OwnTypes::of(&configured, &symbols),
         needed: BTreeSet::new(),
         asked,
+        more_literals: runner.literals,
         mocked: BTreeMap::new(),
         properties: Vec::new(),
+        literals: LiteralsByName::new(),
         skipped: Vec::new(),
         at_end: BTreeMap::new(),
         mocks: Vec::new(),
@@ -235,6 +293,7 @@ pub fn lower_to_pbt(
     walk.mocks_at_end();
     let Walk {
         properties,
+        literals,
         skipped,
         mut at_end,
         own,
@@ -257,9 +316,33 @@ pub fn lower_to_pbt(
     out.push_str("#![allow(dead_code, unused_variables, unused_imports, unused_mut, unused_parens, private_interfaces)]\n");
     out.push_str(&base_renamed);
     out.push_str("\n// --- rsfx deterministic PBT harness ---\n");
-    out.push_str(&format!("mod __rsfx {{\n{PBT_RUNTIME_PRELUDE}}}\n"));
+    let mut runtime = PBT_RUNTIME_PRELUDE.to_string();
+    let (mut limit, mut mocks, mut report) = (String::new(), "__rsfx_mocks", ["", ""]);
+    if runner.time_limit.is_some() || runner.marked.is_some() {
+        runtime.push_str(PBT_MUTATION_PRELUDE);
+        for (name, text) in [
+            ("__RSFX_ENTERED", ENTERED),
+            ("__RSFX_TIMED_OUT", TIMED_OUT),
+            ("__RSFX_PANICKED_IN", PANICKED_IN),
+        ] {
+            runtime.push_str(&format!("const {name}: &str = {text:?};\n"));
+        }
+    }
+    if let Some(time) = runner.time_limit {
+        let millis = u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+        limit = format!(
+            "    crate::__rsfx::__rsfx_limit_time({millis}, || ::std::process::exit(1));\n"
+        );
+    }
+    if runner.marked.is_some() {
+        // The runner calls it after it has set its panic hook.
+        mocks = "|__rsfx_all| { crate::__rsfx::__rsfx_watch_panics(); __rsfx_mocks(__rsfx_all) }";
+        report = ["crate::__rsfx::__rsfx_report_entered(", ")"];
+    }
+    let [report, reported] = report;
+    out.push_str(&format!("mod __rsfx {{\n{runtime}}}\n"));
     out.push_str(&format!(
-        "\nfn main() {{\n    if !crate::__rsfx::__rsfx_main(&{properties:?}, &[{skipped}], __rsfx_mocks, __rsfx_tests) {{\n        ::std::process::exit(1);\n    }}\n}}\n"
+        "\nfn main() {{\n{limit}    if !{report}crate::__rsfx::__rsfx_main(&{properties:?}, &[{skipped}], {mocks}, __rsfx_tests){reported} {{\n        ::std::process::exit(1);\n    }}\n}}\n"
     ));
 
     Ok(LoweredPbt {
@@ -267,6 +350,7 @@ pub fn lower_to_pbt(
         // One line precedes it.
         base: base.shifted_by(1),
         properties,
+        literals,
     })
 }
 
@@ -340,9 +424,13 @@ struct Walk<'a> {
     /// The types of the program that have to be generated.
     needed: BTreeSet<(String, String)>,
     asked: &'a TestOptions,
+    /// See [`RunnerOptions::literals`].
+    more_literals: Option<&'a LiteralsByName>,
     /// The built-in mock of each effect trait of the program.
     mocked: BTreeMap<Effect, Option<BuiltInMock>>,
     properties: Vec<String>,
+    /// Those in the program.
+    literals: LiteralsByName,
     /// The properties that cannot be run, and why.
     skipped: Vec<(String, String)>,
     /// The code appended to each module: a runner there has the same scope as the property.
@@ -657,8 +745,19 @@ impl Walk<'_> {
             .filter(|one| one.kind == ContractKind::Covers)
             .enumerate()
             .map(|(index, one)| (cover_id(placed, index), one));
+        let own_literals = numbers_of(func, program);
+        let of_name = self.literals.entry(name.clone()).or_default();
+        let more = self
+            .more_literals
+            .and_then(|more| more.get(&name)?.get(of_name.len()));
+        let literals = match more {
+            Some(more) => own_literals.and(more),
+            None => own_literals.clone(),
+        };
+        of_name.push(own_literals);
         let property = Property {
             func,
+            literals,
             covers: covers.collect(),
             args,
             instantiation: instantiation.clone(),
@@ -683,7 +782,7 @@ impl Walk<'_> {
         };
         out.push('\n');
         out.push_str(&cfg::text_in(&func.attr_text()));
-        emit_property_runner(&property, program, self.symbols, &self.mocked, out)?;
+        emit_property_runner(&property, self.symbols, &self.mocked, out)?;
         self.properties.push(name.clone());
         Ok(Some((runner, name, kind)))
     }
@@ -808,6 +907,7 @@ fn args_of(
 
 struct Property<'a> {
     func: &'a FnDecl,
+    literals: Literals,
     /// Its `covers`, each with its id in the runner.
     covers: Vec<(String, &'a Contract)>,
     args: Vec<Arg>,
@@ -829,13 +929,13 @@ struct Property<'a> {
 
 fn emit_property_runner(
     property: &Property<'_>,
-    program: &Program,
     symbols: &Symbols,
     mocked: &BTreeMap<Effect, Option<BuiltInMock>>,
     out: &mut String,
 ) -> Result<()> {
     let &Property {
         func,
+        ref literals,
         ref covers,
         ref args,
         ref instantiation,
@@ -979,7 +1079,7 @@ fn emit_property_runner(
         ints,
         wide_ints,
         floats,
-    } = numbers_of(func, program);
+    } = literals;
     let requires = requires
         .iter()
         .map(|r| format!("`{r}`"))
@@ -1026,12 +1126,31 @@ fn emit_property_runner(
 }
 
 /// The numeric literals of a property, by the kind of value that they are used for.
-struct Literals {
-    /// The integers that fit a `u64`.
+#[derive(Debug, Clone, Default)]
+pub struct Literals {
+    /// The integers that fit a `u64`, sorted.
     ints: Vec<i128>,
-    /// The integers above `u64::MAX`.
+    /// The integers above `u64::MAX`, sorted.
     wide_ints: Vec<u128>,
+    /// Sorted.
     floats: Vec<f64>,
+}
+
+impl Literals {
+    /// Returns the literals of both. If `other` has all of these, the result is `other`.
+    fn and(&self, other: &Self) -> Self {
+        let ints: BTreeSet<i128> = self.ints.iter().chain(&other.ints).copied().collect();
+        let wide_ints = self.wide_ints.iter().chain(&other.wide_ints);
+        let wide_ints: BTreeSet<u128> = wide_ints.copied().collect();
+        let mut floats = [&self.floats[..], &other.floats].concat();
+        floats.sort_by(f64::total_cmp);
+        floats.dedup();
+        Self {
+            ints: ints.into_iter().collect(),
+            wide_ints: wide_ints.into_iter().collect(),
+            floats,
+        }
+    }
 }
 
 /// The numeric literals in the property and in the constants of its file: its behaviour may change
@@ -1123,6 +1242,8 @@ fn parse_property_attr(attrs: &[Attr]) -> Result<Option<PropertyConfig>> {
 }
 
 const PBT_RUNTIME_PRELUDE: &str = include_str!("pbt_prelude.rs");
+/// The part of the runtime that only `rsfx mutate` needs.
+const PBT_MUTATION_PRELUDE: &str = include_str!("pbt_mutation_prelude.rs");
 
 #[cfg(test)]
 mod tests {
@@ -1149,7 +1270,8 @@ fn monotonic(a: u64, b: u64) -> u64
 "#;
         let program = parse_program(src).unwrap();
         let (left_out, asked) = (LeftOut::default(), TestOptions::default());
-        let lowered = lower_to_pbt(&program, None, &left_out, &asked).unwrap();
+        let runner = RunnerOptions::default();
+        let lowered = lower_to_pbt(&program, None, &left_out, &asked, &runner).unwrap();
         assert_eq!(lowered.properties, vec!["monotonic"]);
         assert!(lowered.code.contains("struct __RsfxSimClock"));
         assert!(

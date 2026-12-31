@@ -3141,6 +3141,7 @@ fn raw_rust(text: String, site: CallSite<'_>) -> Item {
     Item::RawRust {
         docs: Vec::new(),
         text,
+        text_at: 0,
         blanked: BTreeSet::new(),
         expanded_from: Some(site.outermost.to_string()),
         members_from: Vec::new(),

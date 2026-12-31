@@ -1,8 +1,10 @@
-//! The JSON form of a diagnostic in a report.
+//! The JSON forms of a diagnostic and of a mutant in a report.
 
 use serde::{Serialize, Serializer};
 
+use crate::app::mutate::MutantReport;
 use crate::domain::ast::Diagnostic;
+use crate::domain::mutants::Outcome;
 
 /// A diagnostic as serialized in reports, with the JSON keys in this order.
 #[derive(Serialize)]
@@ -29,6 +31,55 @@ impl<'a> From<&'a Diagnostic> for DiagnosticJson<'a> {
 /// For `#[serde(serialize_with = "..")]` on the diagnostics of a report.
 pub fn diagnostics<S: Serializer>(all: &[Diagnostic], serializer: S) -> Result<S::Ok, S::Error> {
     serializer.collect_seq(all.iter().map(DiagnosticJson::from))
+}
+
+/// A mutant as serialized in reports, with the JSON keys in this order.
+#[derive(Serialize)]
+struct MutantJson<'a> {
+    outcome: &'static str,
+    file: &'a str,
+    line: usize,
+    function: &'a str,
+    original: &'a str,
+    replacement: &'a str,
+    /// Empty unless it is `DETECTED`.
+    failed_tests: &'a [String],
+    /// These two are empty unless it is a `COMPILE ERROR`.
+    diagnostics: Vec<DiagnosticJson<'a>>,
+    stderr: &'a str,
+}
+
+impl<'a> From<&'a MutantReport> for MutantJson<'a> {
+    fn from(report: &'a MutantReport) -> Self {
+        let mut json = Self {
+            outcome: report.outcome.name(),
+            file: &report.file,
+            line: report.line,
+            function: &report.function,
+            original: &report.original,
+            replacement: &report.replacement,
+            failed_tests: &[],
+            diagnostics: Vec::new(),
+            stderr: "",
+        };
+        match &report.outcome {
+            Outcome::Detected { failed_tests } => json.failed_tests = failed_tests,
+            Outcome::CompileError {
+                diagnostics,
+                stderr,
+            } => {
+                json.diagnostics = diagnostics.iter().map(DiagnosticJson::from).collect();
+                json.stderr = stderr;
+            }
+            Outcome::Survived | Outcome::NoCoverage | Outcome::Timeout | Outcome::NotRun => {}
+        }
+        json
+    }
+}
+
+/// For `#[serde(serialize_with = "..")]` on the mutants of a report.
+pub fn mutants<S: Serializer>(all: &[MutantReport], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(all.iter().map(MutantJson::from))
 }
 
 #[cfg(test)]

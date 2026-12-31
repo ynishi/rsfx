@@ -6,15 +6,20 @@ mod domain;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use adapter::cargo::CargoRustc;
-use adapter::cli_view::{render_check_report, render_test_report, render_verify_report};
+use adapter::cli_view::{
+    render_check_report, render_mutant, render_mutate_report, render_test_report,
+    render_verify_report,
+};
 use adapter::fs_store::FsStore;
 use adapter::rustc::SystemRustc;
 use adapter::verus::SystemVerus;
+use app::mutate::{MutantReport, MutateOptions};
 use app::port::RustCompiler;
 use domain::ast::Diagnostic;
 use domain::judged::Coverage;
@@ -90,6 +95,32 @@ enum Command {
         /// Test only the functions whose name contains this (`domain::page::Window::cut`).
         #[arg(long)]
         only: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change the program in one place at a time, run the tests of `rsfx test` on each changed
+    /// program (a mutant), and report the mutants that no test detects.
+    ///
+    /// Exits non-zero if a mutant survives, or if the tests of the unchanged program fail. The
+    /// source files are not changed. Every mutant is compiled, so a run takes much longer than
+    /// `rsfx test`.
+    Mutate {
+        file: PathBuf,
+        /// The number of inputs for each test, as for `rsfx test`.
+        #[arg(long)]
+        cases: Option<usize>,
+        /// The seed of the inputs, as for `rsfx test`.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Change only the functions whose name contains this (`domain::page::Window::cut`). All
+        /// tests are run.
+        #[arg(long)]
+        only: Option<String>,
+        /// The time limit for the tests of one mutant, in seconds (default: five times what the
+        /// unchanged program takes, and at least 20).
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: Option<u64>,
+        /// Print all mutants with their outcomes as JSON, at the end.
         #[arg(long)]
         json: bool,
     },
@@ -216,6 +247,43 @@ fn main() -> Result<ExitCode> {
             let asked = TestOptions { cases, seed, only };
             let report = app::test_source(&store, compiler.as_ref(), &file, &cli.work_dir, &asked)?;
             println!("{}", render_test_report(&report, json));
+            Ok(if report.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+        Command::Mutate {
+            file,
+            cases,
+            seed,
+            only,
+            timeout,
+            json,
+        } => {
+            let asked = MutateOptions {
+                tests: TestOptions {
+                    cases,
+                    seed,
+                    only: None,
+                },
+                only,
+                timeout: timeout.map(Duration::from_secs),
+            };
+            let mut on_result = |report: &MutantReport| {
+                if let Some(line) = render_mutant(report).filter(|_| !json) {
+                    println!("{line}");
+                }
+            };
+            let report = app::mutate::mutate_source(
+                &store,
+                compiler.as_ref(),
+                &file,
+                &cli.work_dir,
+                &asked,
+                &mut on_result,
+            )?;
+            println!("{}", render_mutate_report(&report, json));
             Ok(if report.ok {
                 ExitCode::SUCCESS
             } else {
