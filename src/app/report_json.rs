@@ -4,7 +4,7 @@ use serde::{Serialize, Serializer};
 
 use crate::app::mutate::MutantReport;
 use crate::domain::ast::Diagnostic;
-use crate::domain::mutants::Outcome;
+use crate::domain::mutants::{Origin, Outcome};
 
 /// A diagnostic as serialized in reports, with the JSON keys in this order.
 #[derive(Serialize)]
@@ -37,15 +37,20 @@ pub fn diagnostics<S: Serializer>(all: &[Diagnostic], serializer: S) -> Result<S
 #[derive(Serialize)]
 struct MutantJson<'a> {
     outcome: &'static str,
+    /// Of a user-defined mutant.
+    name: Option<&'a str>,
     file: &'a str,
     line: usize,
     function: &'a str,
     original: &'a str,
     replacement: &'a str,
-    /// Empty unless it is `DETECTED`.
+    /// Why it is `EQUIVALENT`.
+    reason: Option<&'a str>,
+    /// Empty unless it is `DETECTED` by tests.
     failed_tests: &'a [String],
-    /// These two are empty unless it is a `COMPILE ERROR`.
+    /// Empty unless it is a `COMPILE ERROR`, or `DETECTED` by `rsfx check`.
     diagnostics: Vec<DiagnosticJson<'a>>,
+    /// Empty unless it is a `COMPILE ERROR`.
     stderr: &'a str,
 }
 
@@ -53,17 +58,29 @@ impl<'a> From<&'a MutantReport> for MutantJson<'a> {
     fn from(report: &'a MutantReport) -> Self {
         let mut json = Self {
             outcome: report.outcome.name(),
+            name: match &report.origin {
+                Origin::UserDefined { name, .. } => Some(name),
+                Origin::BuiltIn => None,
+            },
             file: &report.file,
             line: report.line,
             function: &report.function,
             original: &report.original,
             replacement: &report.replacement,
+            reason: None,
             failed_tests: &[],
             diagnostics: Vec::new(),
             stderr: "",
         };
         match &report.outcome {
-            Outcome::Detected { failed_tests } => json.failed_tests = failed_tests,
+            Outcome::Detected {
+                failed_tests,
+                diagnostics,
+            } => {
+                json.failed_tests = failed_tests;
+                json.diagnostics = diagnostics.iter().map(DiagnosticJson::from).collect();
+            }
+            Outcome::Equivalent { reason } => json.reason = Some(reason),
             Outcome::CompileError {
                 diagnostics,
                 stderr,

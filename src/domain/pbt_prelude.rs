@@ -88,7 +88,7 @@ pub(crate) fn __rsfx_main(
                 __RsfxKind::Verified => tried += 1,
                 __RsfxKind::Smoke => smoked += 1,
             },
-            Ok(false) => { failed += 1; ::std::eprintln!("FAIL {name}"); }
+            Ok(false) => { failed += 1; ::std::eprintln!("__RSFX_FAILED {name}"); }
             Err(why) => skipped.push((*name, why)),
         }
     }

@@ -2,8 +2,13 @@
 //! tests on.
 //!
 //! ```text
-//!  program --written_functions--> functions --mutants_of--> mutants, each with one Edit of a file
+//!  program --written_functions--> functions --+
+//!                                             +--mutants_of--> mutants, each with one Edit of a file
+//!  the entries of --mutants ---> UserMutants --+
 //! ```
+//!
+//! The mutants of the built-in operators come first, in the order of the program, and then the
+//! user-defined ones, in the order of their file. A user-defined mutant may change any code.
 //!
 //! # Built-in operators
 //!
@@ -11,7 +16,8 @@
 //!
 //! - Body: the body of a function becomes a fixed value of its return type (`{}` for `()`; `true` and
 //!   `false`; `0` and `1`; `0.0`; `String::new()`; `None`; `Vec::new()`). Other types get none.
-//! - Statement: a statement that is only a call or an assignment is deleted.
+//! - Statement: a statement that is only a call or an assignment is deleted, except where it is the
+//!   whole body, which then becomes `{}`.
 //! - Condition: the condition of an `if`, or the guard of an arm, becomes `true` and `false`, except
 //!   a condition with a `let`.
 //! - Comparison: `<` and `<=`, `>` and `>=`, `==` and `!=` are swapped. An `==` or a `!=` that is a
@@ -24,13 +30,14 @@
 //! # Code that they do not change
 //!
 //! Contracts; functions with `#[property]`, `#[generator]` or `#[test]`; code that is compiled for
-//! tests only; implementations of `Debug` and `Display`; macro definitions, and the arguments and the
-//! expansions of macro calls.
+//! tests only; the `main` of the program, which `rsfx test` never calls; implementations of `Debug`
+//! and `Display`; macro definitions, and the arguments and the expansions of macro calls.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::path::{Component, Path, PathBuf};
 
+use anyhow::{Result, bail};
 use quote::ToTokens;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
@@ -42,6 +49,7 @@ use crate::domain::cfg_strip::{in_items, of_module};
 use crate::domain::parser::is_ident_continue;
 use crate::domain::symbols::{Ty, function_name, submodule};
 use crate::domain::test_code::is_cfg_test;
+use crate::domain::unified_diff::FileChanges;
 
 /// A replacement of one range of a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,31 +78,137 @@ pub struct WrittenFunction {
     /// The range of its body in the file, with the braces.
     pub body: Range<usize>,
     pub is_const: bool,
-    /// Whether the built-in operators leave it as it is: it is test code, or it implements `Debug`
-    /// or `Display`.
-    pub is_test_code: bool,
+    /// Whether the built-in operators leave it as it is (see the module documentation).
+    pub is_excluded: bool,
     /// The bodies that return a fixed value of its return type.
     pub fixed_bodies: &'static [&'static str],
+    /// The lines from the start of its signature to the `{`, where its contracts are. `None`: it
+    /// cannot have a contract.
+    pub head: Option<RangeInclusive<usize>>,
+}
+
+impl WrittenFunction {
+    /// Whether these changes of its file changed its contract, or may have: any change from the
+    /// start of the signature to the `{` counts, because what a removed contract was is not known.
+    fn has_changed_contract(&self, changes: &FileChanges) -> bool {
+        self.head
+            .as_ref()
+            .is_some_and(|head| changes.has_added(head) || changes.has_removed_within(head))
+    }
+}
+
+/// Which command has to reject a user-defined mutant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectedBy {
+    /// `rsfx test`
+    Test,
+    /// `rsfx check`
+    Check,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin {
+    BuiltIn,
+    UserDefined {
+        name: String,
+        detected_by: DetectedBy,
+    },
 }
 
 /// A copy of the program that differs in one place.
 #[derive(Debug, Clone)]
 pub struct Mutant {
     pub edit: Edit,
+    pub origin: Origin,
     /// The line of the changed operator, or the line where the changed code starts.
     pub line: usize,
+    /// All the lines of the changed code.
+    pub lines: RangeInclusive<usize>,
     /// The text that the edit replaces.
     pub original: String,
-    /// The functions that the edit changes, as indices of the functions of the program. A file that
-    /// is read as several modules has several.
+    /// The functions whose bodies the edit changes, as indices of the functions of the program. A
+    /// file that is read as several modules has several.
     pub functions: Vec<usize>,
+    /// Whether the edit also changes code that is not in the body of a function.
+    pub is_outside: bool,
+    /// Why no test can detect it, if the user says so.
+    pub equivalent: Option<String>,
+}
+
+impl Mutant {
+    /// Whether `rsfx check` has to reject it, and not `rsfx test`.
+    pub fn is_for_check(&self) -> bool {
+        match self.origin {
+            Origin::UserDefined { detected_by, .. } => detected_by == DetectedBy::Check,
+            Origin::BuiltIn => false,
+        }
+    }
+
+    /// Whether nothing can detect it unless a test calls one of its functions.
+    pub fn needs_coverage(&self) -> bool {
+        !self.is_outside && !self.is_for_check()
+    }
+
+    /// Whether it changes a line that was added or changed, or a function whose contract was changed
+    /// or from whose body lines were only removed: no line that is left shows such a change.
+    /// `changes` has the changes of each file, and `sources` its text, by its [`folded`] path.
+    pub fn is_in(
+        &self,
+        changes: &BTreeMap<String, FileChanges>,
+        functions: &[WrittenFunction],
+        sources: &BTreeMap<String, String>,
+    ) -> bool {
+        let path = folded(&self.edit.file);
+        let (Some(file), Some(source)) = (changes.get(&path), sources.get(&path)) else {
+            return false;
+        };
+        let mut changed = self.functions.iter().map(|number| &functions[*number]);
+        file.has_added(&self.lines)
+            || changed.any(|one| {
+                one.has_changed_contract(file)
+                    || file.has_only_removed_within(&lines_of(source, &one.body))
+            })
+    }
+}
+
+/// A replacement of text that occurs once in a file.
+#[derive(Debug, Clone)]
+pub struct Replacement {
+    pub file: String,
+    pub replace: String,
+    pub with: String,
+}
+
+/// A mutant that the user defined.
+#[derive(Debug, Clone)]
+pub struct UserMutant {
+    pub name: String,
+    pub detected_by: DetectedBy,
+    pub replacement: Replacement,
+}
+
+/// A mutant of the built-in operators that behaves like the program itself.
+#[derive(Debug, Clone)]
+pub struct EquivalentMutant {
+    pub reason: String,
+    pub replacement: Replacement,
+}
+
+/// What the user says about the mutants of a program.
+#[derive(Debug, Clone, Default)]
+pub struct UserMutants {
+    pub mutants: Vec<UserMutant>,
+    pub equivalents: Vec<EquivalentMutant>,
 }
 
 /// The result of testing one mutant.
 #[derive(Debug, Clone)]
 pub enum Outcome {
-    /// A test failed.
-    Detected { failed_tests: Vec<String> },
+    /// A test failed, or `rsfx check` rejected it with these diagnostics.
+    Detected {
+        failed_tests: Vec<String>,
+        diagnostics: Vec<Diagnostic>,
+    },
     /// Every test passed.
     Survived,
     /// No test runs the changed function.
@@ -108,17 +222,20 @@ pub enum Outcome {
     },
     /// Another mutant of the same line survived.
     NotRun,
+    /// The user excluded it.
+    Equivalent { reason: String },
 }
 
 impl Outcome {
     /// The names of the outcomes, in the order in which a summary lists them.
-    pub const NAMES: [&'static str; 6] = [
+    pub const NAMES: [&'static str; 7] = [
         "DETECTED",
         "SURVIVED",
         "NO COVERAGE",
         "TIMEOUT",
         "COMPILE ERROR",
         "NOT RUN",
+        "EQUIVALENT",
     ];
 
     pub fn name(&self) -> &'static str {
@@ -129,6 +246,7 @@ impl Outcome {
             timeout,
             compile_error,
             not_run,
+            equivalent,
         ] = Self::NAMES;
         match self {
             Self::Detected { .. } => detected,
@@ -137,18 +255,19 @@ impl Outcome {
             Self::Timeout => timeout,
             Self::CompileError { .. } => compile_error,
             Self::NotRun => not_run,
+            Self::Equivalent { .. } => equivalent,
         }
     }
 
-    /// Whether it makes `rsfx mutate` fail.
-    pub fn fails(&self) -> bool {
+    /// Whether it makes `rsfx mutate` fail. The user expects a user-defined mutant to be detected,
+    /// so one that could not be tested fails, too.
+    pub fn fails(&self, origin: &Origin) -> bool {
         match self {
             Self::Survived => true,
-            Self::Detected { .. }
-            | Self::NoCoverage
-            | Self::Timeout
-            | Self::CompileError { .. }
-            | Self::NotRun => false,
+            Self::NoCoverage | Self::CompileError { .. } => {
+                matches!(origin, Origin::UserDefined { .. })
+            }
+            Self::Detected { .. } | Self::Timeout | Self::NotRun | Self::Equivalent { .. } => false,
         }
     }
 }
@@ -189,6 +308,8 @@ fn collect_functions(
     let test = Atom::new("test", None);
     let file = program.file.as_deref().unwrap_or(file);
     let in_test_code = in_test_code || of_module(program).needs(&test);
+    let is_main =
+        |name: &str, owner: Option<&str>| module.is_empty() && owner.is_none() && name == "main";
     let parsed = |func: &FnDecl, owner: Option<&str>, is_excluded: bool| {
         let is_marked = |attr: &Attr| attr.is_property() || attr.is_generator() || attr.is_test();
         WrittenFunction {
@@ -196,11 +317,13 @@ fn collect_functions(
             file: file.to_string(),
             body: func.body_at..func.body_at + func.body.len(),
             is_const: func.qualifiers.is_const,
-            is_test_code: in_test_code
+            is_excluded: in_test_code
                 || is_excluded
+                || is_main(&func.name, owner)
                 || func.attrs.iter().any(is_marked)
                 || is_cfg_test(&outer(&func.attr_text())),
             fixed_bodies: fixed_bodies(func.return_type.as_deref()),
+            head: Some(func.head_span.line..=func.body_span.line),
         }
     };
     for item in &program.items {
@@ -229,8 +352,9 @@ fn collect_functions(
                         file: file.to_string(),
                         body: decl.raw_at + body.start..decl.raw_at + body.end,
                         is_const: false,
-                        is_test_code: in_test_code || enclosing.any(|(_, pred)| pred.needs(&test)),
+                        is_excluded: in_test_code || enclosing.any(|(_, pred)| pred.needs(&test)),
                         fixed_bodies: fixed_bodies(method.return_type.as_deref()),
+                        head: None,
                     });
                 }
             }
@@ -240,8 +364,11 @@ fn collect_functions(
                     file: file.to_string(),
                     body: text_at + func.body.start..text_at + func.body.end,
                     is_const: func.is_const,
-                    is_test_code: in_test_code || func.is_excluded,
+                    is_excluded: in_test_code
+                        || func.is_excluded
+                        || is_main(&func.name, func.owner.as_deref()),
                     fixed_bodies: func.fixed_bodies,
+                    head: None,
                 }));
             }
             Item::ModInline {
@@ -352,9 +479,134 @@ fn is_excluded_impl(block: &syn::ItemImpl) -> bool {
         || of_trait.is_some_and(|last| last.ident == "Debug" || last.ident == "Display")
 }
 
-/// Returns the mutants that the built-in operators make of these functions, in the order of the
-/// program. `sources` has the text of every file, by its [`folded`] path.
+impl Replacement {
+    /// The edit of the one place in the program where the text occurs. `entry` describes the
+    /// replacement in an error.
+    fn edit(&self, entry: &str, sources: &BTreeMap<String, String>) -> Result<Edit> {
+        let file = folded(&self.file);
+        let Some(source) = sources.get(&file) else {
+            bail!("{entry}: `{file}` is not a file of the program");
+        };
+        if self.replace.is_empty() {
+            bail!("{entry}: the text to replace is empty");
+        }
+        if self.replace == self.with {
+            bail!("{entry}: `replace` and `with` are the same");
+        }
+        // Occurrences may overlap.
+        let positions = source.char_indices().map(|(at, _)| at);
+        let places: Vec<usize> = positions
+            .filter(|at| source[*at..].starts_with(&self.replace))
+            .collect();
+        let [start] = places.as_slice() else {
+            bail!(
+                "{entry}: the text to replace occurs {} times in `{file}`, and must occur exactly once",
+                places.len()
+            );
+        };
+        Ok(Edit {
+            range: *start..start + self.replace.len(),
+            file,
+            replacement: self.with.clone(),
+        })
+    }
+}
+
+/// The number of the line with this position.
+fn line_at(source: &str, at: usize) -> usize {
+    1 + source[..at].matches('\n').count()
+}
+
+/// The lines of a range of a source.
+fn lines_of(source: &str, range: &Range<usize>) -> RangeInclusive<usize> {
+    let first = line_at(source, range.start);
+    first..=first + source[range.clone()].matches('\n').count()
+}
+
+/// Returns the mutants of a program with these functions. `sources` has the text of every file, by
+/// its [`folded`] path.
+///
+/// It is an error if an entry of the user does not describe one mutant: the text to replace does not
+/// occur exactly once, for example, or no built-in operator makes the mutant that is excluded as
+/// equivalent, because the code has changed.
 pub fn mutants_of(
+    functions: &[WrittenFunction],
+    sources: &BTreeMap<String, String>,
+    asked: &UserMutants,
+) -> Result<Vec<Mutant>> {
+    let mut mutants = built_in_mutants(functions, sources);
+    for equivalent in &asked.equivalents {
+        let replaced = &equivalent.replacement.replace;
+        let entry = format!("the equivalent mutant of `{replaced}`");
+        if equivalent.reason.trim().is_empty() {
+            bail!("{entry} has no reason");
+        }
+        let edit = equivalent.replacement.edit(&entry, sources)?;
+        let source = &sources[&edit.file];
+        let edited = edit.apply(source);
+        let mut is_known = false;
+        for mutant in &mut mutants {
+            let is_same = folded(&mutant.edit.file) == edit.file
+                && source.len() - mutant.edit.range.len() + mutant.edit.replacement.len()
+                    == edited.len()
+                && mutant.edit.apply(source) == edited;
+            if is_same {
+                mutant.equivalent = Some(equivalent.reason.clone());
+                is_known = true;
+            }
+        }
+        if !is_known {
+            bail!(
+                "{entry}: no built-in operator replaces it with `{}`; remove the entry if the code has changed",
+                equivalent.replacement.with
+            );
+        }
+    }
+    let mut names = BTreeSet::new();
+    for UserMutant {
+        name,
+        detected_by,
+        replacement,
+    } in &asked.mutants
+    {
+        if name.trim().is_empty() {
+            bail!(
+                "a mutant that replaces `{}` has no name",
+                replacement.replace
+            );
+        }
+        if !names.insert(name) {
+            bail!("two mutants have the name `{name}`");
+        }
+        let edit = replacement.edit(&format!("mutant `{name}`"), sources)?;
+        let source = &sources[&edit.file];
+        let in_file = functions.iter().enumerate();
+        let in_file = in_file.filter(|(_, function)| folded(&function.file) == edit.file);
+        let changed: Vec<(usize, &Range<usize>)> = in_file
+            .map(|(number, function)| (number, &function.body))
+            .filter(|(_, body)| body.start < edit.range.end && edit.range.start < body.end)
+            .collect();
+        let is_within =
+            |body: &Range<usize>| body.start <= edit.range.start && edit.range.end <= body.end;
+        mutants.push(Mutant {
+            origin: Origin::UserDefined {
+                name: name.clone(),
+                detected_by: *detected_by,
+            },
+            line: line_at(source, edit.range.start),
+            lines: lines_of(source, &edit.range),
+            original: replacement.replace.clone(),
+            functions: changed.iter().map(|(number, _)| *number).collect(),
+            is_outside: !changed.iter().any(|(_, body)| is_within(body)),
+            equivalent: None,
+            edit,
+        });
+    }
+    Ok(mutants)
+}
+
+/// Returns the mutants that the built-in operators make of these functions.
+fn built_in_mutants(
     functions: &[WrittenFunction],
     sources: &BTreeMap<String, String>,
 ) -> Vec<Mutant> {
@@ -362,7 +614,7 @@ pub fn mutants_of(
     // A file that is read as several modules has each edit once.
     let mut known: BTreeMap<(String, usize, usize, String), usize> = BTreeMap::new();
     for (number, function) in functions.iter().enumerate() {
-        if function.is_test_code {
+        if function.is_excluded {
             continue;
         }
         let file = folded(&function.file);
@@ -387,7 +639,9 @@ pub fn mutants_of(
             }
             known.insert(key, mutants.len());
             mutants.push(Mutant {
-                line: 1 + source[..base + change.at].matches('\n').count(),
+                origin: Origin::BuiltIn,
+                line: line_at(source, base + change.at),
+                lines: lines_of(source, &range),
                 original: source[range.clone()].to_string(),
                 edit: Edit {
                     file: function.file.clone(),
@@ -395,6 +649,8 @@ pub fn mutants_of(
                     replacement: change.replacement,
                 },
                 functions: vec![number],
+                is_outside: false,
+                equivalent: None,
             });
         }
     }
@@ -441,6 +697,10 @@ fn changes_in(body: &str, fixed_bodies: &[&str]) -> Vec<Change> {
     }
     collector.visit_block(&parsed.block);
     let mut changes = collector.changes;
+    if let ([only], ["{}"]) = (parsed.block.stmts.as_slice(), fixed_bodies) {
+        let only = only.span().byte_range();
+        changes.retain(|one| one.operator != Operator::Statement || one.range != only);
+    }
     changes.sort_by_key(|change| (change.at, change.operator));
     changes
 }
@@ -794,15 +1054,16 @@ mod tests {
     fn mutants(source: &str) -> Vec<(String, usize, String, String)> {
         let functions = written_functions(&parse_program(source).unwrap());
         let sources = BTreeMap::from([(String::new(), source.to_string())]);
-        let all = mutants_of(&functions, &sources).into_iter();
-        all.map(|mutant| {
-            let edited = mutant.edit.apply(source);
-            let name = functions[mutant.functions[0]].name.clone();
-            // Every edit leaves a program that parses.
-            parse_program(&edited).unwrap_or_else(|error| panic!("{error}: {edited}"));
-            (name, mutant.line, mutant.original, mutant.edit.replacement)
-        })
-        .collect()
+        let all = mutants_of(&functions, &sources, &UserMutants::default()).unwrap();
+        all.into_iter()
+            .map(|mutant| {
+                let edited = mutant.edit.apply(source);
+                let name = functions[mutant.functions[0]].name.clone();
+                // Every edit leaves a program that parses.
+                parse_program(&edited).unwrap_or_else(|error| panic!("{error}: {edited}"));
+                (name, mutant.line, mutant.original, mutant.edit.replacement)
+            })
+            .collect()
     }
 
     /// The changes in the expression of `fn f() -> T { <expr> }`, whose type gets no fixed value.
@@ -1110,9 +1371,14 @@ mod inner { pub fn deep() -> bool { a() } }
         program.items = vec![module("one", "a/f.rsfx"), module("two", "a/./b/../f.rsfx")];
         let functions = written_functions(&program);
         let sources = BTreeMap::from([("a/f.rsfx".to_string(), source.to_string())]);
-        let all = mutants_of(&functions, &sources);
-        assert_eq!(all.len(), 1);
+        let asked = UserMutants {
+            mutants: vec![user_mutant("empty", "a/f.rsfx", "true", "")],
+            equivalents: Vec::new(),
+        };
+        let all = mutants_of(&functions, &sources, &asked).unwrap();
+        assert_eq!(all.len(), 2);
         assert_eq!(all[0].functions, [0, 1]);
+        assert_eq!(all[1].functions, [0, 1]);
         assert_eq!(functions[1].name, "two::f");
         assert_eq!(all[0].edit.file, "a/f.rsfx");
     }
@@ -1132,27 +1398,268 @@ mod inner { pub fn deep() -> bool { a() } }
     }
 
     #[test]
-    fn only_a_survivor_fails() {
+    fn a_survivor_fails_and_so_does_a_user_defined_mutant_that_was_not_tested() {
         let error = Outcome::CompileError {
             diagnostics: Vec::new(),
             stderr: String::new(),
         };
-        let failed_tests = Vec::new();
+        let detected = Outcome::Detected {
+            failed_tests: Vec::new(),
+            diagnostics: Vec::new(),
+        };
         let all = [
-            Outcome::Detected { failed_tests },
+            detected,
             Outcome::Survived,
             Outcome::NoCoverage,
             Outcome::Timeout,
             error,
             Outcome::NotRun,
+            Outcome::Equivalent {
+                reason: String::new(),
+            },
         ];
         let names: Vec<&str> = all.iter().map(Outcome::name).collect();
         assert_eq!(names, Outcome::NAMES);
-        let failing: Vec<&str> = all
-            .iter()
-            .filter(|one| one.fails())
-            .map(Outcome::name)
-            .collect();
-        assert_eq!(failing, ["SURVIVED"]);
+        let failing = |origin: &Origin| -> Vec<&str> {
+            let failing = all.iter().filter(|one| one.fails(origin));
+            failing.map(Outcome::name).collect()
+        };
+        assert_eq!(failing(&Origin::BuiltIn), ["SURVIVED"]);
+        let user_defined = Origin::UserDefined {
+            name: "m".to_string(),
+            detected_by: DetectedBy::Test,
+        };
+        assert_eq!(
+            failing(&user_defined),
+            ["SURVIVED", "NO COVERAGE", "COMPILE ERROR"]
+        );
+    }
+
+    #[test]
+    fn the_main_of_the_program_is_not_changed() {
+        assert!(mutants("fn main() { a(); b(1 + 1); }").is_empty());
+        assert_eq!(
+            mutated_functions("mod m { fn main() { a(); } }"),
+            ["m::main"]
+        );
+        assert_eq!(
+            mutated_functions("struct S; impl S { fn main() { a(); } }"),
+            ["S::main"]
+        );
+    }
+
+    #[test]
+    fn a_body_of_one_statement_is_emptied_only() {
+        let changes = |source: &str| -> Vec<String> {
+            mutants(source).into_iter().map(|one| one.3).collect()
+        };
+        assert_eq!(changes("fn f() { a(); }"), ["{}"]);
+        assert_eq!(changes("fn f() { a(); b(); }"), ["{}", "", ""]);
+        // Its body gets no fixed value.
+        assert_eq!(changes("fn f() -> T { a(); }"), [""]);
+        // The statement in the block is not the whole body.
+        assert_eq!(changes("fn f() { { a(); } }"), ["{}", ""]);
+    }
+
+    fn user_mutant(name: &str, file: &str, replace: &str, with: &str) -> UserMutant {
+        UserMutant {
+            name: name.to_string(),
+            detected_by: DetectedBy::Test,
+            replacement: Replacement {
+                file: file.to_string(),
+                replace: replace.to_string(),
+                with: with.to_string(),
+            },
+        }
+    }
+
+    const PRICE: &str = "fn price(total: u32) -> T
+    ensures result >= total
+{
+    if total == 0 { zero() } else { total + rate() }
+}
+fn other() -> T { zero() }
+";
+
+    /// The mutants of `PRICE` in `dir/price.rsfx`.
+    fn of_price(asked: UserMutants) -> Result<Vec<Mutant>> {
+        let mut program = parse_program(PRICE).unwrap();
+        program.file = Some("dir/price.rsfx".to_string());
+        let sources = BTreeMap::from([("dir/price.rsfx".to_string(), PRICE.to_string())]);
+        mutants_of(&written_functions(&program), &sources, &asked)
+    }
+
+    #[test]
+    fn a_user_defined_mutant_may_change_any_code() {
+        let of = |replace: &str| {
+            let mutants = vec![user_mutant("m", "dir/./price.rsfx", replace, "new")];
+            let all = of_price(UserMutants {
+                mutants,
+                equivalents: Vec::new(),
+            });
+            all.unwrap().pop().unwrap()
+        };
+        let within = of("else { total + rate() }");
+        assert_eq!((within.line, within.lines.clone()), (4, 4..=4));
+        assert_eq!(
+            (within.functions.as_slice(), within.is_outside),
+            (&[0][..], false)
+        );
+        assert!(within.edit.apply(PRICE).contains("{ zero() } new\n}"));
+        let contract = of("result >= total");
+        assert_eq!((contract.functions.len(), contract.is_outside), (0, true));
+        let both = of("total + rate() }\n}\nfn other() -> T { zero");
+        assert_eq!(
+            (both.functions.as_slice(), both.is_outside),
+            (&[0, 1][..], true)
+        );
+        assert_eq!(both.lines, 4..=6);
+    }
+
+    #[test]
+    fn a_user_defined_mutant_that_is_not_one_place_is_an_error() {
+        let error = |mutants: Vec<UserMutant>| {
+            let asked = UserMutants {
+                mutants,
+                equivalents: Vec::new(),
+            };
+            of_price(asked).unwrap_err().to_string()
+        };
+        let of = |replace: &str, with: &str| {
+            error(vec![user_mutant("m", "dir/price.rsfx", replace, with)])
+        };
+        for (replace, count) in [("absent", 0), ("zero()", 2), ("total", 4)] {
+            assert_eq!(
+                of(replace, ""),
+                format!(
+                    "mutant `m`: the text to replace occurs {count} times in `dir/price.rsfx`, and must occur exactly once"
+                )
+            );
+        }
+        assert_eq!(
+            of("total + rate()", "total + rate()"),
+            "mutant `m`: `replace` and `with` are the same"
+        );
+        assert_eq!(of("", "a"), "mutant `m`: the text to replace is empty");
+        assert_eq!(
+            error(vec![user_mutant("m", "price.rsfx", "rate", "")]),
+            "mutant `m`: `price.rsfx` is not a file of the program"
+        );
+        let one = || user_mutant("m", "dir/price.rsfx", "rate", "");
+        assert_eq!(error(vec![one(), one()]), "two mutants have the name `m`");
+        assert_eq!(
+            error(vec![user_mutant(" ", "dir/price.rsfx", "rate", "")]),
+            "a mutant that replaces `rate` has no name"
+        );
+        // Overlapping occurrences count, too.
+        let sources = BTreeMap::from([("f".to_string(), "aaa".to_string())]);
+        let overlapping = user_mutant("m", "f", "aa", "").replacement;
+        let text = overlapping.edit("m", &sources).unwrap_err().to_string();
+        assert!(text.contains("occurs 2 times"), "{text}");
+    }
+
+    #[test]
+    fn an_equivalent_mutant_is_one_of_the_built_in_ones() {
+        let of = |replace: &str, with: &str, reason: &str| {
+            of_price(UserMutants {
+                mutants: Vec::new(),
+                equivalents: vec![EquivalentMutant {
+                    reason: reason.to_string(),
+                    replacement: user_mutant("", "dir/price.rsfx", replace, with).replacement,
+                }],
+            })
+        };
+        // The replaced text may be longer than that of the operator.
+        for (replace, with) in [("total == 0", "false"), ("if total == 0 {", "if false {")] {
+            let all = of(replace, with, "why").unwrap().into_iter();
+            let excluded: Vec<Mutant> = all.filter(|one| one.equivalent.is_some()).collect();
+            assert_eq!(excluded.len(), 1);
+            assert_eq!(excluded[0].edit.replacement, "false");
+            assert_eq!(excluded[0].equivalent.as_deref(), Some("why"));
+        }
+        let error = |replace, with, reason| of(replace, with, reason).unwrap_err().to_string();
+        assert_eq!(
+            error("total == 0", "total < 1", "why"),
+            "the equivalent mutant of `total == 0`: no built-in operator replaces it with `total < 1`; remove the entry if the code has changed"
+        );
+        assert!(error("total == 1", "false", "why").contains("occurs 0 times"));
+        assert!(error("total == 0", "false", " ").ends_with("has no reason"));
+    }
+
+    #[test]
+    fn a_diff_selects_the_changed_lines_and_the_functions_with_a_changed_contract() {
+        let source = "fn one(a: u8) -> bool
+    with {}
+    ensures result ==
+        (a > 1)
+{
+    let b = a > 1;
+    b
+}
+fn two(a: u8) -> bool {
+    a >
+        1
+}
+";
+        let functions = written_functions(&parse_program(source).unwrap());
+        let sources = BTreeMap::from([(String::new(), source.to_string())]);
+        let all = mutants_of(&functions, &sources, &UserMutants::default()).unwrap();
+        // The changed text of the mutants in a diff that has this hunk.
+        let selected = |hunk: String| -> Vec<String> {
+            let diff = format!("--- a/f\n+++ b/f\n{hunk}");
+            let by_name = BTreeMap::from([("f".to_string(), source.to_string())]);
+            let diff = crate::domain::unified_diff::UnifiedDiff::parse(&diff).unwrap();
+            let existing = BTreeSet::from(["f"]);
+            let changes = diff.changes_of(&by_name, Path::new("/"), &existing);
+            let changes = changes.unwrap();
+            let changes = BTreeMap::from([(String::new(), changes["f"].clone())]);
+            let all = all
+                .iter()
+                .filter(|one| one.is_in(&changes, &functions, &sources));
+            all.map(|one| {
+                let is_body = one.original.starts_with('{');
+                let changed = if is_body { "body" } else { &one.original };
+                format!("{}:{changed}", functions[one.functions[0]].name)
+            })
+            .collect()
+        };
+        let added = |line: usize| {
+            let text = source.lines().nth(line - 1).unwrap();
+            selected(format!("@@ -{line} +{line} @@\n-old\n+{text}\n"))
+        };
+        let all_of_one = ["one:body", "one:body", "one:a > 1"];
+        assert_eq!(added(3), all_of_one);
+        assert_eq!(added(4), all_of_one);
+        assert_eq!(added(6), all_of_one);
+        // Of the body, but of no operator in it.
+        assert_eq!(added(7), ["one:body", "one:body"]);
+        // The line of the signature may have had a contract.
+        assert_eq!(added(1), all_of_one);
+        // Any line of the changed code.
+        let all_of_two = ["two:body", "two:body", "two:a >\n        1"];
+        assert_eq!(added(11), all_of_two);
+        // A contract that was removed where the `{` is now on the line of the signature.
+        for (count, removed) in [
+            (3, "-fn two(a: u8) -> bool\n-    ensures result\n-{\n"),
+            (1, "-fn two(a: u8) -> bool ensures result {\n"),
+        ] {
+            let hunk = format!("@@ -9,{count} +9 @@\n{removed}+fn two(a: u8) -> bool {{\n");
+            assert_eq!(selected(hunk), all_of_two);
+        }
+        // A contract that was added, and one that was removed.
+        let added_only = "@@ -2,0 +3 @@\n+    ensures result ==\n";
+        assert_eq!(selected(added_only.to_string()), all_of_one);
+        assert_eq!(
+            selected("@@ -5 +4,0 @@\n-    ensures a\n".to_string()),
+            all_of_one
+        );
+        assert!(selected("@@ -1 +0,0 @@\n-// comment\n".to_string()).is_empty());
+        // A statement that was removed: the first of a body, and the last.
+        for after in [5, 7] {
+            let removed = format!("@@ -{} +{after},0 @@\n-    c();\n", after + 1);
+            assert_eq!(selected(removed), all_of_one);
+        }
+        // Between the two functions.
+        assert!(selected("@@ -9 +8,0 @@\n-// comment\n".to_string()).is_empty());
     }
 }

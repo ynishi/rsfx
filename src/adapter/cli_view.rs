@@ -1,6 +1,6 @@
-use crate::app::mutate::{MutantReport, MutateReport};
+use crate::app::mutate::{Entry, MutantReport, MutateReport};
 use crate::app::{CheckReport, TestReport, VerifyReport};
-use crate::domain::mutants::Outcome;
+use crate::domain::mutants::{Origin, Outcome};
 
 pub fn render_check_report(report: &CheckReport, json: bool) -> String {
     if json {
@@ -93,40 +93,43 @@ pub fn render_test_report(report: &TestReport, json: bool) -> String {
     lines.join("\n")
 }
 
-/// The line about one mutant. `None`: it was detected, or not run, and only the summary counts it.
+/// The line of the [`Entry`] of a mutant.
 pub fn render_mutant(report: &MutantReport) -> Option<String> {
-    let mut end = String::new();
-    match &report.outcome {
-        Outcome::Detected { .. } | Outcome::NotRun => return None,
-        Outcome::Survived if report.not_run > 0 => {
-            end = format!(" ({} more on this line)", report.not_run);
-        }
-        Outcome::CompileError {
-            diagnostics,
-            stderr,
-        } => {
-            let error = diagnostics.iter().find(|one| one.is_error());
-            let error = error.map(|error| error.to_string());
-            let error = error.or_else(|| stderr.lines().next().map(str::to_string));
-            end = error.map_or(end, |error| format!(": {error}"));
-        }
-        Outcome::Survived | Outcome::NoCoverage | Outcome::Timeout => {}
+    let name = report.outcome.name();
+    let mut place = format!("{}:{}", report.file, report.line);
+    if !report.function.is_empty() {
+        place.push_str(&format!(" {}", report.function));
     }
-    let change = match report.replacement.is_empty() {
-        true => format!("`{}` deleted", on_one_line(&report.original)),
-        false => format!(
-            "`{}` -> `{}`",
-            on_one_line(&report.original),
-            on_one_line(&report.replacement)
-        ),
+    let mut end = match report.entry {
+        Entry::None => return None,
+        Entry::UncalledFunction { mutants } => {
+            let noun = if mutants == 1 { "mutant" } else { "mutants" };
+            return Some(format!(
+                "{name} {place}: no test calls it ({mutants} {noun})"
+            ));
+        }
+        Entry::Mutant { not_run: 0 } => String::new(),
+        Entry::Mutant { not_run } => format!(" ({not_run} more on this line)"),
     };
-    Some(format!(
-        "{} {}:{} {}: {change}{end}",
-        report.outcome.name(),
-        report.file,
-        report.line,
-        report.function
-    ))
+    if let Outcome::CompileError {
+        diagnostics,
+        stderr,
+    } = &report.outcome
+    {
+        let error = diagnostics.iter().find(|one| one.is_error());
+        let error = error.map(|error| error.to_string());
+        let error = error.or_else(|| stderr.lines().next().map(str::to_string));
+        if let Some(error) = error {
+            end.push_str(&format!(": {error}"));
+        }
+    }
+    let original = on_one_line(&report.original);
+    let change = match &report.origin {
+        Origin::UserDefined { name, .. } => format!("`{original}` -> {name}"),
+        Origin::BuiltIn if report.replacement.is_empty() => format!("`{original}` deleted"),
+        Origin::BuiltIn => format!("`{original}` -> `{}`", on_one_line(&report.replacement)),
+    };
+    Some(format!("{name} {place}: {change}{end}"))
 }
 
 /// Source code on one line; the end of a long one is cut off.

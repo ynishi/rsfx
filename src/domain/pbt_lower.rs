@@ -40,12 +40,13 @@
 //! [`RunnerOptions`] add a time limit, the inputs of another run, and a report of the functions that
 //! were called. Without them, the generated code is that of `rsfx test`. The runner prints a line
 //! that starts with [`ENTERED`] or [`TIMED_OUT`]; [`entered_functions`] and [`has_timed_out`] read
-//! them.
+//! them, as [`failed_tests`] reads the lines that start with [`FAILED`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::num::ParseIntError;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
 
@@ -144,6 +145,29 @@ pub struct RunnerOptions<'a> {
     pub marked: Option<MarkedFunctions<'a>>,
 }
 
+/// Why no test runner can be generated: the cause is in the program or in the [`TestOptions`], not
+/// in the environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoweringError(String);
+
+impl fmt::Display for LoweringError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LoweringError {}
+
+impl From<ParseIntError> for LoweringError {
+    fn from(error: ParseIntError) -> Self {
+        Self(error.to_string())
+    }
+}
+
+/// Starts the line with the name of a property that failed.
+pub const FAILED: &str = "FAIL ";
+/// Stands for [`FAILED`] in the source of the runtime.
+const FAILED_PLACEHOLDER: &str = "__RSFX_FAILED ";
 /// Starts the line with the numbers of the functions that were called.
 pub const ENTERED: &str = "__RSFX_ENTERED ";
 /// The line that a runner prints when it has reached its time limit.
@@ -167,7 +191,7 @@ pub fn has_timed_out(stderr: &str) -> bool {
 
 /// Returns the properties that a runner reports as failed.
 pub fn failed_tests(stderr: &str, properties: &[String]) -> Vec<String> {
-    let failed = stderr.lines().filter_map(|line| line.strip_prefix("FAIL "));
+    let failed = stderr.lines().filter_map(|line| line.strip_prefix(FAILED));
     let failed = failed.filter(|name| properties.iter().any(|property| property == name));
     failed.map(str::to_string).collect()
 }
@@ -252,7 +276,7 @@ pub fn lower_to_pbt(
     left_out: &LeftOut,
     asked: &TestOptions,
     runner: &RunnerOptions<'_>,
-) -> Result<LoweredPbt> {
+) -> Result<LoweredPbt, LoweringError> {
     let with_marks = runner
         .marked
         .as_ref()
@@ -288,7 +312,9 @@ pub fn lower_to_pbt(
         && walk.properties.is_empty()
         && walk.skipped.is_empty()
     {
-        bail!("no property to test has `{only}` in its name");
+        return Err(LoweringError(format!(
+            "no property to test has `{only}` in its name"
+        )));
     }
     walk.mocks_at_end();
     let Walk {
@@ -316,7 +342,7 @@ pub fn lower_to_pbt(
     out.push_str("#![allow(dead_code, unused_variables, unused_imports, unused_mut, unused_parens, private_interfaces)]\n");
     out.push_str(&base_renamed);
     out.push_str("\n// --- rsfx deterministic PBT harness ---\n");
-    let mut runtime = PBT_RUNTIME_PRELUDE.to_string();
+    let mut runtime = PBT_RUNTIME_PRELUDE.replace(FAILED_PLACEHOLDER, FAILED);
     let (mut limit, mut mocks, mut report) = (String::new(), "__rsfx_mocks", ["", ""]);
     if runner.time_limit.is_some() || runner.marked.is_some() {
         runtime.push_str(PBT_MUTATION_PRELUDE);
@@ -592,7 +618,7 @@ impl Walk<'_> {
     }
 
     /// Whether the module or a submodule has a property to run.
-    fn module(&mut self, program: &Program, module: &str) -> Result<bool> {
+    fn module(&mut self, program: &Program, module: &str) -> Result<bool, LoweringError> {
         let mut end = String::new();
         let mut calls = String::new();
         for item in &program.items {
@@ -666,7 +692,7 @@ impl Walk<'_> {
         within: Option<&Result<Instantiation, String>>,
         program: &Program,
         out: &mut String,
-    ) -> Result<Option<(String, String, PropertyKind)>> {
+    ) -> Result<Option<(String, String, PropertyKind)>, LoweringError> {
         let func = &*placed.func;
         let (cfg, is_property) = match parse_property_attr(&func.attrs)? {
             Some(cfg) => (cfg, true),
@@ -932,7 +958,7 @@ fn emit_property_runner(
     symbols: &Symbols,
     mocked: &BTreeMap<Effect, Option<BuiltInMock>>,
     out: &mut String,
-) -> Result<()> {
+) -> Result<(), LoweringError> {
     let &Property {
         func,
         ref literals,
@@ -975,9 +1001,11 @@ fn emit_property_runner(
                 cap_setup.push_str("        let mut __rsfx_draw = crate::__rsfx::__RsfxSimDraw(crate::__rsfx::__RsfxRng::new(__rsfx_seed ^ 0x9E37_79B9_7F4A_7C15));\n");
                 cap_args.push(format!("{borrow} __rsfx_draw"));
             }
-            None => bail!(
-                "property `{name}` has effect `{effect}`, which has no mock: add `#[mock({effect})]` to a type that handles it (built-in mocks exist for a `Clock` with only `fn now(&self) -> u64` and a `Draw` with only `fn next_u64(&mut self) -> u64`)"
-            ),
+            None => {
+                return Err(LoweringError(format!(
+                    "property `{name}` has effect `{effect}`, which has no mock: add `#[mock({effect})]` to a type that handles it (built-in mocks exist for a `Clock` with only `fn now(&self) -> u64` and a `Draw` with only `fn next_u64(&mut self) -> u64`)"
+                )));
+            }
         }
     }
 
@@ -1210,7 +1238,7 @@ fn numbers_of(func: &FnDecl, program: &Program) -> Literals {
 }
 
 /// The configuration of the `#[property]` among the attributes, if there is one.
-fn parse_property_attr(attrs: &[Attr]) -> Result<Option<PropertyConfig>> {
+fn parse_property_attr(attrs: &[Attr]) -> Result<Option<PropertyConfig>, LoweringError> {
     for attr in attrs.iter().filter(|attr| attr.is_property()) {
         let trimmed = attr.text.trim();
         if trimmed == "#[property]" {
@@ -1227,12 +1255,18 @@ fn parse_property_attr(attrs: &[Attr]) -> Result<Option<PropertyConfig>> {
                     continue;
                 }
                 let Some((k, v)) = p.split_once('=') else {
-                    bail!("invalid `#[property(...)]` option `{p}`");
+                    return Err(LoweringError(format!(
+                        "invalid `#[property(...)]` option `{p}`"
+                    )));
                 };
                 match k.trim() {
                     "cases" => cfg.cases = v.trim().parse()?,
                     "seed" => cfg.seed = v.trim().parse()?,
-                    other => bail!("unknown `#[property(...)]` option `{other}`"),
+                    other => {
+                        return Err(LoweringError(format!(
+                            "unknown `#[property(...)]` option `{other}`"
+                        )));
+                    }
                 }
             }
             return Ok(Some(cfg));
@@ -1280,5 +1314,18 @@ fn monotonic(a: u64, b: u64) -> u64
                 .contains("fn __rsfx_pbt_0_monotonic() -> crate::__rsfx::__RsfxRan")
         );
         assert!(lowered.code.contains("seed: 7,"));
+    }
+
+    #[test]
+    fn the_runner_marks_a_failed_property_as_failed_tests_reads_it() {
+        let program = parse_program("fn f() -> bool ensures result { true }").unwrap();
+        let (left_out, asked) = (LeftOut::default(), TestOptions::default());
+        let runner = RunnerOptions::default();
+        let lowered = lower_to_pbt(&program, None, &left_out, &asked, &runner).unwrap();
+        assert!(!lowered.code.contains(FAILED_PLACEHOLDER));
+        let print = format!("::std::eprintln!(\"{FAILED}{{name}}\")");
+        assert_eq!(lowered.code.matches(&print).count(), 1);
+        let stderr = format!("{FAILED}f\n{FAILED}other\nf\n");
+        assert_eq!(failed_tests(&stderr, &lowered.properties), ["f"]);
     }
 }

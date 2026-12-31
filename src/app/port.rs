@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -6,10 +6,13 @@ use anyhow::Result;
 use crate::domain::cfg::CfgSet;
 use crate::domain::cfg_ways::Package;
 
-/// Port for reading `.rsfx` sources and writing generated Rust files.
+/// Port for finding and reading `.rsfx` sources and writing generated Rust files.
 pub trait SourceStore {
     fn read_source(&self, path: &Path) -> Result<String>;
     fn write_generated(&self, path: &Path, content: &str) -> Result<()>;
+    /// The absolute path of the directory that relative paths start from.
+    fn current_dir(&self) -> Result<PathBuf>;
+    fn is_file(&self, path: &Path) -> bool;
 }
 
 /// Output from invoking `rustc` or executing a compiled binary.

@@ -119,6 +119,99 @@ A test may pass even though every input took the same branch, such as a parser t
 
 For a `#[property]`, `rsfx test` also reports, without being asked, the code that no test case reached (`line 4 was not covered by any case`). This does not fail the test. A branch that only returns a constant (`return false`, `None`), panics, or is a `continue` or a `break` without a value is not counted.
 
+## Mutation testing (`rsfx mutate`)
+
+A `PASS` shows that a function satisfies its contract, not that the contract would detect a wrong implementation. `rsfx mutate <file>` changes the program in one place at a time, runs the tests of `rsfx test` on each changed program (a mutant), and reports the mutants that no test detects. In `clamp.rsfx`, the contract is too weak:
+
+```rust
+pub fn clamp(n: u32, most: u32) -> u32
+    ensures result <= most
+{
+    if n > most { most } else { n }
+}
+
+fn main() {}
+```
+
+`rsfx test` reports `PASS`, and `rsfx mutate clamp.rsfx` prints:
+
+```text
+SURVIVED clamp.rsfx:3 clamp: `{ if n > most { most } else { n } }` -> `{ 0 }` (1 more on this line)
+SURVIVED clamp.rsfx:4 clamp: `n > most` -> `true` (1 more on this line)
+4 MUTANT(S): 2 SURVIVED, 2 NOT RUN
+```
+
+The contract holds even if the function always returns `0` or `most`. With `ensures result == n.min(most)`, every mutant is detected.
+
+Every mutant is compiled, so a run takes much longer than `rsfx test`. For daily work and in CI, test only what changed; test the whole program at milestones, such as before a release:
+
+```sh
+git diff main | rsfx mutate lib.rsfx --in-diff -
+rsfx mutate lib.rsfx
+```
+
+`--in-diff` selects the mutants on the lines that a unified diff added or changed, and all mutants of a function whose contract it changed or from whose body it only removed lines. The new version in the diff must be the one in your files. `--only <text>` selects the functions whose names contain the text. The source files are never modified.
+
+Look at each survivor: either strengthen a contract or add a `#[property]`, or, if the mutant behaves like the program, exclude it as [equivalent](#your-own-mutants-and-equivalent-ones). The number of mutants is not a goal.
+
+| Outcome | Meaning |
+|---|---|
+| `DETECTED` | A test failed. |
+| `SURVIVED` | Every test passed. After the first survivor of a line, its other mutants are `NOT RUN`: the same change to the contract may detect them, too. |
+| `NO COVERAGE` | No test calls the function. |
+| `TIMEOUT` | The tests did not end within the time limit: five times what the unchanged program takes and at least 20 seconds, or `--timeout <seconds>`. |
+| `COMPILE ERROR` | `rsfx` or `rustc` rejected the mutant. |
+| `EQUIVALENT` | You excluded it. |
+
+A `SURVIVED` makes the command fail. If the tests of the unchanged program fail, no mutant is tested, and the command fails. The output has a line for each mutant, except that the built-in mutants of a function that no test calls share one, and those that are `DETECTED`, `NOT RUN` or `EQUIVALENT` are only counted. `--json` prints every mutant.
+
+### What is changed
+
+- The body of a function becomes a fixed value of its return type: nothing, `true` and `false`, `0` and `1`, `0.0`, `String::new()`, `None`, or `Vec::new()`.
+- A statement that only calls or assigns is deleted.
+- The condition of an `if` or of a `match` arm becomes `true` and `false`.
+- `<` and `<=`, `>` and `>=`, `==` and `!=`, `&&` and `||`, `+` and `-`, `*` and `/` are swapped, except where that makes no difference or another mutant covers it.
+
+Contracts, functions with `#[property]` or `#[generator]`, `#[cfg(test)]` code, the `main` of the program, macro definitions, the arguments of macro calls, and implementations of `Debug` and `Display` are not changed. A mutant is tested with the inputs of the unchanged program and, if it adds numbers to the code, with inputs from those as well.
+
+### Your own mutants, and equivalent ones
+
+A mistake that is specific to your program, such as a wrong business rule, can be listed in a TOML file for `--mutants <file>`. The same file excludes built-in mutants that no test can detect:
+
+```toml
+[[mutant]]
+name = "the else branch returns 0"
+file = "clamp.rsfx"
+replace = "else { n }"
+with = "else { 0 }"
+
+[[equivalent]]
+file = "price.rsfx"
+replace = "total == 0"
+with = "false"
+reason = "the other branch also returns 0 for a total of 0"
+```
+
+`file` is relative to the directory of the program, and `replace` is text that occurs exactly once in it; it may be any code, including a contract or a type. With the weak contract above, the output has the line:
+
+```text
+SURVIVED clamp.rsfx:4 clamp: `else { n }` -> the else branch returns 0
+```
+
+You expect your own mutants to be detected, so a `NO COVERAGE` or a `COMPILE ERROR` of one makes the command fail as well. With `detected_by = "check"` in a `[[mutant]]`, `rsfx check` must reject it instead of a test: use it to confirm that a rule of a module, such as `#[no_swallow]`, applies to the code. Any error of `rsfx check` counts, also one of `rustc` about a typo in `with`; `--json` shows the error, so that you can confirm that it is the one you expect. `--in-diff` does not limit your own mutants, and `--only` also selects them by their names.
+
+An `[[equivalent]]` describes a mutant that behaves like the program itself, as in this `price.rsfx`:
+
+```rust
+pub fn price(total: u32) -> u64
+    ensures result == u64::from(total) * 3
+{
+    if total == 0 { 0 } else { u64::from(total) * 3 }
+}
+```
+
+If no built-in mutant matches an entry any longer, because the code has changed, it is an error: remove the entry.
+
 ## Effects in a test (`#[mock]`)
 
 A function with effects needs a handler for each of them. `#[mock(Effect)]` marks a type as a handler for tests. `rsfx test` generates values of it like values of any other type, so the function is tested on many states, and a counterexample shows the state along with the arguments:

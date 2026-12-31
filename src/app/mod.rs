@@ -1,3 +1,4 @@
+mod mutants_toml;
 pub mod mutate;
 pub mod port;
 pub mod report_json;
@@ -25,7 +26,8 @@ use crate::domain::macros::Configured;
 use crate::domain::old;
 use crate::domain::parser::read_source;
 use crate::domain::pbt_lower::{
-    LeftOut, LiteralsByName, LoweredPbt, RunnerOptions, TestOptions, has_timed_out, lower_to_pbt,
+    LeftOut, LiteralsByName, LoweredPbt, LoweringError, RunnerOptions, TestOptions, has_timed_out,
+    lower_to_pbt,
 };
 use crate::domain::symbols::{Lines, Symbols, lines_of_functions};
 use crate::domain::test_code::{has_testable_test_code, without_tests};
@@ -978,7 +980,8 @@ pub fn emit_test(
 ) -> Result<(LoweredPbt, Vec<Diagnostic>)> {
     let source = read_program(store, input)?;
     let cfg = test_cfg(&source, compiler, work_dir)?;
-    lower_tests(&source, cfg.as_ref(), asked, &RunnerOptions::default())
+    let runner = RunnerOptions::default();
+    Ok(lower_tests(&source, cfg.as_ref(), asked, &runner)?)
 }
 
 /// The configuration that the tests of a program are compiled for. `None`: it has no
@@ -1002,7 +1005,7 @@ fn lower_tests(
     cfg: Option<&KnownCfg>,
     asked: &TestOptions,
     runner: &RunnerOptions<'_>,
-) -> Result<(LoweredPbt, Vec<Diagnostic>)> {
+) -> Result<(LoweredPbt, Vec<Diagnostic>), LoweringError> {
     let checked = |program: Program| {
         let whole = resolve_names(program);
         let configured = match cfg {
@@ -1041,6 +1044,31 @@ struct TestSetup<'a> {
     test_bin: PathBuf,
 }
 
+impl TestSetup<'_> {
+    /// Checks a program that [`read_program`] returned, and generates its test runner. An error is
+    /// about the program; one of [`run_tests`] is about the environment.
+    fn lower(
+        &self,
+        source: &Program,
+        runner: &RunnerOptions<'_>,
+    ) -> Result<LoweredTests, LoweringError> {
+        let (lowered, diagnostics) = lower_tests(source, self.cfg.as_ref(), self.asked, runner)?;
+        Ok(LoweredTests {
+            lowered,
+            diagnostics,
+            has_time_limit: runner.time_limit.is_some(),
+        })
+    }
+}
+
+/// The test runner of a program, for [`run_tests`].
+struct LoweredTests {
+    lowered: LoweredPbt,
+    /// Those of `rsfx`. With an error among them, the runner is not compiled.
+    diagnostics: Vec<Diagnostic>,
+    has_time_limit: bool,
+}
+
 /// A run of the tests of a program.
 struct TestedProgram {
     properties: Vec<String>,
@@ -1063,13 +1091,14 @@ enum TestRun {
     TimedOut,
 }
 
-/// Runs the Layer 1 checks, compiles the deterministic PBT runner, and executes the tests.
-fn run_tests(
-    setup: &TestSetup<'_>,
-    source: &Program,
-    runner: &RunnerOptions<'_>,
-) -> Result<TestedProgram> {
-    let (lowered, diagnostics) = lower_tests(source, setup.cfg.as_ref(), setup.asked, runner)?;
+/// Compiles the deterministic PBT runner, unless the Layer 1 checks found an error, and executes the
+/// tests. It is an error if a file cannot be written, or the compiler or the runner not started.
+fn run_tests(setup: &TestSetup<'_>, tests: LoweredTests) -> Result<TestedProgram> {
+    let LoweredTests {
+        lowered,
+        diagnostics,
+        has_time_limit,
+    } = tests;
     let mut tested = TestedProgram {
         properties: lowered.properties,
         diagnostics,
@@ -1094,7 +1123,7 @@ fn run_tests(
     }
 
     let exec = setup.compiler.run_binary(&setup.test_bin)?;
-    tested.run = if runner.time_limit.is_some() && has_timed_out(&exec.stderr) {
+    tested.run = if has_time_limit && has_timed_out(&exec.stderr) {
         TestRun::TimedOut
     } else {
         TestRun::Finished {
@@ -1147,7 +1176,8 @@ pub fn test_source(
         test_rs: work_dir.join(pbt_rs_name(input)),
         test_bin: work_dir.join(pbt_bin_name(input)),
     };
-    Ok(run_tests(&setup, &source, &RunnerOptions::default())?.into())
+    let tests = setup.lower(&source, &RunnerOptions::default())?;
+    Ok(run_tests(&setup, tests)?.into())
 }
 
 /// The name of the input file as part of the names of generated files.

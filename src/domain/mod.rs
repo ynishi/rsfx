@@ -47,5 +47,6 @@ pub mod test_code;
 pub mod trait_impls;
 pub mod type_decls;
 pub mod types;
+pub mod unified_diff;
 pub(crate) mod used_args;
 pub mod verus_lower;
