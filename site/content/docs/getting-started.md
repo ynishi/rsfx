@@ -63,3 +63,11 @@ rsfx test examples/pbt_chemistry.rsfx
 The `examples/` are in the [repository](https://github.com/ynishi/rsfx/tree/main/examples).
 
 Use `--cases <n>`, `--seed <u64>`, or `--json` for reproducible CI runs.
+
+A test passes also if the contract is too weak to detect a mistake. `rsfx mutate` finds such contracts: it changes the program in one place at a time, and reports the changes that no test detects:
+
+```sh
+rsfx mutate examples/custom_generator.rsfx
+```
+
+See [Contracts & Testing](../contracts-and-testing/#mutation-testing-rsfx-mutate).

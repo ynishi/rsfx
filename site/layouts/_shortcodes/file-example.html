@@ -1,6 +1,7 @@
 {{- /*
   Embeds a tested example file from the repository's `examples/` directory
-  (mounted at `assets/examples` in `site/hugo.yaml`) as a highlighted code block.
+  (mounted at `assets/examples` in `site/hugo.yaml`) as a code block like those of
+  the theme, with a button to copy it.
   Usage: {{< file-example "hello.rsfx" >}} or {{< file-example "hello.rsfx" "rust" >}}
   The build fails if the referenced file does not exist.
 */ -}}
@@ -12,4 +13,7 @@
 {{- $ext := strings.TrimPrefix "." (path.Ext $name) -}}
 {{- $default_lang := cond (eq $ext "rsfx") "rust" $ext -}}
 {{- $language := .Get 1 | default $default_lang -}}
-{{ highlight $resource.Content $language "" }}
+<div class="hextra-code-block hx:relative hx:mt-6 hx:first:mt-0 hx:group/code">
+  {{- partial "components/codeblock" (dict "filename" "" "lang" $language "base_url" "" "content" (strings.TrimRight "\n" $resource.Content) "options" dict) -}}
+  {{- partialCached "components/codeblock-copy-button" (dict "filename" "") "" -}}
+</div>

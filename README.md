@@ -15,7 +15,8 @@ Pure Rust-based language with typed effects, linear resources, and verifiable co
   |
   +---> Layer 2 (Gradual verification)
           Plain-Rust runtime contracts, deterministic property testing (`rsfx test`),
-          and selective lowering of pure contracted functions to `verus! { ... }`.
+          mutation testing (`rsfx mutate`), and selective lowering of pure
+          contracted functions to `verus! { ... }`.
 ```
 
 1. **Explicit Effects & Capability Passing (`#[effect]`, `with`, `using`)**
@@ -28,7 +29,7 @@ Pure Rust-based language with typed effects, linear resources, and verifiable co
    Module attributes statically enforce dependency direction, aggregate ownership roots, sealed fields (fields that only one module may access), effect ceilings, contract coverage (`#[require_contracts]`), no swallowed errors, `match`es without a catch-all arm, and allocation-free hot paths.
 
 4. **Gradual Verification (`requires` / `ensures` / `covers`, `#[property]`, Verus)**
-   Contracts are plain Rust expressions with one addition, `old(..)`, the value of an expression before the call. They are checked at run time (`requires` / debug `ensures`), tested automatically by deterministic property-based testing (`rsfx test`), and selectively lowered to `verus!` for SMT proofs (`rsfx emit-verus` / `rsfx verify`). Only `rsfx test` uses a `covers` clause: the test fails when no passing case satisfies the condition.
+   Contracts are plain Rust expressions with one addition, `old(..)`, the value of an expression before the call. They are checked at run time (`requires` / debug `ensures`), tested automatically by deterministic property-based testing (`rsfx test`), and selectively lowered to `verus!` for SMT proofs (`rsfx emit-verus` / `rsfx verify`). Only `rsfx test` uses a `covers` clause: the test fails when no passing case satisfies the condition. `rsfx mutate` finds contracts that are too weak to detect a mistake.
 
 ## Minimal Example
 

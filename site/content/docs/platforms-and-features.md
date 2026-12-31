@@ -68,4 +68,5 @@ In a contract, the excluded code is not checked for a `macro_rules!` of the prog
 | `rsfx check` | every configuration, or, where there are too many, a subset of them; it reports how many |
 | `rsfx verify` | the same; it reports `VERIFIED` only when it verified all of them ([more](../verification/#platforms-and-features)) |
 | `rsfx test` | the one of the machine it runs on; the rest is `SKIPPED` |
+| `rsfx mutate` | the one of the machine it runs on; a function of the rest is `NO COVERAGE` |
 | `rsfx run`, `rsfx build` | check as `rsfx check` does, and compile for this machine |
