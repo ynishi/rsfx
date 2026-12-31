@@ -8,6 +8,21 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-31
+
+### Upgrading from 0.3
+
+`rsfx check` finds uses that 0.3 missed, so a program that 0.3 accepted may now be rejected. These are the places that most often need a change; the details are below.
+
+- `E0101` where an effect was hidden: in the code that a `macro_rules!` generates, in a `safe` item of an `extern` block, or behind an item that a function body declares. Declare the effect.
+- `E0402` where a module under `#[deps(..)]` uses another one in a signature, a type, a contract, a macro or a `use`, or where the list of a nested module allows more than that of an enclosing one: list the module, or go through a listed one.
+- `E0403` where a public `extern "C"` function is under `#[require_contracts]`: write `#[no_contract = "<reason>"]`.
+- `E0404` where a `#[no_alloc]` function allocates through a macro, an alias, or the clone of a type that a body declares.
+- `E0405` where a type that a module `#[owns(..)]` is constructed outside of it, also as a unit struct, as a variant without fields, or in a `const`: call a function of the module.
+- `E0201` where a `#[linear]` value is passed only to a macro that drops the argument: consume it outside the macro.
+- `E0408`, `E0410` and `E0412` where the type is declared in a function body, or a macro generates the function.
+- `rsfx test` tests more functions, so it may find a `FAILED` that 0.3 did not: those with a `u128` or an `i128`, those in a module with its own `Option` or `Result`, and a `#[property]` that returns a `bool` under another name.
+
 ### Added
 
 - `rsfx test` generates `u128` and `i128` values over their full range, so a function that takes one, or a type that contains one, is no longer `SKIPPED` and may now fail (#82).
