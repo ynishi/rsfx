@@ -661,6 +661,8 @@ pub struct EffectTraitDecl {
     pub name: String,
     /// The trait as Rust, with rsfx-specific syntax replaced by blanks.
     pub raw_trait: String,
+    /// The byte offset of `raw_trait` in its file.
+    pub raw_at: usize,
     pub methods: Vec<EffectMethod>,
     /// The lines of `raw_trait` (the first is 0) that start with blanks left by a removed rsfx
     /// attribute, and the empty lines that follow a line it left empty.
@@ -807,6 +809,8 @@ pub struct FnDecl {
     pub alias_uses: Vec<AliasUse>,
     pub contracts: Vec<Contract>,
     pub body: String,
+    /// The byte offset of the body's `{` in its file. Only the parser sets it.
+    pub body_at: usize,
     /// The line the `(` of the parameters is on.
     pub params_span: Span,
     /// The line the type after the `->` starts on (the line of `head_span` if there is no `->`).
@@ -904,6 +908,8 @@ pub enum Item {
     RawRust {
         docs: Vec<DocComment>,
         text: String,
+        /// The byte offset of `text` in its file. Only the parser sets it.
+        text_at: usize,
         /// As in [`EffectTraitDecl`], for the lines of `text`.
         blanked: BTreeSet<usize>,
         /// The name of the outermost program macro it was expanded from. Only

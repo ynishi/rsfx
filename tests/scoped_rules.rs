@@ -259,6 +259,89 @@ fn main() {}
     insta::assert_snapshot!(check("extern_no_contract", &[("main.rsfx", src)]));
 }
 
+/// A function without a body has no contract obligation, so its opt-out is never needed.
+#[test]
+fn no_contract_of_functions_without_a_body() {
+    let src = r#"
+#[require_contracts]
+mod strict {
+    pub trait Plain {
+        #[no_contract = "no body"]
+        fn valid(&self);
+        #[no_contract = " "]
+        fn empty(&self);
+        #[no_contract]
+        fn malformed(&self);
+        #[no_contract = "one"]
+        #[no_contract = "two"]
+        fn duplicate(&self);
+        fn bare(&self);
+    }
+    #[effect]
+    pub trait Port {
+        #[no_contract = "no body"]
+        fn get(&self) -> u8;
+    }
+    unsafe extern "C" {
+        #[no_contract = "no body"]
+        pub fn getpid() -> i32;
+        #[no_contract = "no body"]
+        pub safe fn abs(x: i32) -> i32;
+    }
+}
+pub trait Outside {
+    #[no_contract = "no body"]
+    fn outside(&self);
+}
+fn main() {}
+"#;
+    let out = check("no_contract_without_body", &[("main.rsfx", src)]);
+    let expected = [
+        ("warning[W0402] main.rsfx:5: unnecessary", "valid"),
+        ("error[E0407] main.rsfx:7: `#[no_contract]`", "empty"),
+        ("error[E0407] main.rsfx:9: malformed", "malformed"),
+        ("warning[W0402] main.rsfx:11: unnecessary", "duplicate"),
+        ("warning[W0402] main.rsfx:12: duplicate", "duplicate"),
+        ("warning[W0402] main.rsfx:18: unnecessary", "get"),
+        ("warning[W0402] main.rsfx:22: unnecessary", "getpid"),
+        ("warning[W0402] main.rsfx:24: unnecessary", "abs"),
+        ("warning[W0402] main.rsfx:29: unnecessary", "outside"),
+    ];
+    for (start, name) in expected {
+        let on = format!("on function `{name}`");
+        assert!(
+            out.lines()
+                .any(|line| line.starts_with(start) && line.contains(&on)),
+            "{start} {name}: {out}"
+        );
+    }
+    let reported = out.lines().filter(|line| line.contains("no_contract"));
+    assert_eq!(reported.count(), expected.len(), "{out}");
+    assert!(!out.contains("E0403"), "{out}");
+}
+
+/// `rustc` reports the attribute of a function that a macro generates.
+#[test]
+fn no_contract_of_a_generated_function_without_a_body_is_not_read() {
+    let src = r#"
+macro_rules! member {
+    () => {
+        #[no_contract = "not read"]
+        fn generated(&self);
+    };
+}
+trait T {
+    member!();
+}
+fn main() {}
+"#;
+    let out = check("no_contract_generated", &[("main.rsfx", src)]);
+    assert!(
+        out.contains("cannot find attribute `no_contract`") && !out.contains("W0402"),
+        "{out}"
+    );
+}
+
 /// `Self` in a member that rsfx passes through is the type of its `impl`.
 #[test]
 fn self_in_an_extern_method_is_the_type_of_the_impl() {

@@ -407,7 +407,7 @@ fn program_item_named_old_is_still_called() {
         let (ok, rust) = run_command(name, "emit-rust", &program);
         assert!(
             ok && rust.contains(&format!(
-                "    assert!({contract}, \"{{}}\", \"rsfx ensures failed: {contract}\");\n"
+                "    ::core::assert!({contract}, \"{{}}\", \"rsfx ensures failed: {contract}\");\n"
             )),
             "{name}: {rust}"
         );

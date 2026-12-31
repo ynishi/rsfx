@@ -20,8 +20,7 @@
 //! not: `rsfx test` can then name `T` only through the return type, and Rust allows an
 //! `impl Trait` nowhere but in the signature.
 
-use std::collections::{BTreeMap, HashMap};
-use std::rc::Rc;
+use std::collections::BTreeMap;
 
 use syn::visit::Visit;
 use syn::visit_mut::{self, VisitMut};
@@ -31,8 +30,8 @@ use crate::domain::cfg;
 use crate::domain::code::RsfxCode;
 use crate::domain::macros::Configured;
 use crate::domain::own_types::display_type;
-use crate::domain::symbols::{MAX_STEPS, Symbols, head_of, names_of, submodule};
-use crate::domain::type_decls::{Key, TypeDecls};
+use crate::domain::symbols::{Symbols, head_of, names_of, submodule};
+use crate::domain::type_decls::{Head, Key, TypeDecls, arguments_of, is_lifetime_arg};
 
 /// How the return value of a generator contains the value of the type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,26 +272,6 @@ impl Collector<'_> {
     }
 }
 
-/// A type as written in a module.
-#[derive(Clone)]
-struct Scoped<'t> {
-    ty: &'t syn::Type,
-    module: String,
-    /// The types that the parameters of the enclosing `type` stand for.
-    args: Rc<HashMap<String, Scoped<'t>>>,
-    /// The signature of the generator contains it, and not a `type`.
-    in_signature: bool,
-}
-
-/// A type with every alias at its head resolved.
-enum Head<'t> {
-    /// A type of the program, and the same type as the signature writes it, if it does.
-    Own(Key, Option<&'t syn::Type>),
-    Option(Scoped<'t>),
-    Result(Scoped<'t>),
-    Other,
-}
-
 /// Resolves the types of the program.
 struct Types<'a> {
     decls: &'a TypeDecls,
@@ -339,15 +318,10 @@ impl Types<'_> {
             syn::ReturnType::Type(_, ty) => (**ty).clone(),
             syn::ReturnType::Default => syn::parse_quote!(()),
         };
-        let whole = Scoped {
-            ty: &returned,
-            module: module.to_string(),
-            args: Rc::default(),
-            in_signature: true,
-        };
-        let (head, output) = match self.head(whole, None, 0) {
-            Head::Option(value) => (self.head(value, None, 0), Output::Option),
-            Head::Result(value) => (self.head(value, None, 0), Output::Result),
+        let scope = self.decls.scope(self.symbols, module);
+        let (head, output) = match scope.head(&returned) {
+            Head::Option(value) => (scope.resolve(value), Output::Option),
+            Head::Result(Some(value)) => (scope.resolve(value), Output::Result),
             head => (head, Output::Value),
         };
         let Head::Own(key, written) = head else {
@@ -385,105 +359,6 @@ impl Types<'_> {
         Ok((key, output, TypeName::Within(returned)))
     }
 
-    /// Resolves the type after `steps` other steps, up to [`MAX_STEPS`]. `written` is the same type
-    /// as the signature writes it, if one of these steps found it there.
-    fn head<'t>(
-        &'t self,
-        of: Scoped<'t>,
-        written: Option<&'t syn::Type>,
-        steps: usize,
-    ) -> Head<'t> {
-        let written = if of.in_signature {
-            Some(of.ty)
-        } else {
-            written
-        };
-        let path = match of.ty {
-            syn::Type::Paren(inner) => {
-                return self.head(
-                    Scoped {
-                        ty: &inner.elem,
-                        ..of
-                    },
-                    written,
-                    steps,
-                );
-            }
-            syn::Type::Group(inner) => {
-                return self.head(
-                    Scoped {
-                        ty: &inner.elem,
-                        ..of
-                    },
-                    written,
-                    steps,
-                );
-            }
-            syn::Type::Path(path) if path.qself.is_none() && steps <= MAX_STEPS => &path.path,
-            _ => return Head::Other,
-        };
-        if let Some(name) = path.get_ident()
-            && let Some(arg) = of.args.get(&name.to_string())
-        {
-            return self.head(arg.clone(), written, steps + 1);
-        }
-        let given: Vec<&syn::GenericArgument> = path
-            .segments
-            .last()
-            .map(|last| arguments_of(last).filter(|arg| !is_lifetime_arg(arg)))
-            .into_iter()
-            .flatten()
-            .collect();
-        let scoped = |arg: &'t syn::GenericArgument| match arg {
-            syn::GenericArgument::Type(ty) => Some(Scoped { ty, ..of.clone() }),
-            _ => None,
-        };
-        let names = names_of(path);
-        let found = self.symbols.expand_to_alias(&names, &of.module);
-        for one in &found {
-            let [name] = one.path.as_slice() else {
-                continue;
-            };
-            let key = (one.module.clone(), name.clone());
-            if self.decls.types.contains_key(&key) {
-                return Head::Own(key, written);
-            }
-            let Some(alias) = self.decls.aliases.get(&key) else {
-                continue;
-            };
-            let mut args: HashMap<String, Scoped<'t>> = HashMap::new();
-            let params = alias.params.iter().filter(|name| !name.starts_with('\''));
-            for (at, param) in params.enumerate() {
-                let arg = match given.get(at) {
-                    Some(arg) => scoped(arg),
-                    // A default may refer to the parameters before it.
-                    None => alias.defaults.get(param).map(|ty| Scoped {
-                        ty,
-                        module: key.0.clone(),
-                        args: Rc::new(args.clone()),
-                        in_signature: false,
-                    }),
-                };
-                args.extend(arg.map(|arg| (param.clone(), arg)));
-            }
-            let target = Scoped {
-                ty: &alias.ty,
-                module: key.0,
-                args: Rc::new(args),
-                in_signature: false,
-            };
-            return self.head(target, written, steps + 1);
-        }
-        // A type of another crate is known by its name only: `anyhow::Result<T>` is a `Result`.
-        let last = found.first().map_or(&names, |found| &found.path).last();
-        let value = given.first().and_then(|arg| scoped(arg));
-        match (last.map(String::as_str), value) {
-            (Some("Option"), Some(value)) => Head::Option(value),
-            (Some("Result"), Some(value)) => Head::Result(value),
-            _ => Head::Other,
-        }
-    }
-
     /// The number of lifetime parameters of a type or an alias of the program.
     fn lifetimes_of(&self, path: &syn::Path, module: &str) -> usize {
         let found = self.symbols.expand_to_alias(&names_of(path), module);
@@ -503,18 +378,6 @@ impl Types<'_> {
         });
         of.unwrap_or(0)
     }
-}
-
-fn arguments_of(segment: &syn::PathSegment) -> impl Iterator<Item = &syn::GenericArgument> {
-    let args = match &segment.arguments {
-        syn::PathArguments::AngleBracketed(args) => Some(&args.args),
-        _ => None,
-    };
-    args.into_iter().flatten()
-}
-
-fn is_lifetime_arg(arg: &syn::GenericArgument) -> bool {
-    matches!(arg, syn::GenericArgument::Lifetime(_))
 }
 
 /// Finds an `impl Trait` in a type.

@@ -16,7 +16,7 @@ pub fn at(&self, __eff_Clock: &dyn Clock) -> u64 {
 
 /// Above nothing.
 pub fn above(&self, n: u64) -> u64 {
-    assert!(n > 0, "{}", "rsfx requires failed: n > 0");
+    ::core::assert!(n > 0, "{}", "rsfx requires failed: n > 0");
         n + self.0
     
 }
@@ -27,7 +27,7 @@ pub fn grown(&self) -> u64 {
     let result = self.__rsfx_body_grown();
     #[cfg(debug_assertions)]
     { 
-    assert!(result >= 1, "{}", "rsfx ensures failed: result >= 1");
+    ::core::assert!(result >= 1, "{}", "rsfx ensures failed: result >= 1");
     }
     result
 }
@@ -49,7 +49,7 @@ pub fn __rsfx_checked_one() -> u64 {
     let result = Self::one();
     #[cfg(debug_assertions)]
     { 
-    assert!(result == 1, "{}", "rsfx ensures failed: result == 1");
+    ::core::assert!(result == 1, "{}", "rsfx ensures failed: result == 1");
     }
     result
 }
@@ -73,7 +73,7 @@ fn size(&self) -> Self::Unit {
     })();
     #[cfg(debug_assertions)]
     { 
-    assert!(result > 0, "{}", "rsfx ensures failed: result > 0");
+    ::core::assert!(result > 0, "{}", "rsfx ensures failed: result > 0");
     }
     result
 }

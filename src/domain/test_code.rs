@@ -94,7 +94,7 @@ fn is_test(item: &Item) -> bool {
 }
 
 /// Whether an item with these attributes is compiled for tests only.
-fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
+pub fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| attr.path().is_ident("test"))
         || Pred::of(attrs).needs(&Atom::new("test", None))
 }

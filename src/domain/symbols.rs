@@ -3849,6 +3849,7 @@ impl<'t> RawCode<'t> {
                 alias_uses: Vec::new(),
                 contracts: Vec::new(),
                 body,
+                body_at: 0,
                 params_span: span,
                 return_span: span,
                 where_span: None,
@@ -4219,6 +4220,12 @@ pub fn submodule(module: &str, name: &str) -> String {
     } else {
         format!("{module}::{name}")
     }
+}
+
+/// The name of a function with its module and its type, as used in output: `page::Page::half`.
+pub fn function_name(module: &str, owner: Option<&str>, name: &str) -> String {
+    let within = owner.map_or_else(|| module.to_string(), |owner| submodule(module, owner));
+    submodule(&within, name)
 }
 
 /// Whether a module is `outer`, or is nested in it.

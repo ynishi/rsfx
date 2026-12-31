@@ -1,12 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use syn::spanned::Spanned;
+
 use crate::domain::ast::{
-    Diagnostic, Effect, EffectSet, FnDecl, Item, ModuleContract, Program, UnresolvedEffect,
+    Attr, Diagnostic, Effect, EffectSet, FnDecl, Item, ModuleContract, Program, Span,
+    UnresolvedEffect,
 };
 use crate::domain::code::RsfxCode;
-use crate::domain::contract_check::{ContractSubstance, NO_CONTRACT_ATTR, classify_contract};
+use crate::domain::contract_check::{
+    ContractSubstance, NO_CONTRACT_ATTR, classify_contract, is_no_contract, passed_functions,
+};
 use crate::domain::opt_out::{self, OptOut, OptOutRule};
-use crate::domain::symbols::{Placed, Symbols, submodule};
+use crate::domain::symbols::{Placed, Symbols, macro_at, submodule};
 
 /// `#[no_contract = "..."]`, the opt-out of `#[require_contracts]`.
 const NO_CONTRACT: OptOutRule = OptOutRule {
@@ -14,6 +19,9 @@ const NO_CONTRACT: OptOutRule = OptOutRule {
     invalid_code: RsfxCode::E0407,
     unneeded_code: RsfxCode::W0402,
 };
+
+/// Why a function outside the contract obligation needs no `#[no_contract]`.
+const NOT_SUBJECT: &str = "not subject to `#[require_contracts]`";
 
 /// Enforce module-level architecture contracts:
 /// - [`E0401`](crate::domain::code::RsfxCode::E0401): an effect of the signature of a function or
@@ -31,7 +39,8 @@ const NO_CONTRACT: OptOutRule = OptOutRule {
 /// ([`Placed::is_parsed_function`]): only these can declare an effect.
 ///
 /// `E0403` checks every public function and method with a body, with or without an ABI.
-/// `#[no_contract]` is read on every function and method, but not on one that a macro generates.
+/// `#[no_contract]` is read on every function and method, also on one without a body, which never
+/// needs it, but not on one that a macro generates.
 ///
 /// [`deps`](crate::domain::deps) checks `#[deps(..)]`, and [`owned`](crate::domain::owned)
 /// `#[owns(..)]`.
@@ -155,7 +164,7 @@ fn walk_module(
                     );
                 }
             }
-            _ => {}
+            item => check_declarations(item, file, diagnostics),
         }
     }
 
@@ -187,6 +196,43 @@ fn walk_module(
             diagnostics,
         );
         name_expansion(placed, &mut diagnostics[from..]);
+    }
+}
+
+/// Checks the `#[no_contract]` of the functions without a body in an item: they have no obligation.
+fn check_declarations(item: &Item, file: Option<&str>, diagnostics: &mut Vec<Diagnostic>) {
+    let (text, first_line, members_from) = match item {
+        Item::RawRust {
+            text,
+            span,
+            expanded_from: None,
+            members_from,
+            ..
+        } => (text, span.line, members_from),
+        Item::EffectTrait(decl) => (&decl.raw_trait, decl.span.line, &decl.members_from),
+        _ => return,
+    };
+    if !text.contains(NO_CONTRACT_ATTR) {
+        return;
+    }
+    // `Symbols::code_of` reports text that does not parse.
+    let Ok(read) = syn::parse_str::<syn::File>(text) else {
+        return;
+    };
+    for func in passed_functions(&read.items) {
+        if func.has_body || macro_at(members_from, func.name.span()).is_some() {
+            continue;
+        }
+        let opt_outs = func.attrs.iter().filter(|attr| is_no_contract(attr));
+        let attrs: Vec<Attr> = opt_outs
+            .map(|attr| Attr {
+                text: text[attr.span().byte_range()].to_string(),
+                span: Span::new(first_line + attr.span().start().line - 1),
+                is_inner: false,
+            })
+            .collect();
+        let (name, unneeded) = (func.name.to_string(), Some(NOT_SUBJECT));
+        opt_out::check(&name, &attrs, file, &NO_CONTRACT, unneeded, diagnostics);
     }
 }
 
@@ -391,13 +437,14 @@ fn check_contract_obligation(
         .any(|c| matches!(classify_contract(func, c), ContractSubstance::Substantive));
 
     let unneeded = if !is_e0403_target {
-        Some("not subject to `#[require_contracts]`")
+        Some(NOT_SUBJECT)
     } else if has_substantive_contract {
         Some("function already has a substantive contract")
     } else {
         None
     };
-    let no_contract = opt_out::check(func, file, &NO_CONTRACT, unneeded, diagnostics);
+    let (name, attrs) = (&func.name, &func.attrs);
+    let no_contract = opt_out::check(name, attrs, file, &NO_CONTRACT, unneeded, diagnostics);
 
     if is_e0403_target && !has_substantive_contract && no_contract == OptOut::Absent {
         let message = if is_foreign {

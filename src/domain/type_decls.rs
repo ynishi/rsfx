@@ -2,15 +2,27 @@
 //!
 //! [`TypeDecls::of`] reads the program of one configuration with its macro calls expanded. A type
 //! or an alias in a `mod` that a macro expands to is collected, and its `has_place` tells it apart.
+//!
+//! [`TypeScope`] resolves a type as written in a module to one of them, to an `Option` or a `Result`,
+//! or to a primitive type. What rsfx generates for a type depends on that [`Head`], and not on the
+//! name that the program writes: a program may have `type Result = u32;`, or another name for a
+//! `Result`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 use quote::ToTokens;
 
 use crate::domain::ast::{Item, Program};
 use crate::domain::cfg::Pred;
 use crate::domain::macros::Configured;
-use crate::domain::symbols::submodule;
+use crate::domain::symbols::{MAX_STEPS, Symbols, names_of, submodule};
+
+/// The primitive types that a path names.
+const PRIMITIVES: [&str; 17] = [
+    "bool", "char", "str", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64",
+    "i128", "isize", "f32", "f64",
+];
 
 /// A type by its module and name.
 pub type Key = (String, String);
@@ -150,6 +162,217 @@ impl TypeDecls {
             self.aliases.entry(key).or_insert(alias);
         }
     }
+
+    /// The scope of a module.
+    pub fn scope<'a>(&'a self, symbols: &'a Symbols, module: &'a str) -> TypeScope<'a> {
+        TypeScope {
+            decls: self,
+            symbols,
+            module,
+        }
+    }
+
+    /// Resolves the type after `steps` other steps, up to [`MAX_STEPS`]. `written` is the same type
+    /// as the signature writes it, if one of these steps found it there.
+    fn head<'t>(
+        &'t self,
+        symbols: &Symbols,
+        of: Scoped<'t>,
+        written: Option<&'t syn::Type>,
+        steps: usize,
+    ) -> Head<'t> {
+        let written = if of.in_signature {
+            Some(of.ty)
+        } else {
+            written
+        };
+        let path = match of.ty {
+            syn::Type::Paren(inner) => {
+                let inner = Scoped {
+                    ty: &inner.elem,
+                    ..of
+                };
+                return self.head(symbols, inner, written, steps);
+            }
+            syn::Type::Group(inner) => {
+                let inner = Scoped {
+                    ty: &inner.elem,
+                    ..of
+                };
+                return self.head(symbols, inner, written, steps);
+            }
+            syn::Type::Path(path) if path.qself.is_none() && steps <= MAX_STEPS => &path.path,
+            _ => return Head::Other,
+        };
+        if let Some(name) = path.get_ident()
+            && let Some(arg) = of.args.get(&name.to_string())
+        {
+            return self.head(symbols, arg.clone(), written, steps + 1);
+        }
+        let given: Vec<&syn::GenericArgument> = path
+            .segments
+            .last()
+            .map(|last| arguments_of(last).filter(|arg| !is_lifetime_arg(arg)))
+            .into_iter()
+            .flatten()
+            .collect();
+        let scoped = |arg: &'t syn::GenericArgument| match arg {
+            syn::GenericArgument::Type(ty) => Some(Scoped { ty, ..of.clone() }.argument()),
+            _ => None,
+        };
+        let names = names_of(path);
+        // `::std::option::Option` starts at a crate, also in a module with a `mod std`.
+        let found = match path.leading_colon {
+            Some(_) => Vec::new(),
+            None => symbols.expand_to_alias(&names, &of.module),
+        };
+        for one in &found {
+            let [name] = one.path.as_slice() else {
+                continue;
+            };
+            let key = (one.module.clone(), name.clone());
+            if self.types.contains_key(&key) {
+                return Head::Own(key, written);
+            }
+            let Some(alias) = self.aliases.get(&key) else {
+                continue;
+            };
+            let mut args: HashMap<String, Scoped<'t>> = HashMap::new();
+            let params = alias.params.iter().filter(|name| !name.starts_with('\''));
+            for (at, param) in params.enumerate() {
+                let arg = match given.get(at) {
+                    Some(arg) => scoped(arg),
+                    // A default may refer to the parameters before it.
+                    None => alias.defaults.get(param).map(|ty| Scoped {
+                        ty,
+                        module: key.0.clone(),
+                        args: Rc::new(args.clone()),
+                        in_signature: false,
+                    }),
+                };
+                args.extend(arg.map(|arg| (param.clone(), arg)));
+            }
+            let target = Scoped {
+                ty: &alias.ty,
+                module: key.0,
+                args: Rc::new(args),
+                in_signature: false,
+            };
+            return self.head(symbols, target, written, steps + 1);
+        }
+        let paths = || found.iter().map(|found| &found.path);
+        if let Some(name) = paths()
+            .chain(found.is_empty().then_some(&names))
+            .find_map(|path| primitive(path))
+        {
+            return Head::Primitive(name);
+        }
+        // A type of another crate is known by its name only: `anyhow::Result<T>` is a `Result`.
+        let last = paths().next().unwrap_or(&names).last();
+        let value = given.first().and_then(|arg| scoped(arg));
+        match (last.map(String::as_str), value) {
+            (Some("Option"), Some(value)) => Head::Option(value),
+            (Some("Result"), value) => Head::Result(value),
+            _ => Head::Other,
+        }
+    }
+}
+
+/// The primitive type that a path names: `bool`, or `core::primitive::bool`.
+fn primitive(path: &[String]) -> Option<&'static str> {
+    let name = match path {
+        [name] => name,
+        [root, module, name]
+            if ["std", "core"].contains(&root.as_str()) && module == "primitive" =>
+        {
+            name
+        }
+        _ => return None,
+    };
+    PRIMITIVES.into_iter().find(|one| one == name)
+}
+
+/// A module whose types are resolved.
+#[derive(Clone, Copy)]
+pub struct TypeScope<'a> {
+    decls: &'a TypeDecls,
+    symbols: &'a Symbols,
+    module: &'a str,
+}
+
+impl<'a> TypeScope<'a> {
+    /// Resolves a type that a signature in the module contains.
+    pub fn head<'t>(&self, ty: &'t syn::Type) -> Head<'t>
+    where
+        'a: 't,
+    {
+        self.resolve(Scoped {
+            ty,
+            module: self.module.to_string(),
+            args: Rc::default(),
+            in_signature: true,
+        })
+    }
+
+    /// Resolves the value of an `Option` or a `Result`.
+    pub fn resolve<'t>(&self, of: Scoped<'t>) -> Head<'t>
+    where
+        'a: 't,
+    {
+        self.decls.head(self.symbols, of, None, 0)
+    }
+}
+
+/// A type as written in a module.
+#[derive(Clone)]
+pub struct Scoped<'t> {
+    pub ty: &'t syn::Type,
+    pub module: String,
+    /// The types that the parameters of the enclosing `type` stand for.
+    pub args: Rc<HashMap<String, Scoped<'t>>>,
+    /// The signature of the function contains it, and not a `type`.
+    pub in_signature: bool,
+}
+
+impl Scoped<'_> {
+    /// The type that this one stands for, if it is a parameter of the enclosing `type`.
+    fn argument(self) -> Self {
+        let name = match self.ty {
+            syn::Type::Path(path) if path.qself.is_none() => path.path.get_ident(),
+            _ => None,
+        };
+        match name.and_then(|name| self.args.get(&name.to_string())) {
+            Some(arg) => arg.clone().argument(),
+            None => self,
+        }
+    }
+}
+
+/// A type with every alias at its head resolved.
+#[derive(Clone)]
+pub enum Head<'t> {
+    /// A type of the program, and the same type as the signature writes it, if it does.
+    Own(Key, Option<&'t syn::Type>),
+    /// An `Option` of this type.
+    Option(Scoped<'t>),
+    /// A `Result` of this type, which an alias of another crate may omit: `std::fmt::Result`.
+    Result(Option<Scoped<'t>>),
+    /// A primitive type, by its name.
+    Primitive(&'static str),
+    Other,
+}
+
+/// The generic arguments of a segment of a path.
+pub fn arguments_of(segment: &syn::PathSegment) -> impl Iterator<Item = &syn::GenericArgument> {
+    let args = match &segment.arguments {
+        syn::PathArguments::AngleBracketed(args) => Some(&args.args),
+        _ => None,
+    };
+    args.into_iter().flatten()
+}
+
+pub fn is_lifetime_arg(arg: &syn::GenericArgument) -> bool {
+    matches!(arg, syn::GenericArgument::Lifetime(_))
 }
 
 /// The submodule `name` of a module written in the source, if it is written there, too.

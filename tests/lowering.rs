@@ -1018,3 +1018,47 @@ fn no_contract_is_left_out_of_passed_through_rust() {
         "{said}"
     );
 }
+
+const NO_CONTRACT_WITHOUT_BODY_PROGRAM: &str = r#"
+trait Plain {
+    /// Declared.
+    #[no_contract = "a reason over \
+                     two lines"]
+    fn declared(&self);
+    #[no_contract = "on the same line"] fn same_line(&self);
+}
+
+#[effect]
+trait Port {
+    #[no_contract = "no body"]
+    fn get(&self) -> u8;
+}
+
+unsafe extern "C" {
+    #[no_contract = "no body"]
+    fn getpid() -> i32;
+    #[no_contract = "no body"]
+    safe fn abs(x: i32) -> i32;
+}
+
+fn main() {}
+"#;
+
+#[test]
+fn no_contract_of_a_function_without_a_body_is_left_out() {
+    let name = "no_contract_without_body";
+    let rust = emitted(name, NO_CONTRACT_WITHOUT_BODY_PROGRAM);
+    assert!(!rust.contains("no_contract"), "{rust}");
+    assert!(!rust.contains("two lines"), "{rust}");
+    assert_precedes(&rust, "/// Declared.", "fn declared");
+
+    // The errors of `rustc` behind the attributes keep their lines.
+    let wrong = NO_CONTRACT_WITHOUT_BODY_PROGRAM.replace("fn main() {}", "fn main() { 1u8 }");
+    let line = 1 + wrong.lines().position(|line| line.contains("1u8")).unwrap();
+    let out = rsfx(name, "check", &wrong);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        said.contains(&format!("error[E0308] main.rsfx:{line}: ")),
+        "{said}"
+    );
+}

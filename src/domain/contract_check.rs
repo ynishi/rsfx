@@ -5,9 +5,10 @@
 //! - [`classify_contract`]: whether a `requires` / `ensures` / `covers` clause is substantive or
 //!   vacuous (used for [`W0401`](crate::domain::code::RsfxCode::W0401),
 //!   [`E0403`](crate::domain::code::RsfxCode::E0403), and PBT `PASS` / `SMOKE` classification).
-//! - [`verdict_of`]: whether the return value of a `#[property]` is its pass/fail verdict.
 //! - [`parse_reason_attr`] / [`parse_no_contract`]: parsing reason-bearing outer attributes
 //!   (`#[no_contract = "<non-empty reason>"]`, `#[allow_swallow = "<non-empty reason>"]`).
+//! - [`passed_functions`]: the functions in Rust that rsfx passes through whose `#[no_contract]`
+//!   is read: it is checked, and left out of the generated Rust.
 //! - [`body_has_assertion`]: whether a `#[property]` function body contains a non-trivial
 //!   `assert!` / `assert_eq!` / `assert_ne!` invocation.
 //!
@@ -53,6 +54,7 @@ use syn::visit::Visit;
 
 use crate::domain::ast::{Attr, Contract, ContractKind, FnDecl};
 use crate::domain::body::parse_body;
+use crate::domain::symbols::foreign_item;
 
 /// Why a contract clause is considered vacuous.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,8 +79,10 @@ pub enum Verdict {
     OptionBool,
 }
 
-/// `None`: the return value is no verdict. `is_property`: the function is a `#[property]`.
-pub fn verdict_of(func: &FnDecl, is_property: bool) -> Option<Verdict> {
+/// The verdict of a `#[property]` whose return type is written as `bool` or `Option<bool>`, for the
+/// warning about a `covers`. It does not resolve the names, as `rsfx test` does, so it misses the
+/// verdict of a `#[property]` that names one of these types otherwise.
+fn verdict_of(func: &FnDecl, is_property: bool) -> Option<Verdict> {
     if !is_property {
         return None;
     }
@@ -206,6 +210,58 @@ pub const NO_CONTRACT_ATTR: &str = "no_contract";
 /// Whether it is an outer `#[no_contract ...]` attribute, well formed or not.
 pub fn is_no_contract(attr: &syn::Attribute) -> bool {
     matches!(attr.style, syn::AttrStyle::Outer) && attr.path().is_ident(NO_CONTRACT_ATTR)
+}
+
+/// A function in Rust that rsfx passes through.
+pub struct PassedFn {
+    pub name: syn::Ident,
+    pub attrs: Vec<syn::Attribute>,
+    pub has_body: bool,
+}
+
+impl PassedFn {
+    fn of(attrs: &[syn::Attribute], sig: &syn::Signature, has_body: bool) -> Self {
+        Self {
+            name: sig.ident.clone(),
+            attrs: attrs.to_vec(),
+            has_body,
+        }
+    }
+}
+
+/// Every function, method of an `impl` or a trait, and `fn` of an `extern` block among the items,
+/// with or without a body. Not those inside a function body.
+pub fn passed_functions(items: &[syn::Item]) -> Vec<PassedFn> {
+    let mut all = Vec::new();
+    for item in items {
+        match item {
+            syn::Item::Fn(func) => all.push(PassedFn::of(&func.attrs, &func.sig, true)),
+            syn::Item::Impl(block) => {
+                for member in &block.items {
+                    if let syn::ImplItem::Fn(func) = member {
+                        all.push(PassedFn::of(&func.attrs, &func.sig, true));
+                    }
+                }
+            }
+            syn::Item::Trait(decl) => {
+                for member in &decl.items {
+                    if let syn::TraitItem::Fn(func) = member {
+                        let has_body = func.default.is_some();
+                        all.push(PassedFn::of(&func.attrs, &func.sig, has_body));
+                    }
+                }
+            }
+            syn::Item::ForeignMod(block) => {
+                for member in &block.items {
+                    if let syn::ForeignItem::Fn(func) = &*foreign_item(member) {
+                        all.push(PassedFn::of(&func.attrs, &func.sig, false));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    all
 }
 
 /// Parse an outer `#[no_contract ...]` attribute.

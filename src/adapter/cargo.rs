@@ -1,11 +1,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::adapter::cargo_manifest::{self, UNIT, Unit, UnitManifest};
-use crate::adapter::rustc::{TEST, read_cfg};
+use crate::adapter::rustc::{TEST, execute, read_cfg};
 use crate::app::port::{ExecOutput, RustCompiler};
 use crate::domain::cfg::CfgSet;
 use crate::domain::cfg_ways::Package;
@@ -125,11 +126,13 @@ impl CargoRustc {
 impl RustCompiler for CargoRustc {
     fn check(&self, rust_file: &Path, work_dir: &Path, is_lib: bool) -> Result<ExecOutput> {
         let unit = if is_lib { Unit::Lib } else { Unit::Bin };
+        let started = Instant::now();
         let (success, stderr, _, _) = self.run_cargo("check", rust_file, work_dir, unit, &[])?;
         Ok(ExecOutput {
             success,
             stdout: String::new(),
             stderr,
+            elapsed: started.elapsed(),
         })
     }
 
@@ -168,14 +171,8 @@ impl RustCompiler for CargoRustc {
     }
 
     fn run_binary(&self, binary: &Path) -> Result<ExecOutput> {
-        let out = Command::new(binary)
-            .output()
-            .with_context(|| format!("failed to run {}", binary.display()))?;
-        Ok(ExecOutput {
-            success: out.status.success(),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        })
+        execute(&mut Command::new(binary))
+            .with_context(|| format!("failed to run {}", binary.display()))
     }
 }
 
@@ -193,6 +190,7 @@ impl CargoRustc {
             .unwrap_or_else(|| Path::new("target/rsfx-work"));
         fs::create_dir_all(work_dir)?;
 
+        let started = Instant::now();
         let (success, stderr, executable, raw_stderr) =
             self.run_cargo(subcommand, rust_file, work_dir, unit, extra_rustc_args)?;
         if !success {
@@ -200,6 +198,7 @@ impl CargoRustc {
                 success: false,
                 stdout: String::new(),
                 stderr,
+                elapsed: started.elapsed(),
             });
         }
         let exe = executable.ok_or_else(|| {
@@ -216,6 +215,7 @@ impl CargoRustc {
             success: true,
             stdout: String::new(),
             stderr: String::new(),
+            elapsed: started.elapsed(),
         })
     }
 }

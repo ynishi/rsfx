@@ -23,10 +23,30 @@
 //! - The inputs are the same on every run. A condition that is rarely met needs more of them:
 //!   `#[property(cases = N)]` or `--cases`.
 //! - A function that cannot be tested is `SKIPPED`, as without `covers`.
+//!
+//! # Names in the generated code
+//!
+//! The runtime is a module of its own, `crate::__rsfx`, where no name of the program is in scope.
+//! The code that rsfx writes into a module of the program shares its scope, so a module that
+//! declares an `Option` or a `Result` must not change what that code means. It names items only
+//! by a path that starts with `::core`, `::std` or `crate::__rsfx`, and its variables start with
+//! `__rsfx_`. One name is an exception: `result`, which a contract uses for the return value. The
+//! same holds for the checks that [`lower`](crate::domain::lower) writes; these use `::core`, which
+//! a `#![no_std]` program has, too. A `macro_rules!` of the program is in scope in a later module,
+//! so the runtime calls the macros of the standard library by path.
+//!
+//! # What `rsfx mutate` adds
+//!
+//! [`RunnerOptions`] add a time limit, the inputs of another run, and a report of the functions that
+//! were called. Without them, the generated code is that of `rsfx test`. The runner prints a line
+//! that starts with [`ENTERED`] or [`TIMED_OUT`]; [`entered_functions`] and [`has_timed_out`] read
+//! them, as [`failed_tests`] reads the lines that start with [`FAILED`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::num::ParseIntError;
+use std::time::Duration;
 
-use anyhow::{Result, bail};
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
 
@@ -36,14 +56,15 @@ use crate::domain::ast::{
 use crate::domain::cfg::{self, KnownCfg};
 use crate::domain::changes::Changes;
 use crate::domain::contract_check::{
-    ContractSubstance, Verdict, body_has_assertion, classify_contract, verdict_of,
+    ContractSubstance, Verdict, body_has_assertion, classify_contract,
 };
 use crate::domain::fitted::Instantiation;
 use crate::domain::lower::{CoversIn, LoweredRust, checking_name, cover_id, lower_with, renamed};
 use crate::domain::macros::Configured;
 use crate::domain::own_types::{OwnTypes, ParamGen};
-use crate::domain::reach::{Site, Sites, marked};
-use crate::domain::symbols::{Open, Placed, Symbols, head_of, submodule};
+use crate::domain::reach::{MarkedFunctions, PANICKED_IN, Site, Sites, mark_functions, marked};
+use crate::domain::symbols::{Open, Placed, Symbols, function_name, head_of, submodule};
+use crate::domain::type_decls::{Head, TypeScope};
 
 /// Whether a PBT target verifies a substantive property or only checks for absence of panics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,14 +76,19 @@ pub enum PropertyKind {
 impl PropertyKind {
     fn prelude_expr(self) -> &'static str {
         match self {
-            Self::Verified => "crate::__RsfxKind::Verified",
-            Self::Smoke => "crate::__RsfxKind::Smoke",
+            Self::Verified => "crate::__rsfx::__RsfxKind::Verified",
+            Self::Smoke => "crate::__rsfx::__RsfxKind::Smoke",
         }
     }
 }
 
 /// Classify whether a PBT target verifies a substantive property or is a no-panic smoke check.
-pub fn classify_property(func: &FnDecl, is_property: bool) -> PropertyKind {
+/// `verdict` is how its return value says whether it holds, if it does.
+pub fn classify_property(
+    func: &FnDecl,
+    is_property: bool,
+    verdict: Option<Verdict>,
+) -> PropertyKind {
     let has_substantive_ensures = func.contracts.iter().any(|c| {
         c.kind == ContractKind::Ensures
             && matches!(classify_contract(func, c), ContractSubstance::Substantive)
@@ -70,7 +96,7 @@ pub fn classify_property(func: &FnDecl, is_property: bool) -> PropertyKind {
     if has_substantive_ensures {
         return PropertyKind::Verified;
     }
-    if is_property && (verdict_of(func, true).is_some() || body_has_assertion(func)) {
+    if is_property && (verdict.is_some() || body_has_assertion(func)) {
         return PropertyKind::Verified;
     }
     PropertyKind::Smoke
@@ -99,6 +125,75 @@ pub struct LoweredPbt {
     /// The lowered program inside `code`, with its line numbers in `code`.
     pub base: LoweredRust,
     pub properties: Vec<String>,
+    /// The numeric literals from which the inputs of each property are generated.
+    pub literals: LiteralsByName,
+}
+
+/// The literals of the properties by name. Methods of several `impl` blocks may have the same name:
+/// they are in the order of the program.
+pub type LiteralsByName = BTreeMap<String, Vec<Literals>>;
+
+/// What `rsfx mutate` adds to the runner.
+#[derive(Debug, Default)]
+pub struct RunnerOptions<'a> {
+    /// The runner ends its process after this time.
+    pub time_limit: Option<Duration>,
+    /// Literals to generate inputs from, in addition to those of the program: a mutant may have lost
+    /// the literal that leads to the input that detects it.
+    pub literals: Option<&'a LiteralsByName>,
+    /// The functions whose calls the runner reports.
+    pub marked: Option<MarkedFunctions<'a>>,
+}
+
+/// Why no test runner can be generated: the cause is in the program or in the [`TestOptions`], not
+/// in the environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoweringError(String);
+
+impl fmt::Display for LoweringError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LoweringError {}
+
+impl From<ParseIntError> for LoweringError {
+    fn from(error: ParseIntError) -> Self {
+        Self(error.to_string())
+    }
+}
+
+/// Starts the line with the name of a property that failed.
+pub const FAILED: &str = "FAIL ";
+/// Stands for [`FAILED`] in the source of the runtime.
+const FAILED_PLACEHOLDER: &str = "__RSFX_FAILED ";
+/// Starts the line with the numbers of the functions that were called.
+pub const ENTERED: &str = "__RSFX_ENTERED ";
+/// The line that a runner prints when it has reached its time limit.
+pub const TIMED_OUT: &str = "__RSFX_TIMED_OUT";
+
+/// Returns the functions that a runner reports as called, by their numbers. `None`: it reports
+/// nothing, because it did not run to its end.
+pub fn entered_functions(stdout: &str) -> Option<BTreeSet<usize>> {
+    let line = stdout
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix(ENTERED))?;
+    line.split_whitespace()
+        .map(|number| number.parse().ok())
+        .collect()
+}
+
+pub fn has_timed_out(stderr: &str) -> bool {
+    stderr.lines().any(|line| line == TIMED_OUT)
+}
+
+/// Returns the properties that a runner reports as failed.
+pub fn failed_tests(stderr: &str, properties: &[String]) -> Vec<String> {
+    let failed = stderr.lines().filter_map(|line| line.strip_prefix(FAILED));
+    let failed = failed.filter(|name| properties.iter().any(|property| property == name));
+    failed.map(str::to_string).collect()
 }
 
 /// The options of a test run.
@@ -168,10 +263,7 @@ impl LeftOut {
 
 /// The name of a property, as used in output.
 fn name_of(placed: &Placed<'_>) -> String {
-    let owner = placed.owner.as_deref().unwrap_or("");
-    let parts = [placed.module.as_str(), owner, &placed.func.name];
-    let parts = parts.into_iter().filter(|part| !part.is_empty());
-    parts.collect::<Vec<_>>().join("::")
+    function_name(&placed.module, placed.owner.as_deref(), &placed.func.name)
 }
 
 /// Lower an `.rsfx` program into a deterministic PBT runner binary with SplitMix64 PRNG,
@@ -183,8 +275,13 @@ pub fn lower_to_pbt(
     cfg: Option<&KnownCfg>,
     left_out: &LeftOut,
     asked: &TestOptions,
-) -> Result<LoweredPbt> {
-    let (program, sites) = &marked(program);
+    runner: &RunnerOptions<'_>,
+) -> Result<LoweredPbt, LoweringError> {
+    let with_marks = runner
+        .marked
+        .as_ref()
+        .map(|functions| mark_functions(program, functions));
+    let (program, sites) = &marked(with_marks.as_ref().unwrap_or(program));
     let configured = Configured::of(program, cfg);
     let symbols = Symbols::of(&configured);
     let changes = Changes::of(program, &symbols);
@@ -195,8 +292,10 @@ pub fn lower_to_pbt(
         own: OwnTypes::of(&configured, &symbols),
         needed: BTreeSet::new(),
         asked,
-        mocked: mocked_effects(program),
+        more_literals: runner.literals,
+        mocked: BTreeMap::new(),
         properties: Vec::new(),
+        literals: LiteralsByName::new(),
         skipped: Vec::new(),
         at_end: BTreeMap::new(),
         mocks: Vec::new(),
@@ -213,11 +312,14 @@ pub fn lower_to_pbt(
         && walk.properties.is_empty()
         && walk.skipped.is_empty()
     {
-        bail!("no property to test has `{only}` in its name");
+        return Err(LoweringError(format!(
+            "no property to test has `{only}` in its name"
+        )));
     }
     walk.mocks_at_end();
     let Walk {
         properties,
+        literals,
         skipped,
         mut at_end,
         own,
@@ -229,7 +331,7 @@ pub fn lower_to_pbt(
     }
     let skipped: String = skipped
         .iter()
-        .map(|(name, why)| format!("({name:?}, {why:?}.to_string()), "))
+        .map(|(name, why)| format!("({name:?}, {why:?}), "))
         .collect();
 
     let base = lower_with(program, &symbols, &changes, CoversIn::Counted, &at_end);
@@ -240,51 +342,33 @@ pub fn lower_to_pbt(
     out.push_str("#![allow(dead_code, unused_variables, unused_imports, unused_mut, unused_parens, private_interfaces)]\n");
     out.push_str(&base_renamed);
     out.push_str("\n// --- rsfx deterministic PBT harness ---\n");
-    out.push_str(PBT_RUNTIME_PRELUDE);
+    let mut runtime = PBT_RUNTIME_PRELUDE.replace(FAILED_PLACEHOLDER, FAILED);
+    let (mut limit, mut mocks, mut report) = (String::new(), "__rsfx_mocks", ["", ""]);
+    if runner.time_limit.is_some() || runner.marked.is_some() {
+        runtime.push_str(PBT_MUTATION_PRELUDE);
+        for (name, text) in [
+            ("__RSFX_ENTERED", ENTERED),
+            ("__RSFX_TIMED_OUT", TIMED_OUT),
+            ("__RSFX_PANICKED_IN", PANICKED_IN),
+        ] {
+            runtime.push_str(&format!("const {name}: &str = {text:?};\n"));
+        }
+    }
+    if let Some(time) = runner.time_limit {
+        let millis = u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+        limit = format!(
+            "    crate::__rsfx::__rsfx_limit_time({millis}, || ::std::process::exit(1));\n"
+        );
+    }
+    if runner.marked.is_some() {
+        // The runner calls it after it has set its panic hook.
+        mocks = "|__rsfx_all| { crate::__rsfx::__rsfx_watch_panics(); __rsfx_mocks(__rsfx_all) }";
+        report = ["crate::__rsfx::__rsfx_report_entered(", ")"];
+    }
+    let [report, reported] = report;
+    out.push_str(&format!("mod __rsfx {{\n{runtime}}}\n"));
     out.push_str(&format!(
-        r#"
-fn main() {{
-    std::panic::set_hook(Box::new(__rsfx_record_panic));
-    let all: &[&str] = &{properties:?};
-    let mut skipped: Vec<(&str, String)> = vec![{skipped}];
-    let mut mocks = Vec::new();
-    __rsfx_mocks(&mut mocks);
-    let _ = __RSFX_MOCKS.set(mocks);
-    let mut run: Vec<(&'static str, __RsfxKind, fn() -> Result<bool, String>)> = Vec::new();
-    __rsfx_tests(&mut run);
-    let left_out = all.iter().filter(|name| run.iter().all(|(ran, _, _)| ran != *name));
-    skipped.extend(left_out.map(|name| (*name, "it is excluded by `#[cfg]`".to_string())));
-    let mut failed = 0usize;
-    let mut tried = 0usize;
-    let mut smoked = 0usize;
-    for ((name, kind, _), (result, lines)) in run.iter().zip(__rsfx_run_all(&run)) {{
-        for (is_error, line) in lines {{
-            if is_error {{ eprintln!("{{line}}") }} else {{ println!("{{line}}") }}
-        }}
-        match result {{
-            Ok(true) => match kind {{
-                __RsfxKind::Verified => tried += 1,
-                __RsfxKind::Smoke => smoked += 1,
-            }},
-            Ok(false) => {{ failed += 1; eprintln!("FAIL {{name}}"); }}
-            Err(why) => skipped.push((*name, why)),
-        }}
-    }}
-    for (name, why) in &skipped {{
-        eprintln!("SKIPPED {{name}}: {{why}}");
-    }}
-    if failed > 0 {{ std::process::exit(1); }}
-    match (tried, smoked, skipped.len()) {{
-        (0, 0, 0) => println!("NO PROPERTY TESTS"),
-        // Nothing was tested, though there were properties to test.
-        (0, 0, _) => std::process::exit(1),
-        (ran, 0, 0) => println!("ALL {{ran}} PROPERTY TEST(S) PASSED"),
-        (ran, 0, not) => println!("{{ran}} PROPERTY TEST(S) PASSED, {{not}} SKIPPED"),
-        (ran, smk, 0) => println!("{{ran}} PROPERTY TEST(S) PASSED, {{smk}} SMOKE CHECK(S) PASSED"),
-        (ran, smk, not) => println!("{{ran}} PROPERTY TEST(S) PASSED, {{smk}} SMOKE CHECK(S) PASSED, {{not}} SKIPPED"),
-    }}
-}}
-"#
+        "\nfn main() {{\n{limit}    if !{report}crate::__rsfx::__rsfx_main(&{properties:?}, &[{skipped}], {mocks}, __rsfx_tests){reported} {{\n        ::std::process::exit(1);\n    }}\n}}\n"
     ));
 
     Ok(LoweredPbt {
@@ -292,6 +376,7 @@ fn main() {{
         // One line precedes it.
         base: base.shifted_by(1),
         properties,
+        literals,
     })
 }
 
@@ -307,38 +392,17 @@ impl BuiltInMock {
     fn handler(self) -> &'static str {
         match self {
             Self::Clock => {
-                "\nimpl Clock for crate::__RsfxSimClock {\n    fn now(&self) -> u64 { self.0 }\n}\n"
+                "\nimpl Clock for crate::__rsfx::__RsfxSimClock {\n    fn now(&self) -> ::core::primitive::u64 { self.0 }\n}\n"
             }
             Self::Draw => {
-                "\nimpl Draw for crate::__RsfxSimDraw {\n    fn next_u64(&mut self) -> u64 { self.0.next_u64() }\n}\n"
+                "\nimpl Draw for crate::__rsfx::__RsfxSimDraw {\n    fn next_u64(&mut self) -> ::core::primitive::u64 { self.0.next_u64() }\n}\n"
             }
         }
     }
 }
 
-/// Which built-in mock each effect trait of the program has.
-fn mocked_effects(program: &Program) -> BTreeMap<Effect, Option<BuiltInMock>> {
-    fn collect(program: &Program, mocked: &mut BTreeMap<Effect, Option<BuiltInMock>>) {
-        for item in &program.items {
-            match item {
-                Item::EffectTrait(decl) => {
-                    let fits = mock_of(decl);
-                    let known = mocked.entry(decl.effect.clone()).or_insert(fits);
-                    // If a trait is declared more than once, every declaration has to match.
-                    *known = known.and(fits);
-                }
-                Item::ModInline { program, .. } => collect(program, mocked),
-                _ => {}
-            }
-        }
-    }
-    let mut mocked = BTreeMap::new();
-    collect(program, &mut mocked);
-    mocked
-}
-
-/// The built-in mock that can handle an effect trait.
-fn mock_of(decl: &EffectTraitDecl) -> Option<BuiltInMock> {
+/// The built-in mock that can handle an effect trait of the module `scope`.
+fn mock_of(decl: &EffectTraitDecl, scope: &TypeScope<'_>) -> Option<BuiltInMock> {
     let [method] = decl.methods.as_slice() else {
         return None;
     };
@@ -357,17 +421,17 @@ fn mock_of(decl: &EffectTraitDecl) -> Option<BuiltInMock> {
             }
             _ => true,
         });
-    let takes_only_receiver = match read.items.first() {
+    let fits = match read.items.first() {
         Some(syn::TraitItem::Fn(method)) => {
-            method.sig.inputs.len() == 1 && method.sig.asyncness.is_none()
+            let returns_u64 = match &method.sig.output {
+                syn::ReturnType::Type(_, ty) => matches!(scope.head(ty), Head::Primitive("u64")),
+                syn::ReturnType::Default => false,
+            };
+            method.sig.inputs.len() == 1 && method.sig.asyncness.is_none() && returns_u64
         }
         _ => false,
     };
-    if !alone
-        || !takes_only_receiver
-        || !method.effects.is_empty()
-        || method.return_type.as_deref() != Some("u64")
-    {
+    if !alone || !fits || !method.effects.is_empty() {
         return None;
     }
     match (decl.name.as_str(), method.name.as_str(), method.takes_mut) {
@@ -386,9 +450,13 @@ struct Walk<'a> {
     /// The types of the program that have to be generated.
     needed: BTreeSet<(String, String)>,
     asked: &'a TestOptions,
+    /// See [`RunnerOptions::literals`].
+    more_literals: Option<&'a LiteralsByName>,
     /// The built-in mock of each effect trait of the program.
     mocked: BTreeMap<Effect, Option<BuiltInMock>>,
     properties: Vec<String>,
+    /// Those in the program.
+    literals: LiteralsByName,
     /// The properties that cannot be run, and why.
     skipped: Vec<(String, String)>,
     /// The code appended to each module: a runner there has the same scope as the property.
@@ -442,6 +510,10 @@ impl Walk<'_> {
                     let path = submodule(module, &decl.name);
                     self.declared
                         .insert(decl.effect.clone(), format!("crate::{path}"));
+                    let fits = mock_of(decl, &self.own.scope(module));
+                    let known = self.mocked.entry(decl.effect.clone()).or_insert(fits);
+                    // If a trait is declared more than once, every declaration has to match.
+                    *known = known.and(fits);
                 }
                 Item::ModInline {
                     attrs,
@@ -519,7 +591,7 @@ impl Walk<'_> {
             } = &self.mocks[*at];
             let of = &self.declared[effect];
             own.entry(module.clone()).or_default().push_str(&format!(
-                "    {cfg}all.push(crate::__rsfx_mocked::<dyn {of}>({id}, crate::__rsfx_arg::<{ty}>(\"{effect}\", \"{ty}\"), |tree| <{ty} as crate::__RsfxGen>::build(tree).map(|one| Box::new(one) as Box<dyn {of}>)));\n"
+                "    {cfg}__rsfx_all.push(crate::__rsfx::__rsfx_mocked::<dyn {of}>({id}, crate::__rsfx::__rsfx_arg::<{ty}>(\"{effect}\"), |__rsfx_tree| <{ty} as crate::__rsfx::__RsfxGen>::build(__rsfx_tree).map(|__rsfx_one| ::std::boxed::Box::new(__rsfx_one) as ::std::boxed::Box<dyn {of}>)));\n"
             ));
         }
         // The modules on the path from the root to each of them.
@@ -536,23 +608,24 @@ impl Walk<'_> {
             let cfg = &self.modules[module];
             own.entry(above.to_string())
                 .or_default()
-                .push_str(&format!("    {cfg}{name}::__rsfx_mocks(all);\n"));
+                .push_str(&format!("    {cfg}{name}::__rsfx_mocks(__rsfx_all);\n"));
         }
         for (module, calls) in own {
             self.at_end.entry(module).or_default().push_str(&format!(
-                "\npub(crate) fn __rsfx_mocks(all: &mut Vec<crate::__RsfxMock>) {{\n{calls}}}\n"
+                "\npub(crate) fn __rsfx_mocks(__rsfx_all: &mut crate::__rsfx::__RsfxMocks) {{\n{calls}}}\n"
             ));
         }
     }
 
     /// Whether the module or a submodule has a property to run.
-    fn module(&mut self, program: &Program, module: &str) -> Result<bool> {
+    fn module(&mut self, program: &Program, module: &str) -> Result<bool, LoweringError> {
         let mut end = String::new();
         let mut calls = String::new();
         for item in &program.items {
             match item {
                 Item::EffectTrait(decl) => {
-                    end.push_str(mock_of(decl).map_or("", BuiltInMock::handler));
+                    let mock = mock_of(decl, &self.own.scope(module));
+                    end.push_str(mock.map_or("", BuiltInMock::handler));
                 }
                 Item::Function(func) => {
                     let placed = Placed::function(func, module);
@@ -561,7 +634,7 @@ impl Walk<'_> {
                     {
                         let cfg = cfg::text_in(&func.attr_text());
                         calls.push_str(&format!(
-                            "    {cfg}run.push(({name:?}, {}, {runner}));\n",
+                            "    {cfg}__rsfx_run.push(({name:?}, {}, {runner}));\n",
                             kind.prelude_expr()
                         ));
                     }
@@ -584,7 +657,7 @@ impl Walk<'_> {
                                 format!("{of_block}{}", cfg::text_in(&placed.func.attr_text()));
                             end.push_str(&format!("\n{of_block}impl {ty} {{{runners}}}\n"));
                             calls.push_str(&format!(
-                                "    {cfg}run.push(({name:?}, {}, <{ty}>::{runner}));\n",
+                                "    {cfg}__rsfx_run.push(({name:?}, {}, <{ty}>::{runner}));\n",
                                 kind.prelude_expr()
                             ));
                         }
@@ -597,7 +670,7 @@ impl Walk<'_> {
                     ..
                 } if self.module(program, &submodule(module, name))? => {
                     let cfg = cfg::text_in(attrs);
-                    calls.push_str(&format!("    {cfg}{name}::__rsfx_tests(run);\n"));
+                    calls.push_str(&format!("    {cfg}{name}::__rsfx_tests(__rsfx_run);\n"));
                 }
                 _ => {}
             }
@@ -605,7 +678,7 @@ impl Walk<'_> {
         let any = !calls.is_empty();
         if any || module.is_empty() {
             end.push_str(&format!(
-                "\npub(crate) fn __rsfx_tests(run: &mut Vec<(&'static str, crate::__RsfxKind, fn() -> Result<bool, String>)>) {{\n{calls}}}\n"
+                "\npub(crate) fn __rsfx_tests(__rsfx_run: &mut crate::__rsfx::__RsfxTests) {{\n{calls}}}\n"
             ));
         }
         self.at_end.insert(module.to_string(), end);
@@ -619,7 +692,7 @@ impl Walk<'_> {
         within: Option<&Result<Instantiation, String>>,
         program: &Program,
         out: &mut String,
-    ) -> Result<Option<(String, String, PropertyKind)>> {
+    ) -> Result<Option<(String, String, PropertyKind)>, LoweringError> {
         let func = &*placed.func;
         let (cfg, is_property) = match parse_property_attr(&func.attrs)? {
             Some(cfg) => (cfg, true),
@@ -648,7 +721,11 @@ impl Walk<'_> {
             Ok(instantiation) => (instantiation, None),
             Err(why) => (Instantiation::default(), Some(why)),
         };
-        let args = args_of(func, &instantiation);
+        let scope = self.own.scope(&placed.module);
+        let args = args_of(func, &instantiation, &scope);
+        let returned = return_type_of(func).map_or(Returned::Value, |ty| {
+            Returned::of(&instantiation.instantiate(&ty), is_property, &scope)
+        });
         let why = why.or(args.is_none().then_some("its parameters cannot be parsed"));
         let args = args.unwrap_or_default();
         let why = why.map(str::to_string).or(uninstantiated);
@@ -687,15 +764,26 @@ impl Walk<'_> {
             return Ok(None);
         }
         let runner = format!("__rsfx_pbt_{}_{}", self.properties.len(), func.name);
-        let kind = classify_property(func, is_property);
+        let kind = classify_property(func, is_property, returned.verdict());
         let covers = func
             .contracts
             .iter()
             .filter(|one| one.kind == ContractKind::Covers)
             .enumerate()
             .map(|(index, one)| (cover_id(placed, index), one));
+        let own_literals = numbers_of(func, program);
+        let of_name = self.literals.entry(name.clone()).or_default();
+        let more = self
+            .more_literals
+            .and_then(|more| more.get(&name)?.get(of_name.len()));
+        let literals = match more {
+            Some(more) => own_literals.and(more),
+            None => own_literals.clone(),
+        };
+        of_name.push(own_literals);
         let property = Property {
             func,
+            literals,
             covers: covers.collect(),
             args,
             instantiation: instantiation.clone(),
@@ -712,6 +800,7 @@ impl Walk<'_> {
                 }
             },
             is_property,
+            returned,
             kind,
             runner: &runner,
             cases: self.asked.cases.unwrap_or(cfg.cases),
@@ -719,7 +808,7 @@ impl Walk<'_> {
         };
         out.push('\n');
         out.push_str(&cfg::text_in(&func.attr_text()));
-        emit_property_runner(&property, program, self.symbols, &self.mocked, out)?;
+        emit_property_runner(&property, self.symbols, &self.mocked, out)?;
         self.properties.push(name.clone());
         Ok(Some((runner, name, kind)))
     }
@@ -772,18 +861,71 @@ struct Arg {
     param: ParamGen,
 }
 
-/// The arguments, including `self` under the name `__rsfx_self`.
-fn args_of(func: &FnDecl, instantiation: &Instantiation) -> Option<Vec<Arg>> {
+/// The type that a function returns, if it is written.
+fn return_type_of(func: &FnDecl) -> Option<syn::Type> {
+    // rustc reports a head that does not parse.
+    let head = syn::parse_str::<syn::ItemFn>(&head_of(func)).ok()?;
+    match head.sig.output {
+        syn::ReturnType::Type(_, ty) if func.return_type.is_some() => Some(*ty),
+        _ => None,
+    }
+}
+
+/// What the runner does with the return value of a function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Returned {
+    /// It says whether the property holds.
+    Verdict(Verdict),
+    /// The runner records whether it is `None`.
+    Option,
+    /// The runner records whether it is an `Err`.
+    Result,
+    /// Nothing.
+    Value,
+}
+
+impl Returned {
+    /// `ty` is the return type, as written in the module `scope`.
+    fn of(ty: &syn::Type, is_property: bool, scope: &TypeScope<'_>) -> Self {
+        match scope.head(ty) {
+            Head::Primitive("bool") if is_property => Self::Verdict(Verdict::Bool),
+            Head::Option(value)
+                if is_property
+                    && matches!(scope.resolve(value.clone()), Head::Primitive("bool")) =>
+            {
+                Self::Verdict(Verdict::OptionBool)
+            }
+            Head::Option(_) => Self::Option,
+            Head::Result(_) => Self::Result,
+            Head::Own(..) | Head::Primitive(_) | Head::Other => Self::Value,
+        }
+    }
+
+    fn verdict(self) -> Option<Verdict> {
+        match self {
+            Self::Verdict(verdict) => Some(verdict),
+            Self::Option | Self::Result | Self::Value => None,
+        }
+    }
+}
+
+/// The arguments, including `self` under the name `__rsfx_self`. `scope` is the module of the
+/// function.
+fn args_of(
+    func: &FnDecl,
+    instantiation: &Instantiation,
+    scope: &TypeScope<'_>,
+) -> Option<Vec<Arg>> {
     let head = syn::parse_str::<syn::ItemFn>(&format!("fn f{}{} {{}}", func.generics, func.params));
     let inputs = head.ok()?.sig.inputs;
     let args = inputs.into_iter().map(|input| match input {
         syn::FnArg::Receiver(this) => Arg {
             pattern: "__rsfx_self".to_string(),
-            param: ParamGen::of(&instantiation.instantiate_param(&this.ty)),
+            param: ParamGen::of(&instantiation.instantiate_param(&this.ty), scope),
         },
         syn::FnArg::Typed(input) => Arg {
             pattern: input.pat.to_token_stream().to_string(),
-            param: ParamGen::of(&instantiation.instantiate_param(&input.ty)),
+            param: ParamGen::of(&instantiation.instantiate_param(&input.ty), scope),
         },
     });
     Some(args.collect())
@@ -791,6 +933,7 @@ fn args_of(func: &FnDecl, instantiation: &Instantiation) -> Option<Vec<Arg>> {
 
 struct Property<'a> {
     func: &'a FnDecl,
+    literals: Literals,
     /// Its `covers`, each with its id in the runner.
     covers: Vec<(String, &'a Contract)>,
     args: Vec<Arg>,
@@ -803,6 +946,7 @@ struct Property<'a> {
     call: String,
     /// Whether it is a `#[property]`.
     is_property: bool,
+    returned: Returned,
     kind: PropertyKind,
     runner: &'a str,
     cases: usize,
@@ -811,13 +955,13 @@ struct Property<'a> {
 
 fn emit_property_runner(
     property: &Property<'_>,
-    program: &Program,
     symbols: &Symbols,
     mocked: &BTreeMap<Effect, Option<BuiltInMock>>,
     out: &mut String,
-) -> Result<()> {
+) -> Result<(), LoweringError> {
     let &Property {
         func,
+        ref literals,
         ref covers,
         ref args,
         ref instantiation,
@@ -826,6 +970,7 @@ fn emit_property_runner(
         name,
         ref call,
         is_property,
+        returned,
         kind,
         runner,
         cases,
@@ -837,10 +982,6 @@ fn emit_property_runner(
         .filter(|c| c.kind == ContractKind::Requires)
         .map(|c| c.expr.as_str())
         .collect();
-    // The `bool` of a `#[property]` says whether it holds; any other return value is just a result.
-    let verdict = verdict_of(func, is_property);
-    let may_discard = verdict == Some(Verdict::OptionBool);
-    let returns_bool = verdict == Some(Verdict::Bool);
 
     // Capabilities required by this property function that match declared effect traits.
     let mut cap_setup = String::new();
@@ -853,16 +994,18 @@ fn emit_property_runner(
         }
         match mocked.get(&effect).copied().flatten() {
             Some(BuiltInMock::Clock) => {
-                cap_setup.push_str("        let mut __sim_clock = __RsfxSimClock(case_rng.next_u64() % 10_000_000);\n");
-                cap_args.push(format!("{borrow} __sim_clock"));
+                cap_setup.push_str("        let mut __rsfx_clock = crate::__rsfx::__RsfxSimClock(__rsfx_rng.next_u64() % 10_000_000);\n");
+                cap_args.push(format!("{borrow} __rsfx_clock"));
             }
             Some(BuiltInMock::Draw) => {
-                cap_setup.push_str("        let mut __sim_draw = __RsfxSimDraw(__RsfxRng::new(case_seed ^ 0x9E37_79B9_7F4A_7C15));\n");
-                cap_args.push(format!("{borrow} __sim_draw"));
+                cap_setup.push_str("        let mut __rsfx_draw = crate::__rsfx::__RsfxSimDraw(crate::__rsfx::__RsfxRng::new(__rsfx_seed ^ 0x9E37_79B9_7F4A_7C15));\n");
+                cap_args.push(format!("{borrow} __rsfx_draw"));
             }
-            None => bail!(
-                "property `{name}` has effect `{effect}`, which has no mock: add `#[mock({effect})]` to a type that handles it (built-in mocks exist for a `Clock` with only `fn now(&self) -> u64` and a `Draw` with only `fn next_u64(&mut self) -> u64`)"
-            ),
+            None => {
+                return Err(LoweringError(format!(
+                    "property `{name}` has effect `{effect}`, which has no mock: add `#[mock({effect})]` to a type that handles it (built-in mocks exist for a `Clock` with only `fn now(&self) -> u64` and a `Draw` with only `fn next_u64(&mut self) -> u64`)"
+                )));
+            }
         }
     }
 
@@ -887,37 +1030,36 @@ fn emit_property_runner(
     };
 
     // The function checks its `ensures` itself.
-    let ensures_code = match (returns_bool, may_discard) {
-        (true, _) => "            assert!(result, \"property returned false\");\n",
-        (_, true) => {
-            "            let Some(result) = result else { return None; };\n            assert!(result, \"property returned false\");\n"
+    let returned_code = match returned {
+        Returned::Verdict(Verdict::Bool) => {
+            "            ::core::assert!(result, \"property returned false\");\n"
         }
-        _ => "",
-    };
-    // Record whether the function succeeded or returned `Err` / `None`.
-    let outcome = match returns_bool || may_discard {
-        true => None,
-        false => func
-            .return_type
-            .as_deref()
-            .and_then(|ty| ty.split('<').next())
-            .and_then(|ty| ty.rsplit("::").next()),
-    };
-    let ensures_code = match outcome.map(str::trim) {
-        Some("Result") => "            crate::__rsfx_outcome(result.is_ok(), \"Err\");\n",
-        Some("Option") => "            crate::__rsfx_outcome(result.is_some(), \"None\");\n",
-        _ => ensures_code,
+        Returned::Verdict(Verdict::OptionBool) => {
+            "            let ::core::option::Option::Some(result) = result else { return ::core::option::Option::None; };\n            ::core::assert!(result, \"property returned false\");\n"
+        }
+        // Record whether the function succeeded or returned `Err` / `None`.
+        Returned::Result => "            crate::__rsfx::__rsfx_outcome(result.is_ok(), \"Err\");\n",
+        Returned::Option => {
+            "            crate::__rsfx::__rsfx_outcome(result.is_some(), \"None\");\n"
+        }
+        Returned::Value => "",
     };
     let sites: String = sites
         .iter()
-        .map(|site| format!("({:?}, {}, {:?}), ", site.id, site.line, site.predecessor))
+        .map(|site| {
+            let predecessor = match &site.predecessor {
+                Some(id) => format!("::core::option::Option::Some({id:?})"),
+                None => "::core::option::Option::None".to_string(),
+            };
+            format!("({:?}, {}, {predecessor}), ", site.id, site.line)
+        })
         .collect();
     let covers: String = covers
         .iter()
         .map(|(id, one)| {
             let (expr, line) = (&one.expr, one.span.line);
             let clause = format!("{} {expr}", one.kind.word());
-            format!("crate::__RsfxCover {{ id: {id:?}, clause: {clause:?}, expr: {expr:?}, line: {line} }}, ")
+            format!("crate::__rsfx::__RsfxCover {{ id: {id:?}, clause: {clause:?}, expr: {expr:?}, line: {line} }}, ")
         })
         .collect();
     let types: Vec<String> = args
@@ -930,20 +1072,20 @@ fn emit_property_runner(
         .map(|(arg, ty)| {
             let shown = arg.pattern.replace("__rsfx_self", "self");
             let shown = shown.strip_prefix("mut ").unwrap_or(&shown);
-            format!("crate::__rsfx_arg::<{ty}>({shown:?}, {ty:?}), ")
+            format!("crate::__rsfx::__rsfx_arg::<{ty}>({shown:?}), ")
         })
         .collect();
     let build = |on_failure: &str| -> String {
         let one = |(at, ty): (usize, &String)| {
             format!(
-                "let Some(mut __rsfx_{at}) = <{ty} as crate::__RsfxGen>::build(&__rsfx_trees[{at}]) else {{ return {on_failure}; }}; "
+                "let ::core::option::Option::Some(mut __rsfx_{at}) = <{ty} as crate::__rsfx::__RsfxGen>::build(&__rsfx_trees[{at}]) else {{ return {on_failure}; }}; "
             )
         };
         let mocked = |(at, mock): (usize, &UsedMock)| {
             let (id, of) = (mock.id, &mock.of);
             let at = types.len() + at;
             format!(
-                "let Some(mut __rsfx_mock_{id}) = crate::__rsfx_mock_value::<dyn {of}>({id}, &__rsfx_trees[{at}]) else {{ return {on_failure}; }}; "
+                "let ::core::option::Option::Some(mut __rsfx_mock_{id}) = crate::__rsfx::__rsfx_mock_value::<dyn {of}>({id}, &__rsfx_trees[{at}]) else {{ return {on_failure}; }}; "
             )
         };
         let args: String = types.iter().enumerate().map(one).collect();
@@ -952,9 +1094,10 @@ fn emit_property_runner(
     let ids: Vec<usize> = mocks.iter().map(|mock| mock.id).collect();
     let mocked: String = ids
         .iter()
-        .map(|id| format!("crate::__rsfx_mock({id}).expect(\"a mock\").arg, "))
+        .map(|id| format!("crate::__rsfx::__rsfx_mock({id}).expect(\"a mock\").arg, "))
         .collect();
-    let (build_for_requires, build_for_check) = (build("false"), build("Some(true)"));
+    let (build_for_requires, build_for_check) =
+        (build("false"), build("::core::option::Option::Some(true)"));
     let bindings: String = args
         .iter()
         .enumerate()
@@ -964,7 +1107,7 @@ fn emit_property_runner(
         ints,
         wide_ints,
         floats,
-    } = numbers_of(func, program);
+    } = literals;
     let requires = requires
         .iter()
         .map(|r| format!("`{r}`"))
@@ -973,23 +1116,22 @@ fn emit_property_runner(
     let kind_expr = kind.prelude_expr();
     // A `requires` that panics (an overflowing sum) is not satisfied.
     out.push_str(&format!(
-        r#"pub(crate) fn {runner}() -> Result<bool, String> {{
-    use crate::{{__RsfxRng, __RsfxSimClock, __RsfxSimDraw}};
-    let __rsfx_ids: &[usize] = &{ids:?};
-    if __rsfx_ids.iter().any(|id| crate::__rsfx_mock(*id).is_none()) {{ return Err("its mock is excluded by `#[cfg]`".to_string()); }}
-    let __rsfx_requires = |__rsfx_trees: &[crate::__RsfxTree]| -> bool {{
-        crate::__rsfx_caught(|| -> bool {{ {build_for_requires}{bindings}{req_cond} }}).unwrap_or(false)
+        r#"pub(crate) fn {runner}() -> crate::__rsfx::__RsfxRan {{
+    let __rsfx_ids: &[::core::primitive::usize] = &{ids:?};
+    if __rsfx_ids.iter().any(|__rsfx_id| crate::__rsfx::__rsfx_mock(*__rsfx_id).is_none()) {{ return crate::__rsfx::__rsfx_no_mock(); }}
+    let __rsfx_requires = |__rsfx_trees: &[crate::__rsfx::__RsfxTree]| -> ::core::primitive::bool {{
+        crate::__rsfx::__rsfx_caught(|| -> ::core::primitive::bool {{ {build_for_requires}{bindings}{req_cond} }}).unwrap_or(false)
     }};
-    let __rsfx_check = |__rsfx_case: u64, __rsfx_trees: &[crate::__RsfxTree]| -> Option<bool> {{
-        let mut case_rng = __RsfxRng::new(__rsfx_case);
-        let case_seed = __rsfx_case;
-{cap_setup}        crate::__rsfx_caught(move || -> Option<bool> {{
+    let __rsfx_check = |__rsfx_case: ::core::primitive::u64, __rsfx_trees: &[crate::__rsfx::__RsfxTree]| -> ::core::option::Option<::core::primitive::bool> {{
+        let mut __rsfx_rng = crate::__rsfx::__RsfxRng::new(__rsfx_case);
+        let __rsfx_seed = __rsfx_case;
+{cap_setup}        crate::__rsfx::__rsfx_caught(move || -> ::core::option::Option<::core::primitive::bool> {{
             {build_for_check}let result = {call}({call_args});
-{ensures_code}            let _ = result;
-            Some(true)
-        }}).unwrap_or(Some(false))
+{returned_code}            let _ = result;
+            ::core::option::Option::Some(true)
+        }}).unwrap_or(::core::option::Option::Some(false))
     }};
-    crate::__rsfx_test(&crate::__RsfxProperty {{
+    crate::__rsfx::__rsfx_test(&crate::__rsfx::__RsfxProperty {{
         name: {name:?},
         cases: {cases},
         seed: {base_seed},
@@ -1012,12 +1154,31 @@ fn emit_property_runner(
 }
 
 /// The numeric literals of a property, by the kind of value that they are used for.
-struct Literals {
-    /// The integers that fit a `u64`.
+#[derive(Debug, Clone, Default)]
+pub struct Literals {
+    /// The integers that fit a `u64`, sorted.
     ints: Vec<i128>,
-    /// The integers above `u64::MAX`.
+    /// The integers above `u64::MAX`, sorted.
     wide_ints: Vec<u128>,
+    /// Sorted.
     floats: Vec<f64>,
+}
+
+impl Literals {
+    /// Returns the literals of both. If `other` has all of these, the result is `other`.
+    fn and(&self, other: &Self) -> Self {
+        let ints: BTreeSet<i128> = self.ints.iter().chain(&other.ints).copied().collect();
+        let wide_ints = self.wide_ints.iter().chain(&other.wide_ints);
+        let wide_ints: BTreeSet<u128> = wide_ints.copied().collect();
+        let mut floats = [&self.floats[..], &other.floats].concat();
+        floats.sort_by(f64::total_cmp);
+        floats.dedup();
+        Self {
+            ints: ints.into_iter().collect(),
+            wide_ints: wide_ints.into_iter().collect(),
+            floats,
+        }
+    }
 }
 
 /// The numeric literals in the property and in the constants of its file: its behaviour may change
@@ -1077,7 +1238,7 @@ fn numbers_of(func: &FnDecl, program: &Program) -> Literals {
 }
 
 /// The configuration of the `#[property]` among the attributes, if there is one.
-fn parse_property_attr(attrs: &[Attr]) -> Result<Option<PropertyConfig>> {
+fn parse_property_attr(attrs: &[Attr]) -> Result<Option<PropertyConfig>, LoweringError> {
     for attr in attrs.iter().filter(|attr| attr.is_property()) {
         let trimmed = attr.text.trim();
         if trimmed == "#[property]" {
@@ -1094,12 +1255,18 @@ fn parse_property_attr(attrs: &[Attr]) -> Result<Option<PropertyConfig>> {
                     continue;
                 }
                 let Some((k, v)) = p.split_once('=') else {
-                    bail!("invalid `#[property(...)]` option `{p}`");
+                    return Err(LoweringError(format!(
+                        "invalid `#[property(...)]` option `{p}`"
+                    )));
                 };
                 match k.trim() {
                     "cases" => cfg.cases = v.trim().parse()?,
                     "seed" => cfg.seed = v.trim().parse()?,
-                    other => bail!("unknown `#[property(...)]` option `{other}`"),
+                    other => {
+                        return Err(LoweringError(format!(
+                            "unknown `#[property(...)]` option `{other}`"
+                        )));
+                    }
                 }
             }
             return Ok(Some(cfg));
@@ -1109,6 +1276,8 @@ fn parse_property_attr(attrs: &[Attr]) -> Result<Option<PropertyConfig>> {
 }
 
 const PBT_RUNTIME_PRELUDE: &str = include_str!("pbt_prelude.rs");
+/// The part of the runtime that only `rsfx mutate` needs.
+const PBT_MUTATION_PRELUDE: &str = include_str!("pbt_mutation_prelude.rs");
 
 #[cfg(test)]
 mod tests {
@@ -1135,14 +1304,28 @@ fn monotonic(a: u64, b: u64) -> u64
 "#;
         let program = parse_program(src).unwrap();
         let (left_out, asked) = (LeftOut::default(), TestOptions::default());
-        let lowered = lower_to_pbt(&program, None, &left_out, &asked).unwrap();
+        let runner = RunnerOptions::default();
+        let lowered = lower_to_pbt(&program, None, &left_out, &asked, &runner).unwrap();
         assert_eq!(lowered.properties, vec!["monotonic"]);
         assert!(lowered.code.contains("struct __RsfxSimClock"));
         assert!(
             lowered
                 .code
-                .contains("fn __rsfx_pbt_0_monotonic() -> Result<bool, String>")
+                .contains("fn __rsfx_pbt_0_monotonic() -> crate::__rsfx::__RsfxRan")
         );
         assert!(lowered.code.contains("seed: 7,"));
+    }
+
+    #[test]
+    fn the_runner_marks_a_failed_property_as_failed_tests_reads_it() {
+        let program = parse_program("fn f() -> bool ensures result { true }").unwrap();
+        let (left_out, asked) = (LeftOut::default(), TestOptions::default());
+        let runner = RunnerOptions::default();
+        let lowered = lower_to_pbt(&program, None, &left_out, &asked, &runner).unwrap();
+        assert!(!lowered.code.contains(FAILED_PLACEHOLDER));
+        let print = format!("::std::eprintln!(\"{FAILED}{{name}}\")");
+        assert_eq!(lowered.code.matches(&print).count(), 1);
+        let stderr = format!("{FAILED}f\n{FAILED}other\nf\n");
+        assert_eq!(failed_tests(&stderr, &lowered.properties), ["f"]);
     }
 }

@@ -10,7 +10,9 @@ mod ledger {
             Ledger { total: 0 }
         }
 
-        pub fn add(&mut self, amount: u32) {
+        pub fn add(&mut self, amount: u32)
+            ensures self.total == old(self.total) + u64::from(amount)
+        {
             self.total += u64::from(amount);
         }
 

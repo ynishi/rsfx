@@ -2,7 +2,7 @@
 //! their syntax, the rule that each appears once, and the warning for an unnecessary one. The rule
 //! that is opted out of decides whether the attribute is necessary.
 
-use crate::domain::ast::{About, Diagnostic, FnDecl};
+use crate::domain::ast::{About, Attr, Diagnostic};
 use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::{ReasonAttr, parse_reason_attr};
 
@@ -25,11 +25,12 @@ pub enum OptOut {
     Exempt,
 }
 
-/// Checks every attribute of `func` that is `rule`'s opt-out. `unneeded` is the reason why the
-/// function needs none (`None`: it needs one). If it is given, a warning is reported at the first
-/// valid attribute.
+/// Checks every one of the attributes `attrs` of the function `func` that is `rule`'s opt-out.
+/// `unneeded` is the reason why the function needs none (`None`: it needs one). If it is given, a
+/// warning is reported at the first valid attribute.
 pub fn check(
-    func: &FnDecl,
+    func: &str,
+    attrs: &[Attr],
     file: Option<&str>,
     rule: &OptOutRule,
     unneeded: Option<&str>,
@@ -41,30 +42,28 @@ pub fn check(
         unneeded_code,
     } = *rule;
     let mut found = OptOut::Absent;
-    for attr in &func.attrs {
+    for attr in attrs {
         let line = attr.span.line;
         let diagnostic = match parse_reason_attr(attr, name) {
             None => continue,
             Some(ReasonAttr::EmptyReason) => Diagnostic::new(
                 invalid_code,
                 format!(
-                    "`#[{name}]` on function `{}` requires a non-empty reason string, e.g. `#[{name} = \"reason\"]`",
-                    func.name
+                    "`#[{name}]` on function `{func}` requires a non-empty reason string, e.g. `#[{name} = \"reason\"]`"
                 ),
                 line,
             ),
             Some(ReasonAttr::Malformed) => Diagnostic::new(
                 invalid_code,
                 format!(
-                    "malformed `#[{name}]` on function `{}`; write `#[{name} = \"<reason>\"]`",
-                    func.name
+                    "malformed `#[{name}]` on function `{func}`; write `#[{name} = \"<reason>\"]`"
                 ),
                 line,
             ),
             Some(ReasonAttr::Valid(_)) => match found {
                 OptOut::Exempt => Diagnostic::new(
                     unneeded_code,
-                    format!("duplicate `#[{name}]` on function `{}`", func.name),
+                    format!("duplicate `#[{name}]` on function `{func}`"),
                     line,
                 ),
                 OptOut::Absent => {
@@ -74,7 +73,7 @@ pub fn check(
                     };
                     Diagnostic::new(
                         unneeded_code,
-                        format!("unnecessary `#[{name}]` on function `{}`: {why}", func.name),
+                        format!("unnecessary `#[{name}]` on function `{func}`: {why}"),
                         line,
                     )
                     .about(About::Unused)

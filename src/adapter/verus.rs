@@ -1,9 +1,11 @@
 use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 
+use crate::adapter::rustc::execute;
 use crate::app::port::{ExecOutput, VerusVerifier};
 
 pub struct SystemVerus;
@@ -17,16 +19,13 @@ impl VerusVerifier for SystemVerus {
         if !proves {
             command.arg("--no-verify");
         }
-        match command.output() {
-            Ok(out) => Ok(ExecOutput {
-                success: out.status.success(),
-                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            }),
+        match execute(&mut command) {
+            Ok(out) => Ok(out),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(ExecOutput {
                 success: false,
                 stdout: String::new(),
                 stderr: "verus binary not found in PATH (install Verus to run Layer 2 SMT proofs; use `rsfx emit-verus` to inspect generated proof obligations)".to_string(),
+                elapsed: Duration::ZERO,
             }),
             Err(err) => Err(err).context("failed to invoke verus"),
         }

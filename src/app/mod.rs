@@ -1,9 +1,12 @@
+mod mutants_toml;
+pub mod mutate;
 pub mod port;
 pub mod report_json;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use serde::Serialize;
@@ -22,7 +25,10 @@ use crate::domain::lower::{CoversIn, LoweredRust, lower_to_rust, lower_with};
 use crate::domain::macros::Configured;
 use crate::domain::old;
 use crate::domain::parser::read_source;
-use crate::domain::pbt_lower::{LeftOut, LoweredPbt, TestOptions, lower_to_pbt};
+use crate::domain::pbt_lower::{
+    LeftOut, LiteralsByName, LoweredPbt, LoweringError, RunnerOptions, TestOptions, has_timed_out,
+    lower_to_pbt,
+};
 use crate::domain::symbols::{Lines, Symbols, lines_of_functions};
 use crate::domain::test_code::{has_testable_test_code, without_tests};
 use crate::domain::verus_lower::{LoweredVerus, Refused, Uncovered, lower_to_verus};
@@ -973,37 +979,183 @@ pub fn emit_test(
     asked: &TestOptions,
 ) -> Result<(LoweredPbt, Vec<Diagnostic>)> {
     let source = read_program(store, input)?;
-    let on = match has_cfg(&source) {
+    let cfg = test_cfg(&source, compiler, work_dir)?;
+    let runner = RunnerOptions::default();
+    Ok(lower_tests(&source, cfg.as_ref(), asked, &runner)?)
+}
+
+/// The configuration that the tests of a program are compiled for. `None`: it has no
+/// `#[cfg(..)]`.
+fn test_cfg(
+    source: &Program,
+    compiler: &dyn RustCompiler,
+    work_dir: &Path,
+) -> Result<Option<KnownCfg>> {
+    let on = match has_cfg(source) {
         true => Some(compiler.test_cfg(work_dir)?),
         false => None,
     };
     // The compiler lists every option that is set.
-    let cfg = on.map(KnownCfg::complete);
+    Ok(on.map(KnownCfg::complete))
+}
+
+/// Checks a program that [`read_program`] returned, and generates its test runner.
+fn lower_tests(
+    source: &Program,
+    cfg: Option<&KnownCfg>,
+    asked: &TestOptions,
+    runner: &RunnerOptions<'_>,
+) -> Result<(LoweredPbt, Vec<Diagnostic>), LoweringError> {
     let checked = |program: Program| {
         let whole = resolve_names(program);
-        let configured = match &cfg {
+        let configured = match cfg {
             Some(cfg) => strip(&whole, cfg).0,
             None => whole.clone(),
         };
         // An effect must be defined once across all configurations.
         let mut diagnostics = effects_declared_twice(&whole);
         if diagnostics.is_empty() {
-            diagnostics = check_effects_in(&configured, cfg.as_ref());
+            diagnostics = check_effects_in(&configured, cfg);
         }
         (whole, configured, diagnostics)
     };
     // Test code is included only if it contains something to test, or to test with. Otherwise no
     // name outside may refer to its declarations, and its errors are not reported.
-    let with_tests = has_testable_test_code(&source).then(|| checked(source.clone()));
+    let with_tests = has_testable_test_code(source).then(|| checked(source.clone()));
     let (whole, configured, diagnostics) = match with_tests {
         Some((whole, configured, found)) if !found.iter().any(Diagnostic::is_error) => {
             (whole, configured, found)
         }
-        _ => checked(without_tests(&source)),
+        _ => checked(without_tests(source)),
     };
-    let left_out = LeftOut::of(&whole, &configured, cfg.as_ref());
-    let lowered = lower_to_pbt(&configured, cfg.as_ref(), &left_out, asked)?;
+    let left_out = LeftOut::of(&whole, &configured, cfg);
+    let lowered = lower_to_pbt(&configured, cfg, &left_out, asked, runner)?;
     Ok((lowered, diagnostics))
+}
+
+/// Where and how the tests of a program are built and run.
+struct TestSetup<'a> {
+    store: &'a dyn SourceStore,
+    compiler: &'a dyn RustCompiler,
+    cfg: Option<KnownCfg>,
+    asked: &'a TestOptions,
+    /// The generated runner, and its binary.
+    test_rs: PathBuf,
+    test_bin: PathBuf,
+}
+
+impl TestSetup<'_> {
+    /// Checks a program that [`read_program`] returned, and generates its test runner. An error is
+    /// about the program; one of [`run_tests`] is about the environment.
+    fn lower(
+        &self,
+        source: &Program,
+        runner: &RunnerOptions<'_>,
+    ) -> Result<LoweredTests, LoweringError> {
+        let (lowered, diagnostics) = lower_tests(source, self.cfg.as_ref(), self.asked, runner)?;
+        Ok(LoweredTests {
+            lowered,
+            diagnostics,
+            has_time_limit: runner.time_limit.is_some(),
+        })
+    }
+}
+
+/// The test runner of a program, for [`run_tests`].
+struct LoweredTests {
+    lowered: LoweredPbt,
+    /// Those of `rsfx`. With an error among them, the runner is not compiled.
+    diagnostics: Vec<Diagnostic>,
+    has_time_limit: bool,
+}
+
+/// A run of the tests of a program.
+struct TestedProgram {
+    properties: Vec<String>,
+    /// Those of `rsfx`, and those of `rustc` if it rejected the program.
+    diagnostics: Vec<Diagnostic>,
+    literals: LiteralsByName,
+    run: TestRun,
+}
+
+enum TestRun {
+    /// `rsfx` or `rustc` rejected the program. `stderr`: an error that has no diagnostic.
+    Rejected { stderr: String },
+    Finished {
+        passed: bool,
+        stdout: String,
+        stderr: String,
+        elapsed: Duration,
+    },
+    /// It reached the time limit of its [`RunnerOptions`].
+    TimedOut,
+}
+
+/// Compiles the deterministic PBT runner, unless the Layer 1 checks found an error, and executes the
+/// tests. It is an error if a file cannot be written, or the compiler or the runner not started.
+fn run_tests(setup: &TestSetup<'_>, tests: LoweredTests) -> Result<TestedProgram> {
+    let LoweredTests {
+        lowered,
+        diagnostics,
+        has_time_limit,
+    } = tests;
+    let mut tested = TestedProgram {
+        properties: lowered.properties,
+        diagnostics,
+        literals: lowered.literals,
+        run: TestRun::Rejected {
+            stderr: String::new(),
+        },
+    };
+    if tested.diagnostics.iter().any(Diagnostic::is_error) {
+        return Ok(tested);
+    }
+
+    setup.store.write_generated(&setup.test_rs, &lowered.code)?;
+    let build = setup.compiler.build_test(&setup.test_rs, &setup.test_bin)?;
+    if !build.success {
+        let mut mapped = rustc_report(build, &lowered.base);
+        tested.diagnostics.append(&mut mapped.diagnostics);
+        tested.run = TestRun::Rejected {
+            stderr: mapped.rustc_stderr,
+        };
+        return Ok(tested);
+    }
+
+    let exec = setup.compiler.run_binary(&setup.test_bin)?;
+    tested.run = if has_time_limit && has_timed_out(&exec.stderr) {
+        TestRun::TimedOut
+    } else {
+        TestRun::Finished {
+            passed: exec.success,
+            stdout: exec.stdout,
+            stderr: exec.stderr,
+            elapsed: exec.elapsed,
+        }
+    };
+    Ok(tested)
+}
+
+impl From<TestedProgram> for TestReport {
+    fn from(tested: TestedProgram) -> Self {
+        let (ok, stdout, stderr) = match tested.run {
+            TestRun::Rejected { stderr } => (false, String::new(), stderr),
+            TestRun::Finished {
+                passed,
+                stdout,
+                stderr,
+                ..
+            } => (passed, stdout, stderr),
+            TestRun::TimedOut => (false, String::new(), "the tests timed out".to_string()),
+        };
+        Self {
+            ok,
+            properties: tested.properties,
+            diagnostics: tested.diagnostics,
+            stdout,
+            stderr,
+        }
+    }
 }
 
 /// Runs the Layer 1 checks, compiles the deterministic PBT runner, and executes all `#[property]`
@@ -1015,58 +1167,29 @@ pub fn test_source(
     work_dir: &Path,
     asked: &TestOptions,
 ) -> Result<TestReport> {
-    let (
-        LoweredPbt {
-            code,
-            base,
-            properties,
-        },
-        diagnostics,
-    ) = emit_test(store, compiler, input, work_dir, asked)?;
-    if diagnostics.iter().any(Diagnostic::is_error) {
-        return Ok(TestReport {
-            ok: false,
-            properties,
-            diagnostics,
-            stdout: String::new(),
-            stderr: String::new(),
-        });
-    }
+    let source = read_program(store, input)?;
+    let setup = TestSetup {
+        store,
+        compiler,
+        cfg: test_cfg(&source, compiler, work_dir)?,
+        asked,
+        test_rs: work_dir.join(pbt_rs_name(input)),
+        test_bin: work_dir.join(pbt_bin_name(input)),
+    };
+    let tests = setup.lower(&source, &RunnerOptions::default())?;
+    Ok(run_tests(&setup, tests)?.into())
+}
 
-    let test_rs = work_dir.join(pbt_rs_name(input));
-    let test_bin = work_dir.join(pbt_bin_name(input));
-    store.write_generated(&test_rs, &code)?;
-    let build = compiler.build_test(&test_rs, &test_bin)?;
-    if !build.success {
-        let mut mapped = rustc_report(build, &base);
-        let mut all_diagnostics = diagnostics;
-        all_diagnostics.append(&mut mapped.diagnostics);
-        return Ok(TestReport {
-            ok: false,
-            properties,
-            diagnostics: all_diagnostics,
-            stdout: String::new(),
-            stderr: mapped.rustc_stderr,
-        });
-    }
-
-    let exec = compiler.run_binary(&test_bin)?;
-    Ok(TestReport {
-        ok: exec.success,
-        properties,
-        diagnostics,
-        stdout: exec.stdout,
-        stderr: exec.stderr,
-    })
+/// The name of the input file as part of the names of generated files.
+fn sanitized_stem(input: &Path) -> String {
+    let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
+    stem.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
 }
 
 fn pbt_rs_name(input: &Path) -> String {
-    let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
-    let sanitized: String = stem
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    format!("{sanitized}_pbt.rs")
+    format!("{}_pbt.rs", sanitized_stem(input))
 }
 
 fn pbt_bin_name(input: &Path) -> String {

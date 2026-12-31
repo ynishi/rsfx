@@ -6,15 +6,20 @@ mod domain;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use adapter::cargo::CargoRustc;
-use adapter::cli_view::{render_check_report, render_test_report, render_verify_report};
-use adapter::fs_store::FsStore;
+use adapter::cli_view::{
+    render_check_report, render_mutant, render_mutate_report, render_test_report,
+    render_verify_report,
+};
+use adapter::fs_store::{FsStore, read_diff};
 use adapter::rustc::SystemRustc;
 use adapter::verus::SystemVerus;
+use app::mutate::{LEAST_TIME, MutantReport, MutateOptions, TIME_FACTOR};
 use app::port::RustCompiler;
 use domain::ast::Diagnostic;
 use domain::judged::Coverage;
@@ -93,6 +98,48 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Change the program in one place at a time, run the tests of `rsfx test` on each changed
+    /// program (a mutant), and report the mutants that no test detects.
+    ///
+    /// Exits non-zero if a mutant survives, if a mutant of `--mutants` could not be tested, or if the
+    /// tests of the unchanged program fail. The source files are not changed. Every mutant is
+    /// compiled, so a run takes much longer than `rsfx test`: use `--in-diff` for daily work.
+    Mutate {
+        file: PathBuf,
+        /// Test only the built-in mutants on the lines that this unified diff added or changed, and
+        /// those of the functions whose contracts it changed or from whose bodies it only removed
+        /// lines. `-` reads the standard input:
+        /// `git diff main | rsfx mutate lib.rsfx --in-diff -`.
+        #[arg(long, value_name = "DIFF")]
+        in_diff: Option<PathBuf>,
+        /// A TOML file with mutants of your own (`[[mutant]]`), and with the built-in ones that no
+        /// test can detect (`[[equivalent]]`).
+        #[arg(long, value_name = "TOML")]
+        mutants: Option<PathBuf>,
+        /// The number of inputs for each test, as for `rsfx test`.
+        #[arg(long)]
+        cases: Option<usize>,
+        /// The seed of the inputs, as for `rsfx test`.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Change only the functions whose name contains this (`domain::page::Window::cut`); it also
+        /// selects a mutant of `--mutants` by its own name. All tests are run.
+        #[arg(long)]
+        only: Option<String>,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help = timeout_help())]
+        timeout: Option<u64>,
+        /// Print all mutants with their outcomes as JSON, at the end.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// The help of `rsfx mutate --timeout`.
+fn timeout_help() -> String {
+    format!(
+        "The time limit for the tests of one mutant, in seconds (default: {TIME_FACTOR} times what the unchanged program takes, and at least {})",
+        LEAST_TIME.as_secs()
+    )
 }
 
 /// Prints the diagnostics and the configuration coverage to stderr.
@@ -222,5 +269,65 @@ fn main() -> Result<ExitCode> {
                 ExitCode::FAILURE
             })
         }
+        Command::Mutate {
+            file,
+            in_diff,
+            mutants,
+            cases,
+            seed,
+            only,
+            timeout,
+            json,
+        } => {
+            let asked = MutateOptions {
+                tests: TestOptions {
+                    cases,
+                    seed,
+                    only: None,
+                },
+                only,
+                mutants,
+                in_diff: in_diff.as_deref().map(read_diff).transpose()?,
+                timeout: timeout.map(Duration::from_secs),
+            };
+            let mut on_result = |report: &MutantReport| {
+                if let Some(line) = render_mutant(report).filter(|_| !json) {
+                    println!("{line}");
+                }
+            };
+            let report = app::mutate::mutate_source(
+                &store,
+                compiler.as_ref(),
+                &file,
+                &cli.work_dir,
+                &asked,
+                &mut on_result,
+            )?;
+            println!("{}", render_mutate_report(&report, json));
+            Ok(if report.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[test]
+    fn the_help_of_mutate_shows_the_default_time_limit() {
+        let command = Cli::command();
+        let mutate = command.find_subcommand("mutate").unwrap();
+        let mut args = mutate.get_arguments();
+        let timeout = args.find(|arg| arg.get_id() == "timeout").unwrap();
+        let help = timeout.get_help().unwrap().to_string();
+        let least = LEAST_TIME.as_secs();
+        assert!(help.contains(&format!("{TIME_FACTOR} times")), "{help}");
+        assert!(help.contains(&format!("at least {least}")), "{help}");
     }
 }

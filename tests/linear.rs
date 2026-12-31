@@ -742,7 +742,7 @@ fn the_second_pattern_is_irrefutable_where_possible() {
     let program = "#[linear]\nstruct S { id: u64, k: K }\nenum K { A(u64), B }\nfn f(x: Option<S>) -> u64 {\n    match x { Some(S { id: 0, k: K::A(n) }) => n, Some(S { .. }) => 0, None => 0 }\n}\nfn g(x: Option<S>) -> bool {\n    match x { Some(S { id: 0, k }) => matches!(k, K::B), Some(S { .. }) => false, None => false }\n}\n";
     let output = run_rsfx("emit-rust", "again", program);
     for line in [
-        "let S { id : _ , k : K :: A (n) } = __rsfx_held21 else { unreachable!() }; n }",
+        "let S { id : _ , k : K :: A (n) } = __rsfx_held21 else { ::core::unreachable!() }; n }",
         "let S { id : _ , k } = __rsfx_held21; matches!(k, K::B) }",
     ] {
         assert!(output.contains(line), "{line}: {output}");
