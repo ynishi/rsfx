@@ -747,7 +747,7 @@ impl Code<'_> {
 
     fn assert(&mut self, contract: &Contract, expr: &str) {
         let message = format!("rsfx {} failed: {}", contract.kind.word(), contract.expr);
-        let check = format!("    assert!({expr}, \"{{}}\", {message:?});\n");
+        let check = format!("    ::core::assert!({expr}, \"{{}}\", {message:?});\n");
         self.lines(&check, |offset, _| contract.span.line + offset);
     }
 
@@ -755,12 +755,14 @@ impl Code<'_> {
     /// around the expression come from the program, and no lint may report them inside the braces
     /// generated here.
     fn cover(&mut self, contract: &Contract, expr: &str, covers: CoversIn, id: &str) {
-        let seen = format!("|| -> bool {{ {expr} }}");
+        let seen = format!("|| -> ::core::primitive::bool {{ {expr} }}");
         let check = match covers {
             CoversIn::LeftOut => return,
             CoversIn::Typed => format!("    #[allow(unused_parens)] let _ = {seen};\n"),
             CoversIn::Counted => {
-                format!("    #[allow(unused_parens)] crate::__rsfx_cover({id:?}, {seen});\n")
+                format!(
+                    "    #[allow(unused_parens)] crate::__rsfx::__rsfx_cover({id:?}, {seen});\n"
+                )
             }
         };
         self.lines(&check, |offset, _| contract.span.line + offset);

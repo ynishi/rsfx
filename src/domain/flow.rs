@@ -5394,7 +5394,7 @@ fn bound_from(part: &Part, from: &str) -> String {
         None => String::new(),
         // It matched this value before the names were moved out of it.
         Some(pattern) if part.can_fail => {
-            format!("let {pattern} = {from} else {{ unreachable!() }}; ")
+            format!("let {pattern} = {from} else {{ ::core::unreachable!() }}; ")
         }
         Some(pattern) => format!("let {pattern} = {from}; "),
     }

@@ -16,7 +16,7 @@ use crate::domain::ast::{
 use crate::domain::body::parse_body;
 use crate::domain::cfg;
 use crate::domain::changes::IN_IMPL;
-use crate::domain::contract_check::{NO_CONTRACT_ATTR, is_no_contract};
+use crate::domain::contract_check::{NO_CONTRACT_ATTR, is_no_contract, passed_functions};
 
 /// Parse an `.rsfx` source file into effect aliases, effect traits, linear structs,
 /// top-level functions, and pass-through Rust items. It resolves no effect or alias names:
@@ -1696,8 +1696,8 @@ fn blank_mark(text: &mut String, mark: Range<usize>, blanked: &mut BTreeSet<usiz
 }
 
 /// Blanks, as [`blank_mark`] does, the `#[no_contract]` of each function that rsfx reads in Rust
-/// that it passes through: a function, a method of an `impl`, and a default method of a trait.
-/// `rustc` does not know the attribute. With `in_impl`, `text` is a member of an `impl`.
+/// that it passes through ([`passed_functions`]). `rustc` does not know the attribute. With
+/// `in_impl`, `text` is a member of an `impl`.
 pub fn blank_no_contract(text: &mut String, blanked: &mut BTreeSet<usize>, in_impl: bool) {
     if !text.contains(NO_CONTRACT_ATTR) {
         return;
@@ -1708,30 +1708,9 @@ pub fn blank_no_contract(text: &mut String, blanked: &mut BTreeSet<usize>, in_im
     let Ok(file) = syn::parse_str::<syn::File>(&format!("{prefix}{text}{suffix}")) else {
         return;
     };
-    let mut attrs: Vec<&syn::Attribute> = Vec::new();
-    for item in &file.items {
-        match item {
-            syn::Item::Fn(item) => attrs.extend(&item.attrs),
-            syn::Item::Impl(block) => {
-                for member in &block.items {
-                    if let syn::ImplItem::Fn(member) = member {
-                        attrs.extend(&member.attrs);
-                    }
-                }
-            }
-            syn::Item::Trait(decl) => {
-                for member in &decl.items {
-                    if let syn::TraitItem::Fn(member) = member
-                        && member.default.is_some()
-                    {
-                        attrs.extend(&member.attrs);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    for attr in attrs.into_iter().filter(|attr| is_no_contract(attr)) {
+    let functions = passed_functions(&file.items);
+    let attrs = functions.iter().flat_map(|func| &func.attrs);
+    for attr in attrs.filter(|attr| is_no_contract(attr)) {
         let at = attr.span().byte_range();
         blank_mark(
             text,

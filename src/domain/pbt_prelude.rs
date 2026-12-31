@@ -1,12 +1,12 @@
 #[derive(Clone, Debug)]
-struct __RsfxRng(u64);
+pub(crate) struct __RsfxRng(u64);
 
 impl __RsfxRng {
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         Self(seed)
     }
 
-    fn next_u64(&mut self) -> u64 {
+    pub(crate) fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -15,10 +15,10 @@ impl __RsfxRng {
     }
 }
 
-struct __RsfxSimClock(u64);
-struct __RsfxSimDraw(__RsfxRng);
+pub(crate) struct __RsfxSimClock(pub(crate) u64);
+pub(crate) struct __RsfxSimDraw(pub(crate) __RsfxRng);
 
-thread_local! {
+::std::thread_local! {
     /// The text format that each fallible constructor of a type last accepted, in this property.
     static __RSFX_TEXT_FORMATS: std::cell::RefCell<std::collections::BTreeMap<(&'static str, usize), u64>> = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
     static __RSFX_SIMPLEST: std::cell::RefCell<std::collections::BTreeMap<&'static str, Vec<__RsfxTree>>> = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
@@ -52,11 +52,67 @@ pub(crate) enum __RsfxKind {
     Smoke,
 }
 
-type __RsfxDone = (Result<bool, String>, Vec<(bool, String)>);
+/// What the runner of a property returns: whether it passed, or why it is skipped.
+pub(crate) type __RsfxRan = Result<bool, String>;
+/// The properties to run, each with its name, its kind, and its runner.
+pub(crate) type __RsfxTests = Vec<(&'static str, __RsfxKind, fn() -> __RsfxRan)>;
+pub(crate) type __RsfxMocks = Vec<__RsfxMock>;
+
+/// Runs the tests and reports them. Returns whether they passed: not if one failed, or if there are
+/// properties but none could be tested. `all`: the names of every property; `skipped`: those that
+/// cannot be run, each with the reason.
+pub(crate) fn __rsfx_main(
+    all: &[&'static str],
+    skipped: &[(&'static str, &'static str)],
+    mocks: fn(&mut __RsfxMocks),
+    tests: fn(&mut __RsfxTests),
+) -> bool {
+    std::panic::set_hook(Box::new(__rsfx_record_panic));
+    let mut skipped: Vec<(&str, String)> = skipped.iter().map(|(name, why)| (*name, why.to_string())).collect();
+    let mut used_mocks = Vec::new();
+    mocks(&mut used_mocks);
+    __RSFX_MOCKS.get_or_init(|| used_mocks);
+    let mut run = Vec::new();
+    tests(&mut run);
+    let left_out = all.iter().filter(|name| run.iter().all(|(ran, _, _)| ran != *name));
+    skipped.extend(left_out.map(|name| (*name, "it is excluded by `#[cfg]`".to_string())));
+    let mut failed = 0usize;
+    let mut tried = 0usize;
+    let mut smoked = 0usize;
+    for ((name, kind, _), (result, lines)) in run.iter().zip(__rsfx_run_all(&run)) {
+        for (is_error, line) in lines {
+            if is_error { ::std::eprintln!("{line}") } else { ::std::println!("{line}") }
+        }
+        match result {
+            Ok(true) => match kind {
+                __RsfxKind::Verified => tried += 1,
+                __RsfxKind::Smoke => smoked += 1,
+            },
+            Ok(false) => { failed += 1; ::std::eprintln!("FAIL {name}"); }
+            Err(why) => skipped.push((*name, why)),
+        }
+    }
+    for (name, why) in &skipped {
+        ::std::eprintln!("SKIPPED {name}: {why}");
+    }
+    if failed > 0 { return false; }
+    match (tried, smoked, skipped.len()) {
+        (0, 0, 0) => ::std::println!("NO PROPERTY TESTS"),
+        // Nothing was tested, though there were properties to test.
+        (0, 0, _) => return false,
+        (ran, 0, 0) => ::std::println!("ALL {ran} PROPERTY TEST(S) PASSED"),
+        (ran, 0, not) => ::std::println!("{ran} PROPERTY TEST(S) PASSED, {not} SKIPPED"),
+        (ran, smk, 0) => ::std::println!("{ran} PROPERTY TEST(S) PASSED, {smk} SMOKE CHECK(S) PASSED"),
+        (ran, smk, not) => ::std::println!("{ran} PROPERTY TEST(S) PASSED, {smk} SMOKE CHECK(S) PASSED, {not} SKIPPED"),
+    }
+    true
+}
+
+type __RsfxDone = (__RsfxRan, Vec<(bool, String)>);
 
 /// Runs all the properties in parallel on every available core; a thread runs one property at a
 /// time.
-fn __rsfx_run_all(run: &[(&'static str, __RsfxKind, fn() -> Result<bool, String>)]) -> Vec<__RsfxDone> {
+fn __rsfx_run_all(run: &[(&'static str, __RsfxKind, fn() -> __RsfxRan)]) -> Vec<__RsfxDone> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done: std::sync::Mutex<Vec<Option<__RsfxDone>>> = std::sync::Mutex::new(run.iter().map(|_| None).collect());
     let work = || loop {
@@ -64,7 +120,7 @@ fn __rsfx_run_all(run: &[(&'static str, __RsfxKind, fn() -> Result<bool, String>
         let Some((name, _, property)) = run.get(at) else { return };
         // The tested functions catch their own panics, so a panic here is a bug of the runner.
         let result = __rsfx_caught(property).unwrap_or_else(|| {
-            __rsfx_report(true, format!("FAILED {name}: internal error in `rsfx test`: {}", __rsfx_panic_message()));
+            __rsfx_report(true, ::std::format!("FAILED {name}: internal error in `rsfx test`: {}", __rsfx_panic_message()));
             Ok(false)
         });
         let lines = __RSFX_LINES.with(|lines| lines.take());
@@ -87,7 +143,7 @@ fn __rsfx_panic_message() -> String {
 }
 
 /// The state from which the inputs of one case are generated.
-struct __RsfxInputs<'n> {
+pub(crate) struct __RsfxInputs<'n> {
     rng: __RsfxRng,
     /// The numeric literals of the property.
     ints: &'n [i128],
@@ -306,7 +362,7 @@ impl<'n> __RsfxInputs<'n> {
 /// How a value is constructed. The runner keeps, shrinks, and shows this tree, because the value
 /// itself may implement neither `Clone` nor `Debug`.
 #[derive(Clone, Debug, PartialEq)]
-enum __RsfxTree {
+pub(crate) enum __RsfxTree {
     Int(i128),
     /// A `u128`, which an `i128` cannot hold.
     Uint(u128),
@@ -345,7 +401,7 @@ impl __RsfxTree {
             other => other.clone(),
         }
     }
-    fn ctor(&self) -> (usize, &[__RsfxTree]) {
+    pub(crate) fn ctor(&self) -> (usize, &[__RsfxTree]) {
         match self { __RsfxTree::Ctor(ctor, parts) => (*ctor, parts), _ => (usize::MAX, &[]) }
     }
 }
@@ -367,7 +423,7 @@ fn __rsfx_shrink_parts(parts: &[__RsfxTree], shrink: impl Fn(usize, &__RsfxTree)
 
 /// Shrinks a constructed value. The constructors from `first_method` on are methods: their first
 /// argument is a value of the same type.
-fn __rsfx_shrink_constructed<T: __RsfxGen>(tree: &__RsfxTree, first_method: usize, constructors: &[&[__RsfxShrink]]) -> Vec<__RsfxTree> {
+pub(crate) fn __rsfx_shrink_constructed<T: __RsfxGen>(tree: &__RsfxTree, first_method: usize, constructors: &[&[__RsfxShrink]]) -> Vec<__RsfxTree> {
     let (ctor, parts) = tree.ctor();
     let Some(shrinks) = constructors.get(ctor) else { return Vec::new() };
     // An earlier constructor without arguments is the simplest.
@@ -399,34 +455,34 @@ fn __rsfx_simplest<T: __RsfxGen>(first_method: usize) -> Vec<__RsfxTree> {
 }
 
 /// The syntax in which a constructor call is shown.
-enum __RsfxForm {
+pub(crate) enum __RsfxForm {
     Unit,
     Call,
     Fields(&'static [&'static str]),
 }
 
-fn __rsfx_show_constructed(tree: &__RsfxTree, constructors: &[(&str, __RsfxForm, &[fn(&__RsfxTree) -> String])]) -> String {
+pub(crate) fn __rsfx_show_constructed(tree: &__RsfxTree, constructors: &[(&str, __RsfxForm, &[fn(&__RsfxTree) -> String])]) -> String {
     let (ctor, parts) = tree.ctor();
     let Some((path, form, shows)) = constructors.get(ctor) else { return String::new() };
     let shown: Vec<String> = parts.iter().zip(*shows).map(|(part, show)| show(part)).collect();
     match form {
         __RsfxForm::Unit => path.to_string(),
-        __RsfxForm::Call => format!("{path}({})", shown.join(", ")),
+        __RsfxForm::Call => ::std::format!("{path}({})", shown.join(", ")),
         __RsfxForm::Fields(names) => {
-            let set: Vec<String> = names.iter().zip(shown).map(|(name, value)| format!("{name}: {value}")).collect();
-            format!("{path} {{ {} }}", set.join(", "))
+            let set: Vec<String> = names.iter().zip(shown).map(|(name, value)| ::std::format!("{name}: {value}")).collect();
+            ::std::format!("{path} {{ {} }}", set.join(", "))
         }
     }
 }
 
 /// Returns the result of `run`, or `None` if it panics.
-fn __rsfx_caught<T>(run: impl FnOnce() -> T) -> Option<T> {
+pub(crate) fn __rsfx_caught<T>(run: impl FnOnce() -> T) -> Option<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).ok()
 }
 
 impl __RsfxInputs<'_> {
     /// Generates a value of the program's own type: tries constructors until a call succeeds.
-    fn construct<T: __RsfxGen>(
+    pub(crate) fn construct<T: __RsfxGen>(
         &mut self,
         // As in `failed_call`.
         call: &'static str,
@@ -558,24 +614,24 @@ impl __RsfxInputs<'_> {
                 let version = if self.below(2) == 0 { '4' } else { '7' };
                 let (a, b, c) = (self.letters(HEX, 8), self.letters(HEX, 4), self.letters(HEX, 3));
                 let (d, e, f) = (self.letters(b"89ab", 1), self.letters(HEX, 3), self.letters(HEX, 12));
-                format!("{a}-{b}-{version}{c}-{d}{e}-{f}")
+                ::std::format!("{a}-{b}-{version}{c}-{d}{e}-{f}")
             }
             7 => self.any_length().to_string(),
-            8 => format!("{}/{}.{}", word(self), word(self), word(self)),
+            8 => ::std::format!("{}/{}.{}", word(self), word(self), word(self)),
             9 => {
                 let (month, day) = (1 + self.below(12), 1 + self.below(28));
-                let date = format!("{:04}-{month:02}-{day:02}", 1970 + self.below(130));
+                let date = ::std::format!("{:04}-{month:02}-{day:02}", 1970 + self.below(130));
                 let (hour, minute, second) = (self.below(24), self.below(60), self.below(60));
-                if self.below(2) == 0 { date } else { format!("{date}T{hour:02}:{minute:02}:{second:02}Z") }
+                if self.below(2) == 0 { date } else { ::std::format!("{date}T{hour:02}:{minute:02}:{second:02}Z") }
             }
-            10 => format!("{}@{}.{}", word(self), word(self), word(self)),
-            _ => format!("{}.{}.{}", self.below(10), self.below(20), self.below(30)),
+            10 => ::std::format!("{}@{}.{}", word(self), word(self), word(self)),
+            _ => ::std::format!("{}.{}.{}", self.below(10), self.below(20), self.below(30)),
         }
     }
 }
 
 #[diagnostic::on_unimplemented(message = "`rsfx test` cannot generate a value of type `{Self}`")]
-trait __RsfxGen: Sized {
+pub(crate) trait __RsfxGen: Sized {
     /// `None`: every constructor call failed.
     fn sample(inputs: &mut __RsfxInputs<'_>, attempt: usize) -> Option<__RsfxTree>;
     fn shrink(tree: &__RsfxTree) -> Vec<__RsfxTree>;
@@ -587,7 +643,7 @@ trait __RsfxGen: Sized {
 /// Names the type `T` of a `#[generator]` by its return type, `Option<T>` or `Result<T, E>`: the
 /// module of the generator may have no other name for it. In the type of a function, the return
 /// type may omit its lifetimes.
-trait __RsfxMade { type Value; }
+pub(crate) trait __RsfxMade { type Value; }
 impl<T> __RsfxMade for fn(&'static ()) -> Option<T> { type Value = T; }
 impl<T, E> __RsfxMade for fn(&'static ()) -> Result<T, E> { type Value = T; }
 
@@ -648,7 +704,7 @@ __rsfx_ints!(Int, __rsfx_i128, i128);
 __rsfx_ints!(Uint, __rsfx_u128, u128);
 
 fn __rsfx_debug<T: __RsfxGen + std::fmt::Debug>(tree: &__RsfxTree) -> String {
-    T::build(tree).map(|value| format!("{value:?}")).unwrap_or_default()
+    T::build(tree).map(|value| ::std::format!("{value:?}")).unwrap_or_default()
 }
 
 macro_rules! __rsfx_floats {
@@ -659,7 +715,7 @@ macro_rules! __rsfx_floats {
             }
             fn shrink(tree: &__RsfxTree) -> Vec<__RsfxTree> {
                 let &__RsfxTree::Float(n) = tree else { return Vec::new() };
-                let mut all = vec![0.0, -n];
+                let mut all = ::std::vec![0.0, -n];
                 all.extend([1.0, 10.0, 100.0].map(|part| (n * part).trunc() / part));
                 let mut less = n.trunc();
                 while less.abs() >= 1.0 {
@@ -689,7 +745,7 @@ impl __RsfxGen for bool {
         }))
     }
     fn shrink(tree: &__RsfxTree) -> Vec<__RsfxTree> {
-        if *tree == __RsfxTree::Int(1) { vec![__RsfxTree::Int(0)] } else { Vec::new() }
+        if *tree == __RsfxTree::Int(1) { ::std::vec![__RsfxTree::Int(0)] } else { Vec::new() }
     }
     fn build(tree: &__RsfxTree) -> Option<Self> { Some(*tree == __RsfxTree::Int(1)) }
     fn show(tree: &__RsfxTree) -> String { __rsfx_debug::<Self>(tree) }
@@ -708,7 +764,7 @@ impl __RsfxGen for char {
     }
     fn shrink(tree: &__RsfxTree) -> Vec<__RsfxTree> {
         let a = __RsfxTree::Int('a' as i128);
-        if *tree == a { Vec::new() } else { vec![a] }
+        if *tree == a { Vec::new() } else { ::std::vec![a] }
     }
     fn build(tree: &__RsfxTree) -> Option<Self> {
         match tree { __RsfxTree::Int(n) => char::from_u32(*n as u32), _ => None }
@@ -725,7 +781,7 @@ impl __RsfxGen for String {
         if text.is_empty() {
             return Vec::new();
         }
-        let mut out = vec![String::new()];
+        let mut out = ::std::vec![String::new()];
         let chars: Vec<char> = text.chars().collect();
         // Some constructors accept only one length.
         out.extend(Some("a".repeat(chars.len())).filter(|plain| plain != text));
@@ -790,7 +846,7 @@ impl<T: __RsfxGen> __RsfxGen for Option<T> {
     }
     fn shrink(tree: &__RsfxTree) -> Vec<__RsfxTree> {
         let Some(value) = tree.seq().first() else { return Vec::new() };
-        let smaller = T::shrink(value).into_iter().map(|value| __RsfxTree::Seq(vec![value]));
+        let smaller = T::shrink(value).into_iter().map(|value| __RsfxTree::Seq(::std::vec![value]));
         std::iter::once(__RsfxTree::Seq(Vec::new())).chain(smaller).collect()
     }
     fn build(tree: &__RsfxTree) -> Option<Self> {
@@ -800,7 +856,7 @@ impl<T: __RsfxGen> __RsfxGen for Option<T> {
         }
     }
     fn show(tree: &__RsfxTree) -> String {
-        tree.seq().first().map_or("None".to_string(), |value| format!("Some({})", T::show(value)))
+        tree.seq().first().map_or("None".to_string(), |value| ::std::format!("Some({})", T::show(value)))
     }
 }
 
@@ -808,7 +864,7 @@ impl<T: __RsfxGen, E: __RsfxGen> __RsfxGen for Result<T, E> {
     fn sample(inputs: &mut __RsfxInputs<'_>, attempt: usize) -> Option<__RsfxTree> {
         let is_err = attempt == 1 || (attempt > 1 && inputs.below(3) == 0);
         let value = if is_err { E::sample(inputs, attempt)? } else { T::sample(inputs, attempt)? };
-        Some(__RsfxTree::Ctor(is_err as usize, vec![value]))
+        Some(__RsfxTree::Ctor(is_err as usize, ::std::vec![value]))
     }
     fn shrink(tree: &__RsfxTree) -> Vec<__RsfxTree> { __rsfx_shrink_constructed::<Self>(tree, 2, &[&[T::shrink], &[E::shrink]]) }
     fn build(tree: &__RsfxTree) -> Option<Self> {
@@ -832,7 +888,7 @@ impl __RsfxGen for std::io::Error {
         String::build(tree).map(std::io::Error::other)
     }
     fn show(tree: &__RsfxTree) -> String {
-        format!("std::io::Error::other({})", String::show(tree))
+        ::std::format!("std::io::Error::other({})", String::show(tree))
     }
 }
 
@@ -847,7 +903,7 @@ impl<T: __RsfxGen> __RsfxGen for Vec<T> {
         if seq.is_empty() {
             return Vec::new();
         }
-        let mut out = vec![Vec::new()];
+        let mut out = ::std::vec![Vec::new()];
         if seq.len() > 1 {
             let mid = seq.len() / 2;
             out.push(seq[..mid].to_vec());
@@ -863,7 +919,7 @@ impl<T: __RsfxGen> __RsfxGen for Vec<T> {
     }
     fn build(tree: &__RsfxTree) -> Option<Self> { tree.seq().iter().map(T::build).collect() }
     fn show(tree: &__RsfxTree) -> String {
-        format!("[{}]", tree.seq().iter().map(T::show).collect::<Vec<_>>().join(", "))
+        ::std::format!("[{}]", tree.seq().iter().map(T::show).collect::<Vec<_>>().join(", "))
     }
 }
 
@@ -883,7 +939,7 @@ macro_rules! __rsfx_tuples {
     ($(($($of:ident $at:tt),*))*) => { $(
         impl<$($of: __RsfxGen),*> __RsfxGen for ($($of,)*) {
             fn sample(_inputs: &mut __RsfxInputs<'_>, _attempt: usize) -> Option<__RsfxTree> {
-                Some(__RsfxTree::Seq(vec![$($of::sample(_inputs, _attempt)?),*]))
+                Some(__RsfxTree::Seq(::std::vec![$($of::sample(_inputs, _attempt)?),*]))
             }
             fn shrink(tree: &__RsfxTree) -> Vec<__RsfxTree> {
                 let shrinks: &[__RsfxShrink] = &[$($of::shrink),*];
@@ -891,8 +947,8 @@ macro_rules! __rsfx_tuples {
             }
             fn build(_tree: &__RsfxTree) -> Option<Self> { Some(($($of::build(_tree.seq().get($at)?)?,)*)) }
             fn show(_tree: &__RsfxTree) -> String {
-                let shown: Vec<String> = vec![$($of::show(&_tree.seq()[$at])),*];
-                if shown.len() == 1 { format!("({},)", shown[0]) } else { format!("({})", shown.join(", ")) }
+                let shown: Vec<String> = ::std::vec![$($of::show(&_tree.seq()[$at])),*];
+                if shown.len() == 1 { ::std::format!("({},)", shown[0]) } else { ::std::format!("({})", shown.join(", ")) }
             }
         }
     )* };
@@ -901,7 +957,7 @@ __rsfx_tuples!(() (A 0) (A 0, B 1) (A 0, B 1, C 2) (A 0, B 1, C 2, D 3) (A 0, B 
 
 /// A generated function argument: it returns the same value for the same arguments, as far as
 /// their `Debug` output distinguishes them.
-struct __RsfxFn<R> {
+pub(crate) struct __RsfxFn<R> {
     /// `None`: it is a constant function.
     seed: Option<u64>,
     /// The value it returns if none can be generated from the arguments.
@@ -910,7 +966,7 @@ struct __RsfxFn<R> {
 }
 
 impl<R: __RsfxGen> __RsfxFn<R> {
-    fn call(&self, keys: &[String]) -> R {
+    pub(crate) fn call(&self, keys: &[String]) -> R {
         let other = self.seed.and_then(|seed| {
             let mut hash = seed;
             for byte in keys.iter().flat_map(|key| key.bytes().chain([0xff])) {
@@ -921,7 +977,7 @@ impl<R: __RsfxGen> __RsfxFn<R> {
             inputs.depth = 2;
             R::build(&R::sample(&mut inputs, 9)?)
         });
-        other.or_else(|| R::build(&self.fallback)).unwrap_or_else(|| unreachable!("this value was constructed before"))
+        other.or_else(|| R::build(&self.fallback)).unwrap_or_else(|| ::std::unreachable!("this value was constructed before"))
     }
 }
 
@@ -934,8 +990,8 @@ impl<R: __RsfxGen> __RsfxGen for __RsfxFn<R> {
     }
     fn shrink(tree: &__RsfxTree) -> Vec<__RsfxTree> {
         match tree.seq() {
-            [value] => R::shrink(value).into_iter().map(|value| __RsfxTree::Seq(vec![value])).collect(),
-            [value, _] => vec![__RsfxTree::Seq(vec![value.clone()])],
+            [value] => R::shrink(value).into_iter().map(|value| __RsfxTree::Seq(::std::vec![value])).collect(),
+            [value, _] => ::std::vec![__RsfxTree::Seq(::std::vec![value.clone()])],
             _ => Vec::new(),
         }
     }
@@ -950,94 +1006,101 @@ impl<R: __RsfxGen> __RsfxGen for __RsfxFn<R> {
     }
     fn show(tree: &__RsfxTree) -> String {
         match tree.seq() {
-            [value] => format!("|..| {}", R::show(value)),
+            [value] => ::std::format!("|..| {}", R::show(value)),
             _ => "|..| /* a different value for other arguments */".to_string(),
         }
     }
 }
 
 /// The key that distinguishes an argument of a generated function: its `Debug` output, if any.
-struct __RsfxKey<'a, T: ?Sized>(&'a T);
-trait __RsfxDebugKey { fn key(&self) -> String; }
+pub(crate) struct __RsfxKey<'a, T: ?Sized>(pub(crate) &'a T);
+pub(crate) trait __RsfxDebugKey { fn key(&self) -> String; }
 impl<T: ?Sized + std::fmt::Debug> __RsfxDebugKey for &__RsfxKey<'_, T> {
-    fn key(&self) -> String { format!("{:?}", self.0) }
+    fn key(&self) -> String { ::std::format!("{:?}", self.0) }
 }
-trait __RsfxPlainKey { fn key(&self) -> String; }
+pub(crate) trait __RsfxPlainKey { fn key(&self) -> String; }
 impl<T: ?Sized> __RsfxPlainKey for __RsfxKey<'_, T> {
     fn key(&self) -> String { String::new() }
 }
 
 /// A `#[mock]` type of the program that serves as the handler of an effect: `T` is the effect.
-struct __RsfxMock {
+pub(crate) struct __RsfxMock {
     id: usize,
-    arg: __RsfxArg,
+    pub(crate) arg: __RsfxArg,
     /// `fn(&__RsfxTree) -> Option<Box<T>>`
     build: Box<dyn std::any::Any + Send + Sync>,
 }
 
 static __RSFX_MOCKS: std::sync::OnceLock<Vec<__RsfxMock>> = std::sync::OnceLock::new();
 
-fn __rsfx_mocked<T: ?Sized + 'static>(id: usize, arg: __RsfxArg, build: fn(&__RsfxTree) -> Option<Box<T>>) -> __RsfxMock {
+pub(crate) fn __rsfx_mocked<T: ?Sized + 'static>(id: usize, arg: __RsfxArg, build: fn(&__RsfxTree) -> Option<Box<T>>) -> __RsfxMock {
     __RsfxMock { id, arg, build: Box::new(build) }
 }
 
 /// `None` if `#[cfg]` excludes it.
-fn __rsfx_mock(id: usize) -> Option<&'static __RsfxMock> {
+pub(crate) fn __rsfx_mock(id: usize) -> Option<&'static __RsfxMock> {
     __RSFX_MOCKS.get()?.iter().find(|mock| mock.id == id)
 }
 
-fn __rsfx_mock_value<T: ?Sized + 'static>(id: usize, tree: &__RsfxTree) -> Option<Box<T>> {
+/// What a runner returns if `#[cfg]` excludes a mock that it needs.
+pub(crate) fn __rsfx_no_mock() -> __RsfxRan {
+    Err("its mock is excluded by `#[cfg]`".to_string())
+}
+
+pub(crate) fn __rsfx_mock_value<T: ?Sized + 'static>(id: usize, tree: &__RsfxTree) -> Option<Box<T>> {
     let build = __rsfx_mock(id)?.build.downcast_ref::<fn(&__RsfxTree) -> Option<Box<T>>>()?;
     build(tree)
 }
 
 /// An argument of a tested property.
 #[derive(Clone, Copy)]
-struct __RsfxArg {
+pub(crate) struct __RsfxArg {
     name: &'static str,
+    /// The name of its type, however the program writes it.
     ty: &'static str,
     sample: fn(&mut __RsfxInputs<'_>, usize) -> Option<__RsfxTree>,
     shrink: __RsfxShrink,
     show: fn(&__RsfxTree) -> String,
 }
 
-fn __rsfx_arg<T: __RsfxGen>(name: &'static str, ty: &'static str) -> __RsfxArg {
-    __RsfxArg { name, ty, sample: T::sample, shrink: T::shrink, show: T::show }
+/// `T` is the type of the argument; arguments of the same `T` may be shrunk together.
+pub(crate) fn __rsfx_arg<T: __RsfxGen>(name: &'static str) -> __RsfxArg {
+    __RsfxArg { name, ty: std::any::type_name::<T>(), sample: T::sample, shrink: T::shrink, show: T::show }
 }
 
 /// A property to test, and how to test it.
-struct __RsfxProperty<'a> {
-    name: &'a str,
-    cases: usize,
-    seed: u64,
-    ints: &'a [i128],
-    wide_ints: &'a [u128],
-    floats: &'a [f64],
+pub(crate) struct __RsfxProperty<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) cases: usize,
+    pub(crate) seed: u64,
+    pub(crate) ints: &'a [i128],
+    pub(crate) wide_ints: &'a [u128],
+    pub(crate) floats: &'a [f64],
     /// Its `requires` clauses, as written.
-    requires: &'a str,
+    pub(crate) requires: &'a str,
     /// Whether it is a `#[property]`.
-    is_property: bool,
-    kind: __RsfxKind,
-    args: &'a [__RsfxArg],
-    satisfies_requires: &'a dyn Fn(&[__RsfxTree]) -> bool,
+    pub(crate) is_property: bool,
+    pub(crate) kind: __RsfxKind,
+    pub(crate) args: &'a [__RsfxArg],
+    pub(crate) satisfies_requires: &'a dyn Fn(&[__RsfxTree]) -> bool,
     /// The coverage sites in it, each with its line and its predecessor.
-    sites: &'a [(&'static str, usize, Option<&'static str>)],
-    covers: &'a [__RsfxCover],
+    pub(crate) sites: &'a [(&'static str, usize, Option<&'static str>)],
+    pub(crate) covers: &'a [__RsfxCover],
     /// `None`: the property discards these inputs.
-    check: &'a dyn Fn(u64, &[__RsfxTree]) -> Option<bool>,
+    pub(crate) check: &'a dyn Fn(u64, &[__RsfxTree]) -> Option<bool>,
 }
 
 /// A `covers` condition, which at least one case has to meet.
-struct __RsfxCover {
-    id: &'static str,
+pub(crate) struct __RsfxCover {
+    pub(crate) id: &'static str,
     /// The clause as written, with the `covers` keyword and without it.
-    clause: &'static str,
-    expr: &'static str,
-    line: usize,
+    pub(crate) clause: &'static str,
+    pub(crate) expr: &'static str,
+    pub(crate) line: usize,
 }
 
 /// Evaluates a `covers` condition when the function returns.
-fn __rsfx_cover(id: &'static str, condition: impl FnOnce() -> bool) {
+pub(crate) fn __rsfx_cover(id: &'static str, condition: impl FnOnce() -> bool) {
     // The condition may call a function with its own `covers`: hold no borrow while it runs.
     let seen = __rsfx_caught(condition);
     __RSFX_COVERED.with(|covered| {
@@ -1056,14 +1119,14 @@ type __RsfxCovered = std::collections::BTreeMap<&'static str, (usize, usize)>;
 
 /// The note appended to a `covers` that panicked.
 fn __rsfx_panic_note(cases: usize) -> String {
-    if cases == 0 { String::new() } else { format!(" (it panicked in {cases})") }
+    if cases == 0 { String::new() } else { ::std::format!(" (it panicked in {cases})") }
 }
 
 /// Lists the `covers` that no case met; empty if every one was met.
 fn __rsfx_uncovered(property: &__RsfxProperty<'_>, covered: &__RsfxCovered) -> String {
     let of = |cover: &__RsfxCover| covered.get(cover.id).copied().unwrap_or((0, 0));
     let never = property.covers.iter().filter(|cover| of(cover).0 == 0);
-    let never = never.map(|cover| format!("`{}` (line {}){}", cover.clause, cover.line, __rsfx_panic_note(of(cover).1)));
+    let never = never.map(|cover| ::std::format!("`{}` (line {}){}", cover.clause, cover.line, __rsfx_panic_note(of(cover).1)));
     never.collect::<Vec<_>>().join(", ")
 }
 
@@ -1073,18 +1136,18 @@ fn __rsfx_covered(property: &__RsfxProperty<'_>, covered: &__RsfxCovered) -> Str
     let counts = property.covers.iter().enumerate().map(|(at, cover)| {
         let (met, panics) = covered.get(cover.id).copied().unwrap_or((0, 0));
         let unit = if at == 0 { " cases" } else { "" };
-        format!("`{}` in {met}{unit}{}", cover.expr, __rsfx_panic_note(panics))
+        ::std::format!("`{}` in {met}{unit}{}", cover.expr, __rsfx_panic_note(panics))
     });
-    format!("; covered {}", counts.collect::<Vec<_>>().join(", "))
+    ::std::format!("; covered {}", counts.collect::<Vec<_>>().join(", "))
 }
 
-fn __rsfx_hit(site: &'static str) {
+pub(crate) fn __rsfx_hit(site: &'static str) {
     __RSFX_HIT.with(|hit| hit.borrow_mut().insert(site));
 }
 
 /// Records whether a function that returns `Result` or `Option` succeeded: `failure` is `Err` or
 /// `None`.
-fn __rsfx_outcome(is_success: bool, failure: &'static str) {
+pub(crate) fn __rsfx_outcome(is_success: bool, failure: &'static str) {
     __RSFX_OUTCOME.with(|outcome| outcome.set((!is_success).then_some(failure)));
 }
 
@@ -1097,7 +1160,7 @@ fn __rsfx_unreached(property: &__RsfxProperty<'_>, hits: &std::collections::BTre
         let before = predecessor.map_or(all, of);
         match of(site) {
             0 if before > 0 => never.push(line.to_string()),
-            some if some > 0 && some * 100 < all && before * 100 >= all => rarely.push(format!("{line} ({some} {})", if some == 1 { "case" } else { "cases" })),
+            some if some > 0 && some * 100 < all && before * 100 >= all => rarely.push(::std::format!("{line} ({some} {})", if some == 1 { "case" } else { "cases" })),
             _ => {}
         }
     }
@@ -1105,17 +1168,17 @@ fn __rsfx_unreached(property: &__RsfxProperty<'_>, hits: &std::collections::BTre
     let mut report = String::new();
     if !never.is_empty() {
         let (noun, verb) = lines(&never);
-        report.push_str(&format!("; {noun} {} {verb} not covered by any case", never.join(", ")));
+        report.push_str(&::std::format!("; {noun} {} {verb} not covered by any case", never.join(", ")));
     }
     if !rarely.is_empty() {
         let (noun, _) = lines(&rarely);
-        report.push_str(&format!("; covered by few cases: {noun} {}", rarely.join(", ")));
+        report.push_str(&::std::format!("; covered by few cases: {noun} {}", rarely.join(", ")));
     }
     report
 }
 
 /// Tests a property: `Ok(true)` if it passed on every case; `Err` with why it is skipped.
-fn __rsfx_test(property: &__RsfxProperty<'_>) -> Result<bool, String> {
+pub(crate) fn __rsfx_test(property: &__RsfxProperty<'_>) -> __RsfxRan {
     let &__RsfxProperty { name, cases, seed, .. } = property;
     // Clear the state that another property left on this thread.
     __RSFX_TEXT_FORMATS.with(|formats| formats.borrow_mut().clear());
@@ -1165,9 +1228,9 @@ fn __rsfx_test(property: &__RsfxProperty<'_>) -> Result<bool, String> {
         __rsfx_shrink(property, case, &mut trees);
         // Run it again to record the panic message of the minimal counterexample.
         (property.check)(case, &trees);
-        let shown = property.args.iter().zip(&trees).map(|(arg, tree)| format!("{}={}", arg.name, (arg.show)(tree)));
+        let shown = property.args.iter().zip(&trees).map(|(arg, tree)| ::std::format!("{}={}", arg.name, (arg.show)(tree)));
         let shown = shown.collect::<Vec<_>>().join(", ");
-        __rsfx_report(true, format!("FAILED {name} (seed={case}, minimal counterexample: {shown}): {}", __rsfx_panic_message()));
+        __rsfx_report(true, ::std::format!("FAILED {name} (seed={case}, minimal counterexample: {shown}): {}", __rsfx_panic_message()));
         return Ok(false);
     }
     // A property without a single checked case did not pass.
@@ -1175,20 +1238,20 @@ fn __rsfx_test(property: &__RsfxProperty<'_>) -> Result<bool, String> {
         let reason = if cases == 0 {
             "0 cases were requested".to_string()
         } else if generated == 0 && !failed_call.is_empty() {
-            format!("every {failed_call} failed on the generated inputs")
+            ::std::format!("every {failed_call} failed on the generated inputs")
         } else if discarded > 0 {
-            format!("the property discarded all {discarded} inputs it was called with (it returned `None`)")
+            ::std::format!("the property discarded all {discarded} inputs it was called with (it returned `None`)")
         } else {
-            format!("no generated input satisfies its `requires` ({})", property.requires)
+            ::std::format!("no generated input satisfies its `requires` ({})", property.requires)
         };
         // Without `#[property]` and `covers`, it is only skipped.
         if !property.is_property && property.covers.is_empty() { return Err(reason); }
-        __rsfx_report(true, format!("NOT TESTED {name}: {reason}"));
+        __rsfx_report(true, ::std::format!("NOT TESTED {name}: {reason}"));
         return Ok(false);
     }
     let mut unreached = __rsfx_unreached(property, &hits, passed + discarded);
     if failures.0 == passed {
-        unreached.push_str(&format!("; it returned `{}` in every case", failures.1));
+        unreached.push_str(&::std::format!("; it returned `{}` in every case", failures.1));
     }
     let (label, smoke_note) = match property.kind {
         __RsfxKind::Verified => ("PASS", ""),
@@ -1196,17 +1259,17 @@ fn __rsfx_test(property: &__RsfxProperty<'_>) -> Result<bool, String> {
     };
     let ran = if passed < cases {
         let what = if discarded > 0 { "were not discarded" } else { "satisfied its `requires`" };
-        format!("only {passed} of {cases} cases {what}, base_seed={seed}")
+        ::std::format!("only {passed} of {cases} cases {what}, base_seed={seed}")
     } else {
-        format!("{passed} cases, base_seed={seed}")
+        ::std::format!("{passed} cases, base_seed={seed}")
     };
     let uncovered = __rsfx_uncovered(property, &covered);
     if !uncovered.is_empty() {
-        __rsfx_report(true, format!("UNCOVERED {name} ({ran}): no case met {uncovered}{unreached}"));
+        __rsfx_report(true, ::std::format!("UNCOVERED {name} ({ran}): no case met {uncovered}{unreached}"));
         return Ok(false);
     }
     let covered = __rsfx_covered(property, &covered);
-    __rsfx_report(false, format!("{label} {name} ({ran}{smoke_note}){unreached}{covered}"));
+    __rsfx_report(false, ::std::format!("{label} {name} ({ran}{smoke_note}){unreached}{covered}"));
     Ok(true)
 }
 
@@ -1214,9 +1277,9 @@ fn __rsfx_test(property: &__RsfxProperty<'_>) -> Result<bool, String> {
 /// then pairs of equal arguments of the same type together.
 fn __rsfx_shrink(property: &__RsfxProperty<'_>, case: u64, trees: &mut Vec<__RsfxTree>) {
     let args = property.args;
-    let mut sets: Vec<Vec<usize>> = (0..args.len()).map(|at| vec![at]).collect();
+    let mut sets: Vec<Vec<usize>> = (0..args.len()).map(|at| ::std::vec![at]).collect();
     for one in 0..args.len() {
-        sets.extend((one + 1..args.len()).filter(|other| args[*other].ty == args[one].ty).map(|other| vec![one, other]));
+        sets.extend((one + 1..args.len()).filter(|other| args[*other].ty == args[one].ty).map(|other| ::std::vec![one, other]));
     }
     // The budget for candidates, counted by their total size.
     let mut budget = 1_000_000usize;

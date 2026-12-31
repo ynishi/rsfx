@@ -164,7 +164,9 @@ fn check_fn(
         Some(hits) if hits.is_empty() => Some("body contains no error-swallowing pattern"),
         Some(_) => None,
     };
-    if opt_out::check(func, file, &ALLOW_SWALLOW, unneeded, diagnostics) == OptOut::Exempt {
+    let (name, attrs) = (&func.name, &func.attrs);
+    let opt_out = opt_out::check(name, attrs, file, &ALLOW_SWALLOW, unneeded, diagnostics);
+    if opt_out == OptOut::Exempt {
         return;
     }
 

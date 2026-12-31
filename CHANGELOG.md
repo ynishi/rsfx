@@ -89,6 +89,8 @@ and this project adheres to
 - An argument of a macro call in a body or in a contract is no longer checked if the macro drops it, passes it to `stringify!`, or puts it under a `#[cfg(..)]` that does not hold, nor for what a name in it means outside the macro if it means something else in the expansion. Such an argument was rejected for an effect (`E0101`, `E0107`, `E0204`), a grade (`E0301`), an allocation (`E0404`), or a `return`, `?` or `.await` while a `#[linear]` value is held (`E0201`, `E0203`) (#100).
 - What a macro argument computes from a name that is a variable or an item of the macro now has the type that it has in the expansion: with `let $x = 5u32; $e`, the `x` of `m!(t, { let x = t; x + 1 })` is no longer a `#[linear]` value that is not consumed (`E0201`) because the `t` outside the macro is one. If that of the macro is linear, the message names its type (#100).
 - A call with a capability in the arguments of `stringify!`, or of a macro that drops it, is no longer rewritten: `stringify!(put(1))` was the text `put(1, &*__eff_Store)` (#100).
+- `#[no_contract]` on a trait method without a body, or on a function of an `extern` block, no longer fails with an error of `rustc`. It is not needed there, so it is `W0402`, and `E0407` if it is malformed or gives no reason (#110).
+- `rsfx test` now works in a module that declares or imports a name of the standard library, such as `type Result<T> = ..` or an `Option` of its own. The checks of a contract no longer use an `assert!` that the program defines (#110).
 
 ## [0.3.0] - 2026-12-29
 

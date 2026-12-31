@@ -2,15 +2,19 @@
 //!
 //! [`TypeDecls::of`] reads the program of one configuration with its macro calls expanded. A type
 //! or an alias in a `mod` that a macro expands to is collected, and its `has_place` tells it apart.
+//!
+//! [`TypeDecls::head`] resolves a type as written in a module to one of them, or to an `Option` or a
+//! `Result`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 use quote::ToTokens;
 
 use crate::domain::ast::{Item, Program};
 use crate::domain::cfg::Pred;
 use crate::domain::macros::Configured;
-use crate::domain::symbols::submodule;
+use crate::domain::symbols::{MAX_STEPS, Symbols, names_of, submodule};
 
 /// A type by its module and name.
 pub type Key = (String, String);
@@ -150,6 +154,149 @@ impl TypeDecls {
             self.aliases.entry(key).or_insert(alias);
         }
     }
+
+    /// Whether the type, as written in `module`, is a struct or an enum of the program, also
+    /// through a `use` or a `type`.
+    pub fn is_own(&self, ty: &syn::Type, module: &str, symbols: &Symbols) -> bool {
+        let whole = Scoped {
+            ty,
+            module: module.to_string(),
+            args: Rc::default(),
+            in_signature: true,
+        };
+        matches!(self.head(symbols, whole, None, 0), Head::Own(..))
+    }
+
+    /// Resolves the type after `steps` other steps, up to [`MAX_STEPS`]. `written` is the same type
+    /// as the signature writes it, if one of these steps found it there.
+    pub fn head<'t>(
+        &'t self,
+        symbols: &Symbols,
+        of: Scoped<'t>,
+        written: Option<&'t syn::Type>,
+        steps: usize,
+    ) -> Head<'t> {
+        let written = if of.in_signature {
+            Some(of.ty)
+        } else {
+            written
+        };
+        let path = match of.ty {
+            syn::Type::Paren(inner) => {
+                let inner = Scoped {
+                    ty: &inner.elem,
+                    ..of
+                };
+                return self.head(symbols, inner, written, steps);
+            }
+            syn::Type::Group(inner) => {
+                let inner = Scoped {
+                    ty: &inner.elem,
+                    ..of
+                };
+                return self.head(symbols, inner, written, steps);
+            }
+            syn::Type::Path(path) if path.qself.is_none() && steps <= MAX_STEPS => &path.path,
+            _ => return Head::Other,
+        };
+        if let Some(name) = path.get_ident()
+            && let Some(arg) = of.args.get(&name.to_string())
+        {
+            return self.head(symbols, arg.clone(), written, steps + 1);
+        }
+        let given: Vec<&syn::GenericArgument> = path
+            .segments
+            .last()
+            .map(|last| arguments_of(last).filter(|arg| !is_lifetime_arg(arg)))
+            .into_iter()
+            .flatten()
+            .collect();
+        let scoped = |arg: &'t syn::GenericArgument| match arg {
+            syn::GenericArgument::Type(ty) => Some(Scoped { ty, ..of.clone() }),
+            _ => None,
+        };
+        let names = names_of(path);
+        // `::std::option::Option` starts at a crate, also in a module with a `mod std`.
+        let found = match path.leading_colon {
+            Some(_) => Vec::new(),
+            None => symbols.expand_to_alias(&names, &of.module),
+        };
+        for one in &found {
+            let [name] = one.path.as_slice() else {
+                continue;
+            };
+            let key = (one.module.clone(), name.clone());
+            if self.types.contains_key(&key) {
+                return Head::Own(key, written);
+            }
+            let Some(alias) = self.aliases.get(&key) else {
+                continue;
+            };
+            let mut args: HashMap<String, Scoped<'t>> = HashMap::new();
+            let params = alias.params.iter().filter(|name| !name.starts_with('\''));
+            for (at, param) in params.enumerate() {
+                let arg = match given.get(at) {
+                    Some(arg) => scoped(arg),
+                    // A default may refer to the parameters before it.
+                    None => alias.defaults.get(param).map(|ty| Scoped {
+                        ty,
+                        module: key.0.clone(),
+                        args: Rc::new(args.clone()),
+                        in_signature: false,
+                    }),
+                };
+                args.extend(arg.map(|arg| (param.clone(), arg)));
+            }
+            let target = Scoped {
+                ty: &alias.ty,
+                module: key.0,
+                args: Rc::new(args),
+                in_signature: false,
+            };
+            return self.head(symbols, target, written, steps + 1);
+        }
+        // A type of another crate is known by its name only: `anyhow::Result<T>` is a `Result`.
+        let last = found.first().map_or(&names, |found| &found.path).last();
+        let value = given.first().and_then(|arg| scoped(arg));
+        match (last.map(String::as_str), value) {
+            (Some("Option"), Some(value)) => Head::Option(value),
+            (Some("Result"), Some(value)) => Head::Result(value),
+            _ => Head::Other,
+        }
+    }
+}
+
+/// A type as written in a module.
+#[derive(Clone)]
+pub struct Scoped<'t> {
+    pub ty: &'t syn::Type,
+    pub module: String,
+    /// The types that the parameters of the enclosing `type` stand for.
+    pub args: Rc<HashMap<String, Scoped<'t>>>,
+    /// The signature of the function contains it, and not a `type`.
+    pub in_signature: bool,
+}
+
+/// A type with every alias at its head resolved.
+pub enum Head<'t> {
+    /// A type of the program, and the same type as the signature writes it, if it does.
+    Own(Key, Option<&'t syn::Type>),
+    Option(Scoped<'t>),
+    Result(Scoped<'t>),
+    Other,
+}
+
+/// The generic arguments of a segment of a path.
+pub fn arguments_of(segment: &syn::PathSegment) -> impl Iterator<Item = &syn::GenericArgument> {
+    let args = match &segment.arguments {
+        syn::PathArguments::AngleBracketed(args) => Some(&args.args),
+        _ => None,
+    };
+    args.into_iter().flatten()
+}
+
+pub fn is_lifetime_arg(arg: &syn::GenericArgument) -> bool {
+    matches!(arg, syn::GenericArgument::Lifetime(_))
 }
 
 /// The submodule `name` of a module written in the source, if it is written there, too.

@@ -20,7 +20,7 @@ fn step(&mut self, more: u32) -> u32 {
     })();
     #[cfg(debug_assertions)]
     { 
-    assert!(self.at == __rsfx_old_0 + more, "{}", "rsfx ensures failed: self.at == old(self.at) + more");
+    ::core::assert!(self.at == __rsfx_old_0 + more, "{}", "rsfx ensures failed: self.at == old(self.at) + more");
     }
     result
 }

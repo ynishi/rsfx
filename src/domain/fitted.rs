@@ -203,7 +203,7 @@ pub fn type_for(bounds: &[syn::TypeParamBound]) -> Result<syn::Type, String> {
             ("AsRef", Some(syn::GenericArgument::Type(syn::Type::Path(ty))))
                 if ty.path.is_ident("str") =>
             {
-                syn::parse_quote!(String)
+                syn::parse_quote!(::std::string::String)
             }
             ("IntoIterator", Some(syn::GenericArgument::AssocType(item)))
                 if item.ident == "Item" =>
@@ -221,9 +221,9 @@ pub fn type_for(bounds: &[syn::TypeParamBound]) -> Result<syn::Type, String> {
     let is_text = (asks("Display") || asks("ToString")) && !asks("Copy");
     Ok(only.unwrap_or_else(|| {
         if is_text {
-            syn::parse_quote!(String)
+            syn::parse_quote!(::std::string::String)
         } else {
-            syn::parse_quote!(u64)
+            syn::parse_quote!(::core::primitive::u64)
         }
     }))
 }

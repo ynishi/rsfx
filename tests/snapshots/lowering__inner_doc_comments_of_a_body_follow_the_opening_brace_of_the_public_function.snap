@@ -12,7 +12,7 @@ pub fn plain() -> u8 {
 
 pub fn asked(n: u8) -> u8 {
 //! Asked.
-    assert!(n > 0, "{}", "rsfx requires failed: n > 0");
+    ::core::assert!(n > 0, "{}", "rsfx requires failed: n > 0");
               
     n
 }
@@ -23,7 +23,7 @@ pub fn promised(n: u8) -> u8 {
     let result = __rsfx_body_promised(n);
     #[cfg(debug_assertions)]
     { 
-    assert!(result >= n, "{}", "rsfx ensures failed: result >= n");
+    ::core::assert!(result >= n, "{}", "rsfx ensures failed: result >= n");
     }
     result
 }
@@ -45,7 +45,7 @@ pub fn __rsfx_checked_known() -> u8 {
     let result = known();
     #[cfg(debug_assertions)]
     { 
-    assert!(result == 1, "{}", "rsfx ensures failed: result == 1");
+    ::core::assert!(result == 1, "{}", "rsfx ensures failed: result == 1");
     }
     result
 }

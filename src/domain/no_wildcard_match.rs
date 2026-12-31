@@ -145,7 +145,10 @@ fn check_fn(
         }
         Some(_) => None,
     };
-    if opt_out::check(func, file, &ALLOW_WILDCARD_MATCH, unneeded, diagnostics) == OptOut::Exempt {
+    let (name, attrs) = (&func.name, &func.attrs);
+    let rule = &ALLOW_WILDCARD_MATCH;
+    let opt_out = opt_out::check(name, attrs, file, rule, unneeded, diagnostics);
+    if opt_out == OptOut::Exempt {
         return;
     }
 

@@ -3,7 +3,7 @@
 //! the constructors, fields, and methods that other code may use, so that it never tests a value
 //! that the program itself could not construct.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use quote::ToTokens;
 
@@ -61,7 +61,9 @@ pub struct ParamGen {
 }
 
 impl ParamGen {
-    pub fn of(ty: &syn::Type) -> Self {
+    /// `is_own` tells whether a type of the signature is a struct or an enum of the program
+    /// ([`OwnTypes::is_own`]).
+    pub fn of(ty: &syn::Type, is_own: &dyn Fn(&syn::Type) -> bool) -> Self {
         let value = |generated: syn::Type| Self {
             binding_ty: generated.to_token_stream().to_string(),
             generated,
@@ -76,7 +78,8 @@ impl ParamGen {
             syn::Type::Reference(reference) => (&*reference.elem, PassBy::Ref),
             _ => (ty, PassBy::Value),
         };
-        if let Some((generated, arity, binding_ty, fn_return)) = function(referent, pass_by) {
+        if let Some((generated, arity, binding_ty, fn_return)) = function(referent, pass_by, is_own)
+        {
             return Self {
                 generated,
                 pass_by,
@@ -86,8 +89,8 @@ impl ParamGen {
             };
         }
         match ty {
-            syn::Type::Paren(inner) => Self::of(&inner.elem),
-            syn::Type::Group(inner) => Self::of(&inner.elem),
+            syn::Type::Paren(inner) => Self::of(&inner.elem, is_own),
+            syn::Type::Group(inner) => Self::of(&inner.elem, is_own),
             syn::Type::Reference(reference) if !is_static(reference) => {
                 let mut binding_ty = reference.clone();
                 binding_ty.lifetime = None;
@@ -98,11 +101,11 @@ impl ParamGen {
                             syn::parse_quote!(::std::vec::Vec<#of>)
                         }
                         syn::Type::Path(path) if path.path.is_ident("str") => {
-                            syn::parse_quote!(String)
+                            syn::parse_quote!(::std::string::String)
                         }
                         // Generate the concrete type that replaces the `impl Trait`.
                         of @ syn::Type::ImplTrait(_) => {
-                            let of = Self::of(of);
+                            let of = Self::of(of, is_own);
                             *binding_ty.elem = of.generated.clone();
                             of.generated
                         }
@@ -134,7 +137,7 @@ impl ParamGen {
                 let args: Vec<String> = (0..arity).map(|at| format!("__rsfx_a{at}")).collect();
                 let keys: String = args
                     .iter()
-                    .map(|arg| format!("(&&crate::__RsfxKey(&{arg})).key(), "))
+                    .map(|arg| format!("(&&crate::__rsfx::__RsfxKey(&{arg})).key(), "))
                     .collect();
                 let call = format!("{name}.call(&[{keys}])");
                 let body = match self.fn_return {
@@ -151,7 +154,7 @@ impl ParamGen {
                     }
                 };
                 format!(
-                    "(|{}| {{ use crate::{{__RsfxPlainKey, __RsfxDebugKey}}; {body} }})",
+                    "(|{}| {{ use crate::__rsfx::{{__RsfxPlainKey, __RsfxDebugKey}}; {body} }})",
                     args.join(", ")
                 )
             }
@@ -177,9 +180,13 @@ impl ParamGen {
 
 /// For `impl Fn(A) -> R` or `dyn Fn(A) -> R`, returns the type to generate, the number of
 /// parameters, the type of a reference to it, and how to adapt its return value.
-fn function(ty: &syn::Type, pass_by: PassBy) -> Option<(syn::Type, usize, String, FnReturn)> {
+fn function(
+    ty: &syn::Type,
+    pass_by: PassBy,
+    is_own: &dyn Fn(&syn::Type) -> bool,
+) -> Option<(syn::Type, usize, String, FnReturn)> {
     let bounds = match ty {
-        syn::Type::Paren(inner) => return function(&inner.elem, pass_by),
+        syn::Type::Paren(inner) => return function(&inner.elem, pass_by, is_own),
         syn::Type::ImplTrait(ty) => &ty.bounds,
         syn::Type::TraitObject(ty) => &ty.bounds,
         _ => return None,
@@ -205,15 +212,15 @@ fn function(ty: &syn::Type, pass_by: PassBy) -> Option<(syn::Type, usize, String
         syn::ReturnType::Default => syn::parse_quote!(()),
         syn::ReturnType::Type(_, ty) => (**ty).clone(),
     };
-    let (generated_output, fn_return, binding_output) = adapt_fn_return(&output);
+    let (generated_output, fn_return, binding_output) = adapt_fn_return(&output, is_own);
     let inputs = &of.inputs;
     let binding_ty = match pass_by {
-        PassBy::Ref => quote::quote!(&dyn Fn(#inputs) -> #binding_output),
-        _ => quote::quote!(&mut dyn FnMut(#inputs) -> #binding_output),
+        PassBy::Ref => quote::quote!(&dyn ::core::ops::Fn(#inputs) -> #binding_output),
+        _ => quote::quote!(&mut dyn ::core::ops::FnMut(#inputs) -> #binding_output),
     }
     .to_string();
     Some((
-        syn::parse_quote!(crate::__RsfxFn<#generated_output>),
+        syn::parse_quote!(crate::__rsfx::__RsfxFn<#generated_output>),
         of.inputs.len(),
         binding_ty,
         fn_return,
@@ -221,14 +228,18 @@ fn function(ty: &syn::Type, pass_by: PassBy) -> Option<(syn::Type, usize, String
 }
 
 /// Adapt reference-returning and single-type-parameter `Result<T>` alias return types for `__RsfxFn`.
-fn adapt_fn_return(ty: &syn::Type) -> (syn::Type, FnReturn, syn::Type) {
+/// A `Result<T>` that is a type of the program is generated as it is.
+fn adapt_fn_return(
+    ty: &syn::Type,
+    is_own: &dyn Fn(&syn::Type) -> bool,
+) -> (syn::Type, FnReturn, syn::Type) {
     match ty {
-        syn::Type::Paren(inner) => adapt_fn_return(&inner.elem),
-        syn::Type::Group(inner) => adapt_fn_return(&inner.elem),
+        syn::Type::Paren(inner) => adapt_fn_return(&inner.elem, is_own),
+        syn::Type::Group(inner) => adapt_fn_return(&inner.elem, is_own),
         syn::Type::Reference(reference) if reference.mutability.is_none() => match &*reference.elem
         {
             syn::Type::Path(path) if path.path.is_ident("str") => (
-                syn::parse_quote!(String),
+                syn::parse_quote!(::std::string::String),
                 FnReturn::LeakStr,
                 syn::parse_quote!(&'static str),
             ),
@@ -250,6 +261,7 @@ fn adapt_fn_return(ty: &syn::Type) -> (syn::Type, FnReturn, syn::Type) {
             if let Some(last) = path.path.segments.last()
                 && last.ident == "Result"
                 && let syn::PathArguments::AngleBracketed(args) = &last.arguments
+                && !is_own(ty)
             {
                 let type_args: Vec<&syn::Type> = args
                     .args
@@ -330,23 +342,19 @@ struct Needs {
 
 pub struct OwnTypes<'a> {
     symbols: &'a Symbols,
+    decls: TypeDecls,
     types: BTreeMap<Key, OwnType>,
-    aliases: HashMap<Key, syn::Type>,
     /// The depth of each type: 0 for a type that needs no other type of the program.
     ranks: BTreeMap<Key, usize>,
 }
 
 impl<'a> OwnTypes<'a> {
     pub fn of(configured: &Configured<'_>, symbols: &'a Symbols) -> Self {
-        let mut own = Self {
-            symbols,
-            types: BTreeMap::new(),
-            aliases: HashMap::new(),
-            ranks: BTreeMap::new(),
-        };
         let decls = TypeDecls::of(configured);
+        let mut types = BTreeMap::new();
         let mut found = Found {
             decls: &decls,
+            symbols,
             constructors: BTreeMap::new(),
             methods: Vec::new(),
         };
@@ -361,25 +369,31 @@ impl<'a> OwnTypes<'a> {
             if ty.has_place || generator.is_some() {
                 let constructors = found.constructors.get(key);
                 let constructors = constructors.map_or(&[][..], Vec::as_slice);
-                own.types
-                    .insert(key.clone(), ty.read(key, constructors, generator));
+                let is_own = |ty: &syn::Type, module: &str| decls.is_own(ty, module, symbols);
+                types.insert(key.clone(), ty.read(key, constructors, generator, &is_own));
             }
         }
         for key in &decls.duplicates {
             if decls.types[key].has_place {
                 let reason = "it has more than one definition".to_string();
                 let none = OwnType::none(String::new(), key.clone(), Some(reason));
-                own.types.insert(key.clone(), none);
+                types.insert(key.clone(), none);
             }
         }
-        own.aliases = decls
-            .aliases
-            .into_iter()
-            .filter(|(_, alias)| alias.has_place && alias.params.is_empty())
-            .map(|(key, alias)| (key, alias.ty))
-            .collect();
+        let mut own = Self {
+            symbols,
+            decls,
+            types,
+            ranks: BTreeMap::new(),
+        };
         own.settle();
         own
+    }
+
+    /// Whether the type, as written in `module`, is a struct or an enum of the program, whatever
+    /// its name ([`TypeDecls::is_own`]).
+    pub fn is_own(&self, ty: &syn::Type, module: &str) -> bool {
+        self.decls.is_own(ty, module, self.symbols)
     }
 
     /// Keeps the constructors whose recursion terminates.
@@ -531,7 +545,7 @@ impl<'a> OwnTypes<'a> {
                     args.iter()
                         .try_for_each(|arg| self.needs(arg, at, optional, depth, all))
                 };
-                if names == ["crate", "__RsfxFn"] {
+                if names == ["crate", "__rsfx", "__RsfxFn"] {
                     // A generated function always has at least one return value.
                     return args
                         .iter()
@@ -546,7 +560,11 @@ impl<'a> OwnTypes<'a> {
                 } else {
                     names
                 };
-                let found = self.symbols.expand_to_alias(&names, &at.0);
+                // `::std::string::String` starts at a crate, also in a module with a `mod std`.
+                let found = match path.path.leading_colon {
+                    Some(_) => Vec::new(),
+                    None => self.symbols.expand_to_alias(&names, &at.0),
+                };
                 for found in &found {
                     let [name] = found.path.as_slice() else {
                         continue;
@@ -555,25 +573,25 @@ impl<'a> OwnTypes<'a> {
                     if self.types.contains_key(&key) {
                         return need(key);
                     }
-                    if let Some(target) = self.aliases.get(&key).filter(|_| depth < MOST_ALIASES) {
+                    let alias = self.decls.aliases.get(&key);
+                    let alias = alias.filter(|alias| alias.has_place && alias.params.is_empty());
+                    if let Some(alias) = alias.filter(|_| depth < MOST_ALIASES) {
                         return self
-                            .needs(target, &key, optional, depth + 1, all)
+                            .needs(&alias.ty, &key, optional, depth + 1, all)
                             .or_else(|_| none());
                     }
                 }
-                let in_std = found
+                let resolved = found
                     .first()
                     .map_or(names.as_slice(), |found| found.path.as_slice());
-                let in_std = match in_std {
+                let in_std = match resolved {
                     [name] if PRELUDE.contains(&name.as_str()) => name,
                     [first, .., name] if ["std", "core", "alloc"].contains(&first.as_str()) => name,
                     _ => return none(),
                 };
                 let is_io_result = in_std == "Result"
                     && args.len() == 1
-                    && found
-                        .first()
-                        .is_some_and(|f| f.path.iter().any(|s| s == "io"));
+                    && resolved.iter().any(|segment| segment == "io");
                 let optional = match (in_std.as_str(), args.len()) {
                     ("Option" | "Vec" | "VecDeque" | "BTreeSet" | "HashSet", 1)
                     | ("BTreeMap" | "HashMap", 2) => true,
@@ -674,7 +692,7 @@ impl OwnType {
     }
 
     fn generator_impl(&self, name: &str, ranks: &[usize]) -> String {
-        const GEN: &str = "crate::__RsfxGen";
+        const GEN: &str = "crate::__rsfx::__RsfxGen";
         let types = |ctor: &Constructor| -> Vec<String> {
             ctor.args
                 .iter()
@@ -691,15 +709,15 @@ impl OwnType {
                     .collect()
             };
             samples.push_str(&format!(
-                "{at} => vec![{}], ",
-                all("sample", "(inputs, attempt)?")
+                "{at} => ::std::vec![{}], ",
+                all("sample", "(__rsfx_inputs, __rsfx_attempt)?")
             ));
             shrinks.push_str(&format!("&[{}], ", all("shrink", "")));
             let part_builds: String = types(ctor)
                 .iter()
                 .enumerate()
                 .map(|(at, ty)| {
-                    format!("let mut __rsfx_{at} = <{ty} as {GEN}>::build(&parts[{at}])?; ")
+                    format!("let mut __rsfx_{at} = <{ty} as {GEN}>::build(&__rsfx_parts[{at}])?; ")
                 })
                 .collect();
             let values = ctor
@@ -718,9 +736,7 @@ impl OwnType {
                     format!("{} {{ {} }}", ctor.path, set.join(", "))
                 }
                 None => format!(
-                    "{}{}{}({})",
-                    // A variable of the generated code may have the name of the generator.
-                    if self.has_generator { "self::" } else { "" },
+                    "{}{}({})",
                     ctor.path,
                     ctor.turbofish,
                     values.collect::<Vec<_>>().join(", ")
@@ -728,17 +744,19 @@ impl OwnType {
             };
             let is_mutator = ctor.is_method && ctor.args[0].pass_by == PassBy::RefMut;
             builds.push_str(&match is_mutator {
-                true => format!("{at} => {{ {part_builds}let _ = {call}; Some(__rsfx_0) }} "),
+                true => format!(
+                    "{at} => {{ {part_builds}let _ = {call}; ::core::option::Option::Some(__rsfx_0) }} "
+                ),
                 false => format!(
-                    "{at} => {{ {part_builds}let __rsfx_value = {call}{}; Some(__rsfx_value) }} ",
+                    "{at} => {{ {part_builds}let __rsfx_value = {call}{}; ::core::option::Option::Some(__rsfx_value) }} ",
                     ctor.suffix
                 ),
             });
             let fields = ctor.fields.clone().unwrap_or_default();
             let form = match &ctor.fields {
-                _ if ctor.is_unit => "crate::__RsfxForm::Unit".to_string(),
-                Some(_) => format!("crate::__RsfxForm::Fields(&{fields:?})"),
-                None => "crate::__RsfxForm::Call".to_string(),
+                _ if ctor.is_unit => "crate::__rsfx::__RsfxForm::Unit".to_string(),
+                Some(_) => format!("crate::__rsfx::__RsfxForm::Fields(&{fields:?})"),
+                None => "crate::__rsfx::__RsfxForm::Call".to_string(),
             };
             shows.push_str(&format!(
                 "({:?}, {form}, &[{}]), ",
@@ -764,16 +782,16 @@ impl OwnType {
         format!(
             r#"
 {cfg}impl{generics} {GEN} for {header}{where_clause} {{
-    fn sample(inputs: &mut crate::__RsfxInputs<'_>, attempt: usize) -> Option<crate::__RsfxTree> {{
-        inputs.construct::<Self>({call:?}, {has_generator}, attempt, &{ranks:?}, {first_method}, &{fallible:?}, &|ctor, inputs, attempt| Some(match ctor {{ {samples}_ => return None }}))
+    fn sample(__rsfx_inputs: &mut crate::__rsfx::__RsfxInputs<'_>, __rsfx_attempt: ::core::primitive::usize) -> ::core::option::Option<crate::__rsfx::__RsfxTree> {{
+        __rsfx_inputs.construct::<Self>({call:?}, {has_generator}, __rsfx_attempt, &{ranks:?}, {first_method}, &{fallible:?}, &|__rsfx_ctor, __rsfx_inputs, __rsfx_attempt| ::core::option::Option::Some(match __rsfx_ctor {{ {samples}_ => return ::core::option::Option::None }}))
     }}
-    fn shrink(tree: &crate::__RsfxTree) -> Vec<crate::__RsfxTree> {{ crate::__rsfx_shrink_constructed::<Self>(tree, {first_method}, &[{shrinks}]) }}
+    fn shrink(__rsfx_tree: &crate::__rsfx::__RsfxTree) -> ::std::vec::Vec<crate::__rsfx::__RsfxTree> {{ crate::__rsfx::__rsfx_shrink_constructed::<Self>(__rsfx_tree, {first_method}, &[{shrinks}]) }}
     #[allow(clippy::all)]
-    fn build(tree: &crate::__RsfxTree) -> Option<Self> {{
-        let (ctor, parts) = tree.ctor();
-        match ctor {{ {builds}_ => None }}
+    fn build(__rsfx_tree: &crate::__rsfx::__RsfxTree) -> ::core::option::Option<Self> {{
+        let (__rsfx_ctor, __rsfx_parts) = __rsfx_tree.ctor();
+        match __rsfx_ctor {{ {builds}_ => ::core::option::Option::None }}
     }}
-    fn show(tree: &crate::__RsfxTree) -> String {{ crate::__rsfx_show_constructed(tree, &[{shows}]) }}
+    fn show(__rsfx_tree: &crate::__rsfx::__RsfxTree) -> ::std::string::String {{ crate::__rsfx::__rsfx_show_constructed(__rsfx_tree, &[{shows}]) }}
 }}
 "#,
             cfg = self.cfg,
@@ -789,6 +807,13 @@ fn is_plain(ty: &syn::Type) -> bool {
     let syn::Type::Path(path) = ty else {
         return false;
     };
+    // The types that `type_for` chooses.
+    let written = names_of(&path.path).join("::");
+    if path.path.leading_colon.is_some()
+        && ["std::string::String", "core::primitive::u64"].contains(&written.as_str())
+    {
+        return true;
+    }
     path.path.get_ident().is_some_and(|name| {
         let name = name.to_string();
         PRELUDE.contains(&name.as_str()) && !["f32", "f64"].contains(&name.as_str())
@@ -807,6 +832,7 @@ struct ConstructorFn {
 
 struct Found<'d> {
     decls: &'d TypeDecls,
+    symbols: &'d Symbols,
     constructors: BTreeMap<Key, Vec<ConstructorFn>>,
     /// The functions of `impl`s, kept until every type is known: the module, the `impl`'s header,
     /// the function's attributes, whether it is `pub`, and its signature.
@@ -830,11 +856,13 @@ fn argument_type(instantiation: &Instantiation, borrows: bool, ty: &syn::Type) -
 }
 
 impl TypeDecl {
+    /// `is_own` tells whether a type, as written in a module, is one of the program.
     fn read(
         &self,
         key: &Key,
         constructors: &[ConstructorFn],
         generator: Option<&Generator>,
+        is_own: &dyn Fn(&syn::Type, &str) -> bool,
     ) -> OwnType {
         let name = &key.1;
         let mut own = OwnType::none(cfg::text_of(&self.attrs), key.clone(), None);
@@ -845,7 +873,7 @@ impl TypeDecl {
             return own;
         }
         if let Some(generator) = generator {
-            self.read_generator(&mut own, generator);
+            self.read_generator(&mut own, generator, &|ty| is_own(ty, &generator.module));
             return own;
         }
         self.read_generics(name, &mut own);
@@ -921,13 +949,18 @@ impl TypeDecl {
 
 impl TypeDecl {
     /// Makes the generator the only constructor. The type has no parameters but lifetimes.
-    fn read_generator(&self, own: &mut OwnType, generator: &Generator) {
+    fn read_generator(
+        &self,
+        own: &mut OwnType,
+        generator: &Generator,
+        is_own: &dyn Fn(&syn::Type) -> bool,
+    ) {
         let instantiation = Instantiation::default();
         let borrows = self.generics.lifetimes().next().is_some();
         let args = generator.sig.inputs.iter().filter_map(|input| match input {
             syn::FnArg::Typed(input) => {
                 let ty = argument_type(&instantiation, borrows, &input.ty);
-                Some(ParamGen::of(&ty))
+                Some(ParamGen::of(&ty, is_own))
             }
             syn::FnArg::Receiver(_) => None,
         });
@@ -937,7 +970,7 @@ impl TypeDecl {
             // A header may omit no lifetime of a path, and a return type may: here each one is
             // that of the argument.
             TypeName::Within(returns) => format!(
-                "<fn(&'static ()) -> {} as crate::__RsfxMade>::Value",
+                "<fn(&'static ()) -> {} as crate::__rsfx::__RsfxMade>::Value",
                 text(returns)
             ),
         };
@@ -979,7 +1012,9 @@ impl TypeDecl {
                         .iter()
                         .map(|bound| format!("{bound} + "))
                         .collect();
-                    generics.push(format!("{name}: {bounds}crate::__RsfxGen + 'static"));
+                    generics.push(format!(
+                        "{name}: {bounds}crate::__rsfx::__RsfxGen + 'static"
+                    ));
                     args.push(name.clone());
                     own.params.push(name);
                 }
@@ -1242,11 +1277,14 @@ impl Found<'_> {
                 |path: &syn::Path| path.segments.len() == 1 && path.segments[0].ident == name;
             matches!(ty, syn::Type::Path(path) if path.path.is_ident("Self") || same(&path.path))
         };
+        let is_own = |ty: &syn::Type| self.decls.is_own(ty, module, self.symbols);
         let suffix = match &sig.output {
             // A `&mut self` method: its return value is ignored, the mutated receiver is the value.
             _ if is_mutator => "",
             syn::ReturnType::Default => return,
             syn::ReturnType::Type(_, ty) if itself(ty) => "",
+            // An `Option` or a `Result` that is a type of the program.
+            syn::ReturnType::Type(_, ty) if is_own(ty) => return,
             syn::ReturnType::Type(_, ty) => {
                 let syn::Type::Path(path) = &**ty else { return };
                 let Some(last) = path.path.segments.last() else {
@@ -1266,9 +1304,9 @@ impl Found<'_> {
             .inputs
             .iter()
             .map(|input| match input {
-                syn::FnArg::Typed(input) => Some(ParamGen::of(&param_type(&input.ty))),
+                syn::FnArg::Typed(input) => Some(ParamGen::of(&param_type(&input.ty), &is_own)),
                 syn::FnArg::Receiver(this) if this.colon_token.is_none() => {
-                    Some(ParamGen::of(&this.ty))
+                    Some(ParamGen::of(&this.ty, &is_own))
                 }
                 syn::FnArg::Receiver(_) => None,
             })

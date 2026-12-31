@@ -23,6 +23,16 @@
 //! - The inputs are the same on every run. A condition that is rarely met needs more of them:
 //!   `#[property(cases = N)]` or `--cases`.
 //! - A function that cannot be tested is `SKIPPED`, as without `covers`.
+//!
+//! # Names in the generated code
+//!
+//! The runtime is a module of its own, `crate::__rsfx`, where no name of the program is in scope.
+//! The code that rsfx writes into a module of the program shares its scope, so a module that
+//! declares an `Option` or a `Result` must not change what that code means. It names items only
+//! by a path that starts with `::core`, `::std` or `crate::__rsfx`, and its variables start with
+//! `__rsfx_`. The same holds for the checks that [`lower`](crate::domain::lower) writes; these use
+//! `::core`, which a `#![no_std]` program has, too. A `macro_rules!` of the program is in scope in
+//! a later module, so the runtime calls the macros of the standard library by path.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -55,14 +65,19 @@ pub enum PropertyKind {
 impl PropertyKind {
     fn prelude_expr(self) -> &'static str {
         match self {
-            Self::Verified => "crate::__RsfxKind::Verified",
-            Self::Smoke => "crate::__RsfxKind::Smoke",
+            Self::Verified => "crate::__rsfx::__RsfxKind::Verified",
+            Self::Smoke => "crate::__rsfx::__RsfxKind::Smoke",
         }
     }
 }
 
 /// Classify whether a PBT target verifies a substantive property or is a no-panic smoke check.
-pub fn classify_property(func: &FnDecl, is_property: bool) -> PropertyKind {
+/// `verdict` is how its return value says whether it holds, if it does.
+pub fn classify_property(
+    func: &FnDecl,
+    is_property: bool,
+    verdict: Option<Verdict>,
+) -> PropertyKind {
     let has_substantive_ensures = func.contracts.iter().any(|c| {
         c.kind == ContractKind::Ensures
             && matches!(classify_contract(func, c), ContractSubstance::Substantive)
@@ -70,7 +85,7 @@ pub fn classify_property(func: &FnDecl, is_property: bool) -> PropertyKind {
     if has_substantive_ensures {
         return PropertyKind::Verified;
     }
-    if is_property && (verdict_of(func, true).is_some() || body_has_assertion(func)) {
+    if is_property && (verdict.is_some() || body_has_assertion(func)) {
         return PropertyKind::Verified;
     }
     PropertyKind::Smoke
@@ -229,7 +244,7 @@ pub fn lower_to_pbt(
     }
     let skipped: String = skipped
         .iter()
-        .map(|(name, why)| format!("({name:?}, {why:?}.to_string()), "))
+        .map(|(name, why)| format!("({name:?}, {why:?}), "))
         .collect();
 
     let base = lower_with(program, &symbols, &changes, CoversIn::Counted, &at_end);
@@ -240,51 +255,9 @@ pub fn lower_to_pbt(
     out.push_str("#![allow(dead_code, unused_variables, unused_imports, unused_mut, unused_parens, private_interfaces)]\n");
     out.push_str(&base_renamed);
     out.push_str("\n// --- rsfx deterministic PBT harness ---\n");
-    out.push_str(PBT_RUNTIME_PRELUDE);
+    out.push_str(&format!("mod __rsfx {{\n{PBT_RUNTIME_PRELUDE}}}\n"));
     out.push_str(&format!(
-        r#"
-fn main() {{
-    std::panic::set_hook(Box::new(__rsfx_record_panic));
-    let all: &[&str] = &{properties:?};
-    let mut skipped: Vec<(&str, String)> = vec![{skipped}];
-    let mut mocks = Vec::new();
-    __rsfx_mocks(&mut mocks);
-    let _ = __RSFX_MOCKS.set(mocks);
-    let mut run: Vec<(&'static str, __RsfxKind, fn() -> Result<bool, String>)> = Vec::new();
-    __rsfx_tests(&mut run);
-    let left_out = all.iter().filter(|name| run.iter().all(|(ran, _, _)| ran != *name));
-    skipped.extend(left_out.map(|name| (*name, "it is excluded by `#[cfg]`".to_string())));
-    let mut failed = 0usize;
-    let mut tried = 0usize;
-    let mut smoked = 0usize;
-    for ((name, kind, _), (result, lines)) in run.iter().zip(__rsfx_run_all(&run)) {{
-        for (is_error, line) in lines {{
-            if is_error {{ eprintln!("{{line}}") }} else {{ println!("{{line}}") }}
-        }}
-        match result {{
-            Ok(true) => match kind {{
-                __RsfxKind::Verified => tried += 1,
-                __RsfxKind::Smoke => smoked += 1,
-            }},
-            Ok(false) => {{ failed += 1; eprintln!("FAIL {{name}}"); }}
-            Err(why) => skipped.push((*name, why)),
-        }}
-    }}
-    for (name, why) in &skipped {{
-        eprintln!("SKIPPED {{name}}: {{why}}");
-    }}
-    if failed > 0 {{ std::process::exit(1); }}
-    match (tried, smoked, skipped.len()) {{
-        (0, 0, 0) => println!("NO PROPERTY TESTS"),
-        // Nothing was tested, though there were properties to test.
-        (0, 0, _) => std::process::exit(1),
-        (ran, 0, 0) => println!("ALL {{ran}} PROPERTY TEST(S) PASSED"),
-        (ran, 0, not) => println!("{{ran}} PROPERTY TEST(S) PASSED, {{not}} SKIPPED"),
-        (ran, smk, 0) => println!("{{ran}} PROPERTY TEST(S) PASSED, {{smk}} SMOKE CHECK(S) PASSED"),
-        (ran, smk, not) => println!("{{ran}} PROPERTY TEST(S) PASSED, {{smk}} SMOKE CHECK(S) PASSED, {{not}} SKIPPED"),
-    }}
-}}
-"#
+        "\nfn main() {{\n    if !crate::__rsfx::__rsfx_main(&{properties:?}, &[{skipped}], __rsfx_mocks, __rsfx_tests) {{\n        ::std::process::exit(1);\n    }}\n}}\n"
     ));
 
     Ok(LoweredPbt {
@@ -307,10 +280,10 @@ impl BuiltInMock {
     fn handler(self) -> &'static str {
         match self {
             Self::Clock => {
-                "\nimpl Clock for crate::__RsfxSimClock {\n    fn now(&self) -> u64 { self.0 }\n}\n"
+                "\nimpl Clock for crate::__rsfx::__RsfxSimClock {\n    fn now(&self) -> ::core::primitive::u64 { self.0 }\n}\n"
             }
             Self::Draw => {
-                "\nimpl Draw for crate::__RsfxSimDraw {\n    fn next_u64(&mut self) -> u64 { self.0.next_u64() }\n}\n"
+                "\nimpl Draw for crate::__rsfx::__RsfxSimDraw {\n    fn next_u64(&mut self) -> ::core::primitive::u64 { self.0.next_u64() }\n}\n"
             }
         }
     }
@@ -519,7 +492,7 @@ impl Walk<'_> {
             } = &self.mocks[*at];
             let of = &self.declared[effect];
             own.entry(module.clone()).or_default().push_str(&format!(
-                "    {cfg}all.push(crate::__rsfx_mocked::<dyn {of}>({id}, crate::__rsfx_arg::<{ty}>(\"{effect}\", \"{ty}\"), |tree| <{ty} as crate::__RsfxGen>::build(tree).map(|one| Box::new(one) as Box<dyn {of}>)));\n"
+                "    {cfg}__rsfx_all.push(crate::__rsfx::__rsfx_mocked::<dyn {of}>({id}, crate::__rsfx::__rsfx_arg::<{ty}>(\"{effect}\"), |__rsfx_tree| <{ty} as crate::__rsfx::__RsfxGen>::build(__rsfx_tree).map(|__rsfx_one| ::std::boxed::Box::new(__rsfx_one) as ::std::boxed::Box<dyn {of}>)));\n"
             ));
         }
         // The modules on the path from the root to each of them.
@@ -536,11 +509,11 @@ impl Walk<'_> {
             let cfg = &self.modules[module];
             own.entry(above.to_string())
                 .or_default()
-                .push_str(&format!("    {cfg}{name}::__rsfx_mocks(all);\n"));
+                .push_str(&format!("    {cfg}{name}::__rsfx_mocks(__rsfx_all);\n"));
         }
         for (module, calls) in own {
             self.at_end.entry(module).or_default().push_str(&format!(
-                "\npub(crate) fn __rsfx_mocks(all: &mut Vec<crate::__RsfxMock>) {{\n{calls}}}\n"
+                "\npub(crate) fn __rsfx_mocks(__rsfx_all: &mut crate::__rsfx::__RsfxMocks) {{\n{calls}}}\n"
             ));
         }
     }
@@ -561,7 +534,7 @@ impl Walk<'_> {
                     {
                         let cfg = cfg::text_in(&func.attr_text());
                         calls.push_str(&format!(
-                            "    {cfg}run.push(({name:?}, {}, {runner}));\n",
+                            "    {cfg}__rsfx_run.push(({name:?}, {}, {runner}));\n",
                             kind.prelude_expr()
                         ));
                     }
@@ -584,7 +557,7 @@ impl Walk<'_> {
                                 format!("{of_block}{}", cfg::text_in(&placed.func.attr_text()));
                             end.push_str(&format!("\n{of_block}impl {ty} {{{runners}}}\n"));
                             calls.push_str(&format!(
-                                "    {cfg}run.push(({name:?}, {}, <{ty}>::{runner}));\n",
+                                "    {cfg}__rsfx_run.push(({name:?}, {}, <{ty}>::{runner}));\n",
                                 kind.prelude_expr()
                             ));
                         }
@@ -597,7 +570,7 @@ impl Walk<'_> {
                     ..
                 } if self.module(program, &submodule(module, name))? => {
                     let cfg = cfg::text_in(attrs);
-                    calls.push_str(&format!("    {cfg}{name}::__rsfx_tests(run);\n"));
+                    calls.push_str(&format!("    {cfg}{name}::__rsfx_tests(__rsfx_run);\n"));
                 }
                 _ => {}
             }
@@ -605,7 +578,7 @@ impl Walk<'_> {
         let any = !calls.is_empty();
         if any || module.is_empty() {
             end.push_str(&format!(
-                "\npub(crate) fn __rsfx_tests(run: &mut Vec<(&'static str, crate::__RsfxKind, fn() -> Result<bool, String>)>) {{\n{calls}}}\n"
+                "\npub(crate) fn __rsfx_tests(__rsfx_run: &mut crate::__rsfx::__RsfxTests) {{\n{calls}}}\n"
             ));
         }
         self.at_end.insert(module.to_string(), end);
@@ -648,7 +621,9 @@ impl Walk<'_> {
             Ok(instantiation) => (instantiation, None),
             Err(why) => (Instantiation::default(), Some(why)),
         };
-        let args = args_of(func, &instantiation);
+        let is_own = |ty: &syn::Type| self.own.is_own(ty, &placed.module);
+        let args = args_of(func, &instantiation, &is_own);
+        let returns_own = return_type_of(func).is_some_and(|ty| is_own(&ty));
         let why = why.or(args.is_none().then_some("its parameters cannot be parsed"));
         let args = args.unwrap_or_default();
         let why = why.map(str::to_string).or(uninstantiated);
@@ -687,7 +662,10 @@ impl Walk<'_> {
             return Ok(None);
         }
         let runner = format!("__rsfx_pbt_{}_{}", self.properties.len(), func.name);
-        let kind = classify_property(func, is_property);
+        // The `bool` of a `#[property]` says whether it holds; any other return value is just a
+        // result, also that of a type of the program with the name of a standard one.
+        let verdict = verdict_of(func, is_property).filter(|_| !returns_own);
+        let kind = classify_property(func, is_property, verdict);
         let covers = func
             .contracts
             .iter()
@@ -712,6 +690,8 @@ impl Walk<'_> {
                 }
             },
             is_property,
+            verdict,
+            returns_own,
             kind,
             runner: &runner,
             cases: self.asked.cases.unwrap_or(cfg.cases),
@@ -772,18 +752,33 @@ struct Arg {
     param: ParamGen,
 }
 
-/// The arguments, including `self` under the name `__rsfx_self`.
-fn args_of(func: &FnDecl, instantiation: &Instantiation) -> Option<Vec<Arg>> {
+/// The type that a function returns, if it is written.
+fn return_type_of(func: &FnDecl) -> Option<syn::Type> {
+    // rustc reports a head that does not parse.
+    let head = syn::parse_str::<syn::ItemFn>(&head_of(func)).ok()?;
+    match head.sig.output {
+        syn::ReturnType::Type(_, ty) if func.return_type.is_some() => Some(*ty),
+        _ => None,
+    }
+}
+
+/// The arguments, including `self` under the name `__rsfx_self`. `is_own` is as in
+/// [`ParamGen::of`].
+fn args_of(
+    func: &FnDecl,
+    instantiation: &Instantiation,
+    is_own: &dyn Fn(&syn::Type) -> bool,
+) -> Option<Vec<Arg>> {
     let head = syn::parse_str::<syn::ItemFn>(&format!("fn f{}{} {{}}", func.generics, func.params));
     let inputs = head.ok()?.sig.inputs;
     let args = inputs.into_iter().map(|input| match input {
         syn::FnArg::Receiver(this) => Arg {
             pattern: "__rsfx_self".to_string(),
-            param: ParamGen::of(&instantiation.instantiate_param(&this.ty)),
+            param: ParamGen::of(&instantiation.instantiate_param(&this.ty), is_own),
         },
         syn::FnArg::Typed(input) => Arg {
             pattern: input.pat.to_token_stream().to_string(),
-            param: ParamGen::of(&instantiation.instantiate_param(&input.ty)),
+            param: ParamGen::of(&instantiation.instantiate_param(&input.ty), is_own),
         },
     });
     Some(args.collect())
@@ -803,6 +798,10 @@ struct Property<'a> {
     call: String,
     /// Whether it is a `#[property]`.
     is_property: bool,
+    /// How its return value says whether it holds, if it does.
+    verdict: Option<Verdict>,
+    /// Whether it returns a struct or an enum of the program, also one named `Option` or `Result`.
+    returns_own: bool,
     kind: PropertyKind,
     runner: &'a str,
     cases: usize,
@@ -826,6 +825,8 @@ fn emit_property_runner(
         name,
         ref call,
         is_property,
+        verdict,
+        returns_own,
         kind,
         runner,
         cases,
@@ -837,8 +838,6 @@ fn emit_property_runner(
         .filter(|c| c.kind == ContractKind::Requires)
         .map(|c| c.expr.as_str())
         .collect();
-    // The `bool` of a `#[property]` says whether it holds; any other return value is just a result.
-    let verdict = verdict_of(func, is_property);
     let may_discard = verdict == Some(Verdict::OptionBool);
     let returns_bool = verdict == Some(Verdict::Bool);
 
@@ -853,12 +852,12 @@ fn emit_property_runner(
         }
         match mocked.get(&effect).copied().flatten() {
             Some(BuiltInMock::Clock) => {
-                cap_setup.push_str("        let mut __sim_clock = __RsfxSimClock(case_rng.next_u64() % 10_000_000);\n");
-                cap_args.push(format!("{borrow} __sim_clock"));
+                cap_setup.push_str("        let mut __rsfx_clock = crate::__rsfx::__RsfxSimClock(__rsfx_rng.next_u64() % 10_000_000);\n");
+                cap_args.push(format!("{borrow} __rsfx_clock"));
             }
             Some(BuiltInMock::Draw) => {
-                cap_setup.push_str("        let mut __sim_draw = __RsfxSimDraw(__RsfxRng::new(case_seed ^ 0x9E37_79B9_7F4A_7C15));\n");
-                cap_args.push(format!("{borrow} __sim_draw"));
+                cap_setup.push_str("        let mut __rsfx_draw = crate::__rsfx::__RsfxSimDraw(crate::__rsfx::__RsfxRng::new(__rsfx_seed ^ 0x9E37_79B9_7F4A_7C15));\n");
+                cap_args.push(format!("{borrow} __rsfx_draw"));
             }
             None => bail!(
                 "property `{name}` has effect `{effect}`, which has no mock: add `#[mock({effect})]` to a type that handles it (built-in mocks exist for a `Clock` with only `fn now(&self) -> u64` and a `Draw` with only `fn next_u64(&mut self) -> u64`)"
@@ -888,14 +887,14 @@ fn emit_property_runner(
 
     // The function checks its `ensures` itself.
     let ensures_code = match (returns_bool, may_discard) {
-        (true, _) => "            assert!(result, \"property returned false\");\n",
+        (true, _) => "            ::core::assert!(result, \"property returned false\");\n",
         (_, true) => {
-            "            let Some(result) = result else { return None; };\n            assert!(result, \"property returned false\");\n"
+            "            let ::core::option::Option::Some(result) = result else { return ::core::option::Option::None; };\n            ::core::assert!(result, \"property returned false\");\n"
         }
         _ => "",
     };
     // Record whether the function succeeded or returned `Err` / `None`.
-    let outcome = match returns_bool || may_discard {
+    let outcome = match verdict.is_some() || returns_own {
         true => None,
         false => func
             .return_type
@@ -904,20 +903,28 @@ fn emit_property_runner(
             .and_then(|ty| ty.rsplit("::").next()),
     };
     let ensures_code = match outcome.map(str::trim) {
-        Some("Result") => "            crate::__rsfx_outcome(result.is_ok(), \"Err\");\n",
-        Some("Option") => "            crate::__rsfx_outcome(result.is_some(), \"None\");\n",
+        Some("Result") => "            crate::__rsfx::__rsfx_outcome(result.is_ok(), \"Err\");\n",
+        Some("Option") => {
+            "            crate::__rsfx::__rsfx_outcome(result.is_some(), \"None\");\n"
+        }
         _ => ensures_code,
     };
     let sites: String = sites
         .iter()
-        .map(|site| format!("({:?}, {}, {:?}), ", site.id, site.line, site.predecessor))
+        .map(|site| {
+            let predecessor = match &site.predecessor {
+                Some(id) => format!("::core::option::Option::Some({id:?})"),
+                None => "::core::option::Option::None".to_string(),
+            };
+            format!("({:?}, {}, {predecessor}), ", site.id, site.line)
+        })
         .collect();
     let covers: String = covers
         .iter()
         .map(|(id, one)| {
             let (expr, line) = (&one.expr, one.span.line);
             let clause = format!("{} {expr}", one.kind.word());
-            format!("crate::__RsfxCover {{ id: {id:?}, clause: {clause:?}, expr: {expr:?}, line: {line} }}, ")
+            format!("crate::__rsfx::__RsfxCover {{ id: {id:?}, clause: {clause:?}, expr: {expr:?}, line: {line} }}, ")
         })
         .collect();
     let types: Vec<String> = args
@@ -930,20 +937,20 @@ fn emit_property_runner(
         .map(|(arg, ty)| {
             let shown = arg.pattern.replace("__rsfx_self", "self");
             let shown = shown.strip_prefix("mut ").unwrap_or(&shown);
-            format!("crate::__rsfx_arg::<{ty}>({shown:?}, {ty:?}), ")
+            format!("crate::__rsfx::__rsfx_arg::<{ty}>({shown:?}), ")
         })
         .collect();
     let build = |on_failure: &str| -> String {
         let one = |(at, ty): (usize, &String)| {
             format!(
-                "let Some(mut __rsfx_{at}) = <{ty} as crate::__RsfxGen>::build(&__rsfx_trees[{at}]) else {{ return {on_failure}; }}; "
+                "let ::core::option::Option::Some(mut __rsfx_{at}) = <{ty} as crate::__rsfx::__RsfxGen>::build(&__rsfx_trees[{at}]) else {{ return {on_failure}; }}; "
             )
         };
         let mocked = |(at, mock): (usize, &UsedMock)| {
             let (id, of) = (mock.id, &mock.of);
             let at = types.len() + at;
             format!(
-                "let Some(mut __rsfx_mock_{id}) = crate::__rsfx_mock_value::<dyn {of}>({id}, &__rsfx_trees[{at}]) else {{ return {on_failure}; }}; "
+                "let ::core::option::Option::Some(mut __rsfx_mock_{id}) = crate::__rsfx::__rsfx_mock_value::<dyn {of}>({id}, &__rsfx_trees[{at}]) else {{ return {on_failure}; }}; "
             )
         };
         let args: String = types.iter().enumerate().map(one).collect();
@@ -952,9 +959,10 @@ fn emit_property_runner(
     let ids: Vec<usize> = mocks.iter().map(|mock| mock.id).collect();
     let mocked: String = ids
         .iter()
-        .map(|id| format!("crate::__rsfx_mock({id}).expect(\"a mock\").arg, "))
+        .map(|id| format!("crate::__rsfx::__rsfx_mock({id}).expect(\"a mock\").arg, "))
         .collect();
-    let (build_for_requires, build_for_check) = (build("false"), build("Some(true)"));
+    let (build_for_requires, build_for_check) =
+        (build("false"), build("::core::option::Option::Some(true)"));
     let bindings: String = args
         .iter()
         .enumerate()
@@ -973,23 +981,22 @@ fn emit_property_runner(
     let kind_expr = kind.prelude_expr();
     // A `requires` that panics (an overflowing sum) is not satisfied.
     out.push_str(&format!(
-        r#"pub(crate) fn {runner}() -> Result<bool, String> {{
-    use crate::{{__RsfxRng, __RsfxSimClock, __RsfxSimDraw}};
-    let __rsfx_ids: &[usize] = &{ids:?};
-    if __rsfx_ids.iter().any(|id| crate::__rsfx_mock(*id).is_none()) {{ return Err("its mock is excluded by `#[cfg]`".to_string()); }}
-    let __rsfx_requires = |__rsfx_trees: &[crate::__RsfxTree]| -> bool {{
-        crate::__rsfx_caught(|| -> bool {{ {build_for_requires}{bindings}{req_cond} }}).unwrap_or(false)
+        r#"pub(crate) fn {runner}() -> crate::__rsfx::__RsfxRan {{
+    let __rsfx_ids: &[::core::primitive::usize] = &{ids:?};
+    if __rsfx_ids.iter().any(|__rsfx_id| crate::__rsfx::__rsfx_mock(*__rsfx_id).is_none()) {{ return crate::__rsfx::__rsfx_no_mock(); }}
+    let __rsfx_requires = |__rsfx_trees: &[crate::__rsfx::__RsfxTree]| -> ::core::primitive::bool {{
+        crate::__rsfx::__rsfx_caught(|| -> ::core::primitive::bool {{ {build_for_requires}{bindings}{req_cond} }}).unwrap_or(false)
     }};
-    let __rsfx_check = |__rsfx_case: u64, __rsfx_trees: &[crate::__RsfxTree]| -> Option<bool> {{
-        let mut case_rng = __RsfxRng::new(__rsfx_case);
-        let case_seed = __rsfx_case;
-{cap_setup}        crate::__rsfx_caught(move || -> Option<bool> {{
+    let __rsfx_check = |__rsfx_case: ::core::primitive::u64, __rsfx_trees: &[crate::__rsfx::__RsfxTree]| -> ::core::option::Option<::core::primitive::bool> {{
+        let mut __rsfx_rng = crate::__rsfx::__RsfxRng::new(__rsfx_case);
+        let __rsfx_seed = __rsfx_case;
+{cap_setup}        crate::__rsfx::__rsfx_caught(move || -> ::core::option::Option<::core::primitive::bool> {{
             {build_for_check}let result = {call}({call_args});
 {ensures_code}            let _ = result;
-            Some(true)
-        }}).unwrap_or(Some(false))
+            ::core::option::Option::Some(true)
+        }}).unwrap_or(::core::option::Option::Some(false))
     }};
-    crate::__rsfx_test(&crate::__RsfxProperty {{
+    crate::__rsfx::__rsfx_test(&crate::__rsfx::__RsfxProperty {{
         name: {name:?},
         cases: {cases},
         seed: {base_seed},
@@ -1141,7 +1148,7 @@ fn monotonic(a: u64, b: u64) -> u64
         assert!(
             lowered
                 .code
-                .contains("fn __rsfx_pbt_0_monotonic() -> Result<bool, String>")
+                .contains("fn __rsfx_pbt_0_monotonic() -> crate::__rsfx::__RsfxRan")
         );
         assert!(lowered.code.contains("seed: 7,"));
     }

@@ -96,7 +96,7 @@ impl Marks<'_> {
         });
         self.predecessor = Some(id.clone());
         // A string, not a number: the numeric literals of a property are used as inputs.
-        format!("crate::__rsfx_hit({id:?}); ")
+        format!("crate::__rsfx::__rsfx_hit({id:?}); ")
     }
 }
 
