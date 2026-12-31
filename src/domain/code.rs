@@ -122,6 +122,8 @@ rsfx_codes! {
     E0413,
     /// An `old(..)` is where there is no value from before the call.
     E0414,
+    /// A `#[generator]` cannot be used.
+    E0415,
     /// A contract is vacuous.
     W0401,
     /// A `#[no_contract]` is not needed.

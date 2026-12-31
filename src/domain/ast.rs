@@ -6,6 +6,7 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
+use crate::domain::cfg;
 use crate::domain::code::{Code, RsfxCode};
 
 /// Source location (1-based line number) for diagnostics and span mapping.
@@ -43,6 +44,15 @@ impl Attr {
         !self.is_inner && self.text.trim().starts_with("#[property")
     }
 
+    /// Whether it is `#[generator]`, with or without arguments: `rsfx test` constructs the values of
+    /// a type with the function.
+    pub fn is_generator(&self) -> bool {
+        // Most attributes need no parsing.
+        !self.is_inner
+            && self.text.contains("generator")
+            && cfg::outer(&self.text).iter().any(is_generator_attr)
+    }
+
     /// Whether it is `#[no_alloc]`: the annotated item allocates nothing on the heap.
     pub fn is_no_alloc(&self) -> bool {
         !self.is_inner && self.text.trim() == "#[no_alloc]"
@@ -64,6 +74,11 @@ impl Attr {
     pub fn is_test(&self) -> bool {
         self.text.trim() == "#[test]"
     }
+}
+
+/// The same as [`Attr::is_generator`], for an attribute in raw Rust.
+pub fn is_generator_attr(attr: &syn::Attribute) -> bool {
+    attr.path().is_ident("generator")
 }
 
 /// Generates `from_name` and `name` for an enum from a table of names. The first name of a variant

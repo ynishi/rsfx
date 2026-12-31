@@ -318,6 +318,48 @@ fn said(a: impl Display + Clone, b: &impl Into<String>) -> String ensures !resul
 }
 
 #[test]
+fn generates_128_bit_integers_in_every_position() {
+    let program = r#"
+pub struct Money { pub amount: u128, pub change: i128 }
+pub struct Id(u128);
+impl Id {
+    pub fn new(n: u128) -> Self { Id(n) }
+    pub fn get(&self) -> u128 { self.0 }
+}
+pub struct Delta(i128);
+impl Delta {
+    pub fn new(n: i128) -> Self { Delta(n) }
+    pub fn get(&self) -> i128 { self.0 }
+}
+fn field(m: Money) -> bool ensures result { m.amount <= u64::MAX as u128 }
+fn signed_field(m: Money) -> bool ensures result { m.change >= i64::MIN as i128 }
+fn argument(id: Id) -> bool ensures result { id.get() <= u64::MAX as u128 }
+fn signed_argument(by: Delta) -> bool ensures result { by.get() >= i64::MIN as i128 }
+fn optional(one: Option<u128>) -> bool ensures result { !matches!(one, Some(n) if n > u64::MAX as u128) }
+fn signed_optional(one: Option<i128>) -> bool ensures result { !matches!(one, Some(n) if n < i64::MIN as i128) }
+fn list(all: Vec<u128>) -> bool ensures result { all.iter().all(|n| *n <= u64::MAX as u128) }
+fn signed_list(all: Vec<i128>) -> bool ensures result { all.iter().all(|n| *n >= i64::MIN as i128) }
+"#;
+    let (ok, text) = run_test("wide-integers", program);
+    for expected in [
+        "m=Money { amount: 18446744073709551616, change: 0 }",
+        "m=Money { amount: 0, change: -9223372036854775809 }",
+        "id=Id::new(18446744073709551616)",
+        "by=Delta::new(-9223372036854775809)",
+        "one=Some(18446744073709551616)",
+        "one=Some(-9223372036854775809)",
+        "all=[18446744073709551616]",
+        "all=[-9223372036854775809]",
+    ] {
+        assert!(
+            !ok && text.contains(&format!("minimal counterexample: {expected})")),
+            "{expected}: {text}"
+        );
+    }
+    assert!(!text.contains("SKIPPED"), "{text}");
+}
+
+#[test]
 fn type_that_cannot_be_constructed_is_reported() {
     let program = r#"
 pub struct Closed(u64);

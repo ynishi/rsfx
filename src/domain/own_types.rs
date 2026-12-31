@@ -1,6 +1,7 @@
-//! How `rsfx test` constructs values of the program's own types: through the constructors, fields,
-//! and methods that other code may use, so that it never tests a value that the program itself could
-//! not construct.
+//! How `rsfx test` constructs values of the program's own types: with the `#[generator]` of the type
+//! ([`generators`](crate::domain::generators)) and nothing else, if it has one. Otherwise through
+//! the constructors, fields, and methods that other code may use, so that it never tests a value
+//! that the program itself could not construct.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -9,11 +10,10 @@ use quote::ToTokens;
 use crate::domain::ast::{FnDecl, Item, Program};
 use crate::domain::cfg::{self, Pred};
 use crate::domain::fitted::{Instantiation, bounds_on, type_for};
+use crate::domain::generators::{Generator, Generators, Output, TypeName};
 use crate::domain::macros::Configured;
 use crate::domain::symbols::{Symbols, head_of, names_of, submodule};
-
-/// A type by its module and name.
-type Key = (String, String);
+use crate::domain::type_decls::{Key, TypeDecl, TypeDecls, written_module};
 
 /// The maximum depth of `type Name = ..;` aliases that are resolved.
 const MOST_ALIASES: usize = 8;
@@ -282,7 +282,7 @@ fn is_static(reference: &syn::TypeReference) -> bool {
 /// method that takes a value of the type.
 #[derive(Clone)]
 struct Constructor {
-    /// `Name::new`, `Name`, `Name::Variant`.
+    /// `Name::new`, `Name`, `Name::Variant`, or the name of a generator.
     path: String,
     /// The generic arguments of the call: `::<u64>`.
     turbofish: String,
@@ -301,9 +301,14 @@ struct Constructor {
 
 struct OwnType {
     cfg: String,
-    /// `<T: Clone, const N: usize>` and `<'static, T, N>`, with the names of the type parameters.
+    /// Where the names in the arguments of its constructors are resolved, and where its generator
+    /// `impl` is placed: the type itself, or the module of its `#[generator]` with no name.
+    scope: Key,
+    /// Whether its only constructor is a `#[generator]`.
+    has_generator: bool,
+    /// `<T: Clone, const N: usize>`, and the type that the `impl` is for: `Name<'static, T, N>`.
     generics: String,
-    args: String,
+    header: String,
     /// ` where T: Ord`
     where_clause: String,
     params: Vec<String>,
@@ -339,24 +344,40 @@ impl<'a> OwnTypes<'a> {
             aliases: HashMap::new(),
             ranks: BTreeMap::new(),
         };
-        let mut found = Found::default();
+        let decls = TypeDecls::of(configured);
+        let mut found = Found {
+            decls: &decls,
+            constructors: BTreeMap::new(),
+            methods: Vec::new(),
+        };
+        found.derived_defaults();
         found.module(&configured.expanded, configured.written, "");
         found.settle();
-        for (key, ty) in &found.types {
-            own.types.insert(
-                key.clone(),
-                ty.read(
-                    &key.1,
-                    found.constructors.get(key).map_or(&[], Vec::as_slice),
-                ),
-            );
+        let generators = Generators::of(configured, &decls, symbols);
+        // A generator `impl` is appended to the items of its module in the source, so a type in a
+        // `mod` that is expanded from a macro has no place for one, except next to a `#[generator]`.
+        for (key, ty) in &decls.types {
+            let generator = generators.for_type(key);
+            if ty.has_place || generator.is_some() {
+                let constructors = found.constructors.get(key);
+                let constructors = constructors.map_or(&[][..], Vec::as_slice);
+                own.types
+                    .insert(key.clone(), ty.read(key, constructors, generator));
+            }
         }
-        for key in found.duplicates {
-            let reason = "it has more than one definition".to_string();
-            own.types
-                .insert(key, OwnType::none(String::new(), Some(reason)));
+        for key in &decls.duplicates {
+            if decls.types[key].has_place {
+                let reason = "it has more than one definition".to_string();
+                let none = OwnType::none(String::new(), key.clone(), Some(reason));
+                own.types.insert(key.clone(), none);
+            }
         }
-        own.aliases = found.aliases;
+        own.aliases = decls
+            .aliases
+            .into_iter()
+            .filter(|(_, alias)| alias.has_place && alias.params.is_empty())
+            .map(|(key, alias)| (key, alias.ty))
+            .collect();
         own.settle();
         own
     }
@@ -366,6 +387,7 @@ impl<'a> OwnTypes<'a> {
         let keys: Vec<Key> = self.types.keys().cloned().collect();
         let mut needs: BTreeMap<Key, Vec<Result<Needs, String>>> = BTreeMap::new();
         for key in &keys {
+            let own = &self.types[key];
             let needs_of = |ctor: &Constructor| {
                 let mut all = Needs::default();
                 for (at, arg) in ctor.args.iter().enumerate() {
@@ -374,17 +396,17 @@ impl<'a> OwnTypes<'a> {
                         None if ctor.is_method => {
                             format!("method `{}` takes a `{ty}`", ctor.path)
                         }
+                        None if own.has_generator => {
+                            format!("generator `{}` takes a `{ty}`", ctor.path)
+                        }
                         None => format!("constructor `{}` takes a `{ty}`", ctor.path),
                     };
-                    self.needs(&arg.generated, key, false, 0, &mut all)
+                    self.needs(&arg.generated, &own.scope, false, 0, &mut all)
                         .map_err(of_arg)?;
                 }
                 Ok(all)
             };
-            needs.insert(
-                key.clone(),
-                self.types[key].constructors.iter().map(needs_of).collect(),
-            );
+            needs.insert(key.clone(), own.constructors.iter().map(needs_of).collect());
         }
         let mut alive: BTreeSet<Key> = keys.iter().cloned().collect();
         let ranks = loop {
@@ -558,7 +580,6 @@ impl<'a> OwnTypes<'a> {
                     ("Box" | "Rc" | "Arc", 1) | ("Result", 2) => optional,
                     ("Result", 1) if is_io_result => optional,
                     ("Duration" | "PathBuf", 0) => return Ok(()),
-                    ("u128" | "i128", _) => return none(),
                     (name, 0) if PRELUDE.contains(&name) => return Ok(()),
                     _ => return none(),
                 };
@@ -614,12 +635,12 @@ impl<'a> OwnTypes<'a> {
                 let mut all = Needs::default();
                 for arg in &ctor.args {
                     // `settle` kept only constructors whose arguments can be generated.
-                    let _ = self.needs(&arg.generated, &key, false, 0, &mut all);
+                    let _ = self.needs(&arg.generated, &own.scope, false, 0, &mut all);
                 }
                 ranks.push(rank_of(&all, &self.ranks).unwrap_or(usize::MAX));
                 left.extend(all.own.into_iter().chain(all.optional));
             }
-            out.entry(key.0.clone())
+            out.entry(own.scope.0.clone())
                 .or_default()
                 .push_str(&own.generator_impl(&key.1, &ranks));
         }
@@ -637,11 +658,13 @@ fn rank_of(needs: &Needs, ranks: &BTreeMap<Key, usize>) -> Option<usize> {
 }
 
 impl OwnType {
-    fn none(cfg: String, reason: Option<String>) -> Self {
+    fn none(cfg: String, scope: Key, reason: Option<String>) -> Self {
         Self {
             cfg,
+            scope,
+            has_generator: false,
             generics: String::new(),
-            args: String::new(),
+            header: String::new(),
             where_clause: String::new(),
             params: Vec::new(),
             extra_bounded: BTreeSet::new(),
@@ -695,7 +718,9 @@ impl OwnType {
                     format!("{} {{ {} }}", ctor.path, set.join(", "))
                 }
                 None => format!(
-                    "{}{}({})",
+                    "{}{}{}({})",
+                    // A variable of the generated code may have the name of the generator.
+                    if self.has_generator { "self::" } else { "" },
                     ctor.path,
                     ctor.turbofish,
                     values.collect::<Vec<_>>().join(", ")
@@ -731,11 +756,16 @@ impl OwnType {
             .iter()
             .map(|ctor| ctor.is_fallible)
             .collect();
+        let has_generator = self.has_generator;
+        let call = match self.constructors.as_slice() {
+            [generator] if has_generator => format!("call of generator `{}`", generator.path),
+            _ => format!("constructor call of `{name}`"),
+        };
         format!(
             r#"
-{cfg}impl{generics} {GEN} for {name}{args}{where_clause} {{
+{cfg}impl{generics} {GEN} for {header}{where_clause} {{
     fn sample(inputs: &mut crate::__RsfxInputs<'_>, attempt: usize) -> Option<crate::__RsfxTree> {{
-        inputs.construct::<Self>({name:?}, attempt, &{ranks:?}, {first_method}, &{fallible:?}, &|ctor, inputs, attempt| Some(match ctor {{ {samples}_ => return None }}))
+        inputs.construct::<Self>({call:?}, {has_generator}, attempt, &{ranks:?}, {first_method}, &{fallible:?}, &|ctor, inputs, attempt| Some(match ctor {{ {samples}_ => return None }}))
     }}
     fn shrink(tree: &crate::__RsfxTree) -> Vec<crate::__RsfxTree> {{ crate::__rsfx_shrink_constructed::<Self>(tree, {first_method}, &[{shrinks}]) }}
     #[allow(clippy::all)]
@@ -748,7 +778,7 @@ impl OwnType {
 "#,
             cfg = self.cfg,
             generics = self.generics,
-            args = self.args,
+            header = self.header,
             where_clause = self.where_clause,
         )
     }
@@ -765,18 +795,6 @@ fn is_plain(ty: &syn::Type) -> bool {
     })
 }
 
-/// The declaration of a type.
-struct Declared {
-    attrs: Vec<syn::Attribute>,
-    generics: syn::Generics,
-    is_open: bool,
-    /// The fields of the struct, or of each variant.
-    shapes: Vec<(Option<String>, syn::Fields)>,
-    is_public: bool,
-    /// It holds capabilities.
-    is_port: bool,
-}
-
 /// A function that returns a value of its type, or mutates one.
 struct ConstructorFn {
     ctor: Constructor,
@@ -787,10 +805,8 @@ struct ConstructorFn {
     extra_bounds: Vec<(usize, String)>,
 }
 
-#[derive(Default)]
-struct Found {
-    types: BTreeMap<Key, Declared>,
-    duplicates: BTreeSet<Key>,
+struct Found<'d> {
+    decls: &'d TypeDecls,
     constructors: BTreeMap<Key, Vec<ConstructorFn>>,
     /// The functions of `impl`s, kept until every type is known: the module, the `impl`'s header,
     /// the function's attributes, whether it is `pub`, and its signature.
@@ -801,19 +817,38 @@ struct Found {
         bool,
         syn::Signature,
     )>,
-    aliases: HashMap<Key, syn::Type>,
 }
 
-impl Declared {
-    fn read(&self, name: &str, constructors: &[ConstructorFn]) -> OwnType {
-        let mut own = OwnType::none(cfg::text_of(&self.attrs), None);
+/// Instantiates the type of an argument of a constructor. If the constructed type has a lifetime
+/// parameter (`borrows`), the value may borrow from an argument, which then has to outlive the call.
+fn argument_type(instantiation: &Instantiation, borrows: bool, ty: &syn::Type) -> syn::Type {
+    if borrows {
+        instantiation.instantiate(ty)
+    } else {
+        instantiation.instantiate_param(ty)
+    }
+}
+
+impl TypeDecl {
+    fn read(
+        &self,
+        key: &Key,
+        constructors: &[ConstructorFn],
+        generator: Option<&Generator>,
+    ) -> OwnType {
+        let name = &key.1;
+        let mut own = OwnType::none(cfg::text_of(&self.attrs), key.clone(), None);
         let because = |reason: &str| Some(reason.to_string());
         let instantiation = Instantiation::default();
         if self.is_port {
             own.reason = because("it holds capabilities");
             return own;
         }
-        self.read_generics(&mut own);
+        if let Some(generator) = generator {
+            self.read_generator(&mut own, generator);
+            return own;
+        }
+        self.read_generics(name, &mut own);
         // If other code can construct it from its fields, any field values are valid. Otherwise only
         // the values that its constructors return are tested.
         let has = |only_public: bool| {
@@ -884,8 +919,50 @@ impl Declared {
     }
 }
 
-impl Declared {
-    fn read_generics(&self, own: &mut OwnType) {
+impl TypeDecl {
+    /// Makes the generator the only constructor. The type has no parameters but lifetimes.
+    fn read_generator(&self, own: &mut OwnType, generator: &Generator) {
+        let instantiation = Instantiation::default();
+        let borrows = self.generics.lifetimes().next().is_some();
+        let args = generator.sig.inputs.iter().filter_map(|input| match input {
+            syn::FnArg::Typed(input) => {
+                let ty = argument_type(&instantiation, borrows, &input.ty);
+                Some(ParamGen::of(&ty))
+            }
+            syn::FnArg::Receiver(_) => None,
+        });
+        let text = |ty: &syn::Type| instantiation.instantiate(ty).to_token_stream();
+        let header = match &generator.type_name {
+            TypeName::Written(ty) => text(ty).to_string(),
+            // A header may omit no lifetime of a path, and a return type may: here each one is
+            // that of the argument.
+            TypeName::Within(returns) => format!(
+                "<fn(&'static ()) -> {} as crate::__RsfxMade>::Value",
+                text(returns)
+            ),
+        };
+        let suffix = match generator.output {
+            Output::Value => "",
+            Output::Option => "?",
+            Output::Result => ".ok()?",
+        };
+        own.constructors = vec![Constructor {
+            path: generator.name.clone(),
+            turbofish: String::new(),
+            fields: None,
+            is_unit: false,
+            args: args.collect(),
+            suffix,
+            is_fallible: true,
+            is_method: false,
+        }];
+        own.cfg.push_str(&generator.cfg);
+        own.scope = (generator.module.clone(), String::new());
+        own.has_generator = true;
+        own.header = header;
+    }
+
+    fn read_generics(&self, name: &str, own: &mut OwnType) {
         let (mut generics, mut args) = (Vec::new(), Vec::new());
         for param in &self.generics.params {
             match param {
@@ -915,7 +992,8 @@ impl Declared {
                 format!("<{}>", all.join(", "))
             }
         };
-        (own.generics, own.args) = (listed(generics), listed(args));
+        own.generics = listed(generics);
+        own.header = format!("{name}{}", listed(args));
     }
 
     /// Adds the bounds to the `where` clause of the generator `impl`.
@@ -956,16 +1034,31 @@ fn traits_of(generics: &syn::Generics, param: &syn::TypeParam) -> Vec<String> {
         .collect()
 }
 
-impl Found {
-    /// `written` is the module as written in the source. A generator `impl` is appended to the
-    /// items of its module in the source, so a type in a `mod` that is expanded from a macro has no
-    /// place for one: it is not collected.
+impl Found<'_> {
+    /// Records the derived `Default` of the types.
+    fn derived_defaults(&mut self) {
+        for (key, declared) in &self.decls.types {
+            let derives_default = declared.attrs.iter().any(|attr| {
+                attr.path().is_ident("derive")
+                    && attr.meta.to_token_stream().to_string().contains("Default")
+            });
+            // A derived `Default` of a generic type has bounds on the type parameters, too.
+            if derives_default && declared.generics.type_params().next().is_none() {
+                self.constructors
+                    .entry(key.clone())
+                    .or_default()
+                    .push(default_of(&key.1));
+            }
+        }
+    }
+
+    /// Collects the functions of the `impl`s of a module. `written` is the module as written in the
+    /// source: a `mod` that is expanded from a macro has no place for a generator `impl`, so its
+    /// `impl`s are not read.
     fn module(&mut self, program: &Program, written: &Program, module: &str) {
         for item in &program.items {
             match item {
-                Item::RawRust { text, .. } => self.raw(text, module, false),
-                Item::LinearStruct(decl, _) => self.raw(&decl.raw_struct, module, false),
-                Item::EffectStruct(decl) => self.raw(&decl.raw_struct, module, true),
+                Item::RawRust { text, .. } => self.raw(text, module),
                 Item::ImplBlock(block) => {
                     let Ok(header) =
                         syn::parse_str::<syn::ItemImpl>(&format!("{} {{}}", block.header))
@@ -987,13 +1080,7 @@ impl Found {
                     }
                 }
                 Item::ModInline { name, program, .. } => {
-                    let written = written.items.iter().find_map(|item| match item {
-                        Item::ModInline {
-                            name: of, program, ..
-                        } if of == name => Some(program),
-                        _ => None,
-                    });
-                    if let Some(written) = written {
+                    if let Some(written) = written_module(written, name) {
                         self.module(program, written, &submodule(module, name));
                     }
                 }
@@ -1002,86 +1089,30 @@ impl Found {
         }
     }
 
-    fn raw(&mut self, text: &str, module: &str, is_port: bool) {
+    fn raw(&mut self, text: &str, module: &str) {
         // rustc reports text that does not parse.
         for item in syn::parse_file(text)
             .map(|file| file.items)
             .unwrap_or_default()
         {
-            let is_public =
-                |visibility: &syn::Visibility| !matches!(visibility, syn::Visibility::Inherited);
-            let (name, declared) = match item {
-                syn::Item::Struct(decl) => {
-                    let declared = Declared {
-                        is_open: decl.fields.iter().all(|field| is_public(&field.vis)),
-                        attrs: decl.attrs,
-                        generics: decl.generics,
-                        shapes: vec![(None, decl.fields)],
-                        is_public: is_public(&decl.vis),
-                        is_port,
-                    };
-                    (decl.ident, declared)
-                }
-                syn::Item::Enum(decl) => {
-                    let kept = decl
-                        .variants
-                        .into_iter()
-                        .filter(|variant| Pred::of(&variant.attrs).is_none());
-                    let declared = Declared {
-                        attrs: decl.attrs,
-                        generics: decl.generics,
-                        is_open: true,
-                        shapes: kept
-                            .map(|variant| (Some(variant.ident.to_string()), variant.fields))
-                            .collect(),
-                        is_public: is_public(&decl.vis),
-                        is_port,
-                    };
-                    (decl.ident, declared)
-                }
-                syn::Item::Type(decl) => {
-                    if decl.generics.params.is_empty() {
-                        self.aliases
-                            .insert((module.to_string(), decl.ident.to_string()), *decl.ty);
-                    }
-                    continue;
-                }
-                syn::Item::Impl(block) => {
-                    let head = syn::ItemImpl {
-                        items: Vec::new(),
-                        ..block.clone()
-                    };
-                    for item in block.items {
-                        if let syn::ImplItem::Fn(func) = item {
-                            let is_public = is_public(&func.vis);
-                            self.methods.push((
-                                module.to_string(),
-                                head.clone(),
-                                func.attrs,
-                                is_public,
-                                func.sig,
-                            ));
-                        }
-                    }
-                    continue;
-                }
-                _ => continue,
+            let syn::Item::Impl(block) = item else {
+                continue;
             };
-            let name = name.to_string();
-            let key = (module.to_string(), name.clone());
-            let derives_default = declared.attrs.iter().any(|attr| {
-                attr.path().is_ident("derive")
-                    && attr.meta.to_token_stream().to_string().contains("Default")
-            });
-            // A derived `Default` of a generic type has bounds on the type parameters, too.
-            if derives_default && declared.generics.type_params().next().is_none() {
-                self.constructors
-                    .entry(key.clone())
-                    .or_default()
-                    .push(default_of(&name));
-            }
-            if self.types.insert(key.clone(), declared).is_some() {
-                self.duplicates.insert(key);
+            let head = syn::ItemImpl {
+                items: Vec::new(),
+                ..block.clone()
+            };
+            for item in block.items {
+                if let syn::ImplItem::Fn(func) = item {
+                    let is_public = !matches!(func.vis, syn::Visibility::Inherited);
+                    self.methods.push((
+                        module.to_string(),
+                        head.clone(),
+                        func.attrs,
+                        is_public,
+                        func.sig,
+                    ));
+                }
             }
         }
     }
@@ -1101,7 +1132,7 @@ impl Found {
         args: &syn::PathArguments,
         key: &Key,
     ) -> Option<(Instantiation, Vec<(usize, String)>)> {
-        let declared = self.types.get(key)?;
+        let declared = self.decls.types.get(key)?;
         let own: Vec<&syn::TypeParam> = declared.generics.type_params().collect();
         if declared.generics.const_params().next().is_some() {
             return None;
@@ -1201,16 +1232,8 @@ impl Found {
             return;
         };
         let instantiation = names.and(&instantiation);
-        // If the type has a lifetime parameter, the value may borrow from an argument, which then
-        // has to outlive the call.
-        let borrows = self.types[&key].generics.lifetimes().next().is_some();
-        let param_type = |ty: &syn::Type| {
-            if borrows {
-                instantiation.instantiate(ty)
-            } else {
-                instantiation.instantiate_param(ty)
-            }
-        };
+        let borrows = self.decls.types[&key].generics.lifetimes().next().is_some();
+        let param_type = |ty: &syn::Type| argument_type(&instantiation, borrows, ty);
         let receiver = sig.receiver();
         let is_mutator =
             receiver.is_some_and(|this| this.reference.is_some() && this.mutability.is_some());
@@ -1276,7 +1299,7 @@ impl Found {
 }
 
 /// Formats a type as source code is usually written.
-fn display_type(ty: &syn::Type) -> String {
+pub fn display_type(ty: &syn::Type) -> String {
     let mut text = ty.to_token_stream().to_string();
     for (from, to) in [
         (" <", "<"),

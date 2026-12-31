@@ -3,16 +3,23 @@
 
 use crate::domain::ast::{Attr, FnDecl, Item, Program};
 use crate::domain::cfg::{Atom, Pred, attrs_of, outer};
+use crate::domain::generators::has_generator;
 
-/// Returns the program without the test code that has no property to test and no mock.
+/// Returns the program without the test code that has no property to test, no mock, and no
+/// generator.
 pub fn without_tests(program: &Program) -> Program {
     let mut items = Vec::new();
-    // A mock may depend on the test items next to it, so they are kept.
-    let has_mock = program.mocks.iter().any(|mock| !mock.cfg.is_empty());
+    // A mock or a generator may depend on the test items next to it, so they are kept.
+    let is_test_generator = |item: &Item| match item {
+        Item::ModInline { .. } => false,
+        _ => is_test(item) && has_generator(item),
+    };
+    let has_test_input = program.mocks.iter().any(|mock| !mock.cfg.is_empty())
+        || program.items.iter().any(is_test_generator);
     let is_kept = |item: &Item| match item {
         Item::ModInline { .. } => has_testable_item(item),
         Item::Function(func) if func.attrs.iter().any(Attr::is_test) => false,
-        _ => has_mock,
+        _ => has_test_input,
     };
     for item in program
         .items
@@ -41,8 +48,8 @@ fn is_test_module(attrs: &str) -> bool {
     is_cfg_test(&outer(attrs))
 }
 
-/// Whether the test code has a property, a function with an `ensures` or a `covers` contract, or a
-/// mock.
+/// Whether the test code has a property, a function with an `ensures` or a `covers` contract, a
+/// mock, or a generator.
 pub fn has_testable_test_code(program: &Program) -> bool {
     program.mocks.iter().any(|mock| !mock.cfg.is_empty())
         || program.items.iter().any(|item| match item {
@@ -54,6 +61,9 @@ pub fn has_testable_test_code(program: &Program) -> bool {
 
 fn has_testable_item(item: &Item) -> bool {
     let is_tested = |func: &FnDecl| func.attrs.iter().any(Attr::is_property) || func.is_tested();
+    if has_generator(item) {
+        return true;
+    }
     match item {
         Item::Function(func) => is_tested(func),
         Item::ImplBlock(block) => block.methods.iter().any(is_tested),

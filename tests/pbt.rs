@@ -468,3 +468,159 @@ fn same_seed_gives_the_same_output() {
     );
     assert_eq!(first, run_test("again", src, &["--seed", "11"]));
 }
+
+#[test]
+fn generates_128_bit_integers() {
+    let src = "pub fn half(n: u128) -> u128\n    ensures result <= n\n{\n    n / 2\n}\n\npub fn same(n: i128) -> i128\n    ensures result == n\n{\n    n\n}\n\nfn main() {}\n";
+    let (ok, output) = run_test("wide", src, &[]);
+    assert!(ok, "{output}");
+    assert!(output.contains("PASS half (1000 cases"), "{output}");
+    assert!(output.contains("PASS same (1000 cases"), "{output}");
+}
+
+#[test]
+fn finds_failures_beyond_64_bits() {
+    fails_at(
+        "above_u64",
+        "pub fn fits(n: u128) -> bool ensures result { n <= u64::MAX as u128 }\n",
+        "n=18446744073709551616",
+        "fits",
+    );
+    fails_at(
+        "below_i64",
+        "pub fn fits(n: i128) -> bool ensures result { n >= i64::MIN as i128 }\n",
+        "n=-9223372036854775809",
+        "fits",
+    );
+    fails_at(
+        "negated_min",
+        "pub fn negates(n: i128) -> bool ensures result { n.checked_neg().is_some() }\n",
+        "n=-170141183460469231731687303715884105728",
+        "negates",
+    );
+    fails_at(
+        "wide_literal",
+        "pub fn differs(a: u128) -> bool ensures result { a != 123456789012345678901234567890 }\n",
+        "a=123456789012345678901234567890",
+        "differs",
+    );
+}
+
+#[test]
+fn generates_the_ends_of_the_128_bit_types() {
+    let src = r#"
+pub fn ends(a: u128, b: i128) -> bool
+    ensures result
+    covers a == u128::MIN
+    covers a == u128::MAX
+    covers b == i128::MIN
+    covers b == i128::MAX
+{ a <= u128::MAX && b <= i128::MAX }
+"#;
+    let (ok, output) = run_test("wide_ends", src, &[]);
+    assert!(ok && output.contains("PASS ends (1000 cases"), "{output}");
+}
+
+#[test]
+fn repeats_the_values_of_a_case_beyond_i128() {
+    // The ends of the range are excluded, so that only a value generated before can match.
+    let large = r#"
+pub fn large(a: u128, b: u128) -> bool
+    ensures result
+    covers a == b && a > i128::MAX as u128 + 1 && a < u128::MAX - 1
+{ a == b || a != b }
+"#;
+    let (ok, output) = run_test("wide_repeat", large, &["--cases", "500000"]);
+    assert!(
+        ok && output.contains("PASS large (500000 cases"),
+        "{output}"
+    );
+
+    let mixed = r#"
+pub fn mixed(a: u64, b: u128) -> bool
+    ensures result
+    covers a > 1000 && b == a as u128
+{ b == a as u128 || b != a as u128 }
+"#;
+    let (ok, output) = run_test("wide_mixed", mixed, &[]);
+    assert!(ok && output.contains("PASS mixed (1000 cases"), "{output}");
+}
+
+#[test]
+fn values_at_the_ends_of_i128_do_not_overflow() {
+    let src = "pub fn order(a: i128, b: i128, c: i64) -> bool ensures result { let _ = c; a <= b || a > b }\n";
+    // An overflow needs a value at an end, repeated with one more or one less: 1000 cases have none.
+    let (ok, output) = run_test("wide_order", src, &["--cases", "5000"]);
+    assert!(ok && output.contains("PASS order (5000 cases"), "{output}");
+    assert!(!output.contains("internal error in"), "{output}");
+}
+
+#[test]
+fn same_seed_gives_the_same_128_bit_values() {
+    let src = "#[property]\nfn p(a: u128, b: i128) -> bool with {} { a < 77_000 || b > -300 }\n";
+    let first = run_test("wide_again", src, &["--seed", "11"]);
+    assert!(
+        !first.0 && first.1.contains("a=77000, b=-300"),
+        "{}",
+        first.1
+    );
+    assert_eq!(first, run_test("wide_again", src, &["--seed", "11"]));
+}
+
+/// Without 128-bit arguments, a seed generates the inputs that it always has.
+#[test]
+fn inputs_without_128_bit_integers_are_unchanged() {
+    let src = r#"const LIMIT: u64 = 7_654_321;
+pub fn unsigned(a: u64, b: u64, c: u8) -> bool
+    ensures result
+    covers a > 5000
+    covers a > LIMIT
+    covers a == b
+    covers a % 7 == 3
+    covers c > 200
+{ a <= LIMIT || a > LIMIT }
+pub fn signed(a: i64, b: i64, c: i8) -> bool
+    ensures result
+    covers a < 0
+    covers a < -5000
+    covers a == b
+    covers a % 7 == 3
+    covers c == -128
+{ a <= 77_000 || a > 77_000 }
+pub fn nested(all: Vec<u32>, one: Option<i16>, f: f64) -> bool
+    ensures result
+    covers all.len() > 3
+    covers all.iter().any(|n| n % 7 == 3)
+    covers one == Some(500)
+    covers one.is_none()
+    covers f > 100.0
+{ all.len() < 500 || one != Some(500) }
+
+fn main() {}
+"#;
+    let cases: [(&[&str], [&str; 3]); 2] = [
+        (
+            &[],
+            [
+                "PASS unsigned (1000 cases, base_seed=1); covered `a > 5000` in 231 cases, `a > LIMIT` in 135, `a == b` in 41, `a % 7 == 3` in 172, `c > 200` in 87\n",
+                "PASS signed (1000 cases, base_seed=1); covered `a < 0` in 446 cases, `a < -5000` in 128, `a == b` in 42, `a % 7 == 3` in 107, `c == -128` in 36\n",
+                "PASS nested (1000 cases, base_seed=1); covered `all.len() > 3` in 658 cases, `all.iter().any(|n| n % 7 == 3)` in 584, `one == Some(500)` in 12, `one.is_none()` in 264, `f > 100.0` in 397\n",
+            ],
+        ),
+        (
+            &["--seed", "11"],
+            [
+                "PASS unsigned (1000 cases, base_seed=11); covered `a > 5000` in 255 cases, `a > LIMIT` in 142, `a == b` in 41, `a % 7 == 3` in 185, `c > 200` in 96\n",
+                "PASS signed (1000 cases, base_seed=11); covered `a < 0` in 461 cases, `a < -5000` in 126, `a == b` in 33, `a % 7 == 3` in 84, `c == -128` in 38\n",
+                "PASS nested (1000 cases, base_seed=11); covered `all.len() > 3` in 625 cases, `all.iter().any(|n| n % 7 == 3)` in 573, `one == Some(500)` in 4, `one.is_none()` in 244, `f > 100.0` in 400\n",
+            ],
+        ),
+    ];
+    for (args, lines) in cases {
+        let (ok, output) = run_test("narrow_stream", src, args);
+        assert!(ok, "{output}");
+        for line in lines {
+            assert!(output.contains(line), "{line}: {output}");
+        }
+    }
+}

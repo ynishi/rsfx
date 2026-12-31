@@ -960,7 +960,11 @@ fn emit_property_runner(
         .enumerate()
         .map(|(at, arg)| arg.param.bind(&arg.pattern, &format!("__rsfx_{at}")))
         .collect();
-    let (ints, floats) = numbers_of(func, program);
+    let Literals {
+        ints,
+        wide_ints,
+        floats,
+    } = numbers_of(func, program);
     let requires = requires
         .iter()
         .map(|r| format!("`{r}`"))
@@ -990,6 +994,7 @@ fn emit_property_runner(
         cases: {cases},
         seed: {base_seed},
         ints: &{ints:?},
+        wide_ints: &{wide_ints:?},
         floats: &{floats:?},
         requires: {requires:?},
         is_property: {is_property},
@@ -1006,15 +1011,35 @@ fn emit_property_runner(
     Ok(())
 }
 
+/// The numeric literals of a property, by the kind of value that they are used for.
+struct Literals {
+    /// The integers that fit a `u64`.
+    ints: Vec<i128>,
+    /// The integers above `u64::MAX`.
+    wide_ints: Vec<u128>,
+    floats: Vec<f64>,
+}
+
 /// The numeric literals in the property and in the constants of its file: its behaviour may change
-/// at these values.
-fn numbers_of(func: &FnDecl, program: &Program) -> (Vec<i128>, Vec<f64>) {
-    fn collect(tokens: TokenStream, ints: &mut BTreeSet<i128>, floats: &mut Vec<f64>) {
+/// at these values. Only 128-bit arguments use an integer literal above `u64::MAX`.
+fn numbers_of(func: &FnDecl, program: &Program) -> Literals {
+    fn collect(
+        tokens: TokenStream,
+        ints: &mut BTreeSet<i128>,
+        wide_ints: &mut BTreeSet<u128>,
+        floats: &mut Vec<f64>,
+    ) {
         for token in tokens {
             match token {
-                TokenTree::Group(group) => collect(group.stream(), ints, floats),
+                TokenTree::Group(group) => collect(group.stream(), ints, wide_ints, floats),
                 TokenTree::Literal(literal) => match syn::Lit::new(literal) {
-                    syn::Lit::Int(int) => ints.extend(int.base10_parse::<u64>().map(i128::from)),
+                    syn::Lit::Int(int) => match int.base10_parse::<u64>() {
+                        Ok(int) => {
+                            ints.insert(i128::from(int));
+                        }
+                        // A literal above `u128::MAX` is a value of no integer type.
+                        Err(_) => wide_ints.extend(int.base10_parse::<u128>()),
+                    },
                     syn::Lit::Float(float) => {
                         floats.extend(float.base10_parse::<f64>().ok().filter(|f| f.is_finite()));
                     }
@@ -1037,14 +1062,18 @@ fn numbers_of(func: &FnDecl, program: &Program) -> (Vec<i128>, Vec<f64>) {
     });
     let texts = func.contracts.iter().map(|contract| contract.expr.as_str());
     let texts = texts.chain([func.body.as_str()]).chain(constants);
-    let (mut ints, mut floats) = (BTreeSet::new(), Vec::new());
+    let (mut ints, mut wide_ints, mut floats) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
     for tokens in texts.filter_map(|text| text.parse().ok()) {
-        collect(tokens, &mut ints, &mut floats);
+        collect(tokens, &mut ints, &mut wide_ints, &mut floats);
     }
     floats.extend(ints.iter().map(|int| *int as f64));
     floats.sort_by(f64::total_cmp);
     floats.dedup();
-    (ints.into_iter().collect(), floats)
+    Literals {
+        ints: ints.into_iter().collect(),
+        wide_ints: wide_ints.into_iter().collect(),
+        floats,
+    }
 }
 
 /// The configuration of the `#[property]` among the attributes, if there is one.

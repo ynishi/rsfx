@@ -402,6 +402,7 @@ fn lower_function(
     lower_docs(&func.docs, out, span_map, out_line);
     let is_of_rust = |attr: &&Attr| {
         !attr.is_property()
+            && !attr.is_generator()
             && !attr.is_no_alloc()
             && !attr.is_no_swallow()
             && !attr.is_no_wildcard_match()

@@ -63,7 +63,7 @@ A macro expansion cannot contain a `with` clause or a contract, so write a funct
 
 `rsfx` does not check the items of an invocation that it cannot expand: a macro from another crate, a macro whose rules use unsupported syntax such as `${count(..)}`, an expansion nested more than 8 macros deep (as with a recursive macro), and an invocation that leads to more than 10000 invocations, itself included. For a macro of the program, the warning `W0408` reports the invocation and the reason: write out what it generates, or simplify the macro. `rsfx` does not resolve a macro through a name that a `use` gives it (`use a::say as shout;`).
 
-`rsfx test` cannot construct values of a type in a `mod` that a macro expands to: write out that `mod`.
+`rsfx test` cannot construct values of a type in a `mod` that a macro expands to: write out that `mod`, or write a [`#[generator]`](../contracts-and-testing/#generators-generator) for the type outside the macro.
 
 ## `impl` methods and higher-order closures
 

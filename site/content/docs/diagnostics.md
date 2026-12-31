@@ -90,6 +90,7 @@ See [Module Rules](../module-rules/) and [Contracts & Testing](../contracts-and-
 | `E0412` | A sealed field is used outside of its module. | Call a function of that module. |
 | `E0413` | A `#[seal_fields(..)]` cannot be parsed, names no field or a field that another module seals, or is not on a `mod`. | Name a field of a struct of the program, in one module only. |
 | `E0414` | An `old(..)` is where there is no value from before the call. | See [`old`](../contracts-and-testing/#the-value-before-the-call-old). |
+| `E0415` | A `#[generator]` cannot be used. | Write a function of a module that has no effects and is not generic, one for each type of the program. |
 
 ## Warnings
 
