@@ -379,20 +379,18 @@ fn a_name_is_a_variable_only_where_a_token_of_the_same_origin_binds_it() {
             params: "",
             body: "m!(bad())",
         },
-        // Known to be rejected: the arguments are also read where the call is, and `bad` is no
-        // variable there.
+        // Where the call is, `bad` is no variable.
         Case {
             name: "arguments_bind_each_other",
-            is_accepted: false,
+            is_accepted: true,
             items: "BAD\nfn double(f: usize) -> usize { f }\n\
                     macro_rules! m { ($n:ident, $e:expr) => {{ CFG let $n = 3usize; $e }}; }",
             params: "",
             body: "m!(bad, double(bad))",
         },
-        // As above, although the code does not have the argument.
         Case {
             name: "dropped_argument",
-            is_accepted: false,
+            is_accepted: true,
             items: "BAD\nmacro_rules! m { ($($t:tt)*) => {{ CFG 1usize }}; }",
             params: "",
             body: "m!(bad())",

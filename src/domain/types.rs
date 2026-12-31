@@ -10,6 +10,7 @@
 //! reads the body as tokens. The code that a macro call generates is read by [`infer_generated`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 
 use proc_macro2::{Delimiter, Ident, Span, TokenStream, TokenTree};
 use syn::spanned::Spanned;
@@ -17,15 +18,17 @@ use syn::{Expr, Pat, Stmt};
 
 use crate::domain::ast::FnDecl;
 use crate::domain::body::{parse_body, take_blocks};
+use crate::domain::generated_items::CodeText;
 use crate::domain::macro_args::{Matches, macro_args, matches_args};
-use crate::domain::macros::Origin;
+use crate::domain::macros::{Origin, Written};
 use crate::domain::no_alloc::uses_and_names;
 use crate::domain::pattern::is_plain;
-use crate::domain::scopes::{LocalItem, Namespace, Resolved, Scopes};
+use crate::domain::scopes::{Construction, LocalItem, Namespace, Resolved, Scopes};
 use crate::domain::symbols::{
-    ARRAY, Found, Home, Imports, Placed, Receiver, SLICE, Symbols, Ty, bounds_of, names_of,
-    names_of_expr, params_of,
+    ARRAY, Found, Home, Imports, Placed, Receiver, SLICE, Shape, Symbols, Ty, bounds_of, names_of,
+    names_of_expr, params_of, type_params,
 };
+use crate::domain::used_args::{OtherNames, start_of_path};
 
 /// The return types of the functions of the program.
 pub trait ReturnTypes {
@@ -36,18 +39,6 @@ pub trait ReturnTypes {
         bounds: &HashMap<String, Ty>,
     ) -> Option<Ty>;
     fn of_method(&self, on: &Ty, name: &str) -> Option<Ty>;
-}
-
-/// The context of a function body.
-struct BodyContext<'a> {
-    module: &'a str,
-    uses: &'a Imports,
-}
-
-/// The type that `Self` refers to.
-struct Owner {
-    name: String,
-    home: Home,
 }
 
 /// What a name of one segment is, where it refers to no item.
@@ -90,12 +81,23 @@ impl NameUse {
     }
 }
 
+/// What binds a variable. It tells apart two variables of one name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Binding {
+    /// A token of the body or of the rules of a macro.
+    Token(Written),
+    /// The head of the function, which has only one variable of a name.
+    Param(String),
+}
+
 /// A variable in scope at a macro call.
 #[derive(Debug, Clone)]
 pub struct Variable {
     pub name: String,
     /// The origin of the token that binds it, as that of the tokens that refer to it.
     pub origin: Origin,
+    /// `None`: it is not known which token binds it.
+    pub binding: Option<Binding>,
     pub certainty: Certainty,
     pub ty: Option<Ty>,
 }
@@ -111,6 +113,8 @@ pub struct BodyTypes {
     /// The names of one segment that refer to no item, keyed by their position. A name that is not
     /// here refers to an item, or was not read.
     pub names: BTreeMap<usize, NameUse>,
+    /// What binds the variable of each [`NameUse::Variable`], as far as it is known.
+    pub bindings: BTreeMap<usize, Binding>,
     /// The variables in scope at each macro call that its arguments name, keyed by the position of
     /// its `!`, and those at each `macro_rules!` that its rules name, by the position of its name.
     pub given: BTreeMap<usize, Passed>,
@@ -126,6 +130,24 @@ impl BodyTypes {
     /// The type of the value that a pattern matches.
     pub fn pat(&self, span: Span) -> Option<&Ty> {
         self.pats.get(&at(span))
+    }
+
+    /// The expressions whose type is known, by their range in the text.
+    pub(crate) fn exprs(&self) -> impl Iterator<Item = (Range<usize>, &Ty)> {
+        let all = self.exprs.iter();
+        all.map(|((start, end), ty)| (*start..*end, ty))
+    }
+
+    /// The same names and variables, with the types of `other`.
+    pub(crate) fn with_types_of(&self, other: Self) -> Self {
+        Self {
+            receivers: self.receivers.clone(),
+            names: self.names.clone(),
+            bindings: self.bindings.clone(),
+            given: self.given.clone(),
+            exprs: other.exprs,
+            pats: other.pats,
+        }
     }
 }
 
@@ -144,35 +166,64 @@ pub fn uses_in(func: &FnDecl) -> Imports {
     uses
 }
 
-/// Infers the types in a piece of code of the program, which has these `use`s of its own.
-pub fn infer_types(
+/// Infers the types in a piece of code of the program.
+pub fn infer_types(placed: &Placed<'_>, symbols: &Symbols, returns: &dyn ReturnTypes) -> BodyTypes {
+    infer_with(placed, symbols, returns, &OtherNames::default())
+}
+
+/// The same, where these names among the arguments of macro calls refer to something else.
+pub(crate) fn infer_with(
     placed: &Placed<'_>,
-    uses: &Imports,
     symbols: &Symbols,
     returns: &dyn ReturnTypes,
+    others: &OtherNames,
 ) -> BodyTypes {
-    let mut bounds = placed.bounds.clone();
-    bounds.extend(params_of(&placed.func).bounds);
-    let context = BodyContext {
-        module: &placed.module,
-        uses,
+    let func = &*placed.func;
+    // A body that cannot be parsed is reported elsewhere.
+    let Ok(body) = parse_body(&func.body, func.body_span.line) else {
+        return BodyTypes::default();
     };
-    let owner = placed.owner.clone().map(|name| Owner {
-        name,
-        home: placed.owner_home.clone(),
-    });
-    read(&placed.func, context, owner, bounds, symbols, returns)
+    let params = params_of(func);
+    let mut bounds = placed.bounds.clone();
+    bounds.extend(params.bounds);
+    let type_params = placed.type_params.iter().chain(&params.type_params);
+    let mut inferrer = Inferrer {
+        module: &placed.module,
+        owner: placed.owner_type(),
+        params: type_params.map(|name| (name.clone(), 0)).collect(),
+        bounds,
+        scopes: Scopes::new(symbols, &placed.module, CodeText::of(placed, symbols)),
+        symbols,
+        returns,
+        within: None,
+        others: Some(others),
+        vars: Vec::new(),
+        reading: BodyTypes::default(),
+    };
+    if params.receiver != Receiver::None {
+        inferrer.bind_self(params.receiver == Receiver::Ref, None);
+    }
+    for param in &params.typed {
+        let ty = inferrer.annotated(&param.ty);
+        inferrer.bind(&param.pat, ty);
+    }
+    // The head is a text of its own: a position in it is not one in the body.
+    inferrer.reading.names.clear();
+    for var in &mut inferrer.vars {
+        var.binding = Some(Binding::Param(var.name.clone()));
+    }
+    inferrer.block(&body.block);
+    inferrer.reading
 }
 
 /// The code that a macro call generates, with what is known around the call.
 pub struct GeneratedCode<'a> {
     pub block: &'a syn::Block,
     pub module: &'a str,
-    /// The `use`s of the body with the call.
-    pub uses: &'a Imports,
     /// The type that `Self` refers to.
     pub owner: Option<Ty>,
     pub bounds: HashMap<String, Ty>,
+    /// The scopes around the call, [in the text](Scopes::in_text) of the code.
     pub scopes: Scopes<'a>,
     /// The variables around the call that the code may name.
     pub variables: Vec<Variable>,
@@ -181,7 +232,8 @@ pub struct GeneratedCode<'a> {
 
 /// What is known of the tokens of generated code, by their position.
 pub trait Within<'a> {
-    fn origin(&self, at: usize) -> Origin;
+    /// Where the token is written (`None`: it is not in a source text).
+    fn written(&self, at: usize) -> Option<Written>;
 
     /// The type of the macro call whose `!` is at this position, if it is known. `passed` are the
     /// variables that its arguments name.
@@ -200,66 +252,25 @@ pub fn infer_generated<'a>(
     let vars = code.variables.into_iter().map(|variable| Var {
         name: variable.name,
         origin: variable.origin,
+        binding: variable.binding,
         ty: variable.ty,
         certainty: variable.certainty,
     });
     let mut inferrer = Inferrer {
-        context: BodyContext {
-            module: code.module,
-            uses: code.uses,
-        },
-        owner: code.owner.map(|owner| Owner {
-            name: owner.name,
-            home: owner.home,
-        }),
+        module: code.module,
+        owner: code.owner,
+        params: Vec::new(),
         bounds: code.bounds,
         scopes,
         symbols,
         returns,
         within: Some(code.within),
+        others: None,
         vars: vars.collect(),
         reading: BodyTypes::default(),
     };
     let ty = inferrer.block(code.block);
     (inferrer.reading, ty)
-}
-
-fn read(
-    func: &FnDecl,
-    context: BodyContext<'_>,
-    owner: Option<Owner>,
-    bounds: HashMap<String, Ty>,
-    symbols: &Symbols,
-    returns: &dyn ReturnTypes,
-) -> BodyTypes {
-    // A body that cannot be parsed is reported elsewhere.
-    let Ok(body) = parse_body(&func.body, func.body_span.line) else {
-        return BodyTypes::default();
-    };
-    let params = params_of(func);
-    let scopes = Scopes::new(symbols, context.module);
-    let mut inferrer = Inferrer {
-        context,
-        owner,
-        bounds,
-        scopes,
-        symbols,
-        returns,
-        within: None,
-        vars: Vec::new(),
-        reading: BodyTypes::default(),
-    };
-    if params.receiver != Receiver::None {
-        inferrer.bind_self(params.receiver == Receiver::Ref, None);
-    }
-    for param in &params.typed {
-        let ty = inferrer.annotated(&param.ty);
-        inferrer.bind(&param.pat, ty);
-    }
-    // The head is a text of its own: a position in it is not one in the body.
-    inferrer.reading.names.clear();
-    inferrer.block(&body.block);
-    inferrer.reading
 }
 
 /// The type name of an iterator whose item type is its only type argument.
@@ -317,6 +328,8 @@ struct Var {
     name: String,
     /// The origin of the token that binds it.
     origin: Origin,
+    /// [`Variable::binding`]
+    binding: Option<Binding>,
     ty: Option<Ty>,
     certainty: Certainty,
 }
@@ -333,9 +346,13 @@ fn ident_tokens(tokens: TokenStream, idents: &mut Vec<Ident>) {
 }
 
 struct Inferrer<'a> {
-    context: BodyContext<'a>,
-    owner: Option<Owner>,
-    /// The trait bounding each type parameter.
+    module: &'a str,
+    /// The type that `Self` refers to.
+    owner: Option<Ty>,
+    /// The type parameters in scope, each with the number of scopes around the item that declares
+    /// it.
+    params: Vec<(String, usize)>,
+    /// The trait bounding each of them that has a bound.
     bounds: HashMap<String, Ty>,
     /// The items and `use`s of the enclosing blocks and `mod`s of the body.
     scopes: Scopes<'a>,
@@ -343,6 +360,8 @@ struct Inferrer<'a> {
     returns: &'a dyn ReturnTypes,
     /// `None`: it is the body itself.
     within: Option<&'a dyn Within<'a>>,
+    /// What refers to something else in the code of macros (`None`: it is such code).
+    others: Option<&'a OtherNames>,
     vars: Vec<Var>,
     reading: BodyTypes,
 }
@@ -473,6 +492,12 @@ fn fill_unknown(annotated: Ty, inferred: Option<Ty>) -> Ty {
     if !annotated.is_known() {
         return inferred;
     }
+    // Every type of a body has the same name.
+    if let (Home::Body { .. }, Home::Body { .. }) = (&annotated.home, &inferred.home)
+        && annotated.home != inferred.home
+    {
+        return annotated;
+    }
     if annotated.name == inferred.name && annotated.args.is_empty() {
         return Ty {
             by_ref: annotated.by_ref,
@@ -512,10 +537,18 @@ impl Inferrer<'_> {
         self.scopes.resolve(names, namespace).parts().0
     }
 
-    fn origin_of(&self, name: &Ident) -> Origin {
+    /// Where a name is written (`None`: it is not in a source text).
+    fn written(&self, name: &Ident) -> Option<Written> {
         let at = name.span().byte_range().start;
-        let within = self.within.map(|within| within.origin(at));
-        within.unwrap_or_default()
+        match self.within {
+            None => Some(Written::at_call_site(at)),
+            Some(within) => within.written(at),
+        }
+    }
+
+    fn origin_of(&self, name: &Ident) -> Origin {
+        let written = self.written(name);
+        written.map(|written| written.origin).unwrap_or_default()
     }
 
     /// The variable a name refers to: the innermost of that name and origin, unless a scope of the
@@ -536,11 +569,23 @@ impl Inferrer<'_> {
         self.reading.names.insert(at, is);
     }
 
+    /// Records a name that refers to this variable.
+    fn record_variable(&mut self, name: &syn::Ident, var: usize) {
+        let var = &self.vars[var];
+        let (certainty, binding) = (var.certainty, var.binding.clone());
+        self.record(name, NameUse::Variable(certainty));
+        let at = name.span().byte_range().start;
+        match binding {
+            Some(binding) => self.reading.bindings.insert(at, binding),
+            None => self.reading.bindings.remove(&at),
+        };
+    }
+
     /// The variable that an expression of one name refers to, which is recorded.
     fn variable(&mut self, path: &syn::ExprPath) -> Option<usize> {
         let name = path.path.get_ident()?;
         let at = self.var_named(name)?;
-        self.record(name, NameUse::Variable(self.vars[at].certainty));
+        self.record_variable(name, at);
         Some(at)
     }
 
@@ -550,6 +595,7 @@ impl Inferrer<'_> {
         self.vars.push(Var {
             name: name.to_string(),
             origin: self.origin_of(name),
+            binding: self.written(name).map(Binding::Token),
             ty,
             certainty: Certainty::Certain,
         });
@@ -558,15 +604,15 @@ impl Inferrer<'_> {
     /// Adds the receiver of a function, which the token `receiver` declares (`None`: that of the
     /// function with the body).
     fn bind_self(&mut self, by_ref: bool, receiver: Option<&syn::Token![self]>) {
-        let ty = self.owner.as_ref().map(|owner| {
-            let ty = Ty::named(&owner.name).at(owner.home.clone());
-            if by_ref { ty.referenced() } else { ty }
-        });
+        let ty = self.owner.clone();
+        let ty = ty.map(|ty| if by_ref { ty.referenced() } else { ty });
         let receiver = receiver.map(|word| Ident::new("self", word.span));
-        let origin = receiver.map(|name| self.origin_of(&name));
+        let written = receiver.and_then(|name| self.written(&name));
+        let origin = written.as_ref().map(|written| written.origin.clone());
         self.vars.push(Var {
             name: "self".to_string(),
             origin: origin.unwrap_or_default(),
+            binding: written.map(Binding::Token),
             ty,
             certainty: Certainty::Certain,
         });
@@ -583,39 +629,69 @@ impl Inferrer<'_> {
 
     /// Resolves a type annotation written in this body.
     fn annotated(&self, ty: &syn::Type) -> Option<Ty> {
-        let ty = self.scopes.resolve_type(Ty::full(ty), self.owner_name());
+        let params = self.params.iter();
+        let params = params.filter(|(name, depth)| !self.scopes.hides_param(name, *depth));
+        let params: Vec<String> = params.map(|(name, _)| name.clone()).collect();
+        let ty = Ty::full(ty).mark_params(&params);
+        let ty = self.scopes.resolve_type(ty, self.owner.as_ref());
         Some(self.bounded(ty))
     }
 
-    /// The module of the struct, or of the enum of the variant (`shape`), that `names` refers to.
-    fn home_of(&self, names: &[String], shape: &str, whole: Option<&Ty>) -> Home {
-        let BodyContext { module, uses, .. } = self.context;
-        let own = |path: &[String], module: &str, uses: &Imports| {
-            if path == ["Self"] {
-                self.owner_home()
-            } else {
-                self.symbols.home_of(path, module, uses)
-            }
-        };
-        let Some((name, _)) = shape.split_once("::") else {
-            return own(names, module, uses);
-        };
-        if let Some(whole) = whole.filter(|whole| whole.name == name) {
-            return whole.home.clone();
-        }
-        let found = self.expand(names, Namespace::Value);
-        let found = found.iter().find(|found| found.path.len() > 1);
-        found.map_or(Home::Unknown, |found| {
-            let of = &found.path[..found.path.len() - 1];
-            own(of, &found.module, &Imports::default())
+    /// The type of the value that an expression makes with this path.
+    fn constructed(&self, names: &[String], by: Construction) -> Option<Ty> {
+        let known = self.scopes.constructed(names, by, self.owner.as_ref());
+        known.or_else(|| {
+            let (shape, home) = self.named_alike(names, Namespace::Type)?;
+            let name = shape.split("::").next()?;
+            Some(Ty::named(name).at(home))
         })
     }
 
-    /// The type of a value of the struct or variant that a path names.
-    fn constructed(&self, names: &[String]) -> Option<Ty> {
-        let shape = self.shape(names, None)?;
-        let name = shape.split("::").next()?;
-        Some(Ty::named(name).at(self.home_of(names, &shape, None)))
+    /// The struct, or the variant (`Enum::Variant`), of a module that a pattern of this path
+    /// destructures, and the home of its type (`None` also for one of the body: the types of its
+    /// fields are not known). `whole` is the type of the value.
+    fn destructured(
+        &self,
+        names: &[String],
+        namespace: Namespace,
+        whole: Option<&Ty>,
+    ) -> Option<(String, Home)> {
+        let last = names.last()?;
+        if let Some(whole) = whole.filter(|whole| self.symbols.has_variant(&whole.name, last)) {
+            return Some((format!("{}::{last}", whole.name), whole.home.clone()));
+        }
+        match self.scopes.shape(names, namespace, self.owner.as_ref()) {
+            Shape::Struct(home) => match &home {
+                Home::Own { name, .. } => Some((name.clone(), home)),
+                _ => None,
+            },
+            Shape::Variant { of, name } => match &of {
+                Home::Own { name: of_name, .. } => Some((format!("{of_name}::{name}"), of)),
+                _ => None,
+            },
+            Shape::Other | Shape::Unknown => self.named_alike(names, namespace),
+        }
+    }
+
+    /// The struct, or the variant (`Enum::Variant`), of the program with the name of one that no
+    /// module is known to declare, and the home of that one: in another crate, or unknown.
+    fn named_alike(&self, names: &[String], namespace: Namespace) -> Option<(String, Home)> {
+        let found = self.expand(names, namespace);
+        let is_declared = |found: &Found, name: &str| {
+            let there = self.symbols.declaration_at(&found.module, name);
+            there.is_some()
+        };
+        let shape = found.iter().find_map(|found| match found.path.as_slice() {
+            [of] | [of, _] if is_declared(found, of) => None,
+            [.., of, variant] if self.symbols.has_variant(of, variant) => {
+                Some(format!("{of}::{variant}"))
+            }
+            // It is an item of that type.
+            [.., of, _] if self.symbols.types.contains(of) => None,
+            [.., name] => Some(name.clone()).filter(|name| self.symbols.types.contains(name)),
+            [] => None,
+        })?;
+        Some((shape, self.symbols.home_among(found)))
     }
 
     /// Keeps the homes in a type that was looked up by type name only if that name is unique.
@@ -627,40 +703,16 @@ impl Inferrer<'_> {
         }
     }
 
-    /// Replaces a type parameter with its bound, which is all that is known of it.
+    /// Replaces a type parameter with its bound, which is all that is known of it. Nothing is known
+    /// of one without a bound.
     fn bounded(&self, mut ty: Ty) -> Ty {
-        if let Some(bound) = self.bounds.get(&ty.name) {
-            let bound = self
-                .symbols
-                .resolve_type(bound.clone(), self.context.module);
+        let name = ty.param_name().unwrap_or(&ty.name);
+        if let Some(bound) = self.bounds.get(name) {
+            let bound = self.symbols.resolve_type(bound.clone(), self.module);
             (ty.name, ty.also, ty.home) = (bound.name, bound.also, bound.home);
         }
         ty.args = ty.args.into_iter().map(|arg| self.bounded(arg)).collect();
         ty
-    }
-
-    /// The struct or the variant (`Enum::Variant`) that a path names.
-    fn shape(&self, names: &[String], whole: Option<&Ty>) -> Option<String> {
-        let last = names.last()?;
-        if let Some(whole) = whole.filter(|whole| self.symbols.has_variant(&whole.name, last)) {
-            return Some(format!("{}::{last}", whole.name));
-        }
-        let own = |name: &str| match self.owner_name() {
-            Some(owner) if name == "Self" => owner.to_string(),
-            _ => name.to_string(),
-        };
-        self.expand(names, Namespace::Type)
-            .iter()
-            .find_map(|found| match found.path.as_slice() {
-                [.., name, variant] if self.symbols.has_variant(&own(name), variant) => {
-                    Some(format!("{}::{variant}", own(name)))
-                }
-                // A variant that this enum is not known to have (another enum has its name) is
-                // not a type.
-                [.., of, _] if self.symbols.types.contains(&own(of)) => None,
-                [.., name] if self.symbols.types.contains(&own(name)) => Some(own(name)),
-                _ => None,
-            })
     }
 
     // ---- patterns ----
@@ -737,10 +789,11 @@ impl Inferrer<'_> {
                         .for_each(|inner| self.bind(inner, part.clone()));
                     return;
                 }
-                let shape = self.shape(&names, ty.as_ref()).unwrap_or_default();
+                let named = self.destructured(&names, Namespace::Value, ty.as_ref());
+                let (shape, home) = named.unwrap_or_default();
                 let symbols = self.symbols;
                 let count = symbols.fields_of(&shape).len();
-                let is_sure = symbols.is_only_one(&self.home_of(&names, &shape, ty.as_ref()));
+                let is_sure = symbols.is_only_one(&home);
                 let of = |at: usize| {
                     let part = symbols.full_field(&shape, &at.to_string(), ty.as_ref());
                     part.map(|part| if is_sure { part } else { part.of_any_home() })
@@ -748,10 +801,8 @@ impl Inferrer<'_> {
                 self.bind_elements(parts.elems.iter().collect(), count, of);
             }
             Pat::Struct(parts) => {
-                let shape = self
-                    .shape(&names_of(&parts.path), ty.as_ref())
-                    .unwrap_or_default();
-                let home = self.home_of(&names_of(&parts.path), &shape, ty.as_ref());
+                let named = self.destructured(&names_of(&parts.path), Namespace::Type, ty.as_ref());
+                let (shape, home) = named.unwrap_or_default();
                 for part in &parts.fields {
                     let member = member(&part.member);
                     let field = self.symbols.full_field(&shape, &member, ty.as_ref());
@@ -842,54 +893,41 @@ impl Inferrer<'_> {
             syn::Item::Fn(item) => self.function(&item.sig, &item.block),
             syn::Item::Const(item) => self.value(&item.expr),
             syn::Item::Static(item) => self.value(&item.expr),
-            syn::Item::Impl(item) => {
-                let bounds = self.bounds.clone();
-                self.add_bounds(&item.generics);
-                let of = self.annotated(&item.self_ty).filter(Ty::is_known);
-                let owner = of.map(|of| Owner {
-                    name: of.name,
-                    home: of.home,
-                });
-                let outer = std::mem::replace(&mut self.owner, owner);
+            syn::Item::Impl(item) => self.generic(&item.generics, |this| {
+                let owner = this.scopes.owner_in_impl(item, this.owner.as_ref());
+                let owner = Some(this.bounded(owner)).filter(Ty::is_known);
+                let outer = std::mem::replace(&mut this.owner, owner);
                 for item in &item.items {
                     match item {
-                        syn::ImplItem::Fn(item) => self.function(&item.sig, &item.block),
-                        syn::ImplItem::Const(item) => self.value(&item.expr),
+                        syn::ImplItem::Fn(item) => this.function(&item.sig, &item.block),
+                        syn::ImplItem::Const(item) => this.value(&item.expr),
+                        syn::ImplItem::Macro(item) => this.member_call(&item.mac),
                         _ => {}
                     }
                 }
-                self.owner = outer;
-                self.bounds = bounds;
-            }
-            syn::Item::Trait(item) => {
-                let bounds = self.bounds.clone();
-                self.add_bounds(&item.generics);
-                let name = item.ident.to_string();
-                let of = Ty::named(&name).at(Home::Written(vec![name]));
-                let of = self.scopes.resolve_type(of, None);
-                let owner = Owner {
-                    name: of.name,
-                    home: of.home,
-                };
-                let outer = self.owner.replace(owner);
+                this.owner = outer;
+            }),
+            syn::Item::Trait(item) => self.generic(&item.generics, |this| {
+                let of = this.scopes.owner_in_trait(item);
+                let outer = this.owner.replace(of);
                 for item in &item.items {
                     match item {
                         syn::TraitItem::Fn(item) => {
                             if let Some(block) = &item.default {
-                                self.function(&item.sig, block);
+                                this.function(&item.sig, block);
                             }
                         }
                         syn::TraitItem::Const(item) => {
                             if let Some((_, value)) = &item.default {
-                                self.value(value);
+                                this.value(value);
                             }
                         }
+                        syn::TraitItem::Macro(item) => this.member_call(&item.mac),
                         _ => {}
                     }
                 }
-                self.owner = outer;
-                self.bounds = bounds;
-            }
+                this.owner = outer;
+            }),
             syn::Item::Macro(item) => match &item.ident {
                 // The rules of a `macro_rules!` may name the variables around it.
                 Some(name) => {
@@ -924,9 +962,7 @@ impl Inferrer<'_> {
 
     /// Reads a function or a method in a body.
     fn function(&mut self, sig: &syn::Signature, block: &syn::Block) {
-        self.detached(|this| {
-            let bounds = this.bounds.clone();
-            this.add_bounds(&sig.generics);
+        let read = |this: &mut Self| {
             for input in &sig.inputs {
                 match input {
                     syn::FnArg::Receiver(receiver) => {
@@ -940,7 +976,14 @@ impl Inferrer<'_> {
                 }
             }
             this.block(block);
-            this.bounds = bounds;
+        };
+        self.detached(|this| this.generic(&sig.generics, read));
+    }
+
+    /// Reads a macro call in the place of a member of an `impl` or a trait in a body.
+    fn member_call(&mut self, call: &syn::Macro) {
+        self.detached(|this| {
+            this.macro_call(call);
         });
     }
 
@@ -951,15 +994,22 @@ impl Inferrer<'_> {
         });
     }
 
-    /// Adds the type parameters of an item in a body. Each shadows an outer one of its name.
-    fn add_bounds(&mut self, generics: &syn::Generics) {
-        for param in generics.type_params() {
-            self.bounds.remove(&param.ident.to_string());
+    /// Reads an item in a body that has these type parameters. Each shadows an outer one of its
+    /// name.
+    fn generic(&mut self, generics: &syn::Generics, read: impl FnOnce(&mut Self)) {
+        let (bounds, params) = (self.bounds.clone(), self.params.len());
+        let depth = self.scopes.depth();
+        for name in type_params(generics) {
+            self.bounds.remove(&name);
+            self.params.push((name, depth));
         }
         for (name, bound) in bounds_of(generics) {
-            let bound = self.scopes.resolve_type(bound, self.owner_name());
+            let bound = self.scopes.resolve_type(bound, self.owner.as_ref());
             self.bounds.insert(name, bound);
         }
+        read(self);
+        self.params.truncate(params);
+        self.bounds = bounds;
     }
 
     // ---- macros ----
@@ -974,6 +1024,7 @@ impl Inferrer<'_> {
             let variable = Variable {
                 name: var.name.clone(),
                 origin: var.origin.clone(),
+                binding: var.binding.clone(),
                 certainty: var.certainty,
                 ty: var.ty.clone(),
             };
@@ -1005,6 +1056,7 @@ impl Inferrer<'_> {
             .extend(bound.into_iter().map(|(name, origin)| Var {
                 name,
                 origin,
+                binding: None,
                 ty: None,
                 certainty: Certainty::Guessed,
             }));
@@ -1039,9 +1091,10 @@ impl Inferrer<'_> {
                 TokenTree::Ident(name) => {
                     let is_called = matches!(tokens.get(at + 1), Some(TokenTree::Group(args)) if args.delimiter() == Delimiter::Parenthesis);
                     let var = self.var_named(name);
-                    let certainty = var.map(|var| self.vars[var].certainty);
-                    if let Some(certainty) = certainty.filter(|one| one.is_variable(is_called)) {
-                        self.record(name, NameUse::Variable(certainty));
+                    let is_variable =
+                        |var: &usize| self.vars[*var].certainty.is_variable(is_called);
+                    if let Some(var) = var.filter(is_variable) {
+                        self.record_variable(name, var);
                     }
                 }
                 _ => {}
@@ -1059,6 +1112,8 @@ impl Inferrer<'_> {
     /// caller.
     fn expr(&mut self, expr: &Expr) -> Option<Ty> {
         let ty = self.type_of(expr);
+        let there = self.others.and_then(|others| others.type_of(expr));
+        let ty = there.unwrap_or(ty);
         if let Some(ty) = ty.as_ref().filter(|ty| ty.is_known()) {
             self.reading.exprs.insert(at(expr.span()), ty.clone());
         }
@@ -1071,12 +1126,7 @@ impl Inferrer<'_> {
                 if let Some(at) = self.variable(path) {
                     return self.vars[at].ty.clone();
                 }
-                let names = names_of_expr(path);
-                match self.scopes.resolve(&names, Namespace::Value) {
-                    // An item declared in the body is no struct or variant of a module.
-                    Resolved::Local(_) => None,
-                    Resolved::Outside(_) => self.constructed(&names),
-                }
+                self.constructed(&names_of_expr(path), Construction::Value)
             }
             Expr::Lit(lit) => match &lit.lit {
                 syn::Lit::Str(_) => Some(Ty::named("str").referenced()),
@@ -1263,7 +1313,7 @@ impl Inferrer<'_> {
                     self.expr(&field.expr);
                 }
                 self.all(literal.rest.as_deref());
-                self.constructed(&names_of(&literal.path))
+                self.constructed(&names_of(&literal.path), Construction::Literal)
             }
             _ => None,
         }
@@ -1290,7 +1340,9 @@ impl Inferrer<'_> {
         match arg? {
             Expr::Closure(closure) => self.closure(closure, given),
             Expr::Path(path) => {
-                if self.variable(path).is_some() {
+                let at = start_of_path(path.qself.as_ref(), &path.path);
+                let is_other = self.others.is_some_and(|others| others.has_path(at));
+                if self.variable(path).is_some() || is_other {
                     return None;
                 }
                 let names = names_of_expr(path);
@@ -1318,7 +1370,7 @@ impl Inferrer<'_> {
     fn path_return(&self, names: &[String]) -> Option<Ty> {
         let found = match self.scopes.resolve(names, Namespace::Value) {
             Resolved::Local(LocalItem::Function(ret)) => return known(ret),
-            Resolved::Local(_) => return None,
+            Resolved::Local(_) => return self.constructed(names, Construction::Call),
             Resolved::Outside(found) => found,
         };
         if let Some(ty) = self
@@ -1331,9 +1383,7 @@ impl Inferrer<'_> {
             }
             let home = match names.split_last() {
                 Some((_, [this])) if this == "Self" => self.owner_home(),
-                Some((_, of)) => self
-                    .symbols
-                    .home_of(of, self.context.module, self.context.uses),
+                Some((_, of)) => self.symbols.home_among(self.expand(of, Namespace::Type)),
                 None => Home::Unknown,
             };
             return known(self.by_unique_name(&home, Some(ty)));
@@ -1350,13 +1400,11 @@ impl Inferrer<'_> {
         if op.is_some() {
             return op;
         }
-        if let Some(ty) = self.constructed(names) {
+        if let Some(ty) = self.constructed(names, Construction::Call) {
             return Some(ty);
         }
         let [.., ty, name] = names else { return None };
-        let ty = self
-            .symbols
-            .resolve_type(Ty::named(ty), self.context.module);
+        let ty = self.symbols.resolve_type(Ty::named(ty), self.module);
         let is_constructor = matches!(
             name.as_str(),
             "new" | "with_capacity" | "from" | "from_iter" | "default"

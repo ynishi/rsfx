@@ -3,11 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::domain::ast::{
     Diagnostic, Effect, EffectSet, FnDecl, Item, ModuleContract, Program, UnresolvedEffect,
 };
-use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::{ContractSubstance, NO_CONTRACT_ATTR, classify_contract};
 use crate::domain::opt_out::{self, OptOut, OptOutRule};
-use crate::domain::symbols::{Placed, Symbols, is_within, submodule};
+use crate::domain::symbols::{Placed, Symbols, submodule};
 
 /// `#[no_contract = "..."]`, the opt-out of `#[require_contracts]`.
 const NO_CONTRACT: OptOutRule = OptOutRule {
@@ -21,41 +20,37 @@ const NO_CONTRACT: OptOutRule = OptOutRule {
 ///   method, or of a port it takes, that the module does not allow
 /// - [`E0403`](crate::domain::code::RsfxCode::E0403): a public function in a
 ///   `#[require_contracts]` module has no substantive contract (a `requires` or an `ensures`);
-///   `#[no_contract = "..."]` exempts a function
-/// - [`E0405`](crate::domain::code::RsfxCode::E0405): an owned child type is constructed outside
-///   its owning module
-/// - [`E0406`](crate::domain::code::RsfxCode::E0406): the ownership graph has a cycle, several
-///   roots, or none
+///   `#[no_contract = "..."]` exempts a function. A function with an ABI (`extern "C" fn`), which
+///   cannot have a contract, needs the opt-out
 /// - [`E0407`](crate::domain::code::RsfxCode::E0407): malformed, or an empty reason string
 /// - [`W0402`](crate::domain::code::RsfxCode::W0402): outside `#[require_contracts]`, private,
 ///   redundant with a substantive contract, or duplicated
 ///
-/// The program is given expanded. Checked are the functions and the methods that rsfx parses, and
+/// The program is given expanded. `E0401` checks the functions and the methods that rsfx parses, and
 /// those among the expansions of macros that it would parse if they were written there
-/// ([`Placed::is_parsed_function`]). Not checked, whether written or generated: a function with an
-/// ABI (`extern "C" fn`), a default method of a trait, a method in the `impl` of a trait (unless
-/// the `impl` is written with the syntax of rsfx), and the value of a `const` or a `static`.
+/// ([`Placed::is_parsed_function`]): only these can declare an effect.
 ///
-/// [`deps`](crate::domain::deps) checks `#[deps(..)]`.
+/// `E0403` checks every public function and method with a body, with or without an ABI.
+/// `#[no_contract]` is read on every function and method, but not on one that a macro generates.
+///
+/// [`deps`](crate::domain::deps) checks `#[deps(..)]`, and [`owned`](crate::domain::owned)
+/// `#[owns(..)]`.
 pub fn check_module_contracts(
     program: &Program,
     symbols: &Symbols,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    // Build owned child-type table across all `#[owns(...)]` modules and validate DAG + unique root.
-    let mut owned_children: BTreeMap<String, String> = BTreeMap::new();
-    check_ownership_graphs(
-        program,
-        "",
-        program.file.as_deref(),
-        &mut owned_children,
-        diagnostics,
-    );
-
     let (code, _) = symbols.code_of(program);
     let mut expanded: BTreeMap<&str, Vec<&Placed<'_>>> = BTreeMap::new();
     for placed in code.iter().filter(|placed| is_expanded_function(placed)) {
         expanded.entry(&placed.module).or_default().push(placed);
+    }
+    let mut passed_through: BTreeMap<&str, Vec<&Placed<'_>>> = BTreeMap::new();
+    for placed in code.iter().filter(|placed| is_passed_through(placed)) {
+        passed_through
+            .entry(&placed.module)
+            .or_default()
+            .push(placed);
     }
 
     let root_file = program.file.as_deref();
@@ -65,218 +60,23 @@ pub fn check_module_contracts(
         root_file,
         None,
         false,
-        &owned_children,
         &expanded,
+        &passed_through,
         symbols,
         diagnostics,
     );
+}
+
+/// Whether it is a function in Rust that rsfx passes through, written or generated, that
+/// [`is_expanded_function`] does not include: only its contract obligation is checked.
+fn is_passed_through(placed: &Placed<'_>) -> bool {
+    placed.raw_at.is_some() && !placed.nameless && !is_expanded_function(placed)
 }
 
 /// Whether a macro of the program expands to it, and it is a function that is checked in written
 /// code.
 fn is_expanded_function(placed: &Placed<'_>) -> bool {
     placed.expanded_from.is_some() && placed.is_parsed_function
-}
-
-/// Validate `#[owns(...)]` ownership graphs (DAG + unique root) and register non-root child types.
-fn check_ownership_graphs(
-    program: &Program,
-    parent_path: &str,
-    within_file: Option<&str>,
-    owned_children: &mut BTreeMap<String, String>,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    let file = program.file.as_deref().or(within_file);
-    for item in &program.items {
-        let Item::ModInline {
-            name,
-            contract,
-            program: sub,
-            span,
-            ..
-        } = item
-        else {
-            continue;
-        };
-        let mod_path = submodule(parent_path, name);
-        let sub_file = sub.file.as_deref().or(file);
-
-        if let Some(owns) = &contract.owns
-            && !owns.is_empty()
-        {
-            let edges = extract_ownership_edges(sub, owns);
-            if let Some(cycle) = find_ownership_cycle(owns, &edges) {
-                diagnostics.push(
-                    Diagnostic::new(
-                        RsfxCode::E0406,
-                        format!(
-                            "module `{mod_path}` has cyclic `#[owns(...)]` ownership: {}",
-                            cycle.join(" -> ")
-                        ),
-                        span.line,
-                    )
-                    .in_file(sub_file),
-                );
-            } else {
-                let mut in_degree: BTreeMap<&str, usize> =
-                    owns.iter().map(|t| (t.as_str(), 0)).collect();
-                for targets in edges.values() {
-                    for target in targets {
-                        if let Some(deg) = in_degree.get_mut(target.as_str()) {
-                            *deg += 1;
-                        }
-                    }
-                }
-                let roots: Vec<&str> = in_degree
-                    .iter()
-                    .filter(|&(_, &deg)| deg == 0)
-                    .map(|(&ty, _)| ty)
-                    .collect();
-
-                if roots.len() != 1 {
-                    diagnostics.push(
-                        Diagnostic::new(
-                            RsfxCode::E0406,
-                            format!(
-                                "module `{mod_path}` must have exactly one aggregate root in `#[owns(...)]`, found {} ({})",
-                                roots.len(),
-                                roots.join(", ")
-                            ),
-                            span.line,
-                        )
-                        .in_file(sub_file),
-                    );
-                } else {
-                    let root = roots[0];
-                    for ty in owns {
-                        if ty != root {
-                            owned_children.insert(ty.clone(), mod_path.clone());
-                        }
-                    }
-                }
-            }
-        }
-
-        check_ownership_graphs(sub, &mod_path, sub_file, owned_children, diagnostics);
-    }
-}
-
-fn extract_ownership_edges(
-    program: &Program,
-    owns: &BTreeSet<String>,
-) -> BTreeMap<String, BTreeSet<String>> {
-    let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for item in &program.items {
-        let raw = match item {
-            Item::RawRust { text, .. } => text.as_str(),
-            Item::LinearStruct(decl, _) => decl.raw_struct.as_str(),
-            _ => continue,
-        };
-        // The expansion of a macro may be several items.
-        let Ok(parsed) = syn::parse_str::<syn::File>(raw) else {
-            continue;
-        };
-        for item in parsed.items {
-            let (owner, fields) = match item {
-                syn::Item::Struct(s) => (s.ident, vec![s.fields]),
-                syn::Item::Enum(e) => {
-                    let variants = e.variants.into_iter();
-                    (e.ident, variants.map(|variant| variant.fields).collect())
-                }
-                _ => continue,
-            };
-            let owner = owner.to_string();
-            if !owns.contains(&owner) {
-                continue;
-            }
-            let mut targets = BTreeSet::new();
-            for field in fields.iter().flatten() {
-                collect_owned_type_refs(&field.ty, owns, &mut targets);
-            }
-            edges.entry(owner).or_default().extend(targets);
-        }
-    }
-    edges
-}
-
-fn collect_owned_type_refs(ty: &syn::Type, owns: &BTreeSet<String>, out: &mut BTreeSet<String>) {
-    match ty {
-        syn::Type::Path(tp) => {
-            if let Some(last) = tp.path.segments.last() {
-                let name = last.ident.to_string();
-                if owns.contains(&name) {
-                    out.insert(name);
-                }
-                if let syn::PathArguments::AngleBracketed(args) = &last.arguments {
-                    for arg in &args.args {
-                        if let syn::GenericArgument::Type(inner) = arg {
-                            collect_owned_type_refs(inner, owns, out);
-                        }
-                    }
-                }
-            }
-        }
-        syn::Type::Tuple(t) => {
-            for elem in &t.elems {
-                collect_owned_type_refs(elem, owns, out);
-            }
-        }
-        syn::Type::Array(a) => collect_owned_type_refs(&a.elem, owns, out),
-        syn::Type::Slice(s) => collect_owned_type_refs(&s.elem, owns, out),
-        syn::Type::Paren(p) => collect_owned_type_refs(&p.elem, owns, out),
-        syn::Type::Group(g) => collect_owned_type_refs(&g.elem, owns, out),
-        _ => {}
-    }
-}
-
-fn find_ownership_cycle(
-    owns: &BTreeSet<String>,
-    edges: &BTreeMap<String, BTreeSet<String>>,
-) -> Option<Vec<String>> {
-    // 0 = unvisited, 1 = visiting, 2 = done
-    let mut color: BTreeMap<&str, u8> = owns.iter().map(|t| (t.as_str(), 0)).collect();
-    let mut stack = Vec::new();
-    for start in owns {
-        if color[start.as_str()] == 0
-            && let Some(cycle) = dfs_cycle(start, edges, &mut color, &mut stack)
-        {
-            return Some(cycle);
-        }
-    }
-    None
-}
-
-fn dfs_cycle<'a>(
-    node: &'a str,
-    edges: &'a BTreeMap<String, BTreeSet<String>>,
-    color: &mut BTreeMap<&'a str, u8>,
-    stack: &mut Vec<&'a str>,
-) -> Option<Vec<String>> {
-    color.insert(node, 1);
-    stack.push(node);
-    if let Some(neighbors) = edges.get(node) {
-        for next in neighbors {
-            let next_str = next.as_str();
-            match color.get(next_str).copied().unwrap_or(0) {
-                1 => {
-                    let pos = stack.iter().position(|&n| n == next_str).unwrap_or(0);
-                    let mut cycle: Vec<String> =
-                        stack[pos..].iter().map(|s| (*s).to_string()).collect();
-                    cycle.push(next.clone());
-                    return Some(cycle);
-                }
-                0 => {
-                    if let Some(cycle) = dfs_cycle(next_str, edges, color, stack) {
-                        return Some(cycle);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    stack.pop();
-    color.insert(node, 2);
-    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -286,8 +86,8 @@ fn walk_module(
     within_file: Option<&str>,
     effect_ceiling: Option<&EffectSet>,
     require_contracts: bool,
-    owned_children: &BTreeMap<String, String>,
     expanded: &BTreeMap<&str, Vec<&Placed<'_>>>,
+    passed_through: &BTreeMap<&str, Vec<&Placed<'_>>>,
     symbols: &Symbols,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -323,8 +123,8 @@ fn walk_module(
                     file,
                     next_ceiling.as_ref().or(effect_ceiling),
                     next_req,
-                    owned_children,
                     expanded,
+                    passed_through,
                     symbols,
                     diagnostics,
                 );
@@ -337,7 +137,6 @@ fn walk_module(
                     file,
                     effect_ceiling,
                     require_contracts,
-                    owned_children,
                     symbols,
                     diagnostics,
                 );
@@ -351,7 +150,6 @@ fn walk_module(
                         file,
                         effect_ceiling,
                         require_contracts,
-                        owned_children,
                         symbols,
                         diagnostics,
                     );
@@ -370,17 +168,36 @@ fn walk_module(
             file,
             effect_ceiling,
             require_contracts,
-            owned_children,
             symbols,
             diagnostics,
         );
-        for diagnostic in &mut diagnostics[from..] {
-            diagnostic.name_macro(placed.expanded_from.as_deref());
-            if diagnostic.code == RsfxCode::E0403 {
-                diagnostic.message.push_str(
-                    "; a macro cannot generate a contract, so write the function outside the macro",
-                );
-            }
+        name_expansion(placed, &mut diagnostics[from..]);
+    }
+
+    for placed in passed_through.get(mod_path).into_iter().flatten() {
+        let from = diagnostics.len();
+        // A generated one is told to move out of the macro first.
+        let needs_opt_out = !placed.is_parsed_function && placed.expanded_from.is_none();
+        check_contract_obligation(
+            &placed.func,
+            mod_name,
+            file,
+            require_contracts,
+            needs_opt_out,
+            diagnostics,
+        );
+        name_expansion(placed, &mut diagnostics[from..]);
+    }
+}
+
+/// Says of the diagnostics of a function which macro generated it, if one did.
+fn name_expansion(placed: &Placed<'_>, diagnostics: &mut [Diagnostic]) {
+    for diagnostic in diagnostics {
+        diagnostic.name_macro(placed.expanded_from.as_deref());
+        if placed.expanded_from.is_some() && diagnostic.code == RsfxCode::E0403 {
+            diagnostic.message.push_str(
+                "; a macro cannot generate a contract, so write the function outside the macro",
+            );
         }
     }
 }
@@ -509,7 +326,6 @@ fn check_fn_against_module_contract(
     file: Option<&str>,
     effect_ceiling: Option<&EffectSet>,
     require_contracts: bool,
-    owned_children: &BTreeMap<String, String>,
     symbols: &Symbols,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -556,6 +372,19 @@ fn check_fn_against_module_contract(
     }
 
     // 2. Layer 2 contract obligation (`#[require_contracts]` -> E0403) and `#[no_contract]` (E0407, W0402)
+    check_contract_obligation(func, mod_name, file, require_contracts, false, diagnostics);
+}
+
+/// `E0403`, `E0407` and `W0402` of one function. `is_foreign`: it has an ABI, so the message asks
+/// for the opt-out rather than for a contract.
+fn check_contract_obligation(
+    func: &FnDecl,
+    mod_name: &str,
+    file: Option<&str>,
+    require_contracts: bool,
+    is_foreign: bool,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     let is_e0403_target = require_contracts && func.visibility.is_public();
     let has_substantive_contract = func
         .requires_and_ensures()
@@ -571,7 +400,12 @@ fn check_fn_against_module_contract(
     let no_contract = opt_out::check(func, file, &NO_CONTRACT, unneeded, diagnostics);
 
     if is_e0403_target && !has_substantive_contract && no_contract == OptOut::Absent {
-        let message = if func.requires_and_ensures().next().is_none() {
+        let message = if is_foreign {
+            format!(
+                "public function `{}` in `#[require_contracts]` module `{mod_name}` has an ABI (`extern`), so it cannot have a contract; write `#[no_contract = \"<reason>\"]`",
+                func.name
+            )
+        } else if func.requires_and_ensures().next().is_none() {
             format!(
                 "public function `{}` in `#[require_contracts]` module `{mod_name}` must declare at least one `requires` or `ensures` contract",
                 func.name
@@ -583,140 +417,6 @@ fn check_fn_against_module_contract(
             )
         };
         diagnostics.push(Diagnostic::new(RsfxCode::E0403, message, func.span.line).in_file(file));
-    }
-    // 3. External construction of owned child entities (`#[owns(...)]` -> E0405)
-    if !owned_children.is_empty() {
-        check_external_owned_construction(func, mod_path, file, owned_children, diagnostics);
-    }
-}
-
-fn check_external_owned_construction(
-    func: &FnDecl,
-    current_mod_path: &str,
-    file: Option<&str>,
-    owned_children: &BTreeMap<String, String>,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    let Ok(parsed) = parse_body(&func.body, func.body_span.line) else {
-        return;
-    };
-    let mut hits = Vec::new();
-    scan_block_for_owned_construct(&parsed.block, owned_children, &mut hits);
-    for (ty_name, owner_mod, rel_line) in hits {
-        if !is_within(current_mod_path, &owner_mod) {
-            let line = func.body_span.line + rel_line.saturating_sub(1);
-            diagnostics.push(
-                Diagnostic::new(
-                    RsfxCode::E0405,
-                    format!(
-                        "function `{}` constructs owned type `{ty_name}` outside its owning module `{owner_mod}`",
-                        func.name
-                    ),
-                    line,
-                )
-                .in_file(file),
-            );
-        }
-    }
-}
-
-fn scan_block_for_owned_construct(
-    block: &syn::Block,
-    owned_children: &BTreeMap<String, String>,
-    hits: &mut Vec<(String, String, usize)>,
-) {
-    for stmt in &block.stmts {
-        match stmt {
-            syn::Stmt::Local(local) => {
-                if let Some(init) = &local.init {
-                    scan_expr_for_owned_construct(&init.expr, owned_children, hits);
-                    if let Some((_, diverge)) = &init.diverge {
-                        scan_expr_for_owned_construct(diverge, owned_children, hits);
-                    }
-                }
-            }
-            syn::Stmt::Expr(expr, _) => {
-                scan_expr_for_owned_construct(expr, owned_children, hits);
-            }
-            _ => {}
-        }
-    }
-}
-
-fn scan_expr_for_owned_construct(
-    expr: &syn::Expr,
-    owned_children: &BTreeMap<String, String>,
-    hits: &mut Vec<(String, String, usize)>,
-) {
-    use syn::Expr;
-    match expr {
-        Expr::Struct(s) => {
-            if let Some(last) = s.path.segments.last() {
-                let name = last.ident.to_string();
-                if let Some(owner) = owned_children.get(&name) {
-                    hits.push((name, owner.clone(), last.ident.span().start().line));
-                }
-            }
-            for f in &s.fields {
-                scan_expr_for_owned_construct(&f.expr, owned_children, hits);
-            }
-            if let Some(rest) = &s.rest {
-                scan_expr_for_owned_construct(rest, owned_children, hits);
-            }
-        }
-        Expr::Call(call) => {
-            if let Expr::Path(ep) = &*call.func {
-                let segs: Vec<&syn::PathSegment> = ep.path.segments.iter().collect();
-                // Direct tuple struct `Record(...)` or associated constructor `Record::new(...)`
-                if let Some(last) = segs.last() {
-                    let last_name = last.ident.to_string();
-                    if let Some(owner) = owned_children.get(&last_name) {
-                        hits.push((last_name, owner.clone(), last.ident.span().start().line));
-                    } else if segs.len() >= 2 {
-                        let ty_seg = segs[segs.len() - 2];
-                        let ty_name = ty_seg.ident.to_string();
-                        if let Some(owner) = owned_children.get(&ty_name) {
-                            hits.push((ty_name, owner.clone(), ty_seg.ident.span().start().line));
-                        }
-                    }
-                }
-            } else {
-                scan_expr_for_owned_construct(&call.func, owned_children, hits);
-            }
-            for arg in &call.args {
-                scan_expr_for_owned_construct(arg, owned_children, hits);
-            }
-        }
-        Expr::Block(b) => scan_block_for_owned_construct(&b.block, owned_children, hits),
-        Expr::If(i) => {
-            scan_expr_for_owned_construct(&i.cond, owned_children, hits);
-            scan_block_for_owned_construct(&i.then_branch, owned_children, hits);
-            if let Some((_, el)) = &i.else_branch {
-                scan_expr_for_owned_construct(el, owned_children, hits);
-            }
-        }
-        Expr::Match(m) => {
-            scan_expr_for_owned_construct(&m.expr, owned_children, hits);
-            for arm in &m.arms {
-                scan_expr_for_owned_construct(&arm.body, owned_children, hits);
-            }
-        }
-        Expr::Return(r) => {
-            if let Some(e) = &r.expr {
-                scan_expr_for_owned_construct(e, owned_children, hits);
-            }
-        }
-        Expr::Paren(p) => scan_expr_for_owned_construct(&p.expr, owned_children, hits),
-        Expr::Reference(r) => scan_expr_for_owned_construct(&r.expr, owned_children, hits),
-        Expr::Try(t) => scan_expr_for_owned_construct(&t.expr, owned_children, hits),
-        Expr::Closure(c) => scan_expr_for_owned_construct(&c.body, owned_children, hits),
-        Expr::MethodCall(mc) => {
-            scan_expr_for_owned_construct(&mc.receiver, owned_children, hits);
-            for arg in &mc.args {
-                scan_expr_for_owned_construct(arg, owned_children, hits);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -818,59 +518,5 @@ mod deciding {
         let program = parse_program(src).unwrap();
         let diags = check_effects(&program);
         assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
-    }
-
-    #[test]
-    fn derives_aggregate_root_from_owns_and_blocks_external_construction() {
-        let src = r#"
-#[owns(Ledger, Record)]
-mod deciding {
-    pub struct Record { pub id: u64 }
-    pub struct Ledger { pub records: Vec<Record> }
-
-    pub fn ok_inside() -> Ledger {
-        Ledger { records: vec![Record { id: 1 }] }
-    }
-}
-
-mod outsider {
-    use crate::deciding::Record;
-    pub fn bad_outside() -> Record {
-        Record { id: 99 }
-    }
-}
-"#;
-        let program = parse_program(src).unwrap();
-        let diags = check_effects(&program);
-        assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
-        assert_eq!(diags[0].code, RsfxCode::E0405);
-        assert!(diags[0].message.contains("Record"));
-    }
-
-    #[test]
-    fn rejects_cyclic_and_multi_root_ownership_graphs() {
-        let cyclic = r#"
-#[owns(A, B)]
-mod bad_cycle {
-    pub struct A { pub b: Box<B> }
-    pub struct B { pub a: Box<A> }
-}
-"#;
-        let diags = check_effects(&parse_program(cyclic).unwrap());
-        assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
-        assert_eq!(diags[0].code, RsfxCode::E0406);
-        assert!(diags[0].message.contains("cyclic"));
-
-        let multi_root = r#"
-#[owns(Ledger, Orphan)]
-mod bad_roots {
-    pub struct Ledger { pub id: u64 }
-    pub struct Orphan { pub id: u64 }
-}
-"#;
-        let diags = check_effects(&parse_program(multi_root).unwrap());
-        assert_eq!(diags.len(), 1, "unexpected diagnostics: {diags:?}");
-        assert_eq!(diags[0].code, RsfxCode::E0406);
-        assert!(diags[0].message.contains("exactly one aggregate root"));
     }
 }

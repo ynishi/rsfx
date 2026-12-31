@@ -56,6 +56,8 @@ fn add() {
 }
 ```
 
+This applies wherever the code is written: in any function or method, in a contract, in the value of a `const` or of a `static` (also one of `thread_local!`), and in the code that a macro of the program generates. Every variant of an owned enum counts, also one without fields (`Status::Open`), and so does a constructor that is passed on as a function (`.map(Line)`). A pattern, a call of a function of the type (`Item::new(1)`), and a comparison (`status == Status::Open`, `assert_eq!`, `matches!`) do not construct a value. `rsfx` does not check the arguments of a macro of another crate, nor a macro of the program that it cannot expand.
+
 A list with two roots or none, or with types that contain each other in a cycle, is `E0406`.
 
 ## Sealed fields (`#[seal_fields]`)
@@ -80,7 +82,7 @@ Three more attributes apply to every function and method of a module and of its 
 
 | Rule | What `rsfx check` rejects | Opt-out |
 |---|---|---|
-| `#[require_contracts]` | a public function without a non-vacuous `requires` or `ensures` (`E0403`) | `#[no_contract = "<reason>"]` |
+| `#[require_contracts]` | a public function without a non-vacuous `requires` or `ensures` (`E0403`). An `extern "C"` function cannot have one, so it needs the opt-out | `#[no_contract = "<reason>"]` |
 | `#[no_swallow]` | code that silently discards the error of a `Result` (`E0408`) | `#[allow_swallow = "<reason>"]` |
 | `#[no_wildcard_match]` | a catch-all arm that hides variants of an enum of the program (`E0410`) | `#[allow_wildcard_match = "<reason>"]` |
 
@@ -94,7 +96,7 @@ On a `Result`, these are rejected: `.ok()`, `.unwrap_or(..)`, `.unwrap_or_defaul
 
 ### Catch-all arms (`#[no_wildcard_match]`)
 
-Rust requires a `match` to cover every variant of an enum, unless it has a `_ => ..` arm: a variant added later then silently falls into that arm. The error names the variants that the arm hides; list them explicitly. This applies to enums of the program, not to enums of other crates. An arm with a guard, a `_` in part of a pattern (`(Token::Ident, _)`), `if let`, and `matches!` are allowed.
+Rust requires a `match` to cover every variant of an enum, unless it has a `_ => ..` arm: a variant added later then silently falls into that arm. The error names the variants that the arm hides; list them explicitly. This applies to enums of the program, including one declared in a function body, not to enums of other crates. An arm with a guard, a `_` in part of a pattern (`(Token::Ident, _)`), `if let`, and `matches!` are allowed.
 
 ## Allocation-free hot paths (`#[no_alloc]`)
 
@@ -107,5 +109,7 @@ A call of a function that allocates is also rejected, however deep in the call c
 ```text
 error[E0404] main.rsfx:2: function `a` is marked `#[no_alloc]` and cannot call `super::slow`, which allocates: `slow` -> `vec!` (main.rsfx:3)
 ```
+
+Cloning a value whose type derives `Clone` counts as an allocation if cloning one of its fields allocates, also for a type declared in a function body.
 
 `rsfx` does not analyze the handler behind an effect, a closure passed as an argument, or an operator, and for other crates it recognizes only the common names of allocating functions.

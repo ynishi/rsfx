@@ -4,12 +4,13 @@
 //! meanings.
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::rc::Rc;
 
 use anyhow::Result;
-use proc_macro2::{Span, TokenStream, TokenTree};
+use proc_macro2::{Ident, Span, TokenStream, TokenTree};
 use quote::ToTokens;
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
@@ -22,24 +23,25 @@ use crate::domain::ast::{
 use crate::domain::body::{Body, parse_body, take_blocks};
 use crate::domain::cfg;
 use crate::domain::code::RsfxCode;
+use crate::domain::generated_items::{CallPosition, CodeText, bang_of};
 use crate::domain::leaving::{MacroExit, macro_exit};
 use crate::domain::macro_args::{MacroArgs, macro_args, matches_args, std_macro};
 use crate::domain::macro_code::{
-    CodeReader, Context, Environment, Lines, Members, NameVisitor, Site as NameSite,
+    CodeReader, Context, Environment, Members, Method, NameVisitor, Role, Site as NameSite,
 };
-use crate::domain::macros::Definition;
 use crate::domain::pattern::{field_at, is_irrefutable, is_plain, is_rest};
 use crate::domain::scopes::{LocalItem, Namespace, Resolved, Scopes};
 use crate::domain::spent::{Destructured, Step, Use};
 use crate::domain::std_effects::{io_function, outside, outside_effect, static_effect};
 use crate::domain::symbols::{
-    ARRAY, Callee, FnSig, Found, Hidden, Imports, Open, Placed, Receiver, Shadowing, Symbols, Ty,
+    self, ARRAY, Callee, FnSig, Found, Hidden, Open, Placed, Receiver, Shadowing, Symbols, Ty,
     any_of, is_console_macro, names_of, names_of_expr, params_of,
 };
 use crate::domain::types::{
     self, BodyTypes, Copies, copies, inserted_type_args, is_container, is_inserting, is_iterator,
     iteration_item,
 };
+use crate::domain::used_args::{CallArgs, Counted, OtherNames, start_of_path};
 
 /// Source edits for the generated Rust: each replaces a piece of the body's text. The key is the
 /// range of the piece and the byte the edit refers to (`0`: no byte, as for a capability). The
@@ -75,17 +77,17 @@ pub struct Analysis {
 pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
     let func = &*placed.func;
     let body = parse_body(&func.body, func.body_span.line)?;
-    let uses = types::uses_in(func);
     let mut available = func.effects.clone();
     for using in body.usings.values() {
         available.insert_mut(symbols.used_as(&using.name), using.is_mut);
     }
     let mut walk = Walk {
+        placed,
         func,
         module: &placed.module,
         owner: placed.owner.as_deref(),
+        owner_type: placed.owner_type(),
         symbols,
-        uses: &uses,
         body: &body,
         available,
         port_effects: symbols.parameter_effects(placed),
@@ -96,9 +98,10 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
         unrestricted: placed.handles.is_some(),
         in_async: false,
         lowered: placed.lowered,
-        unexpanded: placed.unexpanded,
-        scopes: Scopes::new(symbols, &placed.module),
-        local_macros: Vec::new(),
+        scopes: Scopes::new(symbols, &placed.module, CodeText::of(placed, symbols)),
+        members: OnceCell::new(),
+        counted: Counted::All,
+        args_of: Vec::new(),
         state: State::start(func),
         loops: Vec::new(),
         floor: None,
@@ -115,6 +118,7 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
         statements_of: BTreeMap::new(),
         cfgs: BTreeMap::new(),
         reading: Rc::new(reading_of(placed, symbols)),
+        others: OtherNames::default(),
         behind_ref: false,
         frames: Vec::new(),
         is_value: placed.nameless,
@@ -190,7 +194,7 @@ fn merge_missing_effects(
 /// Returns the types in the body, for expressions the walk cannot type itself: it stops at
 /// containers.
 pub fn read(placed: &Placed<'_>, symbols: &Symbols) -> BodyTypes {
-    types::infer_types(placed, &types::uses_in(&placed.func), symbols, symbols)
+    types::infer_types(placed, symbols, symbols)
 }
 
 /// The same, where a contract knows the parameters of its function as variables.
@@ -199,6 +203,7 @@ fn reading_of(placed: &Placed<'_>, symbols: &Symbols) -> BodyTypes {
     if let Some(with_args) = &placed.with_args {
         let with_args = read(with_args, symbols);
         reading.names = with_args.names;
+        reading.bindings = with_args.bindings;
         reading.given = with_args.given;
     }
     reading
@@ -360,12 +365,13 @@ struct CapabilityArg {
 }
 
 struct Walk<'a> {
+    placed: &'a Placed<'a>,
     func: &'a FnDecl,
     module: &'a str,
     owner: Option<&'a str>,
+    /// The same type, with its home.
+    owner_type: Option<Ty>,
     symbols: &'a Symbols,
-    /// The `use`s of the body.
-    uses: &'a Imports,
     body: &'a Body,
     available: EffectSet,
     /// The effects of the ports the function receives as ordinary arguments (it has no `with`).
@@ -385,12 +391,14 @@ struct Walk<'a> {
     in_async: bool,
     /// Whether rsfx lowers the function: then each capability it uses must be a parameter.
     lowered: bool,
-    /// As in [`Placed::unexpanded`].
-    unexpanded: Option<usize>,
     /// The items and `use`s of the enclosing blocks and `mod`s of the body.
     scopes: Scopes<'a>,
-    /// The macros in scope that the body defines, to find the effects they may use.
-    local_macros: Vec<Rc<Definition>>,
+    /// [`Self::members`], once it was asked for.
+    members: OnceCell<Members>,
+    /// Which code counts at the current position: only a part of the arguments of a macro.
+    counted: Counted,
+    /// The macro calls whose arguments the walk is in, by the position of their `!`.
+    args_of: Vec<usize>,
     state: State,
     loops: Vec<Loop>,
     /// Inside a closure: the index of its first variable. `return` and `?` exit only the closure.
@@ -417,7 +425,11 @@ struct Walk<'a> {
     /// The `#[cfg(..)]`s of each statement that has any, by its start. Code inserted before the
     /// statement gets the same `#[cfg(..)]`s.
     cfgs: BTreeMap<usize, String>,
+    /// The types in the body. In the arguments of a macro that was expanded, they are those in its
+    /// expansion.
     reading: Rc<BodyTypes>,
+    /// What the expansions of the calls so far have of their arguments in another meaning.
+    others: OtherNames,
     /// In a pattern that starts with `&`: nothing is moved.
     behind_ref: bool,
     /// The constructs that enclose the current position, the innermost last.
@@ -438,6 +450,7 @@ impl NameVisitor for HiddenEffects<'_> {
     fn path(
         &mut self,
         path: &[String],
+        _role: Role,
         resolved: Resolved,
         _may_call: bool,
         context: &Context<'_, '_>,
@@ -447,15 +460,35 @@ impl NameVisitor for HiddenEffects<'_> {
         self.symbols.hide_path(path, &value, &mut self.hidden);
     }
 
-    fn method(&mut self, name: &str, ty: Option<Ty>, _members: &Members, _site: NameSite) {
-        self.symbols
-            .hide_method(name, ty.as_ref(), &mut self.hidden);
+    fn method(&mut self, name: &str, ty: Option<Ty>, members: &Members, _site: NameSite) {
+        let symbols = self.symbols;
+        let local = ty.as_ref().map(Ty::pointee).filter(|ty| ty.is_local());
+        let Some(local) = local else {
+            symbols.hide_method(name, ty.as_ref(), &mut self.hidden);
+            return;
+        };
+        match members.callee(symbols, local, name) {
+            Method::OfBody => {}
+            Method::Provided(callee) => symbols.hide_callee(name, &callee, &mut self.hidden),
+            Method::Of(ty) => symbols.hide_method(name, Some(&ty), &mut self.hidden),
+        }
     }
 
     fn unknown_macro(&mut self, path: &[String], _site: NameSite) {
         if path.last().is_some_and(|name| is_console_macro(name)) {
             self.hidden.effects.insert(Effect::Console);
         }
+    }
+}
+
+/// The method `name` of a value of the type `ty`, or if that has none, of the `Deref` target of the
+/// type: any method of this name, because it is not known which type that is.
+fn method_behind<'s>(symbols: &'s Symbols, ty: Option<&Ty>, name: &str) -> Callee<'s> {
+    match symbols.method(ty, name) {
+        Callee::Unknown if !ty.is_some_and(|ty| types::is_std(&ty.pointee().name)) => {
+            symbols.method(None, name)
+        }
+        callee => callee,
     }
 }
 
@@ -2832,9 +2865,7 @@ impl Walk<'_> {
     /// `tail`: the block's value is the function's return value.
     fn block(&mut self, block: &syn::Block, tail: bool) -> Option<Ty> {
         self.scopes.enter_block(block, self.state.vars.len());
-        let macros = self.local_macros.len();
         let value = self.statements(block, tail);
-        self.local_macros.truncate(macros);
         self.scopes.leave();
         value
     }
@@ -2880,7 +2911,7 @@ impl Walk<'_> {
                     self.discard(ty.as_ref(), self.line(expr.span()));
                 }
                 Stmt::Macro(stmt) => {
-                    let ty = self.macro_call(&stmt.mac);
+                    let ty = self.macro_call(&stmt.mac, Some(CallPosition::Statement));
                     self.discard(ty.as_ref(), self.line(stmt.mac.span()));
                 }
                 Stmt::Item(item) => self.inner_item(item),
@@ -2895,19 +2926,26 @@ impl Walk<'_> {
     }
 
     /// An item in a body: its code is checked with the function's, and may use no effect unless it
-    /// is in a handler.
+    /// is in a handler. The same applies to the code of a macro call in the place of an item or of
+    /// a member.
     fn inner_item(&mut self, item: &syn::Item) {
         let mut blocks = Vec::new();
         let mut values = Vec::new();
+        let mut calls = Vec::new();
         let mut handler = false;
         match item {
             syn::Item::Fn(item) => blocks.push((&item.sig, &*item.block, None)),
             syn::Item::Const(item) => values.push(&*item.expr),
             syn::Item::Static(item) => values.push(&*item.expr),
-            syn::Item::Macro(item) => {
-                if let Some(name) = &item.ident {
-                    let definition = Definition::in_body(name, &item.mac.tokens);
-                    self.local_macros.push(Rc::new(definition));
+            // The rules of a `macro_rules!` are read where it is called.
+            syn::Item::Macro(item) if item.ident.is_none() => {
+                calls.push((&item.mac, CallPosition::Module));
+            }
+            syn::Item::ForeignMod(block) => {
+                for item in &block.items {
+                    if let syn::ForeignItem::Macro(item) = item {
+                        calls.push((&item.mac, CallPosition::Extern));
+                    }
                 }
             }
             syn::Item::Impl(item) => {
@@ -2923,27 +2961,30 @@ impl Walk<'_> {
                     match item {
                         syn::ImplItem::Fn(item) => blocks.push((&item.sig, &item.block, owner)),
                         syn::ImplItem::Const(item) => values.push(&item.expr),
+                        syn::ImplItem::Macro(item) => calls.push((&item.mac, CallPosition::Impl)),
                         _ => {}
                     }
                 }
             }
             syn::Item::Trait(item) => {
                 for item in &item.items {
-                    if let syn::TraitItem::Fn(item) = item {
-                        blocks.extend(item.default.iter().map(|block| (&item.sig, block, None)));
+                    match item {
+                        syn::TraitItem::Fn(item) => {
+                            let default = item.default.iter();
+                            blocks.extend(default.map(|block| (&item.sig, block, None)));
+                        }
+                        syn::TraitItem::Macro(item) => calls.push((&item.mac, CallPosition::Trait)),
+                        _ => {}
                     }
                 }
             }
             syn::Item::Mod(item) => {
                 if let Some((_, items)) = &item.content {
-                    // A `macro_rules!` of a `mod` ends with it.
-                    let macros = self.local_macros.len();
                     self.scopes.enter_module(items, self.state.vars.len());
                     for item in items {
                         self.inner_item(item);
                     }
                     self.scopes.leave();
-                    self.local_macros.truncate(macros);
                 }
             }
             _ => {}
@@ -2970,6 +3011,20 @@ impl Walk<'_> {
                 walk.frames.push(Frame::Bare);
                 walk.value(value, false);
                 walk.frames.pop();
+            }
+            for (call, position) in calls {
+                // No variable is in scope there.
+                let inner = InnerFn {
+                    base: walk.state.vars.len(),
+                    frame: walk.frames.len(),
+                    depth: walk.scopes.depth(),
+                    params: Vec::new(),
+                };
+                walk.inner_fns.push(inner);
+                walk.frames.push(Frame::Bare);
+                walk.macro_call(call, Some(position));
+                walk.frames.pop();
+                walk.inner_fns.pop();
             }
         });
         self.unrestricted = was_unrestricted;
@@ -3697,6 +3752,20 @@ impl Walk<'_> {
     /// Like [`Self::place`], but without checking the use: it was checked already, or nothing is
     /// used.
     fn place_unchecked(&mut self, expr: &Expr) -> (Option<Ty>, Place) {
+        // An argument of a macro that does not count ([`Counted::part_of`]) has no value, although
+        // the reading has a type for it. A variable of the macro keeps its value.
+        if let Expr::Verbatim(tokens) = expr {
+            let mut tokens = tokens.clone().into_iter();
+            let place = match (tokens.next(), tokens.next()) {
+                (Some(TokenTree::Ident(name)), None)
+                    if self.others.has_variable(name.span().byte_range().start) =>
+                {
+                    Place::Inside
+                }
+                _ => Place::Temp,
+            };
+            return (None, place);
+        }
         let (ty, place) = self.place_of(expr);
         let read = self.reading.expr(expr.span());
         let ty = match place {
@@ -3765,7 +3834,7 @@ impl Walk<'_> {
             }
             Expr::Call(call) => self.call(call),
             Expr::MethodCall(call) => self.method_call(call),
-            Expr::Macro(call) => self.macro_call(&call.mac),
+            Expr::Macro(call) => self.macro_call(&call.mac, None),
             Expr::Try(inner) => {
                 let ty = self.value(&inner.expr, false);
                 self.early_exit(true);
@@ -3950,6 +4019,12 @@ impl Walk<'_> {
             && let Some(idx) = self.var_at(name)
         {
             return (self.state.vars[idx].ty.clone(), Place::Var(idx));
+        }
+        // The name of an item that the macro declares: it is used only in the code that the macro
+        // generates, which is read there.
+        let mut calls = self.args_of.iter();
+        if calls.any(|call| self.scopes.is_generated_by(&names, *call)) {
+            return (None, Place::Temp);
         }
         let value = self.scopes.value(&names);
         let line = self.line(path.span());
@@ -4195,6 +4270,9 @@ impl Walk<'_> {
                 given: op.given.clone(),
                 open: Open::new(),
                 handler: true,
+                trait_name: None,
+                trait_home: symbols::Home::Unknown,
+                is_provided: false,
             });
             self.args(&call.args, sig.as_ref());
             let needs_mut = op.as_ref().is_some_and(|op| op.takes_mut);
@@ -4376,17 +4454,14 @@ impl Walk<'_> {
         {
             return self.container_call(call, &name, on, place, line);
         }
-        let callee = match symbols.method(on.as_ref(), &name) {
-            // It may be a method of the `Deref` target of the type.
-            Callee::Unknown
-                if ty.is_none()
-                    && !on
-                        .as_ref()
-                        .is_some_and(|on| types::is_std(&on.pointee().name)) =>
-            {
-                symbols.method(None, &name)
-            }
-            callee => callee,
+        let local = on.as_ref().map(Ty::pointee).filter(|on| on.is_local());
+        let of_body = local.map(|on| self.members().callee(symbols, on, &name));
+        let callee = match of_body {
+            Some(Method::OfBody) => Callee::Unknown,
+            Some(Method::Provided(callee)) => callee,
+            Some(Method::Of(target)) => method_behind(symbols, Some(&target), &name),
+            None if ty.is_none() => method_behind(symbols, on.as_ref(), &name),
+            None => symbols.method(on.as_ref(), &name),
         };
         match callee {
             Callee::Known(sig) => {
@@ -4433,14 +4508,25 @@ impl Walk<'_> {
         }
     }
 
+    /// The functions of the types that the body declares.
+    fn members(&self) -> &Members {
+        self.members.get_or_init(|| {
+            let text = self.scopes.text().clone();
+            let scopes = Scopes::new(self.symbols, self.module, text);
+            Members::of_body(&self.body.block, scopes)
+        })
+    }
+
     /// Whether an inferred type determines the methods of a value: it is a type of the
-    /// program, or a type of the standard library with known methods.
+    /// program, also one that a body declares, or a type of the standard library with known
+    /// methods.
     fn determines_methods(&self, ty: &Ty) -> bool {
         let ty = ty.pointee();
         let is_own = |name: &String| {
             self.symbols.types.contains(name) || self.symbols.effects.contains_key(name)
         };
         std::iter::once(&ty.name).chain(&ty.also).any(is_own)
+            || ty.is_local()
             || types::is_std(&ty.name)
             || ty.is_tuple()
             || outside(ty).is_some()
@@ -4654,15 +4740,24 @@ impl Walk<'_> {
         }
     }
 
-    fn macro_call(&mut self, mac: &syn::Macro) -> Option<Ty> {
+    /// `position` is `None` for a call that is an expression.
+    fn macro_call(&mut self, mac: &syn::Macro, position: Option<CallPosition>) -> Option<Ty> {
         let path = names_of(&mac.path);
         let name = path.last().cloned().unwrap_or_default();
         let line = self.line(mac.path.span());
         let types = Rc::clone(&self.reading);
-        let (is_own, hidden) = self.read_code(|reader| reader.call(mac, types, line));
-        if is_own {
+        let counted = self.counted.clone();
+        let (mut args, hidden) =
+            self.read_code(|reader| reader.call(mac, counted, position, types, line));
+        if let CallArgs::Expanded(used) = &mut args {
+            self.read_again(used.take_others());
+        }
+        let at = start_of_path(None, &mac.path);
+        // Of a call that does not count, only what counts among its arguments is walked.
+        let is_counted = self.counted.item(at);
+        if args.is_of_own_macro() {
             self.hidden(&name, hidden, line);
-        } else if name == "include" {
+        } else if is_counted && name == "include" {
             self.report(
                 RsfxCode::E0107,
                 format!(
@@ -4671,7 +4766,7 @@ impl Walk<'_> {
                 ),
                 line,
             );
-        } else if is_console_macro(&name) {
+        } else if is_counted && is_console_macro(&name) {
             self.require(&Effect::Console, false, "macro", &name, line);
             self.use_effect(
                 &Effect::Console,
@@ -4681,12 +4776,53 @@ impl Walk<'_> {
                 },
             );
         }
-        let Some(args) = macro_args(&name, mac) else {
-            self.opaque_macro(&name, mac, line);
+        let within = self.counted.within(at, args);
+        let around = std::mem::replace(&mut self.counted, within);
+        self.args_of.push(bang_of(mac));
+        let value = self.macro_args(mac, &name, is_counted, line);
+        self.args_of.pop();
+        self.counted = around;
+        value
+    }
+
+    /// Infers the types in the body again, if some of those among the arguments of a call are others
+    /// in its expansion.
+    fn read_again(&mut self, others: OtherNames) {
+        if others.is_empty() {
+            return;
+        }
+        let is_new = others.differs_from(self.reading.exprs());
+        self.others.add(others);
+        if is_new {
+            let types = types::infer_with(self.placed, self.symbols, self.symbols, &self.others);
+            self.reading = Rc::new(self.reading.with_types_of(types));
+        }
+    }
+
+    /// Walks what counts of the arguments of a macro call, and then its exit from the function, if
+    /// the call itself counts.
+    fn macro_args(
+        &mut self,
+        mac: &syn::Macro,
+        name: &str,
+        is_counted: bool,
+        line: usize,
+    ) -> Option<Ty> {
+        let Some(args) = macro_args(name, mac) else {
+            self.opaque_macro(name, mac, line);
             return None;
         };
-        let read_only = read_only_macro(&name);
+        let read_only = read_only_macro(name);
         let only_reads = read_only.is_some();
+        let args = args.into_iter().map(|arg| match arg {
+            // `name = value` names an argument of a format.
+            Expr::Assign(mut named) if only_reads => {
+                *named.right = self.counted.part_of(*named.right);
+                Expr::Assign(named)
+            }
+            _ => self.counted.part_of(arg),
+        });
+        let args: Vec<Expr> = args.collect();
         let mut value = None;
         if only_reads {
             for text in args.iter().filter_map(text_of) {
@@ -4713,7 +4849,6 @@ impl Walk<'_> {
             None => {}
         }
         for (at, arg) in args.iter().enumerate() {
-            // `name = value` names an argument of a format.
             let arg = match arg {
                 Expr::Assign(named) if only_reads => &named.right,
                 _ => arg,
@@ -4728,12 +4863,16 @@ impl Walk<'_> {
                     }
                     _ => self.borrow_value(arg),
                 };
-                if at == 0 && matches!(name.as_str(), "write" | "writeln") {
+                if at == 0 && is_counted && matches!(name, "write" | "writeln") {
                     self.use_io_method(arg, ty.as_ref(), "write_fmt", &format!("{name}!"), line);
                 }
             } else {
                 value = self.value(arg, false);
             }
+        }
+        let value = value.filter(|_| name == "dbg");
+        if !is_counted {
+            return value;
         }
         // A panic is not an exit that is checked. An error is, so the linear values and the grades
         // are checked there.
@@ -4750,12 +4889,12 @@ impl Walk<'_> {
             }
             MacroExit::Continues => {}
         }
-        if matches!(name.as_str(), "assert" | "ensure")
+        if matches!(name, "assert" | "ensure")
             && let Some((idx, true)) = args.first().and_then(|arg| self.emptiness_test(arg))
         {
             self.take(Place::Var(idx));
         }
-        value.filter(|_| name == "dbg")
+        value
     }
 
     /// Reads code at this position as tokens. Returns also the effects that it may have.
@@ -4766,9 +4905,8 @@ impl Walk<'_> {
         let environment = Environment {
             symbols: self.symbols,
             module: self.module,
-            uses: self.uses,
             returns: self.symbols,
-            unexpanded: self.unexpanded,
+            members: self.members(),
         };
         let effects = HiddenEffects {
             symbols: self.symbols,
@@ -4776,30 +4914,29 @@ impl Walk<'_> {
         };
         let mut reader = CodeReader::new(
             environment,
-            self.owner.map(Ty::named),
+            self.owner_type.clone(),
             self.bounds.clone(),
             self.scopes.clone(),
-            self.local_macros.clone(),
             effects,
         );
         let result = read(&mut reader);
-        let (effects, local) = reader.finish();
-        self.local_macros = local;
-        (result, effects.hidden)
+        (result, reader.finish().hidden)
     }
 
-    /// A macro whose arguments are not Rust expressions: it must contain nothing that the checks
-    /// track.
+    /// A macro whose arguments are not Rust expressions: what counts of them must contain nothing
+    /// that the checks track.
     fn opaque_macro(&mut self, name: &str, mac: &syn::Macro, line: usize) {
-        let tokens = mac.tokens.clone();
         let mut blocks = Vec::new();
-        take_blocks(tokens.clone(), &mut blocks);
+        take_blocks(mac.tokens.clone(), &mut blocks);
         let types = Rc::clone(&self.reading);
+        let counted = self.counted.clone();
         let ((), mut hidden) =
-            self.read_code(|reader| reader.read(tokens, &blocks, types, Lines::At(line)));
+            self.read_code(|reader| reader.args(mac, counted, &blocks, types, line));
         let mut names = Vec::new();
         idents(mac.tokens.clone(), &mut names);
-        let linear = names.into_iter().find(|name| {
+        let names = names.into_iter();
+        let counted = names.filter(|name| self.counted.variable(name.span().byte_range().start));
+        let linear = counted.map(|name| name.to_string()).find(|name| {
             self.var_at(name)
                 .is_some_and(|idx| self.state.vars[idx].holds != Holds::Nothing)
         });
@@ -5504,11 +5641,11 @@ pub fn names_in_format(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn idents(tokens: TokenStream, out: &mut Vec<String>) {
+fn idents(tokens: TokenStream, out: &mut Vec<Ident>) {
     for token in tokens {
         match token {
             TokenTree::Group(group) => idents(group.stream(), out),
-            TokenTree::Ident(ident) => out.push(ident.to_string()),
+            TokenTree::Ident(ident) => out.push(ident),
             _ => {}
         }
     }

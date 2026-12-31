@@ -8,29 +8,92 @@
 //!            from the innermost scope outwards, up to a `mod` declared in the body
 //!              1. an item                         --> Resolved::Local
 //!              2. a `use`, or a `type` alias      --> resolve its target from that scope
-//!              3. a `use ..::*` that imports it   --> resolve it in the module of the glob
+//!              3. a name that an item of a macro call may have, if the call cannot be expanded
+//!                                                 --> Resolved::Outside, with no candidate
+//!              4. a `use ..::*` that imports it   --> resolve it in the module of the glob
 //!          no scope of the body has the name      --> Resolved::Outside
 //! ```
+//!
+//! The items and `use`s that a macro call among the statements or the items generates are of the
+//! scope as well, like written ones ([`generated_at`]): every scope is made in the
+//! [text](CodeText) that its code is in, which determines what the call generates.
 //!
 //! Values (`fn`, `static`, `const`, the constructor of a unit or tuple struct) and types (types,
 //! traits, `mod`s) are two [namespaces](Namespace), and an item, a `use` or a glob shadows a name
 //! only in the namespaces in which it provides it: after `use std::env;`, a variable `env` is still
 //! the variable. [`Presence`] is that decision, also for a crate that rsfx does not read.
 //!
+//! [`Scopes::shape`] tells which struct or variant a path names, declared in the body or in a
+//! module, and [`Scopes::constructed`] the type of the value that an expression makes with it:
+//!
+//! ```text
+//! path --> Self, Self::V    the type of the enclosing `impl`
+//!          in the body      its declaration there
+//!          outside of it    Symbols::shape_among(the candidates)
+//!      --> Shape --> Scopes::declaration --> its form: `L { .. }`, `L(..)` or `L` makes a value
+//! ```
+//!
 //! Of two items of one name in one namespace, of which `#[cfg(..)]` removes one, the one that
 //! requires an effect is kept. Each name of each scope is resolved once per lookup, so every lookup
 //! terminates, in a time that does not multiply with the number of nested globs.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use syn::{Item, Stmt};
 
-use crate::domain::symbols::{
-    Callee, FnSig, Found, Home, Imports, Symbols, Ty, bare, foreign_item, names_of, static_type,
-    thread_locals,
+use crate::domain::generated_items::{
+    CallPosition, CodeText, GeneratedItem, GeneratedItems, bang_of, generated_at,
 };
+use crate::domain::macros::MacroId;
+use crate::domain::symbols::{
+    Callee, Declaration, Fields, FnSig, Form, Found, Home, Imports, Shape, Symbols, Ty, bare,
+    foreign_item, names_of, static_type, thread_locals, type_params,
+};
+
+/// The text in which a type of a body is declared: positions in two texts are not comparable.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub enum TextId {
+    /// The body or the contract that is read.
+    #[default]
+    Written,
+    /// The piece of this number in the expansion of the call in the body whose `!` is at `call`.
+    Piece { call: usize, number: usize },
+    /// All the rules of a macro.
+    Rules(MacroId),
+}
+
+/// How an expression uses a path to make a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Construction {
+    /// `L { .. }`
+    Literal,
+    /// `L(..)`
+    Call,
+    /// `L`
+    Value,
+}
+
+impl Construction {
+    /// The namespace of the path.
+    fn namespace(self) -> Namespace {
+        match self {
+            Self::Literal => Namespace::Type,
+            Self::Call | Self::Value => Namespace::Value,
+        }
+    }
+
+    /// Whether it makes a value of a struct or a variant of this form. `L` alone is a function if
+    /// it has fields.
+    fn fits(self, form: Form) -> bool {
+        match self {
+            Self::Literal => true,
+            Self::Call => form == Form::Tuple,
+            Self::Value => form == Form::Unit,
+        }
+    }
+}
 
 /// The namespace in which the last segment of a path is resolved. The segments before it name
 /// types and modules.
@@ -141,7 +204,13 @@ enum Decl {
     Static(Vec<Option<Ty>>),
     Const,
     Module(Rc<BlockScope>),
+    /// Also any item of a type, as `Type::name`: then without a home.
     Type(Rc<TypeDecl>),
+    /// Only what a path leads to: a scope declares the enum.
+    Variant {
+        of: Rc<TypeDecl>,
+        name: String,
+    },
 }
 
 /// A type or a trait that a scope declares.
@@ -151,15 +220,15 @@ struct TypeDecl {
     home: Home,
     /// The types of its fields, of those of all variants for an `enum`.
     fields: Vec<Ty>,
-    /// The variants of an `enum`, each with whether its name is a value as well.
-    variants: BTreeMap<String, bool>,
+    declaration: Declaration,
 }
 
 impl TypeDecl {
-    /// A type or a trait of this name, without what is in it.
-    fn named(name: &syn::Ident) -> Self {
+    /// A type or a trait of this name in `text`, without what is in it.
+    fn named(name: &syn::Ident, text: &CodeText) -> Self {
         Self {
             home: Home::Body {
+                text: text.id(),
                 name: name.to_string(),
                 at: name.span().byte_range().start,
             },
@@ -169,39 +238,65 @@ impl TypeDecl {
 
     fn of<'f>(
         name: &syn::Ident,
+        text: &CodeText,
         generics: &syn::Generics,
         fields: impl IntoIterator<Item = &'f syn::Field>,
+        declaration: Declaration,
     ) -> Self {
-        let params: Vec<String> = generics
-            .type_params()
-            .map(|param| param.ident.to_string())
-            .collect();
+        let params = type_params(generics);
         let fields = fields.into_iter();
         Self {
             fields: fields
-                .map(|field| without_params(Ty::full(&field.ty), &params))
+                .map(|field| Ty::full(&field.ty).mark_params(&params))
                 .collect(),
-            ..Self::named(name)
+            declaration,
+            ..Self::named(name, text)
         }
     }
 
-    fn has_variant(&self, name: &str, namespace: Namespace) -> bool {
-        let is_value = self.variants.get(bare(name));
-        is_value.is_some_and(|is_value| *is_value || namespace == Namespace::Type)
+    /// The variant that `name` refers to in this namespace: one with named fields is no value.
+    fn variant(self: &Rc<Self>, name: &str, namespace: Namespace) -> Option<Decl> {
+        let (name, fields) = self.declaration.variant(name)?;
+        let is_there = fields.form != Form::Named || namespace == Namespace::Type;
+        is_there.then(|| Decl::Variant {
+            of: Rc::clone(self),
+            name: name.clone(),
+        })
     }
 }
 
-/// The type with its type parameters unknown: their names mean nothing outside the declaration.
-fn without_params(mut ty: Ty, params: &[String]) -> Ty {
-    if let Home::Written(path) = &ty.home
-        && let [name] = path.as_slice()
-        && params.contains(name)
-    {
-        return Ty::unknown();
+/// `type Name<T> = path::Target<Args>;`, which resolves to that path.
+#[derive(Debug, Clone)]
+struct Alias {
+    target: Vec<String>,
+    /// The type arguments of the target, as written, with each type parameter of the alias as
+    /// [`Ty::param`].
+    args: Vec<Ty>,
+    /// The names of these parameters.
+    params: Vec<String>,
+    /// Whether it is not private.
+    is_public: bool,
+}
+
+/// The type arguments that a type has through an alias, by those that the alias is given.
+#[derive(Debug, Clone)]
+struct AliasArgs {
+    args: Vec<Ty>,
+    params: Vec<String>,
+}
+
+/// The maximum number of parts of the type arguments that an alias gives. Beyond it, they are not
+/// known: each of a list of aliases may double those of the one before.
+const MAX_ALIAS_PARTS: usize = 256;
+
+impl AliasArgs {
+    /// The type arguments of the target, where the alias has these. One that depends on an
+    /// argument that is not known is not known.
+    fn given(&self, args: &[Ty]) -> Vec<Ty> {
+        let own = self.args.iter().cloned();
+        own.map(|own| own.with_args(&self.params, args, true))
+            .collect()
     }
-    let args = ty.args.into_iter();
-    ty.args = args.map(|arg| without_params(arg, params)).collect();
-    ty
 }
 
 impl Decl {
@@ -227,7 +322,7 @@ impl Decl {
                 let two = Rc::unwrap_or_clone(two);
                 let one = Rc::make_mut(one);
                 one.fields.extend(two.fields);
-                one.variants.extend(two.variants);
+                one.declaration.join(two.declaration);
             }
             (held, other) if other.rank() > held.rank() => *held = other,
             _ => {}
@@ -250,33 +345,53 @@ struct BlockScope {
     uses: Imports,
     /// Those of [`Self::uses`] that are not private to the `mod`.
     public_uses: Imports,
-    /// `type Name = path;`, which resolves to that path, each with whether it is not private.
-    aliases: HashMap<String, (Vec<String>, bool)>,
+    aliases: HashMap<String, Alias>,
+    /// The names of what macro calls generate here, each with the calls in the body that lead to
+    /// it, by the position of their `!`.
+    generated: HashMap<String, BTreeSet<usize>>,
+    /// The names that the items of macro calls that cannot be expanded may have.
+    unexpanded: BTreeSet<String>,
     is_module: bool,
 }
 
 impl BlockScope {
-    fn of_block(block: &syn::Block) -> Self {
+    fn of_block(block: &syn::Block, text: &CodeText) -> Self {
         let mut scope = Self::default();
         for stmt in &block.stmts {
             match stmt {
-                Stmt::Item(item) => scope.add(item),
-                Stmt::Macro(stmt) => scope.add_thread_locals(&stmt.mac),
+                Stmt::Item(item) => scope.add(item, text),
+                Stmt::Macro(stmt) => {
+                    scope.add_thread_locals(&stmt.mac);
+                    scope.add_generated(&stmt.mac, CallPosition::Statement, text);
+                }
                 _ => {}
             }
         }
         scope
     }
 
-    fn of_module(items: &[Item]) -> Self {
+    fn of_module(items: &[Item], text: &CodeText) -> Self {
         let mut scope = Self {
             is_module: true,
             ..Self::default()
         };
         for item in items {
-            scope.add(item);
+            scope.add(item, text);
         }
         scope
+    }
+
+    /// Adds the types that it declares, with those of the `mod`s in it.
+    fn add_types_to(&self, all: &mut Vec<Rc<TypeDecl>>) {
+        for declared in self.types.values() {
+            match &declared.decl {
+                Decl::Type(decl) if matches!(decl.home, Home::Body { .. }) => {
+                    all.push(Rc::clone(decl));
+                }
+                Decl::Module(inside) => inside.add_types_to(all),
+                _ => {}
+            }
+        }
     }
 
     /// Whether it has no effect on any path.
@@ -287,10 +402,46 @@ impl BlockScope {
             && self.uses.names.is_empty()
             && self.uses.globs.is_empty()
             && self.aliases.is_empty()
+            && self.unexpanded.is_empty()
     }
 
-    /// Records what an item declares.
-    fn add(&mut self, item: &Item) {
+    /// Whether it declares or imports something by this name, in any namespace.
+    fn has(&self, name: &str) -> bool {
+        self.values.contains_key(name)
+            || self.types.contains_key(name)
+            || self.aliases.contains_key(name)
+            || self.uses.named(name).is_some()
+    }
+
+    /// Adds what a macro call in `text` generates in this scope.
+    fn add_generated(&mut self, call: &syn::Macro, position: CallPosition, text: &CodeText) {
+        let GeneratedItems { items, unexpanded } = generated_at(call, position, text);
+        let names = unexpanded.into_iter().flat_map(|call| call.names);
+        self.unexpanded.extend(names);
+        let mut generated = Self::default();
+        for (item, text) in &items {
+            match item {
+                GeneratedItem::Item(item) => generated.add(item, text),
+                GeneratedItem::Extern(item) => generated.add_foreign(item, text),
+                // The members of a type are no names of a scope.
+                GeneratedItem::Impl(_) | GeneratedItem::Trait(_) => {}
+            }
+        }
+        if let Some(call) = text.call_in_body(bang_of(call)) {
+            let names = generated.values.keys().chain(generated.types.keys());
+            let names = names.chain(generated.aliases.keys());
+            let imported = generated.uses.names.keys().map(|name| bare(name));
+            let names = names.map(String::as_str).chain(imported);
+            for name in names {
+                let calls = self.generated.entry(name.to_string()).or_default();
+                calls.insert(call);
+            }
+        }
+        self.merge(generated);
+    }
+
+    /// Records what an item in `text` declares.
+    fn add(&mut self, item: &Item, text: &CodeText) {
         let opaque = || Decl::Type(Rc::default());
         match item {
             Item::Fn(item) => {
@@ -310,8 +461,10 @@ impl BlockScope {
             Item::Struct(item) => {
                 let decl = Decl::Type(Rc::new(TypeDecl::of(
                     &item.ident,
+                    text,
                     &item.generics,
                     &item.fields,
+                    Declaration::Struct(Fields::of(&item.fields)),
                 )));
                 // `struct Name;` and `struct Name(..);` are values as well.
                 if !matches!(item.fields, syn::Fields::Named(_)) {
@@ -321,18 +474,27 @@ impl BlockScope {
             }
             Item::Enum(item) => {
                 let fields = item.variants.iter().flat_map(|variant| &variant.fields);
-                let mut decl = TypeDecl::of(&item.ident, &item.generics, fields);
-                decl.variants = item.variants.iter().map(variant_of).collect();
-                let decl = Decl::Type(Rc::new(decl));
+                let decl = Decl::Type(Rc::new(TypeDecl::of(
+                    &item.ident,
+                    text,
+                    &item.generics,
+                    fields,
+                    Declaration::of_enum(item),
+                )));
                 declare(&mut self.types, &item.ident, decl, &item.vis);
             }
             Item::Union(item) => {
-                let decl = TypeDecl::of(&item.ident, &item.generics, &item.fields.named);
-                let decl = Decl::Type(Rc::new(decl));
+                let decl = Decl::Type(Rc::new(TypeDecl::of(
+                    &item.ident,
+                    text,
+                    &item.generics,
+                    &item.fields.named,
+                    Declaration::Other,
+                )));
                 declare(&mut self.types, &item.ident, decl, &item.vis);
             }
             Item::Trait(item) => {
-                let decl = Decl::Type(Rc::new(TypeDecl::named(&item.ident)));
+                let decl = Decl::Type(Rc::new(TypeDecl::named(&item.ident, text)));
                 declare(&mut self.types, &item.ident, decl, &item.vis);
             }
             Item::TraitAlias(item) => declare(&mut self.types, &item.ident, opaque(), &item.vis),
@@ -340,26 +502,13 @@ impl BlockScope {
             Item::Mod(item) => {
                 let inside = item.content.as_ref();
                 let inside = inside.map_or_else(opaque, |(_, items)| {
-                    Decl::Module(Rc::new(Self::of_module(items)))
+                    Decl::Module(Rc::new(Self::of_module(items, text)))
                 });
                 declare(&mut self.types, &item.ident, inside, &item.vis);
             }
             Item::ForeignMod(block) => {
                 for item in &block.items {
-                    match &*foreign_item(item) {
-                        syn::ForeignItem::Fn(item) => {
-                            let name = &item.sig.ident;
-                            declare(&mut self.values, name, Decl::Foreign, &item.vis);
-                        }
-                        syn::ForeignItem::Static(item) => {
-                            let state = Decl::Static(vec![None]);
-                            declare(&mut self.values, &item.ident, state, &item.vis);
-                        }
-                        syn::ForeignItem::Type(item) => {
-                            declare(&mut self.types, &item.ident, opaque(), &item.vis);
-                        }
-                        _ => {}
-                    }
+                    self.add_foreign(item, text);
                 }
             }
             Item::Use(item) => {
@@ -368,7 +517,32 @@ impl BlockScope {
                     self.public_uses.add(&item.tree, &mut Vec::new());
                 }
             }
-            Item::Macro(item) => self.add_thread_locals(&item.mac),
+            Item::Macro(item) => {
+                self.add_thread_locals(&item.mac);
+                self.add_generated(&item.mac, CallPosition::Module, text);
+            }
+            _ => {}
+        }
+    }
+
+    /// Records what an item of an `extern` block in `text` declares.
+    fn add_foreign(&mut self, item: &syn::ForeignItem, text: &CodeText) {
+        match &*foreign_item(item) {
+            syn::ForeignItem::Fn(item) => {
+                let name = &item.sig.ident;
+                declare(&mut self.values, name, Decl::Foreign, &item.vis);
+            }
+            syn::ForeignItem::Static(item) => {
+                let state = Decl::Static(vec![None]);
+                declare(&mut self.values, &item.ident, state, &item.vis);
+            }
+            syn::ForeignItem::Type(item) => {
+                let opaque = Decl::Type(Rc::default());
+                declare(&mut self.types, &item.ident, opaque, &item.vis);
+            }
+            syn::ForeignItem::Macro(item) => {
+                self.add_generated(&item.mac, CallPosition::Extern, text);
+            }
             _ => {}
         }
     }
@@ -395,9 +569,24 @@ impl BlockScope {
             !params.any(|param| target.first().is_some_and(|first| param.ident == *first))
         });
         match target {
-            Some(path) => {
+            Some(target) => {
                 let name = bare(&item.ident.to_string()).to_string();
-                self.aliases.insert(name, (path, is_public(&item.vis)));
+                let params = type_params(&item.generics);
+                // The name of a `const` parameter reads as a type, but is no type argument.
+                let consts = item.generics.const_params();
+                let consts: Vec<String> = consts.map(|param| param.ident.to_string()).collect();
+                let mut args = Ty::full(&item.ty).args;
+                args.retain(|arg| {
+                    !matches!(&arg.home, Home::Written(path) if path.len() == 1 && consts.contains(&path[0]))
+                });
+                let args = args.into_iter().map(|arg| arg.mark_params(&params));
+                let alias = Alias {
+                    target,
+                    args: args.collect(),
+                    params: params.iter().map(|param| Ty::param(param).name).collect(),
+                    is_public: is_public(&item.vis),
+                };
+                self.aliases.insert(name, alias);
             }
             None => {
                 let decl = Decl::Type(Rc::default());
@@ -406,7 +595,7 @@ impl BlockScope {
         }
     }
 
-    /// Adds what another declaration of the same `mod` declares.
+    /// Adds what another declaration of the same `mod`, or a macro call in this scope, declares.
     fn merge(&mut self, other: Self) {
         for (name, declared) in other.values {
             put(&mut self.values, name, declared);
@@ -419,12 +608,11 @@ impl BlockScope {
         self.public_uses.names.extend(other.public_uses.names);
         self.public_uses.globs.extend(other.public_uses.globs);
         self.aliases.extend(other.aliases);
+        for (name, calls) in other.generated {
+            self.generated.entry(name).or_default().extend(calls);
+        }
+        self.unexpanded.extend(other.unexpanded);
     }
-}
-
-fn variant_of(variant: &syn::Variant) -> (String, bool) {
-    let name = bare(&variant.ident.to_string()).to_string();
-    (name, !matches!(variant.fields, syn::Fields::Named(_)))
 }
 
 fn is_public(vis: &syn::Visibility) -> bool {
@@ -487,7 +675,8 @@ enum End {
     /// Not in the body: the path to resolve from the module of the function.
     Written(Vec<String>),
     Imported(Import),
-    /// A `mod` declared in the body has nothing of the name.
+    /// A `mod` declared in the body has nothing of the name, or it may be that of an item that a
+    /// macro call generates which cannot be expanded.
     Nothing,
 }
 
@@ -496,6 +685,8 @@ struct Walked {
     end: End,
     /// What a `use ..::*` may import by the name from a crate that rsfx does not read.
     possible: Vec<Import>,
+    /// If the path is an alias of the body, or a `use` of one: the type arguments that it gives.
+    args: Option<AliasArgs>,
 }
 
 /// What one scope provides by a name.
@@ -507,6 +698,8 @@ struct Named {
     is_declared: bool,
     /// [`Walked::possible`].
     possible: Vec<Import>,
+    /// [`Walked::args`].
+    args: Option<AliasArgs>,
 }
 
 /// One lookup: what each scope provides by each name so far, by the address of the scope, the name,
@@ -529,12 +722,9 @@ enum TypeHead {
 pub struct BlockItems(Rc<BlockScope>);
 
 impl BlockItems {
-    pub fn of_block(block: &syn::Block) -> Self {
-        Self(Rc::new(BlockScope::of_block(block)))
-    }
-
-    pub fn of_module(items: &[Item]) -> Self {
-        Self(Rc::new(BlockScope::of_module(items)))
+    /// Whether they have no effect on any path.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 }
 
@@ -544,32 +734,90 @@ impl BlockItems {
 pub struct Scopes<'a> {
     symbols: &'a Symbols,
     module: &'a str,
+    /// The text of the blocks and the `mod`s that are entered.
+    text: CodeText,
     frames: Vec<Frame>,
+    /// The types of the scopes entered so far, by their [`Home::Body`]: a value may leave the block
+    /// that declares its type.
+    declared: Rc<HashMap<Home, Rc<TypeDecl>>>,
 }
 
 impl<'a> Scopes<'a> {
-    pub fn new(symbols: &'a Symbols, module: &'a str) -> Self {
+    /// Those of code in `text`, outside of every block.
+    pub fn new(symbols: &'a Symbols, module: &'a str, text: CodeText) -> Self {
         Self {
             symbols,
             module,
+            text,
             frames: Vec::new(),
+            declared: Rc::default(),
         }
+    }
+
+    /// The text of the code that is read.
+    pub fn text(&self) -> &CodeText {
+        &self.text
+    }
+
+    /// From here on, the code that is read is in this text. Returns the one before.
+    pub fn in_text(&mut self, text: CodeText) -> CodeText {
+        std::mem::replace(&mut self.text, text)
+    }
+
+    /// The items and `use`s of a block in the current text.
+    pub fn items_of_block(&self, block: &syn::Block) -> BlockItems {
+        BlockItems(Rc::new(BlockScope::of_block(block, &self.text)))
+    }
+
+    /// Those of a `mod` in the current text.
+    pub fn items_of_module(&self, items: &[Item]) -> BlockItems {
+        BlockItems(Rc::new(BlockScope::of_module(items, &self.text)))
     }
 
     /// Enters a block, around which `bound` variables are bound.
     pub fn enter_block(&mut self, block: &syn::Block, bound: usize) {
-        self.enter(&BlockItems::of_block(block), bound);
+        self.enter(&self.items_of_block(block), bound);
     }
 
     /// Enters a `mod` in a body, around which `bound` variables are bound: none of them is in scope
     /// in it.
     pub fn enter_module(&mut self, items: &[Item], bound: usize) {
-        self.enter(&BlockItems::of_module(items), bound);
+        self.enter(&self.items_of_module(items), bound);
+    }
+
+    /// Whether `path` is the name of an item or of a `use` that the call in the body whose `!` is
+    /// at `call` generates in a scope around it. In the arguments of that call, the name is that of
+    /// the item to declare, and what the item is used for shows only in the generated code.
+    pub fn is_generated_by(&self, path: &[String], call: usize) -> bool {
+        let [name] = path else {
+            return false;
+        };
+        let name = bare(name);
+        for frame in self.frames.iter().rev() {
+            if frame.scope.has(name) {
+                let calls = frame.scope.generated.get(name);
+                return calls.is_some_and(|calls| calls.contains(&call));
+            }
+            if frame.scope.is_module {
+                return false;
+            }
+        }
+        false
     }
 
     /// Enters the block or the `mod` that has these items, around which `bound` variables are
     /// bound.
     pub fn enter(&mut self, items: &BlockItems, bound: usize) {
+        let mut types = Vec::new();
+        items.0.add_types_to(&mut types);
+        types.retain(|one| {
+            let held = self.declared.get(&one.home);
+            !held.is_some_and(|held| Rc::ptr_eq(held, one))
+        });
+        if !types.is_empty() {
+            let types = types.into_iter().map(|one| (one.home.clone(), one));
+            Rc::make_mut(&mut self.declared).extend(types);
+        }
         self.frames.push(Frame {
             scope: Rc::clone(&items.0),
             bound,
@@ -694,8 +942,136 @@ impl<'a> Scopes<'a> {
     /// A type written here, with every name resolved to its declaration. A type declared in the
     /// body becomes [`Ty::local`]. `owner` is the type that `Self` refers to; without it, `Self`
     /// stays.
-    pub fn resolve_type(&self, ty: Ty, owner: Option<&str>) -> Ty {
+    pub fn resolve_type(&self, ty: Ty, owner: Option<&Ty>) -> Ty {
         self.type_within(&self.chain(), ty, owner)
+    }
+
+    pub fn symbols(&self) -> &'a Symbols {
+        self.symbols
+    }
+
+    /// The module of the function.
+    pub fn module(&self) -> &'a str {
+        self.module
+    }
+
+    /// The type that `Self` refers to in an `impl` written here.
+    /// Each type parameter of the `impl` in it is a [`Ty::param`].
+    pub fn owner_in_impl(&self, item: &syn::ItemImpl, outer: Option<&Ty>) -> Ty {
+        let params = type_params(&item.generics);
+        self.resolve_type(Ty::full(&item.self_ty).mark_params(&params), outer)
+    }
+
+    /// The type that `Self` refers to in a trait declared here.
+    pub fn owner_in_trait(&self, item: &syn::ItemTrait) -> Ty {
+        let name = item.ident.to_string();
+        let of = Ty::named(&name).at(Home::Written(vec![name]));
+        self.resolve_type(of, None)
+    }
+
+    /// The declaration of a type of a module, or of a scope entered so far (`None`: it is not known
+    /// which type it is, or it is of another crate).
+    pub fn declaration(&self, home: &Home) -> Option<&Declaration> {
+        match home {
+            Home::Own { module, name } => self.symbols.declaration_at(module, name),
+            Home::Body { .. } => self.declared.get(home).map(|decl| &decl.declaration),
+            Home::Unknown | Home::Written(_) | Home::Bound(_) | Home::Outside => None,
+        }
+    }
+
+    /// The struct or the variant that a path written here names. `owner` is the type that `Self`
+    /// refers to.
+    pub fn shape(&self, path: &[String], namespace: Namespace, owner: Option<&Ty>) -> Shape {
+        if let Some((first, rest)) = path.split_first()
+            && first == "Self"
+        {
+            return self.shape_of_owner(rest, owner);
+        }
+        let walked = self.walk(&self.chain(), path, namespace, &mut Lookup::default());
+        match &walked.end {
+            End::Local(Decl::Variant { of, name }, _) => Shape::Variant {
+                of: of.home.clone(),
+                name: name.clone(),
+            },
+            End::Local(Decl::Type(decl), _) => match decl.declaration {
+                Declaration::Struct(_) => Shape::Struct(decl.home.clone()),
+                Declaration::Enum(_) | Declaration::Other => Shape::Other,
+            },
+            End::Local(..) => Shape::Other,
+            _ => {
+                let found = self.candidates(&walked);
+                self.symbols.shape_among(found, namespace, self.module)
+            }
+        }
+    }
+
+    /// What `Self`, with these segments behind it, names.
+    fn shape_of_owner(&self, rest: &[String], owner: Option<&Ty>) -> Shape {
+        let Some(home) = owner.map(|owner| &owner.home) else {
+            return Shape::Unknown;
+        };
+        let Some(declaration) = self.declaration(home) else {
+            return match home {
+                Home::Outside => Shape::Other,
+                _ => Shape::Unknown,
+            };
+        };
+        match (declaration, rest) {
+            (Declaration::Struct(_), []) => Shape::Struct(home.clone()),
+            (Declaration::Enum(_), [name]) => match declaration.variant(name) {
+                Some((name, _)) => Shape::Variant {
+                    of: home.clone(),
+                    name: name.clone(),
+                },
+                None => Shape::Other,
+            },
+            _ => Shape::Other,
+        }
+    }
+
+    /// The type of the value that an expression makes with this path (`None`: the path names no
+    /// struct or variant that rsfx knows, or this use of it makes no value of it). `owner` is the
+    /// type that `Self` refers to.
+    pub fn constructed(&self, path: &[String], by: Construction, owner: Option<&Ty>) -> Option<Ty> {
+        let shape = self.shape(path, by.namespace(), owner);
+        let (home, form) = match shape {
+            Shape::Struct(home) => match self.declaration(&home)? {
+                Declaration::Struct(fields) => {
+                    let form = fields.form;
+                    (home, form)
+                }
+                Declaration::Enum(_) | Declaration::Other => return None,
+            },
+            Shape::Variant { of, name } => {
+                let form = self.declaration(&of)?.variant(&name)?.1.form;
+                (of, form)
+            }
+            Shape::Other | Shape::Unknown => return None,
+        };
+        if !by.fits(form) {
+            return None;
+        }
+        // The type arguments of `Self` are those of the `impl`.
+        if let Some(owner) = owner.filter(|_| path.first().is_some_and(|first| first == "Self")) {
+            return Some(self.own_type(owner).owned());
+        }
+        let ty = match &home {
+            Home::Own { name, .. } => Ty::named(name),
+            _ => Ty::local(Vec::new()),
+        };
+        Some(ty.at(home))
+    }
+
+    /// The type that `Self` refers to, under the name of its declaration.
+    fn own_type(&self, owner: &Ty) -> Ty {
+        match &owner.home {
+            Home::Own { name, .. } => Ty {
+                name: name.clone(),
+                ..owner.clone()
+            },
+            Home::Body { .. } => owner.clone(),
+            _ => self.symbols.resolve_type(owner.clone(), self.module),
+        }
     }
 
     /// Whether `name` as a value is not the variable number `var`: a block entered since it was
@@ -708,6 +1084,16 @@ impl<'a> Scopes<'a> {
     /// The same for a parameter of a function in a body, which is bound where there were `depth`
     /// scopes.
     pub fn hides_since(&self, name: &str, depth: usize) -> bool {
+        self.hides_in(name, depth, Namespace::Value)
+    }
+
+    /// Whether `name` as a type is not the type parameter that an item declares where there were
+    /// `depth` scopes: a block entered since shadows it, or a `mod` was entered.
+    pub fn hides_param(&self, name: &str, depth: usize) -> bool {
+        self.hides_in(name, depth, Namespace::Type)
+    }
+
+    fn hides_in(&self, name: &str, depth: usize, namespace: Namespace) -> bool {
         if depth >= self.frames.len() {
             return false;
         }
@@ -717,7 +1103,7 @@ impl<'a> Scopes<'a> {
             let within = &chain[..=at];
             chain[at].is_module
                 || self
-                    .named(within, name, Namespace::Value, false, &mut lookup)
+                    .named(within, name, namespace, false, &mut lookup)
                     .is_declared
         })
     }
@@ -758,11 +1144,13 @@ impl<'a> Scopes<'a> {
         let written = |path: &[String]| Walked {
             end: End::Written(path.to_vec()),
             possible: Vec::new(),
+            args: None,
         };
         let Some((first, rest)) = path.split_first() else {
             return Walked {
                 end: End::Nothing,
                 possible: Vec::new(),
+                args: None,
             };
         };
         match first.as_str() {
@@ -777,6 +1165,7 @@ impl<'a> Scopes<'a> {
             walked.possible.extend(named.possible);
             if let Some(end) = named.end {
                 walked.end = end;
+                walked.args = named.args;
                 break;
             }
             if chain[at].is_module {
@@ -809,8 +1198,12 @@ impl<'a> Scopes<'a> {
             Some(&at) => {
                 let inside = Decl::Module(Rc::clone(&chain[at]));
                 let end = End::Local(inside, chain[..at].to_vec());
-                let possible = Vec::new();
-                return self.onward(Walked { end, possible }, rest, namespace, lookup);
+                let inside = Walked {
+                    end,
+                    possible: Vec::new(),
+                    args: None,
+                };
+                return self.onward(inside, rest, namespace, lookup);
             }
             // From the module of the function on, `Symbols` resolves the path.
             None => {
@@ -824,6 +1217,7 @@ impl<'a> Scopes<'a> {
         Walked {
             end,
             possible: Vec::new(),
+            args: None,
         }
     }
 
@@ -838,7 +1232,9 @@ impl<'a> Scopes<'a> {
         let Some((name, behind)) = rest.split_first() else {
             return walked;
         };
-        let Walked { end, mut possible } = walked;
+        let Walked {
+            end, mut possible, ..
+        } = walked;
         for one in &mut possible {
             one.path.extend_from_slice(rest);
         }
@@ -857,16 +1253,28 @@ impl<'a> Scopes<'a> {
                 let next = Walked {
                     end: named.end.unwrap_or(End::Nothing),
                     possible: named.possible,
+                    args: named.args,
                 };
                 let mut next = self.onward(next, behind, namespace, lookup);
                 next.possible.append(&mut possible);
                 return next;
             }
-            // Which item of a type it is does not matter: it is declared in the body.
-            End::Local(_, within) => End::Local(Decl::Type(Rc::default()), within),
+            End::Local(decl, within) => {
+                let variant = match &decl {
+                    Decl::Type(of) if behind.is_empty() => of.variant(name, namespace),
+                    _ => None,
+                };
+                // Which other item of a type it is does not matter: it is declared in the body.
+                let item = variant.unwrap_or_else(|| Decl::Type(Rc::default()));
+                End::Local(item, within)
+            }
             End::Nothing => End::Nothing,
         };
-        Walked { end, possible }
+        Walked {
+            end,
+            possible,
+            args: None,
+        }
     }
 
     /// What the last scope of `chain` itself provides by a name. `public_only`: as seen by a
@@ -906,7 +1314,7 @@ impl<'a> Scopes<'a> {
         let declared = |end: End| Named {
             end: Some(end),
             is_declared: true,
-            possible: Vec::new(),
+            ..Named::default()
         };
         let table = match namespace {
             Namespace::Value => &scope.values,
@@ -917,11 +1325,13 @@ impl<'a> Scopes<'a> {
             return declared(End::Local(item.decl.clone(), chain.to_vec()));
         }
         let alias = scope.aliases.get(bare(name));
-        let alias = alias.filter(|(_, is_public)| *is_public || !public_only);
-        if let Some((target, _)) = alias.filter(|_| namespace == Namespace::Type) {
-            let walked = self.walk(chain, target, namespace, lookup);
+        let alias = alias.filter(|alias| alias.is_public || !public_only);
+        if let Some(alias) = alias.filter(|_| namespace == Namespace::Type) {
+            let walked = self.walk(chain, &alias.target, namespace, lookup);
+            let args = self.args_of_alias(chain, alias, &walked, lookup);
             return Named {
                 possible: walked.possible,
+                args: Some(args),
                 ..declared(walked.end)
             };
         }
@@ -938,8 +1348,16 @@ impl<'a> Scopes<'a> {
                     end: Some(walked.end),
                     is_declared: presence == Presence::Declared,
                     possible: walked.possible,
+                    args: walked.args,
                 };
             }
+        }
+        if scope.unexpanded.contains(bare(name)) {
+            // It is not known in which namespace, so it does not hide a variable.
+            return Named {
+                end: Some(End::Nothing),
+                ..Named::default()
+            };
         }
         let mut possible = Vec::new();
         for glob in &uses.globs {
@@ -950,12 +1368,51 @@ impl<'a> Scopes<'a> {
                     end: named.end,
                     is_declared: named.is_declared,
                     possible,
+                    args: named.args,
                 };
             }
         }
         Named {
             possible,
             ..Named::default()
+        }
+    }
+
+    /// The type arguments that an alias in the last scope of `chain`, whose target resolves to
+    /// `walked`, gives to the type at the end of it. The target may be an alias as well: one of the
+    /// body gives its own arguments, and what one of a module does with those that it is given is
+    /// not known.
+    fn args_of_alias(
+        &self,
+        chain: &[Rc<BlockScope>],
+        alias: &Alias,
+        walked: &Walked,
+        lookup: &mut Lookup,
+    ) -> AliasArgs {
+        let written = alias.args.iter().cloned();
+        let written: Vec<Ty> = written
+            .map(|arg| self.type_in(chain, arg, None, lookup))
+            .collect();
+        let is_of_module = match &walked.end {
+            _ if written.is_empty() => false,
+            End::Written(path) => self.symbols.leads_through_alias(None, path, self.module),
+            End::Imported(one) => {
+                let glob = Some(one.glob.as_slice());
+                self.symbols
+                    .leads_through_alias(glob, &one.path, self.module)
+            }
+            End::Local(..) | End::Nothing => false,
+        };
+        let mut args = match &walked.args {
+            Some(of_target) => of_target.given(&written),
+            None => written,
+        };
+        if is_of_module || args.iter().map(Ty::parts).sum::<usize>() > MAX_ALIAS_PARTS {
+            args.fill_with(Ty::unknown);
+        }
+        AliasArgs {
+            args,
+            params: alias.params.clone(),
         }
     }
 
@@ -1016,12 +1473,13 @@ impl<'a> Scopes<'a> {
                 let chain = entered(&within, &inside);
                 return self.named(&chain, name, namespace, !is_inside, lookup);
             }
-            End::Local(Decl::Type(of), within) if of.has_variant(name, namespace) => {
-                return Named {
-                    end: Some(End::Local(Decl::Type(Rc::default()), within)),
+            End::Local(Decl::Type(of), within) => {
+                let variant = of.variant(name, namespace);
+                return variant.map_or_else(Named::default, |variant| Named {
+                    end: Some(End::Local(variant, within)),
                     is_declared: true,
-                    possible: Vec::new(),
-                };
+                    ..Named::default()
+                });
             }
             End::Local(..) | End::Nothing => return Named::default(),
             End::Written(glob) => glob,
@@ -1041,7 +1499,7 @@ impl<'a> Scopes<'a> {
             presence => Named {
                 end: Some(end),
                 is_declared: presence == Presence::Declared,
-                possible: Vec::new(),
+                ..Named::default()
             },
         }
     }
@@ -1063,7 +1521,7 @@ impl<'a> Scopes<'a> {
             },
             Decl::Const => LocalItem::Const,
             Decl::Module(_) => LocalItem::Module,
-            Decl::Type(_) => LocalItem::Type,
+            Decl::Type(_) | Decl::Variant { .. } => LocalItem::Type,
         }
     }
 
@@ -1077,7 +1535,7 @@ impl<'a> Scopes<'a> {
             args: Vec::new(),
             ..ty.clone()
         };
-        match self.type_head(chain, head, None) {
+        match self.type_head(chain, head, None, &mut Lookup::default()).0 {
             TypeHead::Local(Decl::Type(decl), within) => {
                 seen.insert(Rc::as_ptr(&decl).addr())
                     && decl
@@ -1091,19 +1549,35 @@ impl<'a> Scopes<'a> {
     }
 
     /// [`Self::resolve_type`], for a type written in the last scope of `chain`.
-    fn type_within(&self, chain: &[Rc<BlockScope>], mut ty: Ty, owner: Option<&str>) -> Ty {
+    fn type_within(&self, chain: &[Rc<BlockScope>], ty: Ty, owner: Option<&Ty>) -> Ty {
+        self.type_in(chain, ty, owner, &mut Lookup::default())
+    }
+
+    /// The same, as a part of a lookup.
+    fn type_in(
+        &self,
+        chain: &[Rc<BlockScope>],
+        mut ty: Ty,
+        owner: Option<&Ty>,
+        lookup: &mut Lookup,
+    ) -> Ty {
         let args: Vec<Ty> = std::mem::take(&mut ty.args)
             .into_iter()
-            .map(|arg| self.type_within(chain, arg, owner))
+            .map(|arg| self.type_in(chain, arg, owner, lookup))
             .collect();
         let by_ref = ty.by_ref;
-        let mut resolved = match self.type_head(chain, ty, owner) {
+        let (head, of_alias) = self.type_head(chain, ty, owner, lookup);
+        let args = match of_alias {
+            Some(of_alias) => of_alias.given(&args),
+            None => args,
+        };
+        let mut resolved = match head {
             TypeHead::Local(decl, _) => {
                 let home = match decl {
                     Decl::Type(decl) => decl.home.clone(),
                     _ => Home::Unknown,
                 };
-                let local = Ty::local().at(home);
+                let local = Ty::local(args).at(home);
                 return if by_ref { local.referenced() } else { local };
             }
             TypeHead::Outside(ty) => ty,
@@ -1115,28 +1589,41 @@ impl<'a> Scopes<'a> {
         resolved
     }
 
-    fn type_head(&self, chain: &[Rc<BlockScope>], mut ty: Ty, owner: Option<&str>) -> TypeHead {
+    /// The type without its type arguments, and if an alias of the body leads to it, those that the
+    /// alias gives.
+    fn type_head(
+        &self,
+        chain: &[Rc<BlockScope>],
+        mut ty: Ty,
+        owner: Option<&Ty>,
+        lookup: &mut Lookup,
+    ) -> (TypeHead, Option<AliasArgs>) {
+        let outside = |ty: Ty| (TypeHead::Outside(ty), None);
         let (path, is_bound) = match &ty.home {
             Home::Written(path) if ty.is_known() => (path.clone(), false),
             Home::Bound(path) if ty.is_known() => (path.clone(), true),
-            _ => return TypeHead::Outside(self.symbols.resolve_type(ty, self.module)),
+            _ => return outside(self.symbols.resolve_type(ty, self.module)),
         };
         if path.as_slice() == ["Self"] {
-            let ty = match owner {
-                Some(owner) => ty.replace_self(owner),
-                None => ty,
-            };
-            return TypeHead::Outside(self.symbols.resolve_type(ty, self.module));
+            return outside(match owner {
+                Some(owner) => {
+                    let mut of = self.own_type(owner);
+                    of.by_ref |= ty.by_ref;
+                    of
+                }
+                None => self.symbols.resolve_type(ty, self.module),
+            });
         }
-        let walked = self.walk(chain, &path, Namespace::Type, &mut Lookup::default());
+        let walked = self.walk(chain, &path, Namespace::Type, lookup);
         let found = self.candidates(&walked);
+        let args = walked.args;
         let (name, module) = match walked.end {
-            End::Local(decl, within) => return TypeHead::Local(decl, within),
+            End::Local(decl, within) => return (TypeHead::Local(decl, within), args),
             End::Written(written) if written == path => (None, self.module),
             // The body has another name for it, or another item of its name.
             _ => {
                 let Some(first) = found.first() else {
-                    return TypeHead::Outside(Ty::unknown());
+                    return outside(Ty::unknown());
                 };
                 (first.path.last().cloned(), first.module.as_str())
             }
@@ -1151,11 +1638,12 @@ impl<'a> Scopes<'a> {
             ty.name = name;
         }
         // The name of a type of another crate means nothing in a module of the program.
-        TypeHead::Outside(if is_outside {
+        let head = TypeHead::Outside(if is_outside {
             ty
         } else {
             self.symbols.resolve_type(ty, module)
-        })
+        });
+        (head, args)
     }
 }
 
@@ -1177,13 +1665,73 @@ fn entered(chain: &[Rc<BlockScope>], inside: &Rc<BlockScope>) -> Chain {
 
 #[cfg(test)]
 mod tests {
-    use super::{LocalItem, Namespace, Resolved, Scopes};
-    use crate::domain::symbols::{Symbols, Ty};
+    use std::rc::Rc;
+
+    use super::{Construction, LocalItem, Namespace, Resolved, Scopes};
+    use crate::domain::generated_items::CodeText;
+    use crate::domain::macros::{CodeOfCall, Configured};
+    use crate::domain::parser::parse_program;
+    use crate::domain::symbols::{Declaration, Home, Shape, Symbols, Ty};
+
+    /// Declared in a body and in a module, for the same answers.
+    const TYPES: &str = "
+        pub struct T { pub a: u8 }
+        pub struct P(pub u8);
+        pub struct U;
+        impl U { pub fn new() -> U { U } }
+        pub enum E { B(u8), A, C { x: u8 } }
+        pub fn go() {}
+        pub const K: u8 = 1;
+        pub mod m { pub struct Q(pub u8); pub enum F { G } }
+        pub use m::Q as R;
+        pub use E::*;
+        pub type S = P;
+    ";
+
+    fn symbols_of(program: &str) -> Symbols {
+        let program = parse_program(program).unwrap();
+        Symbols::of(&Configured::of(&program, None))
+    }
+
+    /// Those of code at the root without a macro call of the program.
+    fn scopes_of(symbols: &Symbols) -> Scopes<'_> {
+        Scopes::new(symbols, "", CodeText::without_calls())
+    }
+
+    fn names(path: &str) -> Vec<String> {
+        path.split("::").map(str::to_string).collect()
+    }
+
+    /// Calls `test` with the scopes of a body that declares [`TYPES`], and with those of a body in a
+    /// module that does.
+    fn in_both(test: impl Fn(&str, &Scopes<'_>)) {
+        let none = Symbols::default();
+        let mut scopes = scopes_of(&none);
+        let block = syn::parse_str(&format!("{{ {TYPES} }}")).unwrap();
+        scopes.enter_block(&block, 0);
+        test("body", &scopes);
+        let of_module = symbols_of(TYPES);
+        let mut scopes = scopes_of(&of_module);
+        scopes.enter_block(&syn::parse_str("{}").unwrap(), 0);
+        test("module", &scopes);
+    }
+
+    /// The type that `name` is there.
+    fn type_named(scopes: &Scopes<'_>, name: &str) -> Ty {
+        scopes.resolve_type(Ty::full(&syn::parse_str(name).unwrap()), None)
+    }
+
+    fn declared_name(home: &Home) -> String {
+        match home {
+            Home::Own { name, .. } | Home::Body { name, .. } => name.clone(),
+            other => format!("{other:?}"),
+        }
+    }
 
     /// What the value `path` is inside these blocks, the innermost last.
     fn resolved(blocks: &[&str], path: &str) -> Resolved {
         let symbols = Symbols::default();
-        let mut scopes = Scopes::new(&symbols, "");
+        let mut scopes = scopes_of(&symbols);
         for block in blocks {
             scopes.enter_block(&syn::parse_str(block).unwrap(), 0);
         }
@@ -1203,7 +1751,7 @@ mod tests {
     /// Whether a block with these statements shadows a variable `name` bound outside it.
     fn hides(block: &str, name: &str) -> bool {
         let symbols = Symbols::default();
-        let mut scopes = Scopes::new(&symbols, "");
+        let mut scopes = scopes_of(&symbols);
         scopes.enter_block(&syn::parse_str(block).unwrap(), 1);
         scopes.hides_variable(name, 0)
     }
@@ -1283,7 +1831,7 @@ mod tests {
             _ => None,
         };
         let own = "{ mod c { pub struct File; pub fn open() -> File { File } } }";
-        assert_eq!(ret(&[own], "c::open"), Some(Ty::local()));
+        assert_eq!(ret(&[own], "c::open"), Some(Ty::local(Vec::new())));
         let renamed = "{ mod c { use std::fs::File as F; pub fn open() -> F { todo!() } } }";
         assert_eq!(ret(&[renamed], "c::open"), Some(Ty::named("File")));
         let shadowed = ["{ fn open() -> File { todo!() } }", "{ struct File; }"];
@@ -1300,9 +1848,169 @@ mod tests {
     }
 
     #[test]
+    fn a_path_has_the_shape_of_its_declaration() {
+        let cases = [
+            ("T", Namespace::Type, "struct T"),
+            ("P", Namespace::Value, "struct P"),
+            ("R", Namespace::Value, "struct Q"),
+            ("S", Namespace::Type, "struct P"),
+            ("m::Q", Namespace::Value, "struct Q"),
+            ("E::A", Namespace::Value, "E::A"),
+            ("E::B", Namespace::Value, "E::B"),
+            ("E::C", Namespace::Type, "E::C"),
+            ("A", Namespace::Value, "E::A"),
+            ("m::F::G", Namespace::Value, "F::G"),
+            ("E", Namespace::Type, "other"),
+            ("go", Namespace::Value, "other"),
+            ("K", Namespace::Value, "other"),
+            ("std::cmp::Ordering::Less", Namespace::Value, "other"),
+            ("nowhere", Namespace::Value, "unknown"),
+        ];
+        in_both(|place, scopes| {
+            for (path, namespace, expected) in cases {
+                let shape = match scopes.shape(&names(path), namespace, None) {
+                    Shape::Struct(home) => format!("struct {}", declared_name(&home)),
+                    Shape::Variant { of, name } => format!("{}::{name}", declared_name(&of)),
+                    Shape::Other => "other".to_string(),
+                    Shape::Unknown => "unknown".to_string(),
+                };
+                assert_eq!(shape, expected, "{path} in a {place}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_value_is_constructed_by_a_path_in_the_form_of_its_declaration() {
+        use Construction::{Call, Literal, Value};
+        let cases = [
+            ("T", Literal, Some("T")),
+            ("P", Call, Some("P")),
+            ("P", Literal, Some("P")),
+            // It is a function.
+            ("P", Value, None),
+            ("U", Value, Some("U")),
+            ("U", Call, None),
+            ("U::new", Call, None),
+            ("R", Call, Some("Q")),
+            ("S", Literal, Some("P")),
+            ("m::Q", Call, Some("Q")),
+            ("E::A", Value, Some("E")),
+            ("E::A", Call, None),
+            ("E::B", Call, Some("E")),
+            ("E::B", Value, None),
+            ("E::C", Literal, Some("E")),
+            ("A", Value, Some("E")),
+            ("B", Call, Some("E")),
+            ("C", Literal, Some("E")),
+            ("m::F::G", Value, Some("F")),
+            ("E::Z", Value, None),
+            ("go", Call, None),
+            ("K", Value, None),
+        ];
+        in_both(|place, scopes| {
+            for (path, by, expected) in cases {
+                let ty = scopes.constructed(&names(path), by, None);
+                let name = ty.as_ref().map(|ty| declared_name(&ty.home));
+                assert_eq!(name.as_deref(), expected, "{path} by {by:?} in a {place}");
+                assert_eq!(
+                    ty.is_some_and(|ty| ty.is_local()),
+                    expected.is_some() && place == "body",
+                    "{path} by {by:?} in a {place}"
+                );
+            }
+            let of_self = [
+                ("P", "Self", Call, true),
+                ("P", "Self", Value, false),
+                ("E", "Self::A", Value, true),
+                ("E", "Self::B", Value, false),
+                ("E", "Self::go", Call, false),
+                ("U", "Self::new", Call, false),
+            ];
+            for (owner, path, by, is_value) in of_self {
+                let owner = type_named(scopes, owner);
+                let ty = scopes.constructed(&names(path), by, Some(&owner));
+                let home = ty.map(|ty| ty.home);
+                let expected = is_value.then_some(owner.home);
+                assert_eq!(home, expected, "{path} by {by:?} in a {place}");
+            }
+            assert!(scopes.constructed(&names("Self"), Call, None).is_none());
+        });
+    }
+
+    #[test]
+    fn a_type_is_known_after_its_block() {
+        let none = Symbols::default();
+        let mut scopes = scopes_of(&none);
+        let block = "{ enum E { B(u8), A } mod m { pub struct Q { a: u8 } } }";
+        scopes.enter_block(&syn::parse_str(block).unwrap(), 0);
+        let homes = ["E", "m::Q"].map(|name| type_named(&scopes, name).home);
+        scopes.leave();
+        assert!(!type_named(&scopes, "E").is_local());
+        let [of_enum, of_struct] = homes.map(|home| scopes.declaration(&home).cloned());
+        let Some(Declaration::Enum(variants)) = of_enum else {
+            panic!("{of_enum:?}");
+        };
+        let variants: Vec<&str> = variants.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(variants, ["B", "A"]);
+        assert!(matches!(of_struct, Some(Declaration::Struct(fields)) if fields.names == ["a"]));
+    }
+
+    #[test]
+    fn a_type_of_a_body_is_told_by_its_text_and_keeps_its_arguments() {
+        let none = Symbols::default();
+        let block = syn::parse_str("{ struct W<T> { v: T } }").unwrap();
+        let ty_in = |text: CodeText| {
+            let mut scopes = scopes_of(&none);
+            scopes.in_text(text);
+            scopes.enter_block(&block, 0);
+            type_named(&scopes, "W<String>")
+        };
+        let written = ty_in(CodeText::without_calls());
+        assert_eq!(written.args, [Ty::named("String")]);
+        assert_eq!(written.home, ty_in(CodeText::without_calls()).home);
+        let symbols = symbols_of("macro_rules! m { () => {}; }");
+        let calls = symbols.calls_of_body("m!()".parse().unwrap(), "", None);
+        let CodeOfCall::Expanded(expansion) = &calls.at(1).unwrap().code else {
+            panic!("not expanded");
+        };
+        let piece = |call, number| {
+            let expansion = Rc::clone(expansion);
+            let text = CodeText::Piece {
+                call,
+                expansion,
+                number,
+            };
+            ty_in(text).home
+        };
+        assert_ne!(written.home, piece(0, 0));
+        assert_ne!(piece(0, 0), piece(1, 0));
+        assert_ne!(piece(0, 0), piece(0, 1));
+    }
+
+    #[test]
+    fn enums_of_one_name_are_told_by_their_module() {
+        let symbols = symbols_of("mod a { pub enum E { A } } mod b { pub enum E { B } struct F; }");
+        let of = |module: &str| Home::Own {
+            module: module.to_string(),
+            name: "E".to_string(),
+        };
+        assert_eq!(symbols.enums_named("E"), [of("a"), of("b")]);
+        assert!(symbols.enums_named("F").is_empty());
+        let scopes = scopes_of(&symbols);
+        let shape = scopes.shape(&names("b::E::B"), Namespace::Value, None);
+        let expected = Shape::Variant {
+            of: of("b"),
+            name: "B".to_string(),
+        };
+        assert_eq!(shape, expected);
+        let shape = scopes.shape(&names("b::E::A"), Namespace::Value, None);
+        assert_eq!(shape, Shape::Unknown);
+    }
+
+    #[test]
     fn a_mod_sees_none_of_the_blocks_around_it() {
         let symbols = Symbols::default();
-        let mut scopes = Scopes::new(&symbols, "");
+        let mut scopes = scopes_of(&symbols);
         scopes.enter_block(&syn::parse_str("{ fn abs() {} }").unwrap(), 0);
         scopes.enter_module(&[], 1);
         let abs = ["abs".to_string()];

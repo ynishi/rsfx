@@ -27,6 +27,8 @@
 //!   `#[no_swallow]` scope, duplicated on the same function, or on a body with no
 //!   error-swallowing pattern. Fix by removing the redundant attribute.
 
+use std::cell::LazyCell;
+
 use proc_macro2::Span as ProcSpan;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
@@ -35,11 +37,14 @@ use crate::domain::ast::{Attr, Diagnostic, Program};
 use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::{ReasonAttr, parse_reason_attr};
+use crate::domain::generated_items::CodeText;
 use crate::domain::leaving::{MacroExit, macro_exit};
+use crate::domain::macro_code::{Members, Method};
 use crate::domain::no_alloc::ProgramReturns;
 use crate::domain::opt_out::{self, OptOut, OptOutRule};
 use crate::domain::rule_scope::{RuleScope, any_function};
-use crate::domain::symbols::{Placed, Symbols, Ty};
+use crate::domain::scopes::Scopes;
+use crate::domain::symbols::{Home, Placed, Symbols, Ty};
 use crate::domain::types::{self, BodyTypes, ReturnTypes};
 
 /// `#[allow_swallow = "..."]`, the opt-out of `#[no_swallow]`.
@@ -127,10 +132,15 @@ pub fn scan_swallows(
     let Ok(body) = parse_body(&func.body, func.body_span.line) else {
         return Vec::new();
     };
-    let reading = types::infer_types(placed, &types::uses_in(func), symbols, returns);
+    let reading = types::infer_types(placed, symbols, returns);
     let mut scanner = SwallowScanner {
         first_line: func.body_span.line,
         reading,
+        symbols,
+        members: LazyCell::new(|| {
+            let text = CodeText::of(placed, symbols);
+            Members::of_body(&body.block, Scopes::new(symbols, &placed.module, text))
+        }),
         hits: Vec::new(),
     };
     scanner.visit_block(&body.block);
@@ -170,22 +180,34 @@ fn check_fn(
     }
 }
 
-struct SwallowScanner {
+struct SwallowScanner<'a, F> {
     first_line: usize,
     reading: BodyTypes,
+    symbols: &'a Symbols,
+    /// The functions of the types that the body declares.
+    members: LazyCell<Members, F>,
     hits: Vec<SwallowHit>,
 }
 
-impl SwallowScanner {
+impl<F: FnOnce() -> Members> SwallowScanner<'_, F> {
     fn line(&self, span: ProcSpan) -> usize {
         self.first_line + span.start().line.saturating_sub(1)
     }
 
-    fn receiver_ty(&self, call: &syn::ExprMethodCall) -> Option<&Ty> {
-        self.reading
-            .receivers
-            .get(&call.method.span().byte_range().start)
-            .or_else(|| self.reading.expr(call.receiver.span()))
+    /// The type whose method is called: that of the receiver, or for a type of the body that does
+    /// not have the method, what it dereferences to (`None`: it is not known).
+    fn receiver_ty(&self, call: &syn::ExprMethodCall, name: &str) -> Option<Ty> {
+        let receivers = &self.reading.receivers;
+        let known = receivers.get(&call.method.span().byte_range().start);
+        let ty = known.or_else(|| self.reading.expr(call.receiver.span()))?;
+        let on = ty.pointee();
+        if !matches!(on.home, Home::Body { .. }) {
+            return Some(ty.clone());
+        }
+        match self.members.callee(self.symbols, on, name) {
+            Method::OfBody | Method::Provided(_) => Some(ty.clone()),
+            Method::Of(target) => Some(target).filter(Ty::is_known),
+        }
     }
 
     fn cond_has_let_ok_on_result(&self, expr: &syn::Expr) -> bool {
@@ -203,10 +225,15 @@ impl SwallowScanner {
     }
 }
 
-impl<'ast> Visit<'ast> for SwallowScanner {
+impl<'ast, F: FnOnce() -> Members> Visit<'ast> for SwallowScanner<'_, F> {
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
         let name = call.method.to_string();
-        let recv_ty = self.receiver_ty(call);
+        let discards = matches!(
+            name.as_str(),
+            "ok" | "unwrap_or_else" | "unwrap_or" | "unwrap_or_default"
+        );
+        let recv_ty = discards.then(|| self.receiver_ty(call, &name)).flatten();
+        let recv_ty = recv_ty.as_ref();
         match name.as_str() {
             "ok" if call.args.is_empty() && (recv_ty.is_none() || is_result(recv_ty)) => {
                 self.hits.push(SwallowHit {

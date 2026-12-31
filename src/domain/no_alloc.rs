@@ -20,6 +20,10 @@
 //!                         Provided  --> a default method of a trait of a module, or a member of an
 //!                                       `impl<T> Trait for T`
 //!                         Unknown   --> as if the type were not known
+//!   a clone, of a type of the body or of a module
+//!           `clone` is written      --> that function, as above
+//!                   is derived      --> the clone of each field
+//!                   is neither      --> nothing: it copies a reference
 //!   a macro that the program does not define
 //!                                   --> `vec!` and `format!` allocate
 //! ```
@@ -33,9 +37,10 @@ use proc_macro2::{TokenStream, TokenTree};
 use crate::domain::ast::{Attr, ContractKind, Diagnostic, Effect, FnDecl, Program};
 use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
+use crate::domain::generated_items::CodeText;
 use crate::domain::macro_code::{
-    CodeReader, Context, Declared, Environment, Lines, Members, NameVisitor, Place, Site, is_punct,
-    written,
+    CodeReader, Context, Environment, Lines, MAX_DEREFS, Member, Members, NameVisitor, Place, Role,
+    Site, is_punct, is_same_type, written,
 };
 use crate::domain::rule_scope::RuleScope;
 use crate::domain::scopes::{LocalItem, Resolved, Scopes};
@@ -43,7 +48,7 @@ use crate::domain::symbols::{
     ARRAY, Found, Home, Imports, Placed, Receiver, SLICE, Symbols, Ty, contracts_with_args,
     params_of,
 };
-use crate::domain::types::{BodyTypes, ReturnTypes, infer_types, uses_in};
+use crate::domain::types::{BodyTypes, ReturnTypes, infer_types};
 
 /// Checks an expanded program.
 pub fn check_no_alloc(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
@@ -174,23 +179,22 @@ impl<'a> ProgramReturns<'a> {
     fn provided_by(&self, traits: &[Ty], name: &str) -> Vec<usize> {
         self.named(name, |entry| {
             let placed = &entry.placed;
-            let is_of = |of: &Ty| {
-                let is_same_module = match (&of.home, &placed.owner_home) {
-                    (of @ Home::Own { .. }, owner @ Home::Own { .. }) => of == owner,
-                    _ => true,
-                };
-                placed.owner.as_deref() == Some(of.name.as_str()) && is_same_module
-            };
             placed.is_provided
                 && placed.handles.is_none()
-                && (placed.of_trait || traits.iter().any(is_of))
+                && (placed.of_trait || traits.iter().any(|of| is_in_trait(placed, of)))
         })
     }
 
     /// The functions of this name of these traits of the modules, in every `impl` of them.
     fn of_traits(&self, traits: &[Ty], name: &str) -> Vec<usize> {
         self.named(name, |entry| {
-            traits.iter().any(|of| of_placed(&entry.placed, &of.name))
+            let placed = &entry.placed;
+            let implemented = placed.trait_name.as_ref();
+            let implemented = implemented.filter(|_| placed.handles.is_none());
+            traits.iter().any(|of| {
+                is_in_trait(placed, of)
+                    || implemented.is_some_and(|name| of.is_trait(name, &placed.trait_home))
+            })
         })
     }
 
@@ -375,34 +379,35 @@ impl Bodies<'_> {
             recorded: BTreeSet::new(),
             facts: Facts::default(),
         };
-        let uses = uses_in(func);
+        // A body and a contract are each read as a whole.
+        let none = Members::default();
         let environment = Environment {
             symbols: self.symbols,
             module: &placed.module,
-            uses: &uses,
             returns: &self.returns,
-            unexpanded: placed.unexpanded,
+            members: &none,
         };
-        let owner = placed.owner.as_deref().map(Ty::named);
-        let scopes = Scopes::new(self.symbols, &placed.module);
-        let mut reader =
-            CodeReader::new(environment, owner, bounds, scopes, Vec::new(), allocations);
+        let owner = placed.owner_type();
+        let text = CodeText::of(placed, self.symbols);
+        let scopes = Scopes::new(self.symbols, &placed.module, text.clone());
+        let mut reader = CodeReader::new(environment, owner, bounds, scopes, allocations);
         let lines = Lines::From(func.body_span.line);
-        reader.read(tokens, &blocks_of(func), self.types(placed), lines);
+        reader.read(text, tokens, &blocks_of(func), self.types(placed), lines);
         // The `requires` are checked on each call, so they count too.
         let contracts = func.contracts.iter().zip(contracts_with_args(placed));
         for (contract, code) in contracts.filter(|(one, _)| one.kind == ContractKind::Requires) {
             if let Ok(tokens) = code.func.body.parse() {
                 let lines = Lines::At(contract.span.line);
-                reader.read(tokens, &blocks_of(&code.func), self.types(&code), lines);
+                let text = CodeText::of(&code, self.symbols);
+                let blocks = blocks_of(&code.func);
+                reader.read(text, tokens, &blocks, self.types(&code), lines);
             }
         }
-        reader.finish().0.facts
+        reader.finish().facts
     }
 
     fn types(&self, placed: &Placed<'_>) -> Rc<BodyTypes> {
-        let uses = uses_in(&placed.func);
-        Rc::new(infer_types(placed, &uses, self.symbols, &self.returns))
+        Rc::new(infer_types(placed, self.symbols, &self.returns))
     }
 
     /// Calls [`ProgramReturns::functions`].
@@ -421,12 +426,13 @@ impl Bodies<'_> {
     }
 
     /// Returns the allocation that a clone of a value of this type performs: the type itself, or a
-    /// field that contains an allocating type. The `clone` methods of the program that the clone
-    /// calls are added to `calls`.
+    /// field that contains an allocating type. The `clone` methods of the modules that the clone
+    /// calls are added to `calls`. `seen` has the types of the program whose fields were read.
     fn clone_allocation(
         &self,
         ty: &Ty,
-        seen: &mut BTreeSet<String>,
+        members: &Members,
+        seen: &mut Vec<Ty>,
         calls: &mut Vec<usize>,
     ) -> Option<String> {
         // Cloning a reference copies the reference only.
@@ -434,45 +440,126 @@ impl Bodies<'_> {
             return None;
         }
         let name = ty.name.as_str();
-        if !self.symbols.types.contains(name) {
+        if !ty.is_local() && !self.symbols.types.contains(name) {
             return if ty.is_wrapper() || ty.is_tuple() || name == ARRAY {
                 ty.args
                     .iter()
-                    .find_map(|ty| self.clone_allocation(ty, seen, calls))
+                    .find_map(|ty| self.clone_allocation(ty, members, seen, calls))
             } else {
                 owns_heap(name).then(|| ty.to_string())
             };
         }
-        let own = self.returns.own_methods("clone", name);
-        if !own.is_empty() {
-            calls.extend(own);
+        match self.written_clone(ty, members) {
+            Member::InBody => return None,
+            Member::Provided(clones) => {
+                calls.extend(clones);
+                return None;
+            }
+            Member::Unknown => {}
+        }
+        if !is_to_read(seen, ty) {
             return None;
         }
-        // `#[derive(Clone)]`
-        if !seen.insert(name.to_string()) {
-            return None;
+        seen.push(ty.clone());
+        let fields = match ty.is_local() {
+            true => members.cloned_fields(ty),
+            false => self.fields_of_module_type(ty),
+        };
+        fields.into_iter().find_map(|(shown, ty)| {
+            let found = self.clone_allocation(&ty, members, seen, calls)?;
+            Some(format!("{shown}: {found}"))
+        })
+    }
+
+    /// The `clone` that the program writes for this type of it (`Unknown`: none, so the type
+    /// derives it, or has none).
+    fn written_clone(&self, ty: &Ty, members: &Members) -> Member<Vec<usize>> {
+        // Its code is analyzed where it is written.
+        if members.declares_method(&ty.home, "clone") {
+            return Member::InBody;
         }
-        let variants = self
-            .symbols
-            .variants_with_linearity(ty)
-            .into_iter()
-            .flatten()
-            .map(|(variant, _)| format!("{name}::{variant}"));
-        for owner in std::iter::once(name.to_string()).chain(variants) {
+        if !ty.is_local() {
+            let own = self.returns.own_methods("clone", &ty.name);
+            return match own.is_empty() {
+                true => Member::Unknown,
+                false => Member::Provided(own),
+            };
+        }
+        match ty.home {
+            Home::Body { .. } => self.returns.member(members, ty, "clone", true),
+            // It is not known which type of the body it is.
+            _ => Member::Unknown,
+        }
+    }
+
+    /// The fields of a type of a module, of all variants for an `enum`: each as shown in a message,
+    /// with its type in a value of the type `ty`.
+    fn fields_of_module_type(&self, ty: &Ty) -> Vec<(String, Ty)> {
+        let name = &ty.name;
+        let variants = self.symbols.variants_with_linearity(ty);
+        let variants = variants.into_iter().flatten();
+        let variants = variants.map(|(variant, _)| format!("{name}::{variant}"));
+        let mut all = Vec::new();
+        for owner in std::iter::once(name.clone()).chain(variants) {
             for field in self.symbols.fields_of(&owner) {
                 let ty = self.symbols.full_field(&owner, field, Some(ty));
-                if let Some(found) = ty.and_then(|ty| self.clone_allocation(&ty, seen, calls)) {
-                    return Some(format!("{owner}.{field}: {found}"));
-                }
+                all.extend(ty.map(|ty| (format!("{owner}.{field}"), ty)));
             }
         }
-        None
+        all
     }
+
+    /// The type whose `clone` `.clone()` calls on a value of this type: that of the `Deref` target
+    /// for an owned value of a type of the body that has none.
+    fn cloned_by_method(&self, ty: &Ty, members: &Members) -> Ty {
+        let mut ty = ty.clone();
+        for _ in 0..MAX_DEREFS {
+            let has_clone = || {
+                members.derives_clone(&ty)
+                    || !matches!(self.written_clone(&ty, members), Member::Unknown)
+            };
+            if ty.by_ref || !matches!(ty.home, Home::Body { .. }) || has_clone() {
+                break;
+            }
+            let Some(target) = members.target_of(&ty) else {
+                break;
+            };
+            ty = target;
+        }
+        ty
+    }
+
+    /// Whether `.clone()` on a value of this type copies a reference, because it is one to a type
+    /// of a module that has no `clone`. On an owned value of such a type, the method is that of its
+    /// `Deref` target.
+    fn copies_reference(&self, ty: &Ty) -> bool {
+        ty.by_ref
+            && self.symbols.types.contains(&ty.name)
+            && !self.symbols.may_be_clone(&ty.name)
+            && self.returns.own_methods("clone", &ty.name).is_empty()
+            && self.returns.provided("clone").is_empty()
+    }
+}
+
+/// The maximum number of parts, of all types together, for which one declaration is read with
+/// further type arguments: in a type such as `struct W<T>(Option<W<(T, T)>>)`, which rustc rejects,
+/// they grow without an end.
+const MAX_PARTS: usize = 256;
+
+/// Whether the fields of a type are still to be read: once for each list of type arguments, since
+/// these decide what the fields are.
+fn is_to_read(seen: &[Ty], ty: &Ty) -> bool {
+    let of_declaration = seen
+        .iter()
+        .filter(|one| one.name == ty.name && one.home == ty.home);
+    let held: Vec<&Ty> = of_declaration.collect();
+    let parts = held.iter().map(|one| one.parts()).sum::<usize>() + ty.parts();
+    held.is_empty() || (parts <= MAX_PARTS && !held.iter().any(|one| is_same_type(one, ty)))
 }
 
 /// The body of a function as a syntax tree: nothing if it cannot be parsed, which is reported
 /// elsewhere.
-fn blocks_of(func: &FnDecl) -> Vec<syn::Block> {
+pub(crate) fn blocks_of(func: &FnDecl) -> Vec<syn::Block> {
     let body = parse_body(&func.body, func.body_span.line);
     body.into_iter().map(|body| body.block).collect()
 }
@@ -484,67 +571,35 @@ fn of_placed(placed: &Placed<'_>, owner: &str) -> bool {
         || (placed.handles.is_none() && placed.trait_name.as_deref() == Some(owner))
 }
 
-/// Which function a type of the body has by a name.
-enum Member {
-    /// One that the body declares.
-    InBody,
-    /// One of these, which the modules provide.
-    Provided(Vec<usize>),
-    /// It is not known: the type may dereference to another one, for example.
-    Unknown,
+/// Whether it is in the declaration of this trait, which a body names.
+fn is_in_trait(placed: &Placed<'_>, of: &Ty) -> bool {
+    let owner = placed.owner.as_ref().filter(|_| !placed.of_trait);
+    owner.is_some_and(|owner| of.is_trait(owner, &placed.owner_home))
 }
 
-impl Members {
-    /// What a type or a trait of the body has by a name. `functions` are those of `returns`.
-    fn find(&self, ty: &Ty, name: &str, returns: &ProgramReturns<'_>) -> Member {
-        let own = self.of.get(&ty.home);
-        let is_which_known = matches!(ty.home, Home::Body { .. });
-        if !is_which_known && self.names.contains(name) {
-            return Member::InBody;
-        }
-        let provided = if is_which_known {
-            let is_trait = own.is_some_and(|own| own.is_trait);
-            let Some(traits) = self.traits_outside(&ty.home, name, is_trait) else {
+impl ProgramReturns<'_> {
+    /// What a type or a trait of the body has by a name: the functions that the modules provide are
+    /// those of `self`. If `takes_self`, only methods count.
+    fn member(
+        &self,
+        members: &Members,
+        ty: &Ty,
+        name: &str,
+        takes_self: bool,
+    ) -> Member<Vec<usize>> {
+        let any = |all: Vec<usize>| (!all.is_empty()).then_some(all);
+        if !matches!(ty.home, Home::Body { .. }) {
+            if members.names.contains(name) {
                 return Member::InBody;
-            };
+            }
+            return any(self.provided(name)).map_or(Member::Unknown, Member::Provided);
+        }
+        members.find(&ty.home, name, takes_self, |traits, is_trait| {
             // `Self` in a trait is any type that implements it, and so its supertraits.
-            let of_supertraits = is_trait.then(|| returns.of_traits(&traits, name));
-            let of_supertraits = of_supertraits.filter(|all| !all.is_empty());
-            of_supertraits.unwrap_or_else(|| returns.provided_by(&traits, name))
-        } else {
-            returns.provided(name)
-        };
-        match provided.is_empty() {
-            true => Member::Unknown,
-            false => Member::Provided(provided),
-        }
-    }
-
-    /// The traits of the modules that a type of the body implements, or that are supertraits of a
-    /// trait of the body (`None`: the body declares a function `name` of the type or the trait).
-    fn traits_outside(&self, of: &Home, name: &str, is_trait: bool) -> Option<Vec<Ty>> {
-        let mut outside = Vec::new();
-        let mut followed = BTreeSet::new();
-        let first = self.of.get(of).into_iter().chain([&self.of_any]);
-        let mut left: Vec<(&Declared, bool)> = first.map(|one| (one, true)).collect();
-        while let Some((declared, is_first)) = left.pop() {
-            if declared.functions.contains(name) {
-                return None;
-            }
-            for one in &declared.traits {
-                let Home::Body { at, .. } = &one.home else {
-                    // A type has an `impl` of its own for each supertrait of its traits.
-                    if is_first || is_trait {
-                        outside.push(one.clone());
-                    }
-                    continue;
-                };
-                if followed.insert(*at) {
-                    left.extend(self.of.get(&one.home).map(|declared| (declared, false)));
-                }
-            }
-        }
-        Some(outside)
+            let of_supertraits = is_trait.then(|| self.of_traits(traits, name));
+            let of_supertraits = of_supertraits.and_then(any);
+            of_supertraits.or_else(|| any(self.provided_by(traits, name)))
+        })
     }
 }
 
@@ -561,6 +616,7 @@ impl NameVisitor for Allocations<'_> {
     fn path(
         &mut self,
         path: &[String],
+        _role: Role,
         resolved: Resolved,
         may_call: bool,
         context: &Context<'_, '_>,
@@ -586,7 +642,8 @@ impl NameVisitor for Allocations<'_> {
                 Some(owner) if is_local_self && of.len() == 1 => owner.clone(),
                 _ => context.scopes.resolve_type(written(of.to_vec()), None),
             };
-            match context.members.find(&ty, last, &self.bodies.returns) {
+            let returns = &self.bodies.returns;
+            match returns.member(context.members, &ty, last, false) {
                 Member::InBody => {}
                 Member::Provided(candidates) => self.record_call(
                     site.place,
@@ -597,6 +654,9 @@ impl NameVisitor for Allocations<'_> {
                         is_receiver_known: true,
                     },
                 ),
+                Member::Unknown if last == "clone" => {
+                    self.clone_of(&ty, context.members, shown, site);
+                }
                 Member::Unknown if method_allocates(last) => {
                     self.record_allocation(shown, site);
                 }
@@ -619,8 +679,8 @@ impl NameVisitor for Allocations<'_> {
             self.record_call(site.place, call);
         } else if let Some((ty, of)) = of_type {
             let ty = Ty::named(ty).at(Home::Written(of.to_vec()));
-            let ty = context.scopes.resolve_type(ty, owner);
-            self.clone_of(&ty, shown, site);
+            let ty = context.scopes.resolve_type(ty, context.owner);
+            self.clone_of(&ty, context.members, shown, site);
         } else if found.iter().any(|found| self.allocates(found)) {
             self.record_allocation(shown, site);
         }
@@ -632,14 +692,21 @@ impl NameVisitor for Allocations<'_> {
         if let Some(known) = &ty {
             // `Option::cloned` clones the referent of its payload.
             let inside = known.payload().filter(|_| name == "cloned");
-            if name == "clone" || inside.is_some() {
-                self.clone_of(inside.as_ref().unwrap_or(known), shown, site);
+            if name == "clone" {
+                let cloned = self.bodies.cloned_by_method(known, members);
+                if !self.bodies.copies_reference(&cloned) {
+                    self.clone_of(&cloned, members, shown, site);
+                }
+                return;
+            }
+            if let Some(inside) = inside {
+                self.clone_of(&inside, members, shown, site);
                 return;
             }
         }
         let mut provided = Vec::new();
         if let Some(local) = ty.as_ref().map(Ty::pointee).filter(|ty| ty.is_local()) {
-            match members.find(local, name, &self.bodies.returns) {
+            match self.bodies.returns.member(members, local, name, true) {
                 Member::InBody => return,
                 Member::Provided(candidates) => provided = candidates,
                 Member::Unknown => ty = None,
@@ -695,12 +762,13 @@ impl Allocations<'_> {
     }
 
     /// Records the allocation or the calls of a clone, which depend only on the type.
-    fn clone_of(&mut self, ty: &Ty, shown: String, site: Site) {
+    fn clone_of(&mut self, ty: &Ty, members: &Members, shown: String, site: Site) {
         let mut clones = Vec::new();
-        if let Some(allocation) =
-            self.bodies
-                .clone_allocation(&ty.clone().owned(), &mut BTreeSet::new(), &mut clones)
-        {
+        let ty = ty.clone().owned();
+        let allocation = self
+            .bodies
+            .clone_allocation(&ty, members, &mut Vec::new(), &mut clones);
+        if let Some(allocation) = allocation {
             self.record_allocation(format!("{shown}` of `{allocation}"), site);
         } else if !clones.is_empty() {
             let call = Call {
@@ -1326,6 +1394,33 @@ fn hot(key: &Key, row: &Row, names: &[Name], at: At) {
                 let diags = check_effects(&parse_program(&src).unwrap());
                 let codes: Vec<String> = diags.iter().map(|d| d.code.to_string()).collect();
                 assert_eq!(codes, ["E0404"], "{diags:?}");
+            }
+        }
+    }
+
+    /// Checked without rustc, which rejects each of these programs: the types never end, or the
+    /// crate of the attribute is missing.
+    #[test]
+    fn the_clone_of_a_type_that_rustc_rejects_here_is_analyzed_too() {
+        let grows = "#[derive(Clone)] struct W<T> { v: T, next: Option<W<(T, T)>> }";
+        let in_turn = "#[derive(Clone)] struct W<T>(T, Option<B<(T, u8)>>, Option<B<(u8, T)>>); #[derive(Clone)] struct B<T>(Option<W<(T, T, T)>>);";
+        let by_another = "#[derive(Derivative)] #[derivative(Clone)] struct W<T> { v: T }";
+        for (items, arg, expected) in [
+            (grows, "u8", &[][..]),
+            (grows, "String", &["E0404"]),
+            (in_turn, "u8", &[]),
+            (in_turn, "String", &["E0404"]),
+            (by_another, "u8", &[]),
+            (by_another, "String", &["E0404"]),
+        ] {
+            let code = format!("fn f(w: &W<{arg}>) {{ let _o = w.clone(); }}");
+            for src in [
+                format!("{items}\n#[no_alloc]\nfn t() {{ {code} }}"),
+                format!("#[no_alloc]\nfn t() {{ {items} {code} }}"),
+            ] {
+                let diags = check_effects(&parse_program(&src).unwrap());
+                let codes: Vec<String> = diags.iter().map(|d| d.code.to_string()).collect();
+                assert_eq!(codes, expected, "{src}\n{diags:?}");
             }
         }
     }

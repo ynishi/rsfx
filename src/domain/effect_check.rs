@@ -8,11 +8,13 @@ use crate::domain::ast::{
     About, ContractKind, Diagnostic, Effect, EffectSet, EffectTraitDecl, Item, Mark, Misused,
     MockOf, Olds, Program, StateTransition, StructDecl, UnresolvedEffect,
 };
+use crate::domain::body::parse_body;
 use crate::domain::cfg::KnownCfg;
 use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::{ContractSubstance, VacuousReason, classify_contract};
 use crate::domain::deps::check_deps;
 use crate::domain::flow::analyze;
+use crate::domain::generated_items::{CodeText, unexpanded_in};
 use crate::domain::generators::{Generators, has_generator};
 use crate::domain::ghost::check_ghosts;
 use crate::domain::lower::{CoversIn, body_in_closure, checked_after};
@@ -21,9 +23,10 @@ use crate::domain::module_contract::{check_module_contracts, check_port_params, 
 use crate::domain::no_alloc::check_no_alloc;
 use crate::domain::no_swallow::check_no_swallow;
 use crate::domain::no_wildcard_match::check_no_wildcard_match;
+use crate::domain::owned::check_owned;
 use crate::domain::seal_fields::check_seal_fields;
 use crate::domain::symbols::{Home, Open, Placed, Symbols, Ty, names_of, submodule};
-use crate::domain::trait_impls::{StdTrait, TraitImpl, derived, impls_for_linear};
+use crate::domain::trait_impls::{StdTrait, TraitImpl, derived_by, impls_for_linear};
 use crate::domain::type_decls::TypeDecls;
 
 /// Verify effect containment, STM isolation, linear resource consumption (1-to-1), that a
@@ -71,6 +74,7 @@ pub fn check_with(configured: &Configured<'_>, symbols: &Symbols) -> Vec<Diagnos
         diagnostics.extend(Generators::of(configured, &decls, symbols).problems());
     }
     check_module_contracts(program, symbols, &mut diagnostics);
+    check_owned(program, symbols, &mut diagnostics);
     // These two read a macro as code of the module that defines it.
     check_deps(configured.written, symbols, &mut diagnostics);
     check_no_alloc(program, symbols, &mut diagnostics);
@@ -102,6 +106,7 @@ pub fn check_with(configured: &Configured<'_>, symbols: &Symbols) -> Vec<Diagnos
         check_ensures(&placed, &mut diagnostics);
         check_vacuous_contracts(&placed, &mut diagnostics);
         check_port_params(&placed, symbols, &ceilings, &mut diagnostics);
+        check_unexpanded(&placed, symbols, &mut diagnostics);
 
         // STM isolation: STM cannot mix external IO effects.
         let declared = |built_in: Effect| func.effects.iter().find(|e| e.has_name_of(&built_in));
@@ -181,6 +186,28 @@ fn not_expanded(call: &Unexpanded) -> Diagnostic {
     let expanded_from = call.expanded_from.as_deref();
     diagnostic.name_macro(expanded_from.filter(|name| *name != call.name));
     diagnostic
+}
+
+/// Warns ([`W0408`](crate::domain::code::RsfxCode::W0408)) about each macro call in a body in the
+/// place of an item that is not expanded, if it may generate an item.
+fn check_unexpanded(placed: &Placed<'_>, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
+    let func = &*placed.func;
+    // A body that cannot be parsed is reported elsewhere.
+    let Ok(body) = parse_body(&func.body, func.body_span.line) else {
+        return;
+    };
+    for (call, line) in unexpanded_in(&body.block, &CodeText::of(placed, symbols)) {
+        let message = format!(
+            "the call of `{}!` is not expanded, because {}: what uses an item that it generates is not checked",
+            call.name, call.why
+        );
+        let line = func.body_span.line + line - 1;
+        let mut diagnostic = Diagnostic::new(RsfxCode::W0408, message, line);
+        // The message already names a macro that calls itself.
+        let expanded_from = call.expanded_from.as_deref();
+        diagnostic.name_macro(expanded_from.filter(|name| *name != call.name));
+        diagnostics.push(diagnostic);
+    }
 }
 
 /// Reports two different `#[effect]` declarations with the same name
@@ -618,9 +645,13 @@ fn check_linear_not_derived(
             Item::LinearStruct(decl, _) => {
                 // rustc reports a struct that cannot be parsed.
                 let read = syn::parse_str::<syn::ItemStruct>(&decl.raw_struct);
+                let found = |names: &[String]| symbols.expand(names, module);
                 let has_derive = read.is_ok_and(|read| {
-                    let mut attrs = read.attrs.iter();
-                    attrs.any(|attr| derives_copy(&attr.meta, module, symbols))
+                    let mut derived = read
+                        .attrs
+                        .iter()
+                        .flat_map(|attr| derived_by(&attr.meta, &found));
+                    derived.any(StdTrait::duplicates_value)
                 });
                 if has_derive {
                     let diagnostic = Diagnostic::new(
@@ -756,27 +787,6 @@ fn check_vacuous_contracts(placed: &Placed<'_>, diagnostics: &mut Vec<Diagnostic
             ),
             contract.span.line,
         ));
-    }
-}
-
-/// Whether an attribute derives `Clone` or `Copy`, by itself or under a `cfg_attr`.
-fn derives_copy(attr: &syn::Meta, module: &str, symbols: &Symbols) -> bool {
-    type Metas = syn::punctuated::Punctuated<syn::Meta, syn::Token![,]>;
-    let syn::Meta::List(list) = attr else {
-        return false;
-    };
-    let Ok(given) = list.parse_args_with(Metas::parse_terminated) else {
-        return false;
-    };
-    if list.path.is_ident("derive") {
-        given.iter().any(|one| {
-            let of = derived(one.path(), module, symbols);
-            of.is_some_and(StdTrait::duplicates_value)
-        })
-    } else {
-        // The first argument of a `cfg_attr` is its predicate.
-        let mut given = given.iter().skip(1);
-        list.path.is_ident("cfg_attr") && given.any(|one| derives_copy(one, module, symbols))
     }
 }
 

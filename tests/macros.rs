@@ -1094,8 +1094,8 @@ const FUNCTION_RULES: [FunctionRule; 4] = [
         items: "",
         violating: "pub fn one() -> crate::order::Item { crate::order::Item { n: 1 } }",
         conforming: "pub fn one(item: crate::order::Item) -> u32 { item.n }",
-        in_trait_impl: false,
-        in_trait: false,
+        in_trait_impl: true,
+        in_trait: true,
     },
     FunctionRule {
         code: "E0408",
@@ -1327,6 +1327,19 @@ fn construction_of_an_owned_entity_is_the_same_as_in_written_code() {
             "trait R { fn one() -> order::Item { order::Item { n: 1 } } }",
         ),
         ("value", "const ONE: order::Item = order::Item { n: 1 };"),
+        ("static", "static ONE: order::Item = order::Item { n: 1 };"),
+        (
+            "self",
+            "impl Default for order::Item { fn default() -> Self { Self { n: 1 } } }",
+        ),
+        (
+            "constructor",
+            "fn one() -> Option<order::Item> { Some(1).map(|n| order::Item { n }) }",
+        ),
+        (
+            "pattern",
+            "fn one(item: order::Item) -> u32 { let order::Item { n } = item; n }",
+        ),
     ] {
         pieces.push((name, OWNS, piece.to_string()));
     }
@@ -1453,16 +1466,17 @@ fn main() {}
 "#,
         "E0405",
     );
-    // The value of a `const` and the default method of a trait are not checked.
-    accepted(
+    // The value of a `const` and the default method of a trait are checked as well.
+    assert_errors_at(
         "owns-const",
         r#"
 #[owns(Order, Item)]
 mod order { pub struct Order { pub items: Vec<Item> } pub struct Item { pub n: u32 } }
-pub const ONE: order::Item = order::Item { n: 1 };
-pub trait Make { fn one() -> order::Item { order::Item { n: 1 } } }
+pub const ONE: order::Item = order::Item { n: 1 }; // SAID
+pub trait Make { fn one() -> order::Item { order::Item { n: 1 } } } // SAID
 fn main() {}
 "#,
+        "E0405",
     );
 }
 

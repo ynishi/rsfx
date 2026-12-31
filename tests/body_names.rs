@@ -547,6 +547,20 @@ impl<T> Mk for T { fn mk(&self) -> usize { vec![1].len() } }
 fn go(a: usize, b: usize) -> usize { a + b }
 #[no_alloc] fn t(sum: usize) -> usize requires go(1, sum) > 0 { sum }",
         ),
+        // The two types have one name, at one position of the contract and of the body.
+        (
+            "type-in-a-contract-and-in-the-body",
+            E0404,
+            "trait Mk { fn mk(&self) -> usize { vec![1].len() } }
+#[no_alloc] fn t(n: usize) -> usize requires ({ struct S; impl Mk for S {} S.mk() }) <= n
+{ ({ struct S; impl S { fn mk(&self) -> usize { 3 } } S.mk() }) + n }",
+        ),
+        (
+            "type-in-the-body-as-in-a-contract",
+            None,
+            "#[no_alloc] fn t(n: usize) -> usize requires ({ struct S; impl S { fn mk(&self) -> usize { 3 } } S.mk() }) <= n
+{ ({ struct S; impl S { fn mk(&self) -> usize { 3 } } S.mk() }) + n }",
+        ),
     ]);
 }
 
@@ -870,4 +884,1586 @@ mod classifier { use super::ast::Attr; pub fn len(a: &Attr) -> usize { a.text.le
             assert_eq!(codes, [code], "{name} in a {place}: {output}");
         }
     }
+}
+
+/// The type of a value is known from the expression that makes it, so its methods are not mistaken
+/// for those of another type with the same names.
+#[test]
+fn a_value_of_a_type_of_the_body_has_the_methods_of_that_type() {
+    let e0408 = Some("E0408");
+    let tick = "mod m { pub struct M; impl M { pub fn tick(&self) -> usize { vec![1].len() } } }";
+    let hot = |body: &str| format!("{tick}\n#[no_alloc] fn hot() -> usize {{ {body} }}");
+    let own = "fn tick(&self) -> usize { 1 }";
+    let works = "fn tick(&self) -> usize { vec![1].len() }";
+    let make = "trait Mk { fn mk(&self) { let _ = vec![1]; } }
+macro_rules! one { () => {{ struct Label; impl Label { fn mk(&self) {} } fn f(l: &Label) { l.mk(); } f(&Label); }}; }
+macro_rules! two { () => {{ struct Label; impl Mk for Label {} fn f(l: &Label) { l.mk(); } f(&Label); }}; }";
+    let cases = [
+        (
+            "made-unit",
+            None,
+            hot(&format!("struct S; impl S {{ {own} }} let s = S; s.tick()")),
+        ),
+        (
+            "made-unit-works",
+            E0404,
+            hot(&format!(
+                "struct S; impl S {{ {works} }} let s = S; s.tick()"
+            )),
+        ),
+        (
+            "made-struct",
+            None,
+            hot(&format!(
+                "struct S {{ n: u8 }} impl S {{ {own} }} let s = S {{ n: 1 }}; s.tick()"
+            )),
+        ),
+        (
+            "made-tuple",
+            None,
+            hot(&format!(
+                "struct S(u8); impl S {{ {own} }} let s = S(1); s.tick()"
+            )),
+        ),
+        (
+            "made-by-a-constructor-as-value",
+            None,
+            hot(&format!(
+                "struct S(u8); impl S {{ {own} }} Some(1).map(S).map_or(0, |s| s.tick())"
+            )),
+        ),
+        (
+            "made-variants",
+            None,
+            hot(&format!(
+                "enum E {{ A, B(u8), C {{ n: u8 }} }} impl E {{ {own} }} use E::*; let (a, b, c, d) = (E::A, E::B(1), E::C {{ n: 1 }}, A); a.tick() + b.tick() + c.tick() + d.tick()"
+            )),
+        ),
+        (
+            "made-self",
+            None,
+            hot(&format!(
+                "enum E {{ A, B }} impl E {{ {own} fn go() -> usize {{ let e = Self::A; e.tick() }} }} let _ = E::B; E::go()"
+            )),
+        ),
+        (
+            "made-in-a-mod-and-by-an-alias",
+            None,
+            hot(&format!(
+                "mod c {{ pub struct S {{ pub n: u8 }} impl S {{ pub {own} }} }} type T = c::S; let (a, b) = (c::S {{ n: 1 }}, T {{ n: 1 }}); a.tick() + b.tick()"
+            )),
+        ),
+        (
+            "made-and-out-of-its-block",
+            None,
+            hot(&format!(
+                "let s = {{ struct S; impl S {{ {own} }} S }}; s.tick()"
+            )),
+        ),
+        (
+            "made-effect",
+            None,
+            "static mut N: u32 = 0;
+struct M; impl M { fn tick(&self) with { Static } { unsafe { N += 1; } } }
+fn f() { struct L; impl L { fn tick(&self) {} } let l = L; l.tick(); }"
+                .to_string(),
+        ),
+        (
+            "made-ok",
+            None,
+            "#[no_swallow] fn f() -> usize { struct S { n: usize } impl S { fn ok(self) -> usize { self.n } } let s = S { n: 1 }; s.ok() }"
+                .to_string(),
+        ),
+        (
+            "made-result",
+            e0408,
+            "#[no_swallow] fn f(r: Result<u8, u8>) -> Option<u8> { struct S { r: Result<u8, u8> } let s = S { r }; s.r.ok() }"
+                .to_string(),
+        ),
+        // The two types have one name, at one position of the code of two macros.
+        (
+            "made-in-two-pieces",
+            E0404,
+            format!("{make}\n#[no_alloc] fn hot() {{ one!(); two!(); }}"),
+        ),
+        (
+            "made-in-one-piece",
+            None,
+            format!("{make}\n#[no_alloc] fn hot() {{ one!(); }}"),
+        ),
+    ];
+    let cases: Vec<(&str, Option<&str>, &str)> = cases
+        .iter()
+        .map(|(name, refused, src)| (*name, *refused, src.as_str()))
+        .collect();
+    assert_all(&cases);
+}
+
+/// A method that a type of the body does not have is that of its `Deref` target, and no other one
+/// of the name.
+#[test]
+fn a_method_behind_a_deref_of_a_type_of_the_body_is_that_of_the_target() {
+    let (e0101, e0105) = (Some("E0101"), Some("E0105"));
+    // `M::tick` has an effect, and `Calm::tick` has none.
+    let src = |module: &str, body: &str| {
+        format!(
+            "static mut N: u32 = 0;
+struct M;
+impl M {{ fn tick(&self) with {{ Static }} {{ unsafe {{ N += 1; }} }} }}
+struct Calm;
+impl Calm {{ fn tick(&self) with {{}} {{}} }}
+{module}
+fn f() with {{}} {{ {body} }}"
+        )
+    };
+    let deref_as = |of_trait: &str, ty: &str, target: &str| {
+        format!(
+            "struct {ty}({target}); impl {of_trait} for {ty} {{ type Target = {target}; fn deref(&self) -> &{target} {{ &self.0 }} }}"
+        )
+    };
+    let deref = |ty: &str, target: &str| deref_as("std::ops::Deref", ty, target);
+    let to_m = deref("L", "M");
+    let to_calm = deref("L", "Calm");
+    let own_trait = "trait Deref { type Target; fn deref(&self) -> &Self::Target; }";
+    let of_use = deref_as("Deref", "L", "M");
+    // Only the trait of the standard library gives `L` the methods of its target.
+    let of_both = "struct L(M, Calm); impl Deref for L { type Target = M; fn deref(&self) -> &M { &self.0 } } impl std::ops::Deref for L { type Target = Calm; fn deref(&self) -> &Calm { &self.1 } }";
+    let generic = "struct W<T>(T); impl<T> std::ops::Deref for W<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }";
+    let cases = [
+        (
+            "deref-made",
+            e0101,
+            src("", &format!("{to_m} let l = L(M); l.tick();")),
+        ),
+        (
+            "deref-noted",
+            e0101,
+            src("", &format!("{to_m} let l: L = L(M); l.tick();")),
+        ),
+        (
+            "deref-made-to-one-without-effect",
+            None,
+            src("", &format!("{to_calm} let l = L(Calm); l.tick();")),
+        ),
+        (
+            "deref-noted-to-one-without-effect",
+            None,
+            src("", &format!("{to_calm} let l: L = L(Calm); l.tick();")),
+        ),
+        (
+            "deref-beside-an-own-method",
+            None,
+            src(
+                "",
+                &format!("{to_m} impl L {{ fn tick(&self) {{}} }} let l = L(M); l.tick();"),
+            ),
+        ),
+        (
+            "deref-beside-an-own-function-that-is-no-method",
+            e0101,
+            src(
+                "",
+                &format!("{to_m} impl L {{ fn tick() {{}} }} L::tick(); let l = L(M); l.tick();"),
+            ),
+        ),
+        (
+            "deref-beside-a-default-method-of-the-module",
+            None,
+            src(
+                "trait Tick { fn tick(&self) {} }",
+                &format!("{to_m} impl Tick for L {{}} let l = L(M); l.tick();"),
+            ),
+        ),
+        (
+            "deref-to-another-type-of-the-body",
+            None,
+            src(
+                "",
+                &format!(
+                    "struct K; impl K {{ fn tick(&self) {{}} }} {} let l = L(K); l.tick();",
+                    deref("L", "K")
+                ),
+            ),
+        ),
+        (
+            "deref-twice",
+            e0101,
+            src(
+                "",
+                &format!(
+                    "{} {} let l = L(K(M)); l.tick();",
+                    deref("K", "M"),
+                    deref("L", "K")
+                ),
+            ),
+        ),
+        (
+            "deref-twice-to-one-without-effect",
+            None,
+            src(
+                "",
+                &format!(
+                    "{} {} let l = L(K(Calm)); l.tick();",
+                    deref("K", "Calm"),
+                    deref("L", "K")
+                ),
+            ),
+        ),
+        (
+            "deref-by-a-use",
+            e0101,
+            src(
+                "use std::ops::Deref;",
+                &format!("{of_use} let l = L(M); l.tick();"),
+            ),
+        ),
+        (
+            "deref-by-a-use-of-the-body",
+            e0101,
+            src(
+                "",
+                &format!(
+                    "use std::ops::Deref as D; {} let l = L(M); l.tick();",
+                    deref_as("D", "L", "M")
+                ),
+            ),
+        ),
+        (
+            "deref-of-an-own-trait-of-the-body",
+            None,
+            src(
+                "",
+                &format!("{own_trait} {of_both} let l = L(M, Calm); l.tick();"),
+            ),
+        ),
+        (
+            "deref-of-an-own-trait-of-the-module",
+            None,
+            src(
+                own_trait,
+                &format!("{of_both} let l = L(M, Calm); l.tick();"),
+            ),
+        ),
+        (
+            "deref-to-a-type-argument",
+            e0101,
+            src("", &format!("{generic} let w: W<M> = W(M); w.tick();")),
+        ),
+        (
+            "deref-to-a-type-argument-without-effect",
+            None,
+            src(
+                "",
+                &format!("{generic} let w: W<Calm> = W(Calm); w.tick();"),
+            ),
+        ),
+        // It is not known which type has the method, so it may be any of the name.
+        (
+            "deref-in-the-module-behind-one-in-the-body",
+            e0105,
+            src(
+                &deref("K", "M"),
+                &format!("{} let l: L = L(K(M)); l.tick();", deref("L", "K")),
+            ),
+        ),
+        (
+            "deref-to-a-type-argument-that-is-not-known",
+            e0105,
+            src("", &format!("{generic} let w = W(M); w.tick();")),
+        ),
+        (
+            "alias-of-a-reference",
+            e0105,
+            src("", "type R<'a> = &'a M; let r: R = &M; r.tick();"),
+        ),
+        (
+            "deref-in-the-code-of-a-macro",
+            e0101,
+            src(
+                "macro_rules! id { ($($t:tt)*) => { $($t)* }; }",
+                &format!("{to_m} let l = L(M); id! {{ l.tick(); }}"),
+            ),
+        ),
+        (
+            "deref-in-the-code-of-a-macro-to-one-without-effect",
+            None,
+            src(
+                "macro_rules! id { ($($t:tt)*) => { $($t)* }; }",
+                &format!("{to_calm} let l = L(Calm); id! {{ l.tick(); }}"),
+            ),
+        ),
+    ];
+    let cases: Vec<(&str, Option<&str>, &str)> = cases
+        .iter()
+        .map(|(name, refused, src)| (*name, *refused, src.as_str()))
+        .collect();
+    assert_all(&cases);
+}
+
+/// The declaration of a type whose clone allocates.
+const LABEL: &str = "#[derive(Clone)] struct Label { text: Option<Box<u8>> }";
+
+/// Declarations, and code of a `#[no_alloc]` function that clones a value of one of the types.
+struct Cloned {
+    name: &'static str,
+    is_accepted: bool,
+    items: &'static str,
+    code: &'static str,
+}
+
+const CLONED: &[Cloned] = &[
+    Cloned {
+        name: "made",
+        is_accepted: false,
+        items: LABEL,
+        code: "let l = Label { text: None }; let _o = l.clone();",
+    },
+    Cloned {
+        name: "by-path",
+        is_accepted: false,
+        items: LABEL,
+        code: "let l = Label { text: None }; let _o = Label::clone(&l);",
+    },
+    Cloned {
+        name: "as-value",
+        is_accepted: false,
+        items: LABEL,
+        code: "fn f(l: Option<&Label>) { let _o = l.map(Label::clone); } f(None);",
+    },
+    Cloned {
+        name: "without-heap",
+        is_accepted: true,
+        items: "#[derive(Clone)] struct Label { text: u8 }",
+        code: "let l = Label { text: 1 }; let _o = l.clone(); let _p = Label::clone(&l);",
+    },
+    Cloned {
+        name: "noted",
+        is_accepted: false,
+        items: LABEL,
+        code: "let l: Label = Label { text: None }; let _o = l.clone();",
+    },
+    Cloned {
+        name: "parameter",
+        is_accepted: false,
+        items: LABEL,
+        code: "fn f(l: &Label) { let _o = l.clone(); } f(&Label { text: None });",
+    },
+    Cloned {
+        name: "returned",
+        is_accepted: false,
+        items: LABEL,
+        code: "fn mk() -> Label { Label { text: None } } let _o = mk().clone();",
+    },
+    Cloned {
+        name: "tuple",
+        is_accepted: false,
+        items: "#[derive(Clone)] struct L(Option<Box<u8>>);",
+        code: "let l = L(None); let _o = l.clone();",
+    },
+    Cloned {
+        name: "unit",
+        is_accepted: true,
+        items: "#[derive(Clone)] struct L;",
+        code: "let l = L; let _o = l.clone();",
+    },
+    Cloned {
+        name: "enum-named",
+        is_accepted: false,
+        items: "#[derive(Clone)] enum E { A(u8), B { v: Option<Box<u8>> } }",
+        code: "let e = E::B { v: None }; let _o = e.clone(); let _ = E::A(1);",
+    },
+    Cloned {
+        name: "enum-tuple",
+        is_accepted: false,
+        items: "#[derive(Clone)] enum E { A(u8), B(Option<Box<u8>>) }",
+        code: "let e = E::A(1); let _o = e.clone(); let _ = E::B(None);",
+    },
+    Cloned {
+        name: "enum-unit",
+        is_accepted: false,
+        items: "#[derive(Clone)] enum E { A, B(Option<Box<u8>>) }",
+        code: "let e = E::A; let _o = e.clone(); let _ = E::B(None);",
+    },
+    Cloned {
+        name: "enum-by-glob",
+        is_accepted: false,
+        items: "#[derive(Clone)] enum E { A, B(Option<Box<u8>>) } use E::*;",
+        code: "let e = A; let _o = e.clone(); let _ = B(None);",
+    },
+    Cloned {
+        name: "enum-without-heap",
+        is_accepted: true,
+        items: "#[derive(Clone)] enum E { A, B(u8) }",
+        code: "let e = E::A; let _o = e.clone(); let _ = E::B(1);",
+    },
+    Cloned {
+        name: "generic",
+        is_accepted: false,
+        items: "#[derive(Clone)] struct W<T> { v: T }",
+        code: "fn f(w: &W<String>) { let _o = w.clone(); } let _ = f;",
+    },
+    Cloned {
+        name: "generic-without-heap",
+        is_accepted: true,
+        items: "#[derive(Clone)] struct W<T> { v: T }",
+        code: "fn f(w: &W<u8>) { let _o = w.clone(); } let _ = f;",
+    },
+    Cloned {
+        name: "generic-of-another",
+        is_accepted: false,
+        items: "#[derive(Clone)] struct W<T> { v: T } #[derive(Clone)] struct L(String);",
+        code: "fn f(w: &W<L>) { let _o = w.clone(); } let _ = f;",
+    },
+    // The type arguments decide what the fields are.
+    Cloned {
+        name: "generic-twice",
+        is_accepted: false,
+        items: "#[derive(Clone)] struct W<T> { v: T }",
+        code: "fn f(p: &(W<u8>, W<String>)) { let _o = p.clone(); } let _ = f;",
+    },
+    Cloned {
+        name: "generic-twice-without-heap",
+        is_accepted: true,
+        items: "#[derive(Clone)] struct W<T> { v: T }",
+        code: "fn f(p: &(W<u8>, W<u16>, W<u8>)) { let _o = p.clone(); } let _ = f;",
+    },
+    Cloned {
+        name: "nested",
+        is_accepted: false,
+        items: "#[derive(Clone)] struct L { v: Vec<u8> } #[derive(Clone)] struct Outer { l: L }",
+        code: "fn f(o: &Outer) { let _o = o.clone(); } let _ = f;",
+    },
+    Cloned {
+        name: "second-of-two",
+        is_accepted: false,
+        items: "#[derive(Clone)] struct A { n: u8 } #[derive(Clone)] struct B { s: String }",
+        code: "fn f(p: &(A, B)) { let _o = p.clone(); } let _ = f;",
+    },
+    Cloned {
+        name: "recursive",
+        is_accepted: false,
+        items: "#[derive(Clone)] struct N { next: Option<Box<N>> }",
+        code: "let n = N { next: None }; let _o = n.clone();",
+    },
+    Cloned {
+        name: "in-an-option",
+        is_accepted: false,
+        items: LABEL,
+        code: "let o = Some(Label { text: None }); let _o = o.clone();",
+    },
+    Cloned {
+        name: "in-an-array",
+        is_accepted: false,
+        items: LABEL,
+        code: "let o = [Label { text: None }]; let _o = o.clone();",
+    },
+    Cloned {
+        name: "option-cloned",
+        is_accepted: false,
+        items: LABEL,
+        code: "let l = Label { text: None }; let o = Some(&l); let _o = o.cloned();",
+    },
+    Cloned {
+        name: "shared",
+        is_accepted: true,
+        items: "#[derive(Clone)] struct L { s: std::rc::Rc<String> }",
+        code: "fn f(l: &L) { let _o = l.clone(); } let _ = f;",
+    },
+    Cloned {
+        name: "reference-in-it",
+        is_accepted: true,
+        items: "#[derive(Clone)] struct L<'a> { s: &'a String }",
+        code: "fn f(l: &L<'_>) { let _o = l.clone(); } let _ = f;",
+    },
+    Cloned {
+        name: "in-a-mod",
+        is_accepted: false,
+        items: "mod m { use std::string::String as S; #[derive(Clone)] pub struct L { pub s: S } }",
+        code: "fn f(l: &m::L) { let _o = l.clone(); } let _ = f;",
+    },
+    Cloned {
+        name: "by-an-alias",
+        is_accepted: false,
+        items: "#[derive(Clone)] struct Label { text: Option<Box<u8>> } type A = Label;",
+        code: "let l = A { text: None }; let _o = l.clone();",
+    },
+    Cloned {
+        name: "self-made",
+        is_accepted: false,
+        items: LABEL,
+        code: "impl Label { fn f() { let l = Self { text: None }; let _o = l.clone(); } } Label::f();",
+    },
+    Cloned {
+        name: "self-variant",
+        is_accepted: false,
+        items: "#[derive(Clone)] enum E { A, B(Option<Box<u8>>) }",
+        code: "impl E { fn f() { let e = Self::A; let _o = e.clone(); let _ = Self::B(None); } } E::f();",
+    },
+    Cloned {
+        name: "self-in-a-signature",
+        is_accepted: false,
+        items: LABEL,
+        code: "impl Label { fn f(l: &Self) { let _o = l.clone(); } } Label::f(&Label { text: None });",
+    },
+    Cloned {
+        name: "self-by-path",
+        is_accepted: false,
+        items: LABEL,
+        code: "impl Label { fn f(&self) { let _o = Self::clone(self); } } Label { text: None }.f();",
+    },
+    Cloned {
+        name: "derived-by-path",
+        is_accepted: false,
+        items: "#[derive(std::clone::Clone)] struct L { s: String }",
+        code: "fn f(l: &L) { let _o = l.clone(); } let _ = f;",
+    },
+    Cloned {
+        name: "derived-by-a-use",
+        is_accepted: false,
+        items: "use std::clone::Clone as C; #[derive(C)] struct L { s: String }",
+        code: "fn f(l: &L) { let _o = l.clone(); } let _ = f;",
+    },
+    Cloned {
+        name: "derived-under-a-cfg-attr",
+        is_accepted: false,
+        items: "#[cfg_attr(all(), derive(Clone))] struct L { s: String }",
+        code: "fn f(l: &L) { let _o = l.clone(); } let _ = f;",
+    },
+    // `L` is not `Clone`, so this copies the reference.
+    Cloned {
+        name: "reference-to-one-without-clone",
+        is_accepted: true,
+        items: "#[derive(Debug)] struct L { s: String }",
+        code: "fn f(l: &L) { let _o = l.clone(); } let _ = f;",
+    },
+    // A constructor that is not called is a function.
+    Cloned {
+        name: "constructor",
+        is_accepted: true,
+        items: "#[derive(Clone)] struct L(String);",
+        code: "let mk = L; let _o = mk.clone();",
+    },
+    Cloned {
+        name: "constructor-that-is-called",
+        is_accepted: false,
+        items: "#[derive(Clone)] struct L(String);",
+        code: "fn f(s: Option<String>) { let l = s.map(L); let _o = l.clone(); } let _ = f;",
+    },
+    // An alias gives type arguments of its own.
+    Cloned {
+        name: "by-an-alias-with-arguments",
+        is_accepted: false,
+        items: "#[derive(Clone)] struct W<T>(T); type S = W<String>;",
+        code: "fn f(w: &S) { let _o = w.clone(); } let _ = f;",
+    },
+    Cloned {
+        name: "by-an-alias-with-arguments-without-heap",
+        is_accepted: true,
+        items: "#[derive(Clone)] struct W<T>(T); type S = W<u8>;",
+        code: "fn f(w: &S) { let _o = w.clone(); } let _ = f;",
+    },
+    // A type parameter is no type of its name, with a bound or without one.
+    Cloned {
+        name: "parameter-named-as-a-type",
+        is_accepted: true,
+        items: "#[derive(Clone)] struct T(String); #[derive(Clone)] struct W<V>(V);",
+        code: "fn f<T>(w: &W<T>, t: &T) { let _o = w.clone(); let _p = t.clone(); } let _ = f::<u8>;",
+    },
+    Cloned {
+        name: "type-named-as-a-parameter",
+        is_accepted: false,
+        items: "#[derive(Clone)] struct T(String); #[derive(Clone)] struct W<V>(V);",
+        code: "fn f(w: &W<T>) { let _o = w.clone(); } let _ = f;",
+    },
+    Cloned {
+        name: "parameter-of-an-impl-named-as-a-type",
+        is_accepted: true,
+        items: "#[derive(Clone)] struct T(String); #[derive(Clone)] struct W<V>(V); trait Go { fn go(&self); }",
+        code: "impl<T> Go for W<T> { fn go(&self) { let _o = self.clone(); } }",
+    },
+    Cloned {
+        name: "type-of-an-impl-named-as-a-parameter",
+        is_accepted: false,
+        items: "#[derive(Clone)] struct T(String); #[derive(Clone)] struct W<V>(V); trait Go { fn go(&self); }",
+        code: "impl Go for W<T> { fn go(&self) { let _o = self.clone(); } }",
+    },
+    // The annotation names another type than the value has: `L<u8>`, by a coercion of `&W<String>`.
+    Cloned {
+        name: "noted-as-the-deref-target",
+        is_accepted: true,
+        items: "#[derive(Clone)] struct L<T = u8>(T); struct W<T>(L, T); impl<T> std::ops::Deref for W<T> { type Target = L; fn deref(&self) -> &L { &self.0 } }",
+        code: "fn f(w: &W<String>) { let l: &L = w; let _o = l.clone(); } let _ = f;",
+    },
+    Cloned {
+        name: "noted-as-the-deref-target-with-heap",
+        is_accepted: false,
+        items: "#[derive(Clone)] struct L<T = u8>(T, String); struct W<T>(L, T); impl<T> std::ops::Deref for W<T> { type Target = L; fn deref(&self) -> &L { &self.0 } }",
+        code: "fn f(w: &W<String>) { let l: &L = w; let _o = l.clone(); } let _ = f;",
+    },
+];
+
+/// Where a type is declared changes neither whether its clone allocates nor what the message says.
+#[test]
+fn a_clone_allocates_alike_for_a_type_of_a_body_and_of_a_module() {
+    let mut problems = Vec::new();
+    for case in CLONED {
+        let Cloned {
+            name, items, code, ..
+        } = case;
+        let hot = |body: &str| format!("#[no_alloc]\nfn hot() {{ {body} }}\nfn main() {{}}\n");
+        let in_module = format!("{items}\n{}", hot(code));
+        let in_body = hot(&format!("{items} {code}"));
+        let expected: &[&str] = if case.is_accepted { &[] } else { &["E0404"] };
+        let mut messages = Vec::new();
+        for (place, src) in [("module", in_module), ("body", in_body)] {
+            let (ok, output, codes) = check(&format!("clone-{name}-{place}"), &src);
+            if ok != case.is_accepted || codes != expected {
+                problems.push(format!(
+                    "{name} in a {place}: {expected:?}\n{src}\n{output}"
+                ));
+            }
+            let errors = output.lines().filter(|line| line.starts_with("error["));
+            // After the place.
+            let texts = errors.filter_map(|line| line.split_once(": "));
+            let texts: Vec<String> = texts.map(|(_, text)| text.to_string()).collect();
+            messages.push(texts);
+        }
+        if messages[0] != messages[1] {
+            problems.push(format!("{name}: {messages:#?}"));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn the_message_of_a_clone_names_the_field_that_allocates() {
+    let cases = [
+        (
+            "field",
+            format!("{LABEL} let l = Label {{ text: None }}; let _o = l.clone();"),
+            "`.clone()` of `Label.text: Box<u8>`",
+        ),
+        (
+            "variant",
+            "#[derive(Clone)] enum E { A, B(Option<Box<u8>>) } let e = E::A; let _o = e.clone(); let _ = E::B(None);"
+                .to_string(),
+            "`.clone()` of `E::B.0: Box<u8>`",
+        ),
+        (
+            "type-of-the-body",
+            "#[derive(Clone)] struct L; #[derive(Clone)] struct Outer { all: Vec<L> } fn f(o: &Outer) { let _o = o.clone(); } let _ = f;"
+                .to_string(),
+            "`.clone()` of `Outer.all: Vec<L>`",
+        ),
+    ];
+    for (name, body, expected) in cases {
+        let src = format!("#[no_alloc] fn hot() {{ {body} }}\nfn main() {{}}\n");
+        let (_, output, codes) = check(&format!("clone-message-{name}"), &src);
+        assert_eq!(codes, ["E0404"], "{name}: {output}");
+        assert!(output.contains(expected), "{name}: {output}");
+    }
+}
+
+/// A clone is that of the very type of the value, with the `impl` that the body has for it.
+#[test]
+fn a_clone_in_a_body_is_that_of_the_type_of_the_value() {
+    let plain = "#[derive(Clone)] struct Label { text: u8 }";
+    let heap = "#[derive(Clone)] struct Label { text: String }";
+    let hot = |module: &str, body: &str| format!("{module}\n#[no_alloc] fn hot() {{ {body} }}");
+    let row = "struct Row { s: Option<Box<u8>> }";
+    let of_row = "impl Clone for Row { fn clone(&self) -> Self { Row { s: None } } }";
+    let cloning = "macro_rules! one { () => {{ #[derive(Clone)] struct L(u8); fn f(l: &L) { let _o = l.clone(); } let _ = f; }}; }";
+    let holding = "macro_rules! two { () => {{ #[derive(Clone)] struct L(String); fn f(_: &L) {} let _ = f; }}; }";
+    let both = "macro_rules! two { () => {{ #[derive(Clone)] struct L(String); fn f(l: &L) { let _o = l.clone(); } let _ = f; }}; }";
+    let mk = "macro_rules! mk { ($t:ty, $e:expr) => {{ #[derive(Clone)] struct Label { text: $t } let l = Label { text: $e }; let _o = l.clone(); }}; }";
+    let cases = [
+        (
+            "clone-beside-one-of-the-module",
+            None,
+            hot(
+                heap,
+                &format!("{plain} let l = Label {{ text: 1 }}; let _o = l.clone();"),
+            ),
+        ),
+        (
+            "clone-beside-one-of-the-module-without-heap",
+            E0404,
+            hot(
+                plain,
+                &format!("{LABEL} let l = Label {{ text: None }}; let _o = l.clone();"),
+            ),
+        ),
+        (
+            "clone-beside-one-of-another-block",
+            None,
+            hot(
+                "",
+                &format!(
+                    "{{ {LABEL} let _ = Label {{ text: None }}; }} {{ {plain} let l = Label {{ text: 1 }}; let _o = l.clone(); }}"
+                ),
+            ),
+        ),
+        (
+            "clone-beside-one-of-another-block-without-heap",
+            E0404,
+            hot(
+                "",
+                &format!(
+                    "{{ {LABEL} let l = Label {{ text: None }}; let _o = l.clone(); }} {{ {plain} let _ = Label {{ text: 1 }}; }}"
+                ),
+            ),
+        ),
+        (
+            "clone-out-of-its-block",
+            E0404,
+            hot(
+                "",
+                &format!("let l = {{ {LABEL} Label {{ text: None }} }}; let _o = l.clone();"),
+            ),
+        ),
+        (
+            "clone-with-a-type-named-as-one-of-std",
+            None,
+            hot(
+                "",
+                "#[derive(Clone)] struct String(u8); #[derive(Clone)] struct L { s: String } let l = L { s: String(1) }; let _o = l.clone();",
+            ),
+        ),
+        (
+            "clone-with-a-field-of-the-module",
+            E0404,
+            hot(
+                heap,
+                "#[derive(Clone)] struct Outer { l: Label } fn f(o: &Outer) { let _o = o.clone(); } let _ = f;",
+            ),
+        ),
+        (
+            "clone-in-a-type-of-the-module",
+            E0404,
+            hot(
+                "#[derive(Clone)] struct W<T> { v: T }",
+                &format!("{LABEL} fn f(w: &W<Label>) {{ let _o = w.clone(); }} let _ = f;"),
+            ),
+        ),
+        (
+            "clone-of-itself-in-a-field",
+            E0404,
+            hot(
+                "",
+                "#[derive(Clone)] struct N { next: Option<Box<Self>> } let n = N { next: None }; let _o = n.clone();",
+            ),
+        ),
+        // A type parameter is no type of its name.
+        (
+            "clone-with-a-parameter-named-as-a-type",
+            None,
+            hot(
+                "#[derive(Clone)] struct T { v: String }",
+                "#[derive(Clone)] struct W<T> { v: T } impl<T: Clone> W<T> { fn f(&self) { let _o = Self::clone(self); } } fn f(w: &W<u8>) { let _o = w.clone(); } let _ = f;",
+            ),
+        ),
+        (
+            "clone-with-an-associated-type-named-as-a-type",
+            None,
+            hot(
+                "#[derive(Clone)] struct Item { v: String }",
+                "#[derive(Clone)] struct W<T: Iterator> { v: Option<T::Item> } fn f(w: &W<std::ops::Range<u8>>) { let _o = w.clone(); } let _ = f;",
+            ),
+        ),
+        // It is not known which type of the body it is.
+        (
+            "clone-by-an-alias-of-a-reference",
+            None,
+            hot(
+                "",
+                &format!(
+                    "{LABEL} type R<'a> = &'a Label; fn f(l: R<'_>) {{ let _o = l.clone(); }} let _ = f;"
+                ),
+            ),
+        ),
+        (
+            "clone-written",
+            None,
+            hot(
+                "",
+                &format!(
+                    "{row} {of_row} let l = Row {{ s: None }}; let _o = l.clone(); let _p = Row::clone(&l);"
+                ),
+            ),
+        ),
+        (
+            "clone-written-in-a-field",
+            None,
+            hot(
+                "",
+                &format!(
+                    "{row} {of_row} #[derive(Clone)] struct O {{ l: Row }} let o = O {{ l: Row {{ s: None }} }}; let _o = o.clone();"
+                ),
+            ),
+        ),
+        (
+            "clone-written-that-allocates",
+            E0404,
+            hot(
+                "",
+                "struct L { s: u8 } impl Clone for L { fn clone(&self) -> Self { let _ = vec![1]; L { s: 1 } } } let l = L { s: 1 }; let _o = l.clone();",
+            ),
+        ),
+        (
+            "clone-written-for-a-type-of-the-module",
+            None,
+            hot(
+                row,
+                &format!("{of_row} let l = Row {{ s: None }}; let _o = l.clone();"),
+            ),
+        ),
+        (
+            "clone-written-for-a-type-of-the-module-by-path",
+            None,
+            hot(
+                row,
+                &format!("{of_row} let l = Row {{ s: None }}; let _o = Row::clone(&l);"),
+            ),
+        ),
+        (
+            "clone-written-in-the-module",
+            E0404,
+            hot(
+                "struct Row(u8); impl Clone for Row { fn clone(&self) -> Self { let _ = vec![1]; Row(1) } }",
+                "#[derive(Clone)] struct O { l: Row } fn f(o: &O) { let _o = o.clone(); } let _ = f;",
+            ),
+        ),
+        // The two types have one name, at one position of the code of two macros.
+        (
+            "clone-in-two-pieces",
+            None,
+            hot(&format!("{cloning}\n{holding}"), "two!(); one!();"),
+        ),
+        (
+            "clone-in-two-pieces-that-allocates",
+            E0404,
+            hot(&format!("{cloning}\n{both}"), "one!(); two!();"),
+        ),
+        (
+            "clone-in-one-macro-with-two-types",
+            None,
+            hot(mk, "mk!(u8, 1); mk!(u16, 1);"),
+        ),
+        (
+            "clone-in-one-macro-with-two-types-that-allocates",
+            E0404,
+            hot(mk, "mk!(u8, 1); mk!(Option<Box<u8>>, None);"),
+        ),
+        (
+            "clone-in-the-arguments-of-a-macro",
+            E0404,
+            hot(
+                "macro_rules! id { ($e:expr) => { $e }; }",
+                &format!("{LABEL} let l = Label {{ text: None }}; id!(l.clone());"),
+            ),
+        ),
+    ];
+    let cases: Vec<(&str, Option<&str>, &str)> = cases
+        .iter()
+        .map(|(name, refused, src)| (*name, *refused, src.as_str()))
+        .collect();
+    assert_all(&cases);
+}
+
+/// A type of a module that does not derive `Clone` may still have it, or lead to that of another
+/// type.
+#[test]
+fn a_clone_through_a_type_of_a_module_that_derives_none_is_found() {
+    let written = |of: &str| {
+        format!("impl Clone for {of} {{ fn clone(&self) -> Self {{ L(self.0.to_vec()) }} }}")
+    };
+    let (of_alias, of_type) = (written("R"), written("L"));
+    let by_reference = "fn hot(l: &L) { let _o = l.clone(); }";
+    let deref = "impl std::ops::Deref for L { type Target = Vec<u8>; fn deref(&self) -> &Vec<u8> { &self.0 } }";
+    let cases = [
+        (
+            "clone-by-an-alias-of-the-module",
+            E0404,
+            format!("struct L(Vec<u8>); type R = L; {of_alias}\n#[no_alloc] {by_reference}"),
+        ),
+        (
+            "clone-in-a-constant",
+            E0404,
+            format!(
+                "struct L(Vec<u8>); const _: () = {{ {of_type} }};\n#[no_alloc] {by_reference}"
+            ),
+        ),
+        (
+            "clone-by-a-renamed-type-in-a-constant",
+            E0404,
+            format!(
+                "struct L(Vec<u8>); const _: () = {{ use L as R; {of_alias} }};\n#[no_alloc] {by_reference}"
+            ),
+        ),
+        (
+            "clone-by-two-names-in-a-body",
+            E0404,
+            format!(
+                "struct L(Vec<u8>); fn g() {{ use L as Q; type R = Q; {of_alias} }}\n#[no_alloc] {by_reference}"
+            ),
+        ),
+        (
+            "clone-by-a-renamed-trait-in-a-body",
+            E0404,
+            format!(
+                "struct L(Vec<u8>); fn g() {{ use std::clone::Clone as C; {} }}\n#[no_alloc] {by_reference}",
+                of_type.replace("impl Clone", "impl C")
+            ),
+        ),
+        (
+            "clone-in-a-macro-that-a-body-calls",
+            E0404,
+            format!(
+                "struct L(Vec<u8>); macro_rules! imp {{ ($t:ident) => {{ {} }}; }} fn g() {{ imp!(L); }}\n#[no_alloc] {by_reference}",
+                written("$t")
+            ),
+        ),
+        (
+            "clone-in-the-arguments-of-a-macro-that-a-body-calls",
+            E0404,
+            format!(
+                "struct L(Vec<u8>); macro_rules! id {{ ($($t:tt)*) => {{ $($t)* }}; }} fn g() {{ id! {{ {of_type} }} }}\n#[no_alloc] {by_reference}"
+            ),
+        ),
+        (
+            "clone-of-another-type-by-an-alias",
+            None,
+            format!(
+                "struct L(Vec<u8>); struct M(Vec<u8>); fn g() {{ type R = M; {} }}\n#[no_alloc] {by_reference}",
+                of_alias.replace("L(", "M(")
+            ),
+        ),
+        (
+            "clone-behind-a-deref",
+            E0404,
+            format!(
+                "struct L(Vec<u8>); {deref}\n#[no_alloc] fn hot(l: L) {{ let _o = l.clone(); }}"
+            ),
+        ),
+        (
+            "clone-of-a-reference-beside-a-deref",
+            None,
+            format!("struct L(Vec<u8>); {deref}\n#[no_alloc] {by_reference}"),
+        ),
+    ];
+    let cases: Vec<(&str, Option<&str>, &str)> = cases
+        .iter()
+        .map(|(name, refused, src)| (*name, *refused, src.as_str()))
+        .collect();
+    assert_all(&cases);
+}
+
+/// `.clone()` on an owned value of a type without `Clone` is that of its `Deref` target.
+#[test]
+fn a_clone_behind_a_deref_is_found_alike_in_a_body_and_in_a_module() {
+    let deref = |name: &str, to: &str| {
+        format!(
+            "struct {name}({to}); impl std::ops::Deref for {name} {{ type Target = {to}; fn deref(&self) -> &{to} {{ &self.0 }} }}"
+        )
+    };
+    let to_heap = deref("L", "Vec<u8>");
+    let cases = [
+        ("owned", E0404, to_heap.clone(), "l: L"),
+        ("reference", None, to_heap.clone(), "l: &L"),
+        (
+            "twice",
+            E0404,
+            format!("{to_heap} {}", deref("N", "L")),
+            "l: N",
+        ),
+        ("no-heap", None, deref("L", "std::rc::Rc<u8>"), "l: L"),
+    ];
+    let mut problems = Vec::new();
+    for (name, refused, items, param) in cases {
+        let code = format!("fn hot({param}) {{ let _o = l.clone(); }}");
+        let in_module = format!("{items}\n#[no_alloc] {code}\nfn main() {{}}\n");
+        let in_body = format!("#[no_alloc] fn outer() {{ {items} {code} }}\nfn main() {{}}\n");
+        for (place, src) in [("module", in_module), ("body", in_body)] {
+            problems.extend(problem(
+                &format!("deref-clone-{name}-{place}"),
+                &src,
+                refused,
+            ));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// What a body and its contract declare are apart, also at one position of the two texts.
+#[test]
+fn a_clone_in_a_contract_is_not_that_of_a_type_of_the_body() {
+    let mut problems = Vec::new();
+    for at in 0..8 {
+        let pad = " ".repeat(at);
+        for (name, of_contract, refused) in [("plain", "u8", None), ("heap", "Vec<u8>", E0404)] {
+            let src = format!(
+                "#[no_alloc] fn hot(n: u8) -> u8 requires ({{ #[derive(Clone)] struct L({of_contract}); fn g(l: &L) -> bool {{ let _o = l.clone(); true }} let _ = g; n > 0 }}) {{{pad}#[derive(Clone)] struct L(String); fn g(_: &L) {{}} let _ = g; n }}\nfn main() {{}}\n"
+            );
+            problems.extend(problem(
+                &format!("clone-contract-{name}-{at}"),
+                &src,
+                refused,
+            ));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// A type annotation adds nothing to an expression that makes a value.
+#[test]
+fn a_made_value_is_checked_as_with_an_annotation() {
+    let seal = "#[seal_fields(Acc::sum)]
+mod m { pub struct Acc { pub sum: u8 } }";
+    let effect = "static mut N: u32 = 0;
+struct M; impl M { fn tick(&self) with { Static } { unsafe { N += 1; } } }";
+    // `NOTE` is the annotation, or nothing.
+    let cases = [
+        (
+            "effect-of-a-module",
+            Some("E0101"),
+            format!("{effect}\nfn f() with {{}} {{ let s NOTE = M; s.tick(); }}"),
+            ": M",
+        ),
+        (
+            "effect",
+            Some("E0101"),
+            format!(
+                "{effect}\nfn f() with {{}} {{ struct S; impl S {{ fn tick(&self) {{ unsafe {{ N += 1; }} }} }} let s NOTE = S; s.tick(); }}"
+            ),
+            ": S",
+        ),
+        (
+            "swallow",
+            Some("E0408"),
+            "#[no_swallow] fn f() { struct S(u8); impl S { fn go(&self) -> Result<u8, u8> { Ok(1) } } let s NOTE = S(1); let _ = s.go(); let _ = s.go().ok(); }"
+                .to_string(),
+            ": S",
+        ),
+        (
+            "wildcard-of-a-module",
+            Some("E0410"),
+            "enum E { A, B }
+#[no_wildcard_match] fn f() -> u8 { let e NOTE = E::A; match e { E::A => 1, _ => 2 } }"
+                .to_string(),
+            ": E",
+        ),
+        (
+            "wildcard",
+            Some("E0410"),
+            "#[no_wildcard_match] fn f() -> u8 { enum E { A, B } let e NOTE = E::A; match e { E::A => 1, _ => 2 } }"
+                .to_string(),
+            ": E",
+        ),
+        (
+            "seal-of-a-module",
+            Some("E0412"),
+            format!("{seal}\nfn f() -> u8 {{ let a NOTE = m::Acc {{ sum: 1 }}; a.sum }}"),
+            ": m::Acc",
+        ),
+        (
+            "seal",
+            None,
+            format!(
+                "{seal}\nfn f() -> u8 {{ struct L {{ sum: u8 }} let a NOTE = L {{ sum: 1 }}; a.sum }}"
+            ),
+            ": L",
+        ),
+    ];
+    for (name, code, src, note) in cases {
+        let codes = |place: &str, note: &str| {
+            let src = format!("{}\nfn main() {{}}\n", src.replace("NOTE", note));
+            check(&format!("note-{name}-{place}"), &src).2
+        };
+        let without = codes("without", "");
+        assert_eq!(without, codes("with", note), "{name}");
+        // `None`: there is no code.
+        let expected: Vec<&str> = code.into_iter().collect();
+        assert_eq!(without, expected, "{name}");
+    }
+}
+
+/// The items and the code of a function body that has the effect of `M::tick`, or none.
+fn with_ticks(module: &str, body: &str) -> String {
+    format!(
+        "static mut N: u32 = 0;
+struct M;
+impl M {{ fn tick(&self) with {{ Static }} {{ unsafe {{ N += 1; }} }} }}
+{module}
+fn f() with {{}} {{ {body} }}"
+    )
+}
+
+/// `rsfx` does not know what an `impl` in the code of a macro is for. Where that may be `Deref`, a
+/// method that a type of the body does not have may be any of its name.
+#[test]
+fn a_method_behind_a_deref_that_a_macro_implements_is_found() {
+    let e0101 = Some("E0101");
+    let deref = "macro_rules! d { ($l:ident, $m:ty) => { impl std::ops::Deref for $l { type Target = $m; fn deref(&self) -> &$m { &self.0 } } }; }";
+    let id = "macro_rules! id { ($($t:tt)*) => { $($t)* }; }";
+    let own = "macro_rules! own { ($l:ident) => { impl $l { fn tick(&self) {} } }; }";
+    let made = "let l = L(M); l.tick();";
+    let noted = "let l: L = L(M); l.tick();";
+    let cloned = "struct C; impl C { fn clone(&self) with { Static } { unsafe { N += 1; } } }";
+    let cases = [
+        (
+            "rules-made",
+            e0101,
+            with_ticks(deref, &format!("struct L(M); d!(L, M); {made}")),
+        ),
+        (
+            "rules-noted",
+            e0101,
+            with_ticks(deref, &format!("struct L(M); d!(L, M); {noted}")),
+        ),
+        (
+            "rules-of-the-body",
+            e0101,
+            with_ticks("", &format!("{deref} struct L(M); d!(L, M); {made}")),
+        ),
+        (
+            "rules-behind-a-call",
+            e0101,
+            with_ticks(
+                &format!("{deref} macro_rules! o {{ ($l:ident) => {{ d!($l, M); }}; }}"),
+                &format!("struct L(M); o!(L); {made}"),
+            ),
+        ),
+        (
+            "rules-of-a-macro-that-an-argument-names",
+            e0101,
+            with_ticks(
+                &format!(
+                    "{deref} macro_rules! by {{ ($d:ident, $l:ident) => {{ $d!($l, M); }}; }}"
+                ),
+                &format!("struct L(M); by!(d, L); {made}"),
+            ),
+        ),
+        (
+            "arguments",
+            e0101,
+            with_ticks(
+                id,
+                &format!(
+                    "struct L(M); id! {{ impl std::ops::Deref for L {{ type Target = M; fn deref(&self) -> &M {{ &self.0 }} }} }} {made}"
+                ),
+            ),
+        ),
+        (
+            "derived",
+            e0101,
+            with_ticks(
+                "",
+                &format!("#[derive(derive_more::Deref)] struct L(M); {made}"),
+            ),
+        ),
+        (
+            "derived-by-a-trait-of-another-crate",
+            e0101,
+            with_ticks(
+                "",
+                &format!("#[cfg_attr(all(), derive(Debug, Shrinkwrap))] struct L(M); {made}"),
+            ),
+        ),
+        (
+            "attribute",
+            e0101,
+            with_ticks("", &format!("#[derivative(Deref)] struct L(M); {made}")),
+        ),
+        (
+            "macro-of-another-crate-as-an-item",
+            e0101,
+            with_ticks("", &format!("struct L(M); foreign::wrap! {{ L }} {made}")),
+        ),
+        // The type has the method, or no macro can give it a `Deref`.
+        (
+            "own-method",
+            None,
+            with_ticks(
+                deref,
+                &format!("struct L(M); d!(L, M); impl L {{ fn tick(&self) {{}} }} {made}"),
+            ),
+        ),
+        (
+            "own-method-by-a-macro",
+            None,
+            with_ticks(own, "struct L; own!(L); let l = L; l.tick();"),
+        ),
+        (
+            "own-method-by-a-macro-noted",
+            None,
+            with_ticks(own, "struct L; own!(L); let l: L = L; l.tick();"),
+        ),
+        (
+            "own-method-by-a-macro-beside-those-of-std",
+            None,
+            with_ticks(
+                own,
+                "struct L; own!(L); thread_local! { static K: u8 = const { 1 }; } assert!(true); let l = L; l.tick();",
+            ),
+        ),
+        (
+            "own-method-by-a-macro-beside-one-that-is-not-called",
+            None,
+            with_ticks(
+                own,
+                &format!("{deref} struct L; own!(L); let l = L; l.tick();"),
+            ),
+        ),
+        (
+            "method-of-a-known-target",
+            None,
+            with_ticks(
+                deref,
+                "struct K; impl K { fn tick(&self) {} } struct Q(u8); d!(Q, u8); struct L(K); impl std::ops::Deref for L { type Target = K; fn deref(&self) -> &K { &self.0 } } let l = L(K); l.tick();",
+            ),
+        ),
+        // A derived method is no method of the target.
+        (
+            "derived-clone",
+            None,
+            with_ticks(
+                &format!("{cloned} {deref}"),
+                "struct Q(u8); d!(Q, u8); #[derive(Clone)] struct L(u8); let l: L = L(1); let _o = l.clone();",
+            ),
+        ),
+        (
+            "derived-clone-beside-a-deref",
+            None,
+            with_ticks(
+                &format!("{cloned} static K: C = C;"),
+                "#[derive(Clone)] struct L(u8); impl std::ops::Deref for L { type Target = C; fn deref(&self) -> &C { &K } } let l: L = L(1); let _o = l.clone();",
+            ),
+        ),
+    ];
+    let problems = cases.iter().filter_map(|(name, refused, src)| {
+        let src = format!("{src}\nfn main() {{}}\n");
+        problem(&format!("macro-deref-{name}"), &src, *refused)
+    });
+    let problems: Vec<String> = problems.collect();
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// A trait that a body names is the one of its path, and no other one of the name.
+#[test]
+fn a_method_of_a_trait_is_that_of_the_very_trait() {
+    let e0101 = Some("E0101");
+    let mk = "mod a { pub trait Mk { fn mk(&self) -> usize { vec![1].len() } } }
+mod b { pub trait Mk { fn mk(&self) -> usize { 1 } } }";
+    let both = format!(
+        "{mk}\nstruct X; impl a::Mk for X {{ fn mk(&self) -> usize {{ vec![1].len() }} }} impl b::Mk for X {{ fn mk(&self) -> usize {{ 2 }} }}"
+    );
+    let count = "mod m { pub trait Iterator { fn count(&self) -> usize { vec![1].len() } } }";
+    let next = "{ type Item = u8; fn next(&mut self) -> Option<u8> { None } }";
+    let hot =
+        |module: &str, body: &str| format!("{module}\n#[no_alloc] fn hot() -> usize {{ {body} }}");
+    let dynamic =
+        |of: &str| format!("trait Q: {of} {{}} fn g(q: &dyn Q) -> usize {{ q.mk() }} let _ = g; 1");
+    // `M::tick` has an effect, and that of `a::Mk` and of `m::Iterator` has none.
+    let ticks = "mod a { pub trait Mk { fn tick(&self) {} } } mod b { pub trait Mk {} } mod m { pub trait Iterator { fn tick(&self) {} } }";
+    let behind = "struct L(M); impl std::ops::Deref for L { type Target = M; fn deref(&self) -> &M { &self.0 } }";
+    let effect = |uses: &str, of: &str| {
+        with_ticks(
+            ticks,
+            &format!("{uses} {behind} impl {of} let l = L(M); l.tick();"),
+        )
+    };
+    let cases = [
+        (
+            "std",
+            None,
+            hot(
+                count,
+                &format!("struct S; impl std::iter::Iterator for S {next} let s = S; s.count()"),
+            ),
+        ),
+        (
+            "std-noted",
+            None,
+            hot(
+                count,
+                &format!("struct S; impl std::iter::Iterator for S {next} let s: S = S; s.count()"),
+            ),
+        ),
+        (
+            "prelude",
+            None,
+            hot(
+                count,
+                &format!("struct S; impl Iterator for S {next} let s = S; s.count()"),
+            ),
+        ),
+        (
+            "module",
+            E0404,
+            hot(
+                count,
+                "use m::Iterator; struct S; impl Iterator for S {} let s = S; s.count()",
+            ),
+        ),
+        (
+            "implemented",
+            None,
+            hot(
+                mk,
+                "use b::Mk; struct S; impl Mk for S {} let s = S; s.mk()",
+            ),
+        ),
+        (
+            "implemented-that-allocates",
+            E0404,
+            hot(
+                mk,
+                "use a::Mk; struct S; impl Mk for S {} let s = S; s.mk()",
+            ),
+        ),
+        ("supertrait", None, hot(mk, &dynamic("b::Mk"))),
+        (
+            "supertrait-that-allocates",
+            E0404,
+            hot(mk, &dynamic("a::Mk")),
+        ),
+        ("supertrait-with-impls", None, hot(&both, &dynamic("b::Mk"))),
+        (
+            "supertrait-with-impls-that-allocates",
+            E0404,
+            hot(
+                &both.replace("{ 2 }", "{ vec![2].len() }"),
+                &dynamic("b::Mk"),
+            ),
+        ),
+        (
+            "supertrait-of-std-with-impls",
+            E0404,
+            hot(
+                "struct X; impl Iterator for X { type Item = u8; fn next(&mut self) -> Option<u8> { let _ = vec![1]; None } }",
+                "trait Q: Iterator<Item = u8> {} fn g(q: &mut dyn Q) { q.next(); } let _ = g; 1",
+            ),
+        ),
+        (
+            "effect-std",
+            e0101,
+            effect("", &format!("std::iter::Iterator for L {next}")),
+        ),
+        (
+            "effect-prelude",
+            e0101,
+            effect("", &format!("Iterator for L {next}")),
+        ),
+        (
+            "effect-module",
+            None,
+            effect("use m::Iterator;", "Iterator for L {}"),
+        ),
+        ("effect-implemented", e0101, effect("", "b::Mk for L {}")),
+        (
+            "effect-implemented-without",
+            None,
+            effect("use a::Mk;", "Mk for L {}"),
+        ),
+    ];
+    let problems = cases.iter().filter_map(|(name, refused, src)| {
+        let src = format!("{src}\nfn main() {{}}\n");
+        problem(&format!("trait-{name}"), &src, *refused)
+    });
+    let problems: Vec<String> = problems.collect();
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// The type arguments that an alias of the body gives are those of the type behind it.
+#[test]
+fn an_alias_of_a_body_gives_its_type_arguments() {
+    let only_first = "#[derive(Clone)] struct W<A, B>(A, std::marker::PhantomData<B>);";
+    let with_const = "#[derive(Clone)] struct W<const N: usize, A, B>(A, std::marker::PhantomData<B>); type L<const N: usize, T, U> = W<N, U, T>;";
+    let swapped = format!("{only_first} type L<T, U> = W<U, T>;");
+    let twice = format!("{only_first} type I<X, Y> = W<Y, X>; type L<T> = I<u8, T>;");
+    let in_mod = "mod m { #[derive(Clone)] pub struct W<T>(pub T); pub type L<T> = W<Option<T>>; } use m::L as K;";
+    let behind = format!("{only_first} type I<X, Y> = W<Y, X>;");
+    let doubled: String = (1..13)
+        .map(|n| format!("type A{n} = W<A{0}, A{0}>; ", n - 1))
+        .collect();
+    let doubled = format!("{only_first} type A0 = u8; {doubled}");
+    // The declarations of the module and of the body, and the type of the value.
+    let cases = [
+        ("swapped", None, "", swapped.as_str(), "L<String, u8>"),
+        ("swapped-heap", E0404, "", &swapped, "L<u8, String>"),
+        ("twice", E0404, "", &twice, "L<String>"),
+        ("twice-without-heap", None, "", &twice, "L<u8>"),
+        ("const", None, "", with_const, "L<3, String, u8>"),
+        ("const-heap", E0404, "", with_const, "L<3, u8, String>"),
+        ("in-a-mod", E0404, "", in_mod, "m::L<String>"),
+        ("in-a-mod-by-a-use", E0404, "", in_mod, "K<String>"),
+        ("in-a-mod-without-heap", None, "", in_mod, "K<u8>"),
+        (
+            "of-the-module",
+            E0404,
+            only_first,
+            "type L = W<String, u8>;",
+            "L",
+        ),
+        (
+            "of-the-module-without-heap",
+            None,
+            only_first,
+            "type L = W<u8, String>;",
+            "L",
+        ),
+        ("of-std", E0404, "", "type L = Option<String>;", "L"),
+        ("of-std-without-heap", None, "", "type L = Option<u8>;", "L"),
+        // What an alias of a module does with its arguments is not known.
+        (
+            "behind-one-of-the-module",
+            None,
+            &behind,
+            "type L = I<String, u8>;",
+            "L",
+        ),
+        ("doubled", None, "", &doubled, "A12"),
+    ];
+    let problems = cases.iter().filter_map(|(name, refused, module, items, ty)| {
+        let src = format!(
+            "{module}\n#[no_alloc] fn hot() {{ {items} fn g(l: &{ty}) {{ let _o = l.clone(); }} let _ = g; }}\nfn main() {{}}\n"
+        );
+        problem(&format!("alias-{name}"), &src, *refused)
+    });
+    let mut problems: Vec<String> = problems.collect();
+    // The `Target` of an `impl` for an alias is that of the type behind it.
+    let deref = "struct W<A, B>(A, B); type R<X, Y> = W<Y, X>; impl<X, Y> std::ops::Deref for R<X, Y> { type Target = X; fn deref(&self) -> &X { &self.1 } }";
+    for (name, refused, ty) in [
+        ("deref", Some("E0101"), "W<Calm, M>"),
+        ("deref-without-effect", None, "W<M, Calm>"),
+    ] {
+        let src = with_ticks(
+            "struct Calm; impl Calm { fn tick(&self) with {} {} }",
+            &format!("{deref} fn g(w: &{ty}) {{ w.tick(); }} let _ = g;"),
+        );
+        let src = format!("{src}\nfn main() {{}}\n");
+        problems.extend(problem(&format!("alias-{name}"), &src, refused));
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// An item of the body shadows a type parameter of the function around it, and a bound of a type
+/// parameter is still known.
+#[test]
+fn a_type_parameter_is_in_scope_up_to_an_item_of_its_name() {
+    let heap = "#[derive(Clone)] struct T(Option<Box<u8>>);";
+    let mk = "trait Mk { fn mk(&self) { let _ = vec![1]; } } struct W<V>(V);";
+    let cases = [
+        (
+            "param-shadowed-by-an-item",
+            E0404,
+            format!("#[no_alloc] fn hot<T>(_: T) {{ {heap} let t: T = T(None); let _o = t.clone(); }}"),
+        ),
+        (
+            "param-of-the-function",
+            None,
+            format!("{heap}\n#[no_alloc] fn hot<T>(t: &T) {{ let _o = t.clone(); }}"),
+        ),
+        (
+            "param-of-the-impl-around",
+            None,
+            format!("{heap} struct W<V>(V);\nimpl<T> W<T> {{ #[no_alloc] fn hot(t: &T) {{ let _o = t.clone(); }} }}"),
+        ),
+        (
+            "param-with-an-associated-type",
+            None,
+            "#[derive(Clone)] struct Item(String);\n#[no_alloc] fn hot() { fn g<I: Iterator>(t: &I::Item) { let _o = t.clone(); } let _ = g::<std::ops::Range<u8>>; }"
+                .to_string(),
+        ),
+        (
+            "param-with-a-bound-in-an-impl",
+            E0404,
+            format!("{mk}\n#[no_alloc] fn hot() {{ impl<V: Mk> W<V> {{ fn go(&self) {{ self.0.mk(); }} }} }}"),
+        ),
+        // Some other type has a `clone` that allocates.
+        (
+            "param-beside-a-clone-of-another-type",
+            None,
+            "struct Z(u8); impl Clone for Z { fn clone(&self) -> Self { let _ = vec![1]; Z(1) } } struct W<V>(V); trait Go { fn go(&self); }\n#[no_alloc] fn hot() { impl<T: Copy> Go for W<T> { fn go(&self) { let _o = self.0.clone(); } } }"
+                .to_string(),
+        ),
+    ];
+    let cases: Vec<(&str, Option<&str>, &str)> = cases
+        .iter()
+        .map(|(name, refused, src)| (*name, *refused, src.as_str()))
+        .collect();
+    assert_all(&cases);
+}
+
+/// `.ok()` on a value of a type of the body is that of `Result`, if the type dereferences to one and
+/// has no method of the name.
+#[test]
+fn an_error_behind_a_deref_of_a_type_of_the_body_is_not_swallowed() {
+    let e0408 = Some("E0408");
+    let deref = |target: &str| {
+        format!(
+            "struct L({target}); impl std::ops::Deref for L {{ type Target = {target}; fn deref(&self) -> &{target} {{ &self.0 }} }}"
+        )
+    };
+    let result = deref("Result<u8, u8>");
+    let own = "impl L { fn ok(&self) -> Option<u8> { None } }";
+    let rules = "macro_rules! d { ($l:ident, $m:ty) => { impl std::ops::Deref for $l { type Target = $m; fn deref(&self) -> &$m { &self.0 } } }; }";
+    // `NOTE` is the annotation, or nothing.
+    let cases = [
+        (
+            "ok",
+            e0408,
+            "",
+            format!("{result} let l NOTE = L(Ok(1)); let _o = l.ok();"),
+        ),
+        (
+            "unwrap-or",
+            e0408,
+            "",
+            format!("{result} let l NOTE = L(Ok(1)); let _o = l.unwrap_or(2);"),
+        ),
+        (
+            "ok-by-a-macro",
+            e0408,
+            rules,
+            "struct L(Result<u8, u8>); d!(L, Result<u8, u8>); let l NOTE = L(Ok(1)); let _o = l.ok();"
+                .to_string(),
+        ),
+        (
+            "own-ok",
+            None,
+            "",
+            format!("{result} {own} let l NOTE = L(Ok(1)); let _o = l.ok();"),
+        ),
+        (
+            "own-ok-of-a-trait",
+            None,
+            "trait K { fn ok(&self) -> Option<u8> { None } }",
+            "struct L(u8); impl K for L {} let l NOTE = L(1); let _o = l.ok();".to_string(),
+        ),
+        (
+            "option",
+            None,
+            "",
+            format!(
+                "{} let l NOTE = L(Some(1)); let _o = l.unwrap_or(2);",
+                deref("Option<u8>")
+            ),
+        ),
+        (
+            "own-ok-by-an-alias-of-a-reference",
+            None,
+            "",
+            format!("struct L(u8); {own} type R<'a> = &'a L; fn g(l: R<'_>) {{ let _o = l.ok(); }} let _x NOTE = L(1); let _ = g;"),
+        ),
+    ];
+    let mut problems = Vec::new();
+    for (name, refused, module, body) in cases {
+        for (place, note) in [("made", ""), ("noted", ": L")] {
+            let body = body.replace("NOTE", note);
+            let src = format!("{module}\n#[no_swallow] fn f() {{ {body} }}\nfn main() {{}}\n");
+            problems.extend(problem(&format!("swallow-{name}-{place}"), &src, refused));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
 }

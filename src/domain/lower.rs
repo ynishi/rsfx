@@ -15,6 +15,7 @@ use crate::domain::flow::{Edits, capability_param};
 use crate::domain::macros::Configured;
 use crate::domain::no_swallow::parse_allow_swallow;
 use crate::domain::no_wildcard_match::parse_allow_wildcard_match;
+use crate::domain::parser::blank_no_contract;
 use crate::domain::symbols::{Open, Placed, Symbols, params_of, submodule};
 use crate::domain::types::{Copies, copies};
 use crate::domain::verus_lower::{names, where_at};
@@ -255,9 +256,11 @@ fn lower_items(
                     }
                 }
                 lower_docs(&decl.docs, out, span_map, out_line);
-                let text = apply_edits(&decl.raw_trait, &edits);
+                let (mut raw_trait, mut blanked) = (decl.raw_trait.clone(), decl.blanked.clone());
+                blank_no_contract(&mut raw_trait, &mut blanked, false);
+                let text = apply_edits(&raw_trait, &edits);
                 let first = decl.span.line;
-                lower_lines(&text, first, &decl.blanked, out, span_map, out_line);
+                lower_lines(&text, first, &blanked, out, span_map, out_line);
                 out.push('\n');
                 *out_line += 1;
             }
@@ -276,8 +279,10 @@ fn lower_items(
                 ..
             } => {
                 lower_docs(docs, out, span_map, out_line);
-                let text = apply_edits(text, &changes.at(above, Part::Whole));
-                lower_lines(&text, span.line, blanked, out, span_map, out_line);
+                let (mut text, mut blanked) = (text.clone(), blanked.clone());
+                blank_no_contract(&mut text, &mut blanked, false);
+                let text = apply_edits(&text, &changes.at(above, Part::Whole));
+                lower_lines(&text, span.line, &blanked, out, span_map, out_line);
                 out.push('\n');
                 *out_line += 1;
             }
@@ -290,9 +295,11 @@ fn lower_items(
                 for (nth, member) in block.raw_items.iter().enumerate() {
                     lower_docs(&member.docs, out, span_map, out_line);
                     let edits = changes.at(above, Part::Member(nth));
-                    let text = apply_edits(&in_impl(&member.text), &edits);
+                    let (mut text, mut blanked) = (member.text.clone(), BTreeSet::new());
+                    blank_no_contract(&mut text, &mut blanked, true);
+                    let text = apply_edits(&in_impl(&text), &edits);
                     let (text, first) = (&text[IN_IMPL.len()..text.len() - 1], member.span.line);
-                    lower_lines(text, first, &BTreeSet::new(), out, span_map, out_line);
+                    lower_lines(text, first, &blanked, out, span_map, out_line);
                 }
                 for (nth, placed) in symbols.methods_of(block, module).iter().enumerate() {
                     let edits = changes.at(above, Part::Method(nth));
