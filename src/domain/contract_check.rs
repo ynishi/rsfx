@@ -5,7 +5,6 @@
 //! - [`classify_contract`]: whether a `requires` / `ensures` / `covers` clause is substantive or
 //!   vacuous (used for [`W0401`](crate::domain::code::RsfxCode::W0401),
 //!   [`E0403`](crate::domain::code::RsfxCode::E0403), and PBT `PASS` / `SMOKE` classification).
-//! - [`verdict_of`]: whether the return value of a `#[property]` is its pass/fail verdict.
 //! - [`parse_reason_attr`] / [`parse_no_contract`]: parsing reason-bearing outer attributes
 //!   (`#[no_contract = "<non-empty reason>"]`, `#[allow_swallow = "<non-empty reason>"]`).
 //! - [`passed_functions`]: the functions in Rust that rsfx passes through whose `#[no_contract]`
@@ -80,8 +79,10 @@ pub enum Verdict {
     OptionBool,
 }
 
-/// `None`: the return value is no verdict. `is_property`: the function is a `#[property]`.
-pub fn verdict_of(func: &FnDecl, is_property: bool) -> Option<Verdict> {
+/// The verdict of a `#[property]` whose return type is written as `bool` or `Option<bool>`, for the
+/// warning about a `covers`. It does not resolve the names, as `rsfx test` does, so it misses the
+/// verdict of a `#[property]` that names one of these types otherwise.
+fn verdict_of(func: &FnDecl, is_property: bool) -> Option<Verdict> {
     if !is_property {
         return None;
     }

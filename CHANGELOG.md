@@ -91,6 +91,8 @@ and this project adheres to
 - A call with a capability in the arguments of `stringify!`, or of a macro that drops it, is no longer rewritten: `stringify!(put(1))` was the text `put(1, &*__eff_Store)` (#100).
 - `#[no_contract]` on a trait method without a body, or on a function of an `extern` block, no longer fails with an error of `rustc`. It is not needed there, so it is `W0402`, and `E0407` if it is malformed or gives no reason (#110).
 - `rsfx test` now works in a module that declares or imports a name of the standard library, such as `type Result<T> = ..` or an `Option` of its own. The checks of a contract no longer use an `assert!` that the program defines (#110).
+- `rsfx test` now resolves a `type` before it treats a type as an `Option`, a `Result` or a `bool`. A `type Result = u32;` no longer fails with an error of `rustc`, and a `Result` under another name counts as one: in the return type of a constructor, and for the note "it returned `Err` in every case". A `#[property]` that returns a `bool` or an `Option<bool>` under another name, such as `type Holds = bool;` or `std::option::Option<bool>`, was only a `SMOKE` check and now fails when it returns `false` (#110).
+- The built-in mocks of `Clock` and `Draw` are no longer used for a trait whose method returns a type of the program named `u64`, which failed with an error of `rustc` (#110).
 
 ## [0.3.0] - 2026-12-29
 

@@ -30,9 +30,10 @@
 //! The code that rsfx writes into a module of the program shares its scope, so a module that
 //! declares an `Option` or a `Result` must not change what that code means. It names items only
 //! by a path that starts with `::core`, `::std` or `crate::__rsfx`, and its variables start with
-//! `__rsfx_`. The same holds for the checks that [`lower`](crate::domain::lower) writes; these use
-//! `::core`, which a `#![no_std]` program has, too. A `macro_rules!` of the program is in scope in
-//! a later module, so the runtime calls the macros of the standard library by path.
+//! `__rsfx_`. One name is an exception: `result`, which a contract uses for the return value. The
+//! same holds for the checks that [`lower`](crate::domain::lower) writes; these use `::core`, which
+//! a `#![no_std]` program has, too. A `macro_rules!` of the program is in scope in a later module,
+//! so the runtime calls the macros of the standard library by path.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -46,7 +47,7 @@ use crate::domain::ast::{
 use crate::domain::cfg::{self, KnownCfg};
 use crate::domain::changes::Changes;
 use crate::domain::contract_check::{
-    ContractSubstance, Verdict, body_has_assertion, classify_contract, verdict_of,
+    ContractSubstance, Verdict, body_has_assertion, classify_contract,
 };
 use crate::domain::fitted::Instantiation;
 use crate::domain::lower::{CoversIn, LoweredRust, checking_name, cover_id, lower_with, renamed};
@@ -54,6 +55,7 @@ use crate::domain::macros::Configured;
 use crate::domain::own_types::{OwnTypes, ParamGen};
 use crate::domain::reach::{Site, Sites, marked};
 use crate::domain::symbols::{Open, Placed, Symbols, head_of, submodule};
+use crate::domain::type_decls::{Head, TypeScope};
 
 /// Whether a PBT target verifies a substantive property or only checks for absence of panics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,7 +212,7 @@ pub fn lower_to_pbt(
         own: OwnTypes::of(&configured, &symbols),
         needed: BTreeSet::new(),
         asked,
-        mocked: mocked_effects(program),
+        mocked: BTreeMap::new(),
         properties: Vec::new(),
         skipped: Vec::new(),
         at_end: BTreeMap::new(),
@@ -289,29 +291,8 @@ impl BuiltInMock {
     }
 }
 
-/// Which built-in mock each effect trait of the program has.
-fn mocked_effects(program: &Program) -> BTreeMap<Effect, Option<BuiltInMock>> {
-    fn collect(program: &Program, mocked: &mut BTreeMap<Effect, Option<BuiltInMock>>) {
-        for item in &program.items {
-            match item {
-                Item::EffectTrait(decl) => {
-                    let fits = mock_of(decl);
-                    let known = mocked.entry(decl.effect.clone()).or_insert(fits);
-                    // If a trait is declared more than once, every declaration has to match.
-                    *known = known.and(fits);
-                }
-                Item::ModInline { program, .. } => collect(program, mocked),
-                _ => {}
-            }
-        }
-    }
-    let mut mocked = BTreeMap::new();
-    collect(program, &mut mocked);
-    mocked
-}
-
-/// The built-in mock that can handle an effect trait.
-fn mock_of(decl: &EffectTraitDecl) -> Option<BuiltInMock> {
+/// The built-in mock that can handle an effect trait of the module `scope`.
+fn mock_of(decl: &EffectTraitDecl, scope: &TypeScope<'_>) -> Option<BuiltInMock> {
     let [method] = decl.methods.as_slice() else {
         return None;
     };
@@ -330,17 +311,17 @@ fn mock_of(decl: &EffectTraitDecl) -> Option<BuiltInMock> {
             }
             _ => true,
         });
-    let takes_only_receiver = match read.items.first() {
+    let fits = match read.items.first() {
         Some(syn::TraitItem::Fn(method)) => {
-            method.sig.inputs.len() == 1 && method.sig.asyncness.is_none()
+            let returns_u64 = match &method.sig.output {
+                syn::ReturnType::Type(_, ty) => matches!(scope.head(ty), Head::Primitive("u64")),
+                syn::ReturnType::Default => false,
+            };
+            method.sig.inputs.len() == 1 && method.sig.asyncness.is_none() && returns_u64
         }
         _ => false,
     };
-    if !alone
-        || !takes_only_receiver
-        || !method.effects.is_empty()
-        || method.return_type.as_deref() != Some("u64")
-    {
+    if !alone || !fits || !method.effects.is_empty() {
         return None;
     }
     match (decl.name.as_str(), method.name.as_str(), method.takes_mut) {
@@ -415,6 +396,10 @@ impl Walk<'_> {
                     let path = submodule(module, &decl.name);
                     self.declared
                         .insert(decl.effect.clone(), format!("crate::{path}"));
+                    let fits = mock_of(decl, &self.own.scope(module));
+                    let known = self.mocked.entry(decl.effect.clone()).or_insert(fits);
+                    // If a trait is declared more than once, every declaration has to match.
+                    *known = known.and(fits);
                 }
                 Item::ModInline {
                     attrs,
@@ -525,7 +510,8 @@ impl Walk<'_> {
         for item in &program.items {
             match item {
                 Item::EffectTrait(decl) => {
-                    end.push_str(mock_of(decl).map_or("", BuiltInMock::handler));
+                    let mock = mock_of(decl, &self.own.scope(module));
+                    end.push_str(mock.map_or("", BuiltInMock::handler));
                 }
                 Item::Function(func) => {
                     let placed = Placed::function(func, module);
@@ -621,9 +607,11 @@ impl Walk<'_> {
             Ok(instantiation) => (instantiation, None),
             Err(why) => (Instantiation::default(), Some(why)),
         };
-        let is_own = |ty: &syn::Type| self.own.is_own(ty, &placed.module);
-        let args = args_of(func, &instantiation, &is_own);
-        let returns_own = return_type_of(func).is_some_and(|ty| is_own(&ty));
+        let scope = self.own.scope(&placed.module);
+        let args = args_of(func, &instantiation, &scope);
+        let returned = return_type_of(func).map_or(Returned::Value, |ty| {
+            Returned::of(&instantiation.instantiate(&ty), is_property, &scope)
+        });
         let why = why.or(args.is_none().then_some("its parameters cannot be parsed"));
         let args = args.unwrap_or_default();
         let why = why.map(str::to_string).or(uninstantiated);
@@ -662,10 +650,7 @@ impl Walk<'_> {
             return Ok(None);
         }
         let runner = format!("__rsfx_pbt_{}_{}", self.properties.len(), func.name);
-        // The `bool` of a `#[property]` says whether it holds; any other return value is just a
-        // result, also that of a type of the program with the name of a standard one.
-        let verdict = verdict_of(func, is_property).filter(|_| !returns_own);
-        let kind = classify_property(func, is_property, verdict);
+        let kind = classify_property(func, is_property, returned.verdict());
         let covers = func
             .contracts
             .iter()
@@ -690,8 +675,7 @@ impl Walk<'_> {
                 }
             },
             is_property,
-            verdict,
-            returns_own,
+            returned,
             kind,
             runner: &runner,
             cases: self.asked.cases.unwrap_or(cfg.cases),
@@ -762,23 +746,61 @@ fn return_type_of(func: &FnDecl) -> Option<syn::Type> {
     }
 }
 
-/// The arguments, including `self` under the name `__rsfx_self`. `is_own` is as in
-/// [`ParamGen::of`].
+/// What the runner does with the return value of a function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Returned {
+    /// It says whether the property holds.
+    Verdict(Verdict),
+    /// The runner records whether it is `None`.
+    Option,
+    /// The runner records whether it is an `Err`.
+    Result,
+    /// Nothing.
+    Value,
+}
+
+impl Returned {
+    /// `ty` is the return type, as written in the module `scope`.
+    fn of(ty: &syn::Type, is_property: bool, scope: &TypeScope<'_>) -> Self {
+        match scope.head(ty) {
+            Head::Primitive("bool") if is_property => Self::Verdict(Verdict::Bool),
+            Head::Option(value)
+                if is_property
+                    && matches!(scope.resolve(value.clone()), Head::Primitive("bool")) =>
+            {
+                Self::Verdict(Verdict::OptionBool)
+            }
+            Head::Option(_) => Self::Option,
+            Head::Result(_) => Self::Result,
+            Head::Own(..) | Head::Primitive(_) | Head::Other => Self::Value,
+        }
+    }
+
+    fn verdict(self) -> Option<Verdict> {
+        match self {
+            Self::Verdict(verdict) => Some(verdict),
+            Self::Option | Self::Result | Self::Value => None,
+        }
+    }
+}
+
+/// The arguments, including `self` under the name `__rsfx_self`. `scope` is the module of the
+/// function.
 fn args_of(
     func: &FnDecl,
     instantiation: &Instantiation,
-    is_own: &dyn Fn(&syn::Type) -> bool,
+    scope: &TypeScope<'_>,
 ) -> Option<Vec<Arg>> {
     let head = syn::parse_str::<syn::ItemFn>(&format!("fn f{}{} {{}}", func.generics, func.params));
     let inputs = head.ok()?.sig.inputs;
     let args = inputs.into_iter().map(|input| match input {
         syn::FnArg::Receiver(this) => Arg {
             pattern: "__rsfx_self".to_string(),
-            param: ParamGen::of(&instantiation.instantiate_param(&this.ty), is_own),
+            param: ParamGen::of(&instantiation.instantiate_param(&this.ty), scope),
         },
         syn::FnArg::Typed(input) => Arg {
             pattern: input.pat.to_token_stream().to_string(),
-            param: ParamGen::of(&instantiation.instantiate_param(&input.ty), is_own),
+            param: ParamGen::of(&instantiation.instantiate_param(&input.ty), scope),
         },
     });
     Some(args.collect())
@@ -798,10 +820,7 @@ struct Property<'a> {
     call: String,
     /// Whether it is a `#[property]`.
     is_property: bool,
-    /// How its return value says whether it holds, if it does.
-    verdict: Option<Verdict>,
-    /// Whether it returns a struct or an enum of the program, also one named `Option` or `Result`.
-    returns_own: bool,
+    returned: Returned,
     kind: PropertyKind,
     runner: &'a str,
     cases: usize,
@@ -825,8 +844,7 @@ fn emit_property_runner(
         name,
         ref call,
         is_property,
-        verdict,
-        returns_own,
+        returned,
         kind,
         runner,
         cases,
@@ -838,8 +856,6 @@ fn emit_property_runner(
         .filter(|c| c.kind == ContractKind::Requires)
         .map(|c| c.expr.as_str())
         .collect();
-    let may_discard = verdict == Some(Verdict::OptionBool);
-    let returns_bool = verdict == Some(Verdict::Bool);
 
     // Capabilities required by this property function that match declared effect traits.
     let mut cap_setup = String::new();
@@ -886,28 +902,19 @@ fn emit_property_runner(
     };
 
     // The function checks its `ensures` itself.
-    let ensures_code = match (returns_bool, may_discard) {
-        (true, _) => "            ::core::assert!(result, \"property returned false\");\n",
-        (_, true) => {
+    let returned_code = match returned {
+        Returned::Verdict(Verdict::Bool) => {
+            "            ::core::assert!(result, \"property returned false\");\n"
+        }
+        Returned::Verdict(Verdict::OptionBool) => {
             "            let ::core::option::Option::Some(result) = result else { return ::core::option::Option::None; };\n            ::core::assert!(result, \"property returned false\");\n"
         }
-        _ => "",
-    };
-    // Record whether the function succeeded or returned `Err` / `None`.
-    let outcome = match verdict.is_some() || returns_own {
-        true => None,
-        false => func
-            .return_type
-            .as_deref()
-            .and_then(|ty| ty.split('<').next())
-            .and_then(|ty| ty.rsplit("::").next()),
-    };
-    let ensures_code = match outcome.map(str::trim) {
-        Some("Result") => "            crate::__rsfx::__rsfx_outcome(result.is_ok(), \"Err\");\n",
-        Some("Option") => {
+        // Record whether the function succeeded or returned `Err` / `None`.
+        Returned::Result => "            crate::__rsfx::__rsfx_outcome(result.is_ok(), \"Err\");\n",
+        Returned::Option => {
             "            crate::__rsfx::__rsfx_outcome(result.is_some(), \"None\");\n"
         }
-        _ => ensures_code,
+        Returned::Value => "",
     };
     let sites: String = sites
         .iter()
@@ -992,7 +999,7 @@ fn emit_property_runner(
         let __rsfx_seed = __rsfx_case;
 {cap_setup}        crate::__rsfx::__rsfx_caught(move || -> ::core::option::Option<::core::primitive::bool> {{
             {build_for_check}let result = {call}({call_args});
-{ensures_code}            let _ = result;
+{returned_code}            let _ = result;
             ::core::option::Option::Some(true)
         }}).unwrap_or(::core::option::Option::Some(false))
     }};

@@ -21,7 +21,6 @@
 //! `impl Trait` nowhere but in the signature.
 
 use std::collections::BTreeMap;
-use std::rc::Rc;
 
 use syn::visit::Visit;
 use syn::visit_mut::{self, VisitMut};
@@ -32,7 +31,7 @@ use crate::domain::code::RsfxCode;
 use crate::domain::macros::Configured;
 use crate::domain::own_types::display_type;
 use crate::domain::symbols::{Symbols, head_of, names_of, submodule};
-use crate::domain::type_decls::{Head, Key, Scoped, TypeDecls, arguments_of, is_lifetime_arg};
+use crate::domain::type_decls::{Head, Key, TypeDecls, arguments_of, is_lifetime_arg};
 
 /// How the return value of a generator contains the value of the type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,16 +318,10 @@ impl Types<'_> {
             syn::ReturnType::Type(_, ty) => (**ty).clone(),
             syn::ReturnType::Default => syn::parse_quote!(()),
         };
-        let whole = Scoped {
-            ty: &returned,
-            module: module.to_string(),
-            args: Rc::default(),
-            in_signature: true,
-        };
-        let resolved = |of| self.decls.head(self.symbols, of, None, 0);
-        let (head, output) = match resolved(whole) {
-            Head::Option(value) => (resolved(value), Output::Option),
-            Head::Result(value) => (resolved(value), Output::Result),
+        let scope = self.decls.scope(self.symbols, module);
+        let (head, output) = match scope.head(&returned) {
+            Head::Option(value) => (scope.resolve(value), Output::Option),
+            Head::Result(Some(value)) => (scope.resolve(value), Output::Result),
             head => (head, Output::Value),
         };
         let Head::Own(key, written) = head else {

@@ -13,7 +13,9 @@ use crate::domain::fitted::{Instantiation, bounds_on, type_for};
 use crate::domain::generators::{Generator, Generators, Output, TypeName};
 use crate::domain::macros::Configured;
 use crate::domain::symbols::{Symbols, head_of, names_of, submodule};
-use crate::domain::type_decls::{Key, TypeDecl, TypeDecls, written_module};
+use crate::domain::type_decls::{
+    Head, Key, Scoped, TypeDecl, TypeDecls, TypeScope, arguments_of, written_module,
+};
 
 /// The maximum depth of `type Name = ..;` aliases that are resolved.
 const MOST_ALIASES: usize = 8;
@@ -37,7 +39,8 @@ pub enum PassBy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FnReturn {
     Direct,
-    /// Single-type-argument `Result<T>` alias (e.g. `anyhow::Result<T>`, `io::Result<T>`).
+    /// An alias of a `Result` with one type argument, `T` (e.g. `anyhow::Result<T>`,
+    /// `io::Result<T>`).
     OkWrap,
     /// Shared reference `&T` -> `&*Box::leak(Box::new(val))`.
     LeakRef,
@@ -61,9 +64,8 @@ pub struct ParamGen {
 }
 
 impl ParamGen {
-    /// `is_own` tells whether a type of the signature is a struct or an enum of the program
-    /// ([`OwnTypes::is_own`]).
-    pub fn of(ty: &syn::Type, is_own: &dyn Fn(&syn::Type) -> bool) -> Self {
+    /// `scope` is the module of the signature.
+    pub fn of(ty: &syn::Type, scope: &TypeScope<'_>) -> Self {
         let value = |generated: syn::Type| Self {
             binding_ty: generated.to_token_stream().to_string(),
             generated,
@@ -78,7 +80,7 @@ impl ParamGen {
             syn::Type::Reference(reference) => (&*reference.elem, PassBy::Ref),
             _ => (ty, PassBy::Value),
         };
-        if let Some((generated, arity, binding_ty, fn_return)) = function(referent, pass_by, is_own)
+        if let Some((generated, arity, binding_ty, fn_return)) = function(referent, pass_by, scope)
         {
             return Self {
                 generated,
@@ -89,8 +91,8 @@ impl ParamGen {
             };
         }
         match ty {
-            syn::Type::Paren(inner) => Self::of(&inner.elem, is_own),
-            syn::Type::Group(inner) => Self::of(&inner.elem, is_own),
+            syn::Type::Paren(inner) => Self::of(&inner.elem, scope),
+            syn::Type::Group(inner) => Self::of(&inner.elem, scope),
             syn::Type::Reference(reference) if !is_static(reference) => {
                 let mut binding_ty = reference.clone();
                 binding_ty.lifetime = None;
@@ -105,7 +107,7 @@ impl ParamGen {
                         }
                         // Generate the concrete type that replaces the `impl Trait`.
                         of @ syn::Type::ImplTrait(_) => {
-                            let of = Self::of(of, is_own);
+                            let of = Self::of(of, scope);
                             *binding_ty.elem = of.generated.clone();
                             of.generated
                         }
@@ -183,10 +185,10 @@ impl ParamGen {
 fn function(
     ty: &syn::Type,
     pass_by: PassBy,
-    is_own: &dyn Fn(&syn::Type) -> bool,
+    scope: &TypeScope<'_>,
 ) -> Option<(syn::Type, usize, String, FnReturn)> {
     let bounds = match ty {
-        syn::Type::Paren(inner) => return function(&inner.elem, pass_by, is_own),
+        syn::Type::Paren(inner) => return function(&inner.elem, pass_by, scope),
         syn::Type::ImplTrait(ty) => &ty.bounds,
         syn::Type::TraitObject(ty) => &ty.bounds,
         _ => return None,
@@ -212,7 +214,7 @@ fn function(
         syn::ReturnType::Default => syn::parse_quote!(()),
         syn::ReturnType::Type(_, ty) => (**ty).clone(),
     };
-    let (generated_output, fn_return, binding_output) = adapt_fn_return(&output, is_own);
+    let (generated_output, fn_return, binding_output) = adapt_fn_return(&output, scope);
     let inputs = &of.inputs;
     let binding_ty = match pass_by {
         PassBy::Ref => quote::quote!(&dyn ::core::ops::Fn(#inputs) -> #binding_output),
@@ -227,15 +229,12 @@ fn function(
     ))
 }
 
-/// Adapt reference-returning and single-type-parameter `Result<T>` alias return types for `__RsfxFn`.
-/// A `Result<T>` that is a type of the program is generated as it is.
-fn adapt_fn_return(
-    ty: &syn::Type,
-    is_own: &dyn Fn(&syn::Type) -> bool,
-) -> (syn::Type, FnReturn, syn::Type) {
+/// Adapt the return types for `__RsfxFn` that are a reference, or an alias of a `Result` with one type
+/// argument, the `T` of its `Ok`.
+fn adapt_fn_return(ty: &syn::Type, scope: &TypeScope<'_>) -> (syn::Type, FnReturn, syn::Type) {
     match ty {
-        syn::Type::Paren(inner) => adapt_fn_return(&inner.elem, is_own),
-        syn::Type::Group(inner) => adapt_fn_return(&inner.elem, is_own),
+        syn::Type::Paren(inner) => adapt_fn_return(&inner.elem, scope),
+        syn::Type::Group(inner) => adapt_fn_return(&inner.elem, scope),
         syn::Type::Reference(reference) if reference.mutability.is_none() => match &*reference.elem
         {
             syn::Type::Path(path) if path.path.is_ident("str") => (
@@ -258,22 +257,16 @@ fn adapt_fn_return(
             ),
         },
         syn::Type::Path(path) => {
-            if let Some(last) = path.path.segments.last()
-                && last.ident == "Result"
-                && let syn::PathArguments::AngleBracketed(args) = &last.arguments
-                && !is_own(ty)
+            let type_args = path.path.segments.last().map_or(0, |last| {
+                arguments_of(last)
+                    .filter(|arg| matches!(arg, syn::GenericArgument::Type(_)))
+                    .count()
+            });
+            if type_args == 1
+                && let Head::Result(Some(value)) = scope.head(ty)
+                && value.in_signature
             {
-                let type_args: Vec<&syn::Type> = args
-                    .args
-                    .iter()
-                    .filter_map(|arg| match arg {
-                        syn::GenericArgument::Type(t) => Some(t),
-                        _ => None,
-                    })
-                    .collect();
-                if type_args.len() == 1 {
-                    return (type_args[0].clone(), FnReturn::OkWrap, ty.clone());
-                }
+                return (value.ty.clone(), FnReturn::OkWrap, ty.clone());
             }
             (ty.clone(), FnReturn::Direct, ty.clone())
         }
@@ -369,8 +362,9 @@ impl<'a> OwnTypes<'a> {
             if ty.has_place || generator.is_some() {
                 let constructors = found.constructors.get(key);
                 let constructors = constructors.map_or(&[][..], Vec::as_slice);
-                let is_own = |ty: &syn::Type, module: &str| decls.is_own(ty, module, symbols);
-                types.insert(key.clone(), ty.read(key, constructors, generator, &is_own));
+                let generator =
+                    generator.map(|generator| (generator, decls.scope(symbols, &generator.module)));
+                types.insert(key.clone(), ty.read(key, constructors, generator));
             }
         }
         for key in &decls.duplicates {
@@ -390,10 +384,9 @@ impl<'a> OwnTypes<'a> {
         own
     }
 
-    /// Whether the type, as written in `module`, is a struct or an enum of the program, whatever
-    /// its name ([`TypeDecls::is_own`]).
-    pub fn is_own(&self, ty: &syn::Type, module: &str) -> bool {
-        self.decls.is_own(ty, module, self.symbols)
+    /// The scope of a module.
+    pub fn scope<'s>(&'s self, module: &'s str) -> TypeScope<'s> {
+        self.decls.scope(self.symbols, module)
     }
 
     /// Keeps the constructors whose recursion terminates.
@@ -581,6 +574,11 @@ impl<'a> OwnTypes<'a> {
                             .or_else(|_| none());
                     }
                 }
+                // A `type` with parameters is not followed here, so one that stands for a type of the
+                // program must not be taken for the type of the standard library of its name.
+                if matches!(self.scope(&at.0).head(ty), Head::Own(..)) {
+                    return none();
+                }
                 let resolved = found
                     .first()
                     .map_or(names.as_slice(), |found| found.path.as_slice());
@@ -736,7 +734,9 @@ impl OwnType {
                     format!("{} {{ {} }}", ctor.path, set.join(", "))
                 }
                 None => format!(
-                    "{}{}({})",
+                    "{}{}{}({})",
+                    // A variable of the generated code may have the name of the generator.
+                    if self.has_generator { "self::" } else { "" },
                     ctor.path,
                     ctor.turbofish,
                     values.collect::<Vec<_>>().join(", ")
@@ -856,13 +856,12 @@ fn argument_type(instantiation: &Instantiation, borrows: bool, ty: &syn::Type) -
 }
 
 impl TypeDecl {
-    /// `is_own` tells whether a type, as written in a module, is one of the program.
+    /// The generator comes with the scope of its module.
     fn read(
         &self,
         key: &Key,
         constructors: &[ConstructorFn],
-        generator: Option<&Generator>,
-        is_own: &dyn Fn(&syn::Type, &str) -> bool,
+        generator: Option<(&Generator, TypeScope<'_>)>,
     ) -> OwnType {
         let name = &key.1;
         let mut own = OwnType::none(cfg::text_of(&self.attrs), key.clone(), None);
@@ -872,8 +871,8 @@ impl TypeDecl {
             own.reason = because("it holds capabilities");
             return own;
         }
-        if let Some(generator) = generator {
-            self.read_generator(&mut own, generator, &|ty| is_own(ty, &generator.module));
+        if let Some((generator, scope)) = generator {
+            self.read_generator(&mut own, generator, &scope);
             return own;
         }
         self.read_generics(name, &mut own);
@@ -949,18 +948,13 @@ impl TypeDecl {
 
 impl TypeDecl {
     /// Makes the generator the only constructor. The type has no parameters but lifetimes.
-    fn read_generator(
-        &self,
-        own: &mut OwnType,
-        generator: &Generator,
-        is_own: &dyn Fn(&syn::Type) -> bool,
-    ) {
+    fn read_generator(&self, own: &mut OwnType, generator: &Generator, scope: &TypeScope<'_>) {
         let instantiation = Instantiation::default();
         let borrows = self.generics.lifetimes().next().is_some();
         let args = generator.sig.inputs.iter().filter_map(|input| match input {
             syn::FnArg::Typed(input) => {
                 let ty = argument_type(&instantiation, borrows, &input.ty);
-                Some(ParamGen::of(&ty, is_own))
+                Some(ParamGen::of(&ty, scope))
             }
             syn::FnArg::Receiver(_) => None,
         });
@@ -1277,36 +1271,37 @@ impl Found<'_> {
                 |path: &syn::Path| path.segments.len() == 1 && path.segments[0].ident == name;
             matches!(ty, syn::Type::Path(path) if path.path.is_ident("Self") || same(&path.path))
         };
-        let is_own = |ty: &syn::Type| self.decls.is_own(ty, module, self.symbols);
+        let scope = self.decls.scope(self.symbols, module);
+        // A `type` names one instance of a type with type parameters, and this `impl` is for all.
+        let is_generic = self.decls.types[&key]
+            .generics
+            .type_params()
+            .next()
+            .is_some();
+        let is_same =
+            |head: Head<'_>| !is_generic && matches!(head, Head::Own(found, _) if found == key);
+        let is_itself = |value: Scoped<'_>| {
+            value.in_signature && itself(value.ty) || is_same(scope.resolve(value))
+        };
         let suffix = match &sig.output {
             // A `&mut self` method: its return value is ignored, the mutated receiver is the value.
             _ if is_mutator => "",
             syn::ReturnType::Default => return,
             syn::ReturnType::Type(_, ty) if itself(ty) => "",
-            // An `Option` or a `Result` that is a type of the program.
-            syn::ReturnType::Type(_, ty) if is_own(ty) => return,
-            syn::ReturnType::Type(_, ty) => {
-                let syn::Type::Path(path) = &**ty else { return };
-                let Some(last) = path.path.segments.last() else {
-                    return;
-                };
-                let syn::PathArguments::AngleBracketed(args) = &last.arguments else {
-                    return;
-                };
-                match (last.ident.to_string().as_str(), args.args.first()) {
-                    ("Option", Some(syn::GenericArgument::Type(ty))) if itself(ty) => "?",
-                    ("Result", Some(syn::GenericArgument::Type(ty))) if itself(ty) => ".ok()?",
-                    _ => return,
-                }
-            }
+            syn::ReturnType::Type(_, ty) => match scope.head(ty) {
+                Head::Option(value) if is_itself(value.clone()) => "?",
+                Head::Result(Some(value)) if is_itself(value.clone()) => ".ok()?",
+                head if is_same(head.clone()) => "",
+                _ => return,
+            },
         };
         let args: Option<Vec<ParamGen>> = sig
             .inputs
             .iter()
             .map(|input| match input {
-                syn::FnArg::Typed(input) => Some(ParamGen::of(&param_type(&input.ty), &is_own)),
+                syn::FnArg::Typed(input) => Some(ParamGen::of(&param_type(&input.ty), &scope)),
                 syn::FnArg::Receiver(this) if this.colon_token.is_none() => {
-                    Some(ParamGen::of(&this.ty, &is_own))
+                    Some(ParamGen::of(&this.ty, &scope))
                 }
                 syn::FnArg::Receiver(_) => None,
             })

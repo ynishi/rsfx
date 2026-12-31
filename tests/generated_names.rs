@@ -207,6 +207,51 @@ mod m {
 }
 
 #[test]
+fn function_traits_and_a_usize_of_the_program_do_not_change_the_generated_code() {
+    let program = r#"
+mod m {
+    pub trait Fn {}
+    pub trait FnMut {}
+    #[allow(non_camel_case_types)]
+    pub struct usize;
+    pub struct Point { pub x: u32 }
+    pub fn owned(p: &Point, f: impl ::core::ops::Fn(u32) -> u32) -> u32 ensures result <= 9 { f(p.x) % 9 }
+    pub fn shared(p: &Point, f: &dyn ::core::ops::Fn(u32) -> u32) -> u32 ensures result <= 9 { f(p.x) % 9 }
+}
+"#;
+    let all = "ALL 2 PROPERTY TEST(S) PASSED";
+    assert_tested("functions", program, &[all]);
+}
+
+#[test]
+fn a_built_in_mock_handles_only_a_trait_that_returns_the_primitive_type() {
+    let program = r#"
+mod m {
+    #[allow(non_camel_case_types)]
+    pub struct u64;
+    #[effect]
+    pub trait Clock { fn now(&self) -> ::core::primitive::u64; }
+    #[effect]
+    pub trait Draw { fn next_u64(&mut self) -> ::core::primitive::u64; }
+    pub fn timed() -> u32 with { Clock, mut Draw } ensures result <= 9 {
+        ((Clock::now() ^ Draw::next_u64()) % 9) as u32
+    }
+}
+"#;
+    assert_tested("primitive_mock", program, &["PASS m::timed"]);
+    let own = program.replace("::core::primitive::u64", "u64").replace(
+        "((Clock::now() ^ Draw::next_u64()) % 9) as u32",
+        "let _ = (Clock::now(), Draw::next_u64()); 1",
+    );
+    let skipped = "SKIPPED m::timed: it has the effect `Clock`, for which there is no mock";
+    assert_tested(
+        "own_mock",
+        &format!("{own}{SMALL}"),
+        &["PASS half", skipped],
+    );
+}
+
+#[test]
 fn a_function_may_have_the_name_of_a_former_variable_of_the_runner() {
     let program = r#"
 mod m {
@@ -216,6 +261,19 @@ mod m {
 "#;
     let all = "ALL 2 PROPERTY TEST(S) PASSED";
     assert_tested("variables", program, &[all]);
+}
+
+#[test]
+fn a_generator_may_have_the_name_of_a_variable_of_the_generated_code() {
+    let program = r#"
+mod m {
+    pub struct Even { n: u32 }
+    #[generator]
+    fn __rsfx_ctor(n: u32) -> Even { Even { n: n / 2 * 2 } }
+    pub fn half(even: &Even) -> u32 ensures result * 2 == even.n { even.n / 2 }
+}
+"#;
+    assert_tested("generator", program, &["PASS m::half"]);
 }
 
 #[test]
@@ -247,12 +305,14 @@ fn main() {}
     assert!(!ok && text.contains("main.rsfx:7"), "{text}");
 }
 
+/// Here the lengths have to stay the same, so neither argument can be shrunk alone. A text would not
+/// do: one that occurs in two arguments is shrunk in both whatever their types are.
 #[test]
 fn arguments_of_one_type_are_shrunk_together_however_it_is_written() {
-    let program = "fn differ(a: &str, b: String) -> bool ensures result { a != b || a.len() < 3 }\nfn main() {}\n";
+    let program = "fn differ(x: &[u8], y: Vec<u8>) -> bool ensures result { x.len() != y.len() || x.len() < 3 }\nfn main() {}\n";
     let (ok, text) = rsfx("shrunk", "test", program);
     assert!(
-        !ok && text.contains(r#"minimal counterexample: a="aaa", b="aaa")"#),
+        !ok && text.contains("minimal counterexample: x=[0, 0, 0], y=[0, 0, 0])"),
         "{text}"
     );
 }
@@ -314,4 +374,111 @@ fn refused(n: u32) -> Result<u32> ensures result.is_err() { Err(n.to_string()) }
 "#;
     let expected = "it returned `Err` in every case";
     assert_tested("standard_alias", program, &["PASS refused", expected]);
+}
+
+#[test]
+fn an_alias_with_the_name_of_an_option_or_a_result_is_what_it_stands_for() {
+    let program = r#"
+mod number {
+    type Result = u32;
+    fn half(n: u32) -> Result ensures result <= n { n / 2 }
+}
+mod list {
+    type Option<T> = Vec<T>;
+    fn one(n: u32) -> Option<u32> ensures result.len() == 1 { vec![n] }
+    pub struct P { n: u32 }
+    impl P {
+        pub fn all(n: u32) -> Option<P> { vec![P { n }] }
+        pub fn new(n: u32) -> P { P { n } }
+    }
+    fn get(p: &P) -> u32 ensures result == p.n { p.n }
+}
+mod parameter {
+    fn same<Result: Copy>(of: Result, n: u32) -> Result ensures n == n { of }
+}
+mod function {
+    type Result<T> = Vec<T>;
+    fn asked(n: u32, ask: impl Fn(u32) -> Result<u32>) -> bool ensures result { ask(n).len() < 1000 }
+}
+"#;
+    let expected = [
+        "PASS number::half",
+        "PASS list::one",
+        "PASS list::get",
+        "PASS parameter::same",
+        "SKIPPED function::asked",
+    ];
+    assert_tested("alias_of_another", program, &expected);
+}
+
+#[test]
+fn an_option_or_a_result_is_one_under_any_name() {
+    let program = r#"
+type Outcome<T> = std::result::Result<T, String>;
+type Swapped<E, T> = std::result::Result<T, E>;
+fn refused(n: u32) -> Outcome<u32> ensures result.is_err() { Err(n.to_string()) }
+fn unnamed(n: u32) -> std::fmt::Result ensures result.is_err() || n > 0 { Err(std::fmt::Error) }
+pub struct P { n: u32 }
+impl P { pub fn new(n: u32) -> Outcome<P> { Ok(P { n }) } }
+fn p(of: &P) -> u32 ensures result == of.n { of.n }
+pub struct Q { n: u32 }
+impl Q { pub fn new(n: u32) -> Swapped<String, Self> { Ok(Q { n }) } }
+fn q(of: &Q) -> u32 ensures result == of.n { of.n }
+pub struct R { n: u32 }
+type Made = Option<R>;
+impl R { pub fn new(n: u32) -> Made { Some(R { n }) } }
+fn r(of: &R) -> u32 ensures result == of.n { of.n }
+fn asked(n: u32, ask: impl Fn(u32) -> Outcome<u32>) -> bool ensures result { ask(n).is_ok() }
+"#;
+    let refused = "PASS refused (1000 cases, base_seed=1); it returned `Err` in every case";
+    let unnamed = "PASS unnamed (1000 cases, base_seed=1); it returned `Err` in every case";
+    let expected = [
+        refused,
+        unnamed,
+        "PASS p ",
+        "PASS q ",
+        "PASS r ",
+        "PASS asked ",
+    ];
+    assert_tested("renamed", program, &expected);
+}
+
+#[test]
+fn the_verdict_of_a_property_is_one_under_any_name() {
+    for (name, returns, value) in [
+        ("alias", "Maybe", "Some(n > 9)"),
+        ("path", "std::option::Option<bool>", "Some(n > 9)"),
+        ("alias_bool", "Holds", "n > 9"),
+        ("path_bool", "::core::primitive::bool", "n > 9"),
+    ] {
+        let program = format!(
+            "type Maybe = Option<bool>;\ntype Holds = bool;\n\
+             #[property] fn wrong(n: u32) -> {returns} {{ {value} }}\nfn main() {{}}\n"
+        );
+        let (ok, text) = rsfx(&format!("verdict_{name}"), "test", &program);
+        assert!(!ok && text.contains("FAILED wrong"), "{name}: {text}");
+    }
+    let program = r#"
+mod m {
+    #[allow(non_camel_case_types)]
+    pub struct bool;
+    #[property]
+    fn no_verdict(_n: u32) -> bool { bool }
+}
+"#;
+    assert_tested("verdict_own_bool", program, &["SMOKE m::no_verdict"]);
+}
+
+/// A value of a type behind a `type` with parameters cannot be generated, whatever its name.
+#[test]
+fn a_type_with_parameters_is_not_taken_for_the_standard_one_of_its_name() {
+    for (name, alias) in [("option", "Option"), ("other", "Maybe")] {
+        let program = format!(
+            "pub enum Of<T> {{ A, B(T) }}\ntype {alias}<T> = Of<T>;\ntype Vec<T> = std::vec::Vec<T>;\n\
+             fn f(x: {alias}<u32>) -> bool ensures result {{ matches!(x, Of::A | Of::B(_)) }}\n\
+             fn g(x: Vec<u32>) -> usize ensures result == x.len() {{ x.len() }}"
+        );
+        let skipped = format!("SKIPPED f: cannot generate a value of type `{alias}<u32>`");
+        assert_tested(&format!("generic_{name}"), &program, &["PASS g", &skipped]);
+    }
 }

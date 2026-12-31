@@ -3,7 +3,9 @@
 //! [`TypeDecls::of`] reads the program of one configuration with its macro calls expanded. A type
 //! or an alias in a `mod` that a macro expands to is collected, and its `has_place` tells it apart.
 //!
-//! [`TypeDecls::head`] resolves a type as written in a module to one of them, or to an `Option` or a
+//! [`TypeScope`] resolves a type as written in a module to one of them, to an `Option` or a `Result`,
+//! or to a primitive type. What rsfx generates for a type depends on that [`Head`], and not on the
+//! name that the program writes: a program may have `type Result = u32;`, or another name for a
 //! `Result`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -15,6 +17,12 @@ use crate::domain::ast::{Item, Program};
 use crate::domain::cfg::Pred;
 use crate::domain::macros::Configured;
 use crate::domain::symbols::{MAX_STEPS, Symbols, names_of, submodule};
+
+/// The primitive types that a path names.
+const PRIMITIVES: [&str; 17] = [
+    "bool", "char", "str", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64",
+    "i128", "isize", "f32", "f64",
+];
 
 /// A type by its module and name.
 pub type Key = (String, String);
@@ -155,21 +163,18 @@ impl TypeDecls {
         }
     }
 
-    /// Whether the type, as written in `module`, is a struct or an enum of the program, also
-    /// through a `use` or a `type`.
-    pub fn is_own(&self, ty: &syn::Type, module: &str, symbols: &Symbols) -> bool {
-        let whole = Scoped {
-            ty,
-            module: module.to_string(),
-            args: Rc::default(),
-            in_signature: true,
-        };
-        matches!(self.head(symbols, whole, None, 0), Head::Own(..))
+    /// The scope of a module.
+    pub fn scope<'a>(&'a self, symbols: &'a Symbols, module: &'a str) -> TypeScope<'a> {
+        TypeScope {
+            decls: self,
+            symbols,
+            module,
+        }
     }
 
     /// Resolves the type after `steps` other steps, up to [`MAX_STEPS`]. `written` is the same type
     /// as the signature writes it, if one of these steps found it there.
-    pub fn head<'t>(
+    fn head<'t>(
         &'t self,
         symbols: &Symbols,
         of: Scoped<'t>,
@@ -212,7 +217,7 @@ impl TypeDecls {
             .flatten()
             .collect();
         let scoped = |arg: &'t syn::GenericArgument| match arg {
-            syn::GenericArgument::Type(ty) => Some(Scoped { ty, ..of.clone() }),
+            syn::GenericArgument::Type(ty) => Some(Scoped { ty, ..of.clone() }.argument()),
             _ => None,
         };
         let names = names_of(path);
@@ -255,14 +260,66 @@ impl TypeDecls {
             };
             return self.head(symbols, target, written, steps + 1);
         }
+        let paths = || found.iter().map(|found| &found.path);
+        if let Some(name) = paths()
+            .chain(found.is_empty().then_some(&names))
+            .find_map(|path| primitive(path))
+        {
+            return Head::Primitive(name);
+        }
         // A type of another crate is known by its name only: `anyhow::Result<T>` is a `Result`.
-        let last = found.first().map_or(&names, |found| &found.path).last();
+        let last = paths().next().unwrap_or(&names).last();
         let value = given.first().and_then(|arg| scoped(arg));
         match (last.map(String::as_str), value) {
             (Some("Option"), Some(value)) => Head::Option(value),
-            (Some("Result"), Some(value)) => Head::Result(value),
+            (Some("Result"), value) => Head::Result(value),
             _ => Head::Other,
         }
+    }
+}
+
+/// The primitive type that a path names: `bool`, or `core::primitive::bool`.
+fn primitive(path: &[String]) -> Option<&'static str> {
+    let name = match path {
+        [name] => name,
+        [root, module, name]
+            if ["std", "core"].contains(&root.as_str()) && module == "primitive" =>
+        {
+            name
+        }
+        _ => return None,
+    };
+    PRIMITIVES.into_iter().find(|one| one == name)
+}
+
+/// A module whose types are resolved.
+#[derive(Clone, Copy)]
+pub struct TypeScope<'a> {
+    decls: &'a TypeDecls,
+    symbols: &'a Symbols,
+    module: &'a str,
+}
+
+impl<'a> TypeScope<'a> {
+    /// Resolves a type that a signature in the module contains.
+    pub fn head<'t>(&self, ty: &'t syn::Type) -> Head<'t>
+    where
+        'a: 't,
+    {
+        self.resolve(Scoped {
+            ty,
+            module: self.module.to_string(),
+            args: Rc::default(),
+            in_signature: true,
+        })
+    }
+
+    /// Resolves the value of an `Option` or a `Result`.
+    pub fn resolve<'t>(&self, of: Scoped<'t>) -> Head<'t>
+    where
+        'a: 't,
+    {
+        self.decls.head(self.symbols, of, None, 0)
     }
 }
 
@@ -277,12 +334,31 @@ pub struct Scoped<'t> {
     pub in_signature: bool,
 }
 
+impl Scoped<'_> {
+    /// The type that this one stands for, if it is a parameter of the enclosing `type`.
+    fn argument(self) -> Self {
+        let name = match self.ty {
+            syn::Type::Path(path) if path.qself.is_none() => path.path.get_ident(),
+            _ => None,
+        };
+        match name.and_then(|name| self.args.get(&name.to_string())) {
+            Some(arg) => arg.clone().argument(),
+            None => self,
+        }
+    }
+}
+
 /// A type with every alias at its head resolved.
+#[derive(Clone)]
 pub enum Head<'t> {
     /// A type of the program, and the same type as the signature writes it, if it does.
     Own(Key, Option<&'t syn::Type>),
+    /// An `Option` of this type.
     Option(Scoped<'t>),
-    Result(Scoped<'t>),
+    /// A `Result` of this type, which an alias of another crate may omit: `std::fmt::Result`.
+    Result(Option<Scoped<'t>>),
+    /// A primitive type, by its name.
+    Primitive(&'static str),
     Other,
 }
 
