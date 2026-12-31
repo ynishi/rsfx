@@ -21,8 +21,10 @@
 //! ([`Macros::code_of_call`]). That code is read for effects, allocations and constructions
 //! ([`macro_code`](crate::domain::macro_code)), or all the rules of the macro if the call cannot be
 //! expanded, and the items in it are in scope around the call
-//! ([`generated_items`](crate::domain::generated_items)). [`Macros::cfgs_in_call`] finds the
-//! predicates in that code.
+//! ([`generated_items`](crate::domain::generated_items)). For `#[no_swallow]` and
+//! `#[no_wildcard_match]`, it is put in the place of the call
+//! ([`expanded_body`](crate::domain::expanded_body)). [`Macros::cfgs_in_call`] finds the predicates
+//! in that code.
 //!
 //! ## `#[cfg(..)]`
 //!
@@ -106,9 +108,11 @@
 //!   local in the rule. In the expansion of a call in a body, the two are told apart by their
 //!   [`Origin`].
 //! * The variables that a call in a body binds with names from its arguments, in a `let`
-//!   (`d!(n); n`) or as a pattern (`p!(n) => n`), are in scope only in its expansion: after it, or
-//!   in the arm of the `match`, such a name counts as a function or a `static` of the same name, if
-//!   there is one, and a correct program may be rejected for it. Use another name.
+//!   (`d!(n); n`) or as a pattern (`p!(n) => n`), are in scope only in its expansion for a check
+//!   that reads each expansion as a text of its own: after it, or in the arm of the `match`, such a
+//!   name counts as a function or a `static` of the same name, if there is one, and a correct
+//!   program may be rejected for it. Use another name. In an
+//!   [`ExpandedBody`](crate::domain::expanded_body::ExpandedBody), they are in scope as in rustc.
 
 use std::borrow::Cow;
 use std::cell::{LazyCell, OnceCell, RefCell};
@@ -153,6 +157,10 @@ const MAX_BODY_DEPTH: usize = 128;
 /// The maximum number of different calls expanded for one call in a function body. Equal calls are
 /// expanded once.
 const MAX_BODY_CALLS: usize = 1_000;
+
+/// The first of the numbers that take the place of the [level](Origin) in one text with several
+/// expansions. Every level is below it: each of the calls around an expansion adds at most one.
+pub const FIRST_NUMBER: usize = MAX_BODY_DEPTH + 2;
 
 /// Whether the macro quotes its input tokens: they are not code of this program.
 pub fn is_quote(name: &str) -> bool {
@@ -209,6 +217,9 @@ pub enum NotExpanded {
     Syntax,
     /// Its macro was found only in the last of `MAX_ROUNDS` passes.
     Rounds,
+    /// In the code of an [`ExpandedBody`](crate::domain::expanded_body::ExpandedBody): it may be a
+    /// call of another macro of that name, or it is in the arguments of such a call.
+    OtherMacro,
 }
 
 impl fmt::Display for NotExpanded {
@@ -228,6 +239,7 @@ impl fmt::Display for NotExpanded {
                 f,
                 "its macro is defined through more than {MAX_ROUNDS} levels of macros that define macros"
             ),
+            Self::OtherMacro => f.write_str("it is not certain which macro is called"),
         }
     }
 }
@@ -372,6 +384,10 @@ pub enum MacroId {
 /// m!(1)          --> let bad = 1; m!(@ bad)     `bad` of level 0
 ///   m!(@ bad)    --> bad + bad()                the argument of level 0, `bad()` of level 1
 /// ```
+///
+/// Two calls side by side have expansions of the same level. That tells them apart only as long as
+/// each is a text of its own: where both are in one text, each has a number of its own instead of
+/// the level ([`FIRST_NUMBER`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Origin(Option<Rc<RulesOrigin>>);
 
@@ -389,6 +405,13 @@ impl Origin {
     /// Whether it is the code with the call, and not the rules of a macro.
     pub fn is_call_site(&self) -> bool {
         self.0.is_none()
+    }
+
+    /// The level or the number of the expansion that the token is from, and its origin where the
+    /// macro is defined (`None`: it is not from the rules of a macro).
+    pub fn expansion(&self) -> Option<(usize, &Self)> {
+        let rules = self.0.as_deref()?;
+        Some((rules.level, &rules.outer))
     }
 
     /// The level of the expansion of this macro that the token is from, if it is from its rules.
@@ -554,15 +577,21 @@ impl Definition {
     /// [level](Origin).
     pub fn written(&self, at: usize, level: usize) -> Option<Written> {
         let RuleToken { written, .. } = self.tokens.get(&at)?;
+        Some(self.in_expansion(written, level))
+    }
+
+    /// Where a token of the rules is written, as seen in an expansion of this [level](Origin), if
+    /// it is `written` as seen where the macro is defined.
+    pub fn in_expansion(&self, written: &Written, level: usize) -> Written {
         let origin = RulesOrigin {
             id: self.id.clone(),
             level,
             outer: written.origin.clone(),
         };
-        Some(Written {
+        Written {
             origin: Origin(Some(Rc::new(origin))),
             at: written.at,
-        })
+        }
     }
 
     /// The [level](Origin) of the expansion of a call of this macro.
@@ -724,8 +753,7 @@ impl Macros {
 
     /// The kind of a macro that `use`s of these paths import into `module` by this name.
     fn kind_by_use(&self, name: &str, paths: &BTreeSet<Vec<String>>, module: &str) -> MacroKind {
-        let is_of_std = |path: &Vec<String>| matches!(path.as_slice(), [first, .., last] if is_std(first) && last == name);
-        if paths.iter().all(is_of_std) {
+        if paths.iter().all(|path| is_std_path(path, name)) {
             return standard_kind(name);
         }
         let mut paths = paths.iter();
@@ -738,6 +766,24 @@ impl Macros {
             }
             _ => MacroKind::Unknown,
         }
+    }
+
+    /// Whether a call by this path in a body of `module` is one of the macro of the standard library
+    /// with that name, if there is one, where neither the body nor the program defines a macro of
+    /// the name. Unlike for [`Self::kind_of`], a `use` that cannot be parsed counts as none of the
+    /// name: it is rarely one of a macro.
+    pub fn is_of_std(&self, path: &[String], module: &str) -> bool {
+        let Some((name, modules)) = path.split_last() else {
+            return false;
+        };
+        if let Some(first) = modules.first() {
+            return is_std(first);
+        }
+        let uses = &self.uses;
+        let in_module = [&uses.of_modules, &uses.in_bodies].map(|all| all.get(module));
+        let all = in_module.into_iter().flatten().chain([&uses.in_rules]);
+        let mut paths = all.filter_map(|uses| uses.names.get(name)).flatten();
+        paths.all(|path| is_std_path(path, name))
     }
 
     /// The kind of the macro of a call, without the `use`s and the macros of the body.
@@ -826,10 +872,23 @@ impl Macros {
         module: &str,
         unexpanded: Option<usize>,
     ) -> BodyCalls {
+        self.calls_of_expanded_body(tokens, module, unexpanded, &StayingCalls::default())
+    }
+
+    /// The same for a body in which the code of some calls stands in their place. `staying` are the
+    /// calls in that code that are not to be expanded.
+    pub fn calls_of_expanded_body(
+        &self,
+        tokens: TokenStream,
+        module: &str,
+        unexpanded: Option<usize>,
+        staying: &StayingCalls,
+    ) -> BodyCalls {
         let mut reader = CallsOfBody {
             macros: self,
             module,
             unexpanded,
+            staying,
             local: Vec::new(),
             calls: BodyCalls::default(),
         };
@@ -1015,6 +1074,7 @@ struct CallsOfBody<'a> {
     macros: &'a Macros,
     module: &'a str,
     unexpanded: Option<usize>,
+    staying: &'a StayingCalls,
     /// The macros in scope that are none of the program.
     local: Vec<Rc<Definition>>,
     calls: BodyCalls,
@@ -1053,6 +1113,23 @@ impl CallsOfBody<'_> {
     }
 
     fn call(&mut self, path: &[String], args: &TokenStream, bang: usize) {
+        if let Some(known) = self.staying.missing.get(&bang) {
+            let call = BodyCall {
+                path,
+                args,
+                module: self.module,
+                local: &known.local,
+            };
+            let call = CallInBody {
+                definition: Rc::clone(&known.definition),
+                local: known.local.clone(),
+                is_certain: known.missing.is_certain,
+                is_known: self.macros.is_known_as(&known.definition, &call),
+                code: CodeOfCall::Rules(known.missing.clone()),
+            };
+            self.calls.own.insert(bang, call);
+            return;
+        }
         let local = self.local.clone();
         let call = BodyCall {
             path,
@@ -1069,7 +1146,11 @@ impl CallsOfBody<'_> {
         let code = if self.unexpanded == Some(bang) {
             CodeOfCall::Left
         } else {
-            match self.macros.code_of_call(&definition, &call) {
+            let expanded = match self.staying.others.contains(&bang) {
+                true => Err(NotExpanded::OtherMacro),
+                false => self.macros.code_of_call(&definition, &call),
+            };
+            match expanded {
                 Ok(expansion) => {
                     self.local.extend(expansion.defines().iter().cloned());
                     CodeOfCall::Expanded(expansion)
@@ -1188,6 +1269,11 @@ fn local_macro(call: &BodyCall<'_>) -> Option<Rc<Definition>> {
     let mut local = call.local.iter().rev();
     let local = local.find(|one| matches!(call.path, [only] if *only == one.name));
     local.cloned()
+}
+
+/// Whether a path that a `use` imports is one of the standard library with this name.
+fn is_std_path(path: &[String], name: &str) -> bool {
+    matches!(path, [first, .., last] if is_std(first) && last == name)
 }
 
 /// What a name is that only the standard library may define.
@@ -1521,11 +1607,12 @@ pub enum TokenFrom {
 /// What a call in the code of a macro leads to.
 pub enum Called {
     /// The piece of this number, and the positions of the tokens in the arguments of the call.
-    /// `is_known` as in [`CallInBody`].
+    /// `is_known` and `is_certain` as in [`CallInBody`].
     Piece {
         number: usize,
         args: Vec<usize>,
         is_known: bool,
+        is_certain: bool,
     },
     /// It cannot be expanded: all the rules of its macro are to be read, and its arguments.
     /// `local` are the macros in scope at the call.
@@ -1548,6 +1635,37 @@ pub struct Missing {
     pub names: BTreeSet<String>,
 }
 
+/// A call in the code of a macro that cannot be expanded, as [`Called::Rules`] has it.
+pub struct MissingCall {
+    pub definition: Rc<Definition>,
+    pub local: Vec<Rc<Definition>>,
+    pub missing: Missing,
+}
+
+/// The calls in generated code that stay where that code is put in the place of a call. They are not
+/// expanded from the text: a rule could match a token inside a fragment that is no unit there.
+#[derive(Default)]
+pub struct StayingCalls {
+    /// Those that cannot be expanded, by the position of their `!`.
+    pub missing: BTreeMap<usize, MissingCall>,
+    /// The `!`s of the others: of those that are not [certain](is_certainly_of), and those in the
+    /// arguments that stay as they are.
+    pub others: BTreeSet<usize>,
+}
+
+impl StayingCalls {
+    pub fn contains(&self, bang: usize) -> bool {
+        self.missing.contains_key(&bang) || self.others.contains(&bang)
+    }
+}
+
+/// Whether a call is certainly one of its macro, by `is_known` and `is_certain` as [`CallInBody`] and
+/// [`Called::Piece`] have them. Only then may the code that the macro generates be put in the place
+/// of the call.
+pub fn is_certainly_of(is_known: bool, is_certain: bool) -> bool {
+    is_known && is_certain
+}
+
 /// Every call of a macro of the body or of the program among the tokens of a function body or of a
 /// contract, by the position of its `!`: which macro each is a call of is decided once, here.
 #[derive(Default)]
@@ -1562,6 +1680,11 @@ impl BodyCalls {
     /// macro).
     pub fn at(&self, bang: usize) -> Option<&CallInBody> {
         self.own.get(&bang)
+    }
+
+    /// The positions of the `!` of these calls.
+    pub fn positions(&self) -> impl Iterator<Item = usize> {
+        self.own.keys().copied()
     }
 
     /// Whether the arguments of the call whose `!` is at this position are not code.
@@ -1881,6 +2004,7 @@ impl<'a> Expander<'a> {
                 number,
                 args: args.positions(),
                 is_known,
+                is_certain,
             },
             Err(
                 why @ (NotExpanded::Depth(_) | NotExpanded::Calls(_) | NotExpanded::Configuration),

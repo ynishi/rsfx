@@ -2259,6 +2259,7 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
                     number,
                     args,
                     is_known,
+                    ..
                 }) => {
                     self.nested_call(&call, expansion, *number, args);
                     if !is_known {

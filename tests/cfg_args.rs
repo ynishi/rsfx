@@ -759,8 +759,10 @@ struct Rule {
     func: &'static str,
     code: &'static str,
     error: &'static str,
-    /// Whether the rule is checked in the arguments of a macro at all.
-    is_in_args: bool,
+    /// Whether the rule is checked in the arguments of a macro of the standard library.
+    is_in_standard_args: bool,
+    /// The same for a macro of the program.
+    is_in_own_args: bool,
 }
 
 const RULES: [Rule; 6] = [
@@ -770,7 +772,8 @@ const RULES: [Rule; 6] = [
         func: "fn f(n: u32) with {} { CODE }",
         code: "now();",
         error: "E0101",
-        is_in_args: true,
+        is_in_standard_args: true,
+        is_in_own_args: true,
     },
     Rule {
         name: "linear",
@@ -778,7 +781,8 @@ const RULES: [Rule; 6] = [
         func: "fn f(n: u32) { CODE }",
         code: "let t = make();",
         error: "E0201",
-        is_in_args: true,
+        is_in_standard_args: true,
+        is_in_own_args: true,
     },
     Rule {
         name: "no_alloc",
@@ -786,7 +790,8 @@ const RULES: [Rule; 6] = [
         func: "#[no_alloc]\nfn f(n: u32) { CODE }",
         code: "let _ = vec![1];",
         error: "E0404",
-        is_in_args: true,
+        is_in_standard_args: true,
+        is_in_own_args: true,
     },
     Rule {
         name: "no_swallow",
@@ -794,7 +799,8 @@ const RULES: [Rule; 6] = [
         func: "#[no_swallow]\nmod m { pub fn f(n: u32) { CODE } }",
         code: "let _ = crate::fails().ok();",
         error: "E0408",
-        is_in_args: false,
+        is_in_standard_args: false,
+        is_in_own_args: true,
     },
     Rule {
         name: "deps",
@@ -802,7 +808,8 @@ const RULES: [Rule; 6] = [
         func: "#[deps()]\nmod m { pub fn f(n: u32) { CODE } }",
         code: "crate::other::run();",
         error: "E0402",
-        is_in_args: true,
+        is_in_standard_args: true,
+        is_in_own_args: true,
     },
     Rule {
         name: "seal_fields",
@@ -811,7 +818,8 @@ const RULES: [Rule; 6] = [
         func: "fn f(n: u32, h: &wire::H) { CODE }",
         code: "let _ = h.raw;",
         error: "E0412",
-        is_in_args: true,
+        is_in_standard_args: true,
+        is_in_own_args: true,
     },
 ];
 
@@ -820,12 +828,13 @@ fn every_rule_judges_a_block_in_arguments_like_the_same_block_outside() {
     for rule in &RULES {
         for (pred, is_checked) in [("any()", false), ("all()", true), ("not(unix)", true)] {
             let block = format!("{{ #[cfg({pred})] {{ {} }} n }}", rule.code);
-            for (place, code, is_in_args) in [
-                ("outside", format!("let _ = {block} == n;"), false),
-                ("standard", format!("assert_eq!({block}, n);"), true),
-                ("own", format!("id!({block});"), true),
+            let (in_standard, in_own) = (rule.is_in_standard_args, rule.is_in_own_args);
+            for (place, code, is_checked_there) in [
+                ("outside", format!("let _ = {block} == n;"), true),
+                ("standard", format!("assert_eq!({block}, n);"), in_standard),
+                ("own", format!("id!({block});"), in_own),
             ] {
-                let is_error = is_checked && (rule.is_in_args || !is_in_args);
+                let is_error = is_checked && is_checked_there;
                 let expected: &[&str] = if is_error { &[rule.error] } else { &[] };
                 let func = rule.func.replace("CODE", &code);
                 let src = format!("{ID}{NOW}{}{func}\nfn main() {{}}\n", rule.items);

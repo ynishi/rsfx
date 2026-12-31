@@ -944,3 +944,104 @@ fn main() {}
     assert!(stdout.contains("error[E0158]"), "{stdout}");
     assert_hits(&stdout, "main.rsfx", src, &[]);
 }
+
+/// The code of a macro is reported on the line of the call, and that of an argument on its own line,
+/// once.
+#[test]
+fn the_code_of_a_macro_call_is_checked_where_it_is_called() {
+    let src = r#"
+pub enum Kind { A, B }
+
+macro_rules! number { ($k:expr) => { match $k { Kind::A => 1, _ => 2 } }; }
+macro_rules! through { ($k:expr) => { number!($k) + 1 }; }
+macro_rules! twice { ($e:expr) => { $e + $e }; }
+macro_rules! with_arm { ($k:expr, $p:pat) => { match $k { Kind::A => 1, $p => 2 } }; }
+macro_rules! declare { () => { enum Own { X, Y } }; }
+
+#[no_wildcard_match]
+fn count(k: Kind) -> u32 {
+    number!(k) // HIT count
+}
+
+#[no_wildcard_match]
+fn nested(k: Kind) -> u32 {
+    through!(k) // HIT nested
+}
+
+impl Kind {
+    #[no_wildcard_match]
+    fn method(self) -> u32 {
+        number!(self) // HIT method
+    }
+}
+
+#[no_wildcard_match]
+mod strict {
+    use super::Kind;
+
+    pub trait Counts {
+        fn provided(&self, k: Kind) -> u32 {
+            number!(k) // HIT provided
+        }
+    }
+}
+
+#[no_wildcard_match]
+fn argument(k: &Kind) -> u32 {
+    twice!(match k {
+        Kind::A => 1,
+        _ => 2, // HIT argument
+    })
+}
+
+#[no_wildcard_match]
+fn arm(k: Kind) -> u32 {
+    with_arm!(
+        k,
+        _ // HIT arm
+    )
+}
+
+#[no_wildcard_match]
+fn declared() -> u32 {
+    declare!();
+    match Own::X {
+        Own::X => 1,
+        _ => 2, // HIT declared
+    }
+}
+
+#[no_wildcard_match]
+#[allow_wildcard_match = "every other kind counts as two"]
+fn allowed(k: Kind) -> u32 {
+    number!(k)
+}
+"#;
+    let hits = [
+        ("count", "`Kind::B`"),
+        ("nested", "`Kind::B`"),
+        ("method", "`Kind::B`"),
+        ("provided", "`Kind::B`"),
+        ("argument", "`Kind::B`"),
+        ("arm", "`Kind::B`"),
+        ("declared", "`Own::Y`"),
+    ];
+    check("macro_calls", src, &hits);
+    let dir = write("macro_calls", &format!("{src}\nfn main() {{}}\n"));
+    let (_, stdout, _) = rsfx(&dir, &["check", "main.rsfx"]);
+    for (name, by) in [
+        ("count", Some("number")),
+        ("nested", Some("through")),
+        ("method", Some("number")),
+        ("provided", Some("number")),
+        ("argument", None),
+        ("arm", None),
+        ("declared", None),
+    ] {
+        let of = format!("function `{name}`");
+        let line = stdout.lines().find(|line| line.contains(&of)).unwrap();
+        let by = by.map(|by| format!(" (in the expansion of `{by}!`)"));
+        assert_eq!(line.contains("in the expansion of"), by.is_some(), "{line}");
+        assert!(line.ends_with(&by.unwrap_or_default()), "{line}");
+    }
+}

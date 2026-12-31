@@ -48,7 +48,8 @@ use crate::domain::symbols::{Placed, Symbols, names_of};
 /// The text that some code of a body is in. It determines what the macro calls in it generate.
 #[derive(Clone)]
 pub enum CodeText {
-    /// A function body or a contract.
+    /// A function body or a contract, as written or as an
+    /// [`ExpandedBody`](crate::domain::expanded_body::ExpandedBody).
     Body(Rc<BodyCalls>),
     /// The piece `number` of the expansion of the call whose `!` is at `call` in the body.
     Piece {

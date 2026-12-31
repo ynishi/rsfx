@@ -25,6 +25,12 @@
 //! and `x @`, in tuples, in `Some` / `Ok` / `Err`, and in the fields of the structs and variants
 //! of the program.
 //!
+//! ## Macro calls
+//!
+//! The check reads the body with the code of its macro calls in their place
+//! ([`ExpandedBody`](crate::domain::expanded_body::ExpandedBody)). It reports a `match` once for each
+//! place of its catch-all arm in the source.
+//!
 //! ## Diagnostics
 //!
 //! - [`E0410`](crate::domain::code::RsfxCode::E0410): see [What is reported](#what-is-reported).
@@ -44,24 +50,25 @@
 //!   requires `_`;
 //! - a catch-all in part of an arm (`(Token::Ident, _)`, `Some(_)`), and a struct pattern that
 //!   cannot fail (`S { .. }`, `Wrapper(_)`);
-//! - `if let`, `let else`, `matches!`, and a `match` in the arguments of a macro;
+//! - `if let`, `let else`, `matches!`, and a `match` in the arguments of a macro that is none of the
+//!   program, or in the arguments or the code of a call that
+//!   [stays](crate::domain::expanded_body) in the body;
 //! - attributes of a function inside a raw Rust item (those of a module still reach it);
 //! - a variant that appears only inside a slice pattern (`[Token::Ident, ..]`);
 //! - a `match` on a value of unknown type with no variant in its arms;
 //! - the initializers of `const` and `static`, and the expressions of contracts.
 
 use std::collections::{BTreeSet, HashSet};
+use std::rc::Rc;
 
-use proc_macro2::Span as ProcSpan;
 use syn::Pat;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 
 use crate::domain::ast::{Attr, Diagnostic, Program};
-use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::{ReasonAttr, parse_reason_attr};
-use crate::domain::generated_items::CodeText;
+use crate::domain::expanded_body::{CodeOfFn, Location, warn_unread};
 use crate::domain::no_alloc::ProgramReturns;
 use crate::domain::opt_out::{self, OptOut, OptOutRule};
 use crate::domain::pattern::{is_irrefutable, is_plain};
@@ -81,8 +88,8 @@ const ALLOW_WILDCARD_MATCH: OptOutRule = OptOutRule {
 
 /// A `match` that hides variants behind a catch-all arm.
 struct Hit {
-    /// The line of the catch-all arm.
-    line: usize,
+    /// That of the catch-all arm.
+    location: Location,
     /// The hidden variants, formatted for the diagnostic.
     hidden: String,
 }
@@ -152,33 +159,39 @@ fn check_fn(
         return;
     }
 
-    for hit in hits.into_iter().flatten() {
+    let Some(hits) = hits else {
+        return;
+    };
+    warn_unread(placed, symbols, diagnostics);
+    for hit in hits {
         let message = format!(
             "function `{}` is in a `#[no_wildcard_match]` scope and hides {} behind a catch-all arm",
             func.name, hit.hidden
         );
-        let mut diagnostic = Diagnostic::new(RsfxCode::E0410, message, hit.line).in_file(file);
-        diagnostic.name_macro(placed.expanded_from.as_deref());
+        let Location {
+            line, macro_name, ..
+        } = hit.location;
+        let mut diagnostic = Diagnostic::new(RsfxCode::E0410, message, line).in_file(file);
+        diagnostic.name_macro(macro_name.as_deref());
         diagnostics.push(diagnostic);
     }
 }
 
 /// The `match`es of a function or method body that hide variants behind a catch-all arm.
 fn scan_matches(placed: &Placed<'_>, symbols: &Symbols, returns: &dyn ReturnTypes) -> Vec<Hit> {
-    let func = &*placed.func;
-    let Ok(body) = parse_body(&func.body, func.body_span.line) else {
+    // A body that cannot be parsed is reported elsewhere.
+    let Some(code) = symbols.expanded_body(placed) else {
         return Vec::new();
     };
-    let reading = types::infer_types(placed, symbols, returns);
     let mut scanner = MatchScanner {
-        first_line: func.body_span.line,
+        code: CodeOfFn::new(placed, Rc::clone(&code)),
         symbols,
         owner: placed.owner_type(),
-        scopes: Scopes::new(symbols, &placed.module, CodeText::of(placed, symbols)),
-        reading,
+        scopes: Scopes::new(symbols, &placed.module, code.text()),
+        reading: types::infer_expanded(&code, placed, symbols, returns),
         hits: Vec::new(),
     };
-    scanner.visit_block(&body.block);
+    scanner.visit_block(&code.body.block);
     scanner.hits
 }
 
@@ -189,7 +202,7 @@ struct Variant {
 }
 
 struct MatchScanner<'a> {
-    first_line: usize,
+    code: CodeOfFn<'a>,
     symbols: &'a Symbols,
     /// The type that `Self` refers to.
     owner: Option<Ty>,
@@ -200,10 +213,6 @@ struct MatchScanner<'a> {
 }
 
 impl MatchScanner<'_> {
-    fn line(&self, span: ProcSpan) -> usize {
-        self.first_line + span.start().line.saturating_sub(1)
-    }
-
     /// The variants of an enum of the program, in declaration order.
     fn variants_of(&self, home: &Home) -> Option<Vec<&str>> {
         match self.scopes.declaration(home)? {
@@ -414,11 +423,13 @@ impl MatchScanner<'_> {
         if enums.is_empty() {
             return;
         }
-        let hit = Hit {
-            line: self.line(catch_all.pat.span()),
-            hidden: self.hidden(expr_match, &scrutinee, &enums),
-        };
-        self.hits.push(hit);
+        let at = catch_all.pat.span().byte_range().start;
+        let location = self.code.location(at);
+        let is_same = |hit: &Hit| hit.location.place == location.place;
+        if !self.hits.iter().any(is_same) {
+            let hidden = self.hidden(expr_match, &scrutinee, &enums);
+            self.hits.push(Hit { location, hidden });
+        }
     }
 }
 

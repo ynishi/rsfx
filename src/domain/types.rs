@@ -7,7 +7,8 @@
 //! types, and `None` (unknown) is a valid result.
 //!
 //! It also tells which names of a body refer to a variable ([`BodyTypes::names`]), for a check that
-//! reads the body as tokens. The code that a macro call generates is read by [`infer_generated`].
+//! reads the body as tokens. The code that a macro call generates is read by [`infer_generated`], as
+//! a text of its own, or by [`infer_expanded`], in the place of the call.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
@@ -17,7 +18,8 @@ use syn::spanned::Spanned;
 use syn::{Expr, Pat, Stmt};
 
 use crate::domain::ast::FnDecl;
-use crate::domain::body::{parse_body, take_blocks};
+use crate::domain::body::{Body, parse_body, take_blocks};
+use crate::domain::expanded_body::{ExpandedBody, SourceMap};
 use crate::domain::generated_items::CodeText;
 use crate::domain::macro_args::{Matches, macro_args, matches_args};
 use crate::domain::macros::{Origin, Written};
@@ -183,7 +185,36 @@ pub(crate) fn infer_with(
     let Ok(body) = parse_body(&func.body, func.body_span.line) else {
         return BodyTypes::default();
     };
-    let params = params_of(func);
+    let text = CodeText::of(placed, symbols);
+    infer_in(&body, (text, None), placed, symbols, returns, others)
+}
+
+/// Infers the types in a piece of code of the program, with those in the code that its macro calls
+/// generate. As in rustc, a name refers only to a variable that a token of the same [`Origin`]
+/// binds, or for a name in the rules of a macro of the body, to one that is in scope where the
+/// macro is defined.
+pub fn infer_expanded(
+    code: &ExpandedBody,
+    placed: &Placed<'_>,
+    symbols: &Symbols,
+    returns: &dyn ReturnTypes,
+) -> BodyTypes {
+    let text = (code.text(), Some(&code.map));
+    let others = OtherNames::default();
+    infer_in(&code.body, text, placed, symbols, returns, &others)
+}
+
+/// `text` is that of the body, with its source map if it is an [`ExpandedBody`].
+fn infer_in(
+    body: &Body,
+    text: (CodeText, Option<&SourceMap>),
+    placed: &Placed<'_>,
+    symbols: &Symbols,
+    returns: &dyn ReturnTypes,
+    others: &OtherNames,
+) -> BodyTypes {
+    let (text, map) = text;
+    let params = params_of(&placed.func);
     let mut bounds = placed.bounds.clone();
     bounds.extend(params.bounds);
     let type_params = placed.type_params.iter().chain(&params.type_params);
@@ -192,12 +223,14 @@ pub(crate) fn infer_with(
         owner: placed.owner_type(),
         params: type_params.map(|name| (name.clone(), 0)).collect(),
         bounds,
-        scopes: Scopes::new(symbols, &placed.module, CodeText::of(placed, symbols)),
+        scopes: Scopes::new(symbols, &placed.module, text),
         symbols,
         returns,
         within: None,
+        map: None,
         others: Some(others),
         vars: Vec::new(),
+        macros: BTreeMap::new(),
         reading: BodyTypes::default(),
     };
     if params.receiver != Receiver::None {
@@ -212,6 +245,7 @@ pub(crate) fn infer_with(
     for var in &mut inferrer.vars {
         var.binding = Some(Binding::Param(var.name.clone()));
     }
+    inferrer.map = map;
     inferrer.block(&body.block);
     inferrer.reading
 }
@@ -265,8 +299,10 @@ pub fn infer_generated<'a>(
         symbols,
         returns,
         within: Some(code.within),
+        map: None,
         others: None,
         vars: vars.collect(),
+        macros: BTreeMap::new(),
         reading: BodyTypes::default(),
     };
     let ty = inferrer.block(code.block);
@@ -360,9 +396,14 @@ struct Inferrer<'a> {
     returns: &'a dyn ReturnTypes,
     /// `None`: it is the body itself.
     within: Option<&'a dyn Within<'a>>,
+    /// Where the tokens of an [`ExpandedBody`] are written (`None`: it is none).
+    map: Option<&'a SourceMap>,
     /// What refers to something else in the code of macros (`None`: it is such code).
     others: Option<&'a OtherNames>,
     vars: Vec<Var>,
+    /// The number of variables in scope at each `macro_rules!` read so far, by the position of its
+    /// name. As long as the macro is in scope, they are the first ones of `vars`.
+    macros: BTreeMap<usize, usize>,
     reading: BodyTypes,
 }
 
@@ -540,9 +581,10 @@ impl Inferrer<'_> {
     /// Where a name is written (`None`: it is not in a source text).
     fn written(&self, name: &Ident) -> Option<Written> {
         let at = name.span().byte_range().start;
-        match self.within {
-            None => Some(Written::at_call_site(at)),
-            Some(within) => within.written(at),
+        match (self.within, self.map) {
+            (Some(within), _) => within.written(at),
+            (None, Some(map)) => map.written(at),
+            (None, None) => Some(Written::at_call_site(at)),
         }
     }
 
@@ -558,9 +600,31 @@ impl Inferrer<'_> {
     }
 
     fn var_from(&self, name: &str, origin: &Origin) -> Option<usize> {
-        let is = |var: &Var| var.name == name && var.origin == *origin;
-        let at = self.vars.iter().rposition(is)?;
+        let at = self.last_var(name, origin)?;
         (!self.scopes.hides_variable(name, at)).then_some(at)
+    }
+
+    /// The innermost variable of that name and origin. Without one, a name in the rules of a macro
+    /// of the body refers to the variable that it refers to where the macro is defined:
+    ///
+    /// ```text
+    /// let n = 1; macro_rules! g { () => { n } } let n = 2; g!()     the first `n`
+    /// ```
+    ///
+    /// The rules of a macro of a module see no variable but their own.
+    fn last_var(&self, name: &str, origin: &Origin) -> Option<usize> {
+        let mut origin = origin;
+        let mut in_scope = self.vars.len();
+        loop {
+            let vars = self.vars.get(..in_scope)?;
+            let is = |var: &Var| var.name == name && var.origin == *origin;
+            if let Some(at) = vars.iter().rposition(is) {
+                return Some(at);
+            }
+            let (number, outer) = origin.expansion()?;
+            in_scope = *self.macros.get(&self.map?.defined_at(number)?)?;
+            origin = outer;
+        }
     }
 
     /// Records a name that refers to no item.
@@ -931,6 +995,8 @@ impl Inferrer<'_> {
             syn::Item::Macro(item) => match &item.ident {
                 // The rules of a `macro_rules!` may name the variables around it.
                 Some(name) => {
+                    let at = name.span().byte_range().start;
+                    self.macros.insert(at, self.vars.len());
                     self.record_passed(name.span(), &item.mac.tokens);
                     self.unparsed(&item.mac.tokens);
                 }
@@ -954,9 +1020,11 @@ impl Inferrer<'_> {
     /// Reads code of an item in a body: none of the variables around the item is in scope in it.
     fn detached(&mut self, read: impl FnOnce(&mut Self)) {
         let outer = std::mem::take(&mut self.vars);
+        let macros = std::mem::take(&mut self.macros);
         let bound = self.scopes.detach();
         read(self);
         self.scopes.restore(bound);
+        self.macros = macros;
         self.vars = outer;
     }
 
@@ -1562,10 +1630,8 @@ impl Inferrer<'_> {
     fn infer_args(&mut self, into: &Expr, args: Option<Vec<Ty>>) {
         if let (Expr::Path(path), Some(args)) = (into, args)
             && let Some(name) = path.path.get_ident()
-            && let origin = self.origin_of(name)
-            && let mut vars = self.vars.iter_mut().rev()
-            && let Some(var) = vars.find(|var| *name == var.name && var.origin == origin)
-            && let Some(ty) = &mut var.ty
+            && let Some(var) = self.last_var(&name.to_string(), &self.origin_of(name))
+            && let Some(ty) = &mut self.vars[var].ty
         {
             let inferred = Ty { args, ..ty.clone() };
             *ty = fill_unknown(ty.clone(), Some(inferred));

@@ -8,6 +8,10 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- `#[no_swallow]` and `#[no_wildcard_match]` now check the code that a call of a `macro_rules!` of the program generates in a function body, and its arguments, as if the code were written there. A program that was accepted may now be rejected (`E0408`, `E0410`) if a macro discards an error or has a catch-all arm, or if it makes the `Result` that the function discards. An `Err` arm that calls a macro which panics is accepted now, and so is one that ends with a macro of which `rsfx` does not know what it does, such as one of another crate. The message has the line of the call and names the macro; for code in an argument, it has the line of that code. The page "Effects & Capabilities" of the documentation lists the calls that are not checked (#105, #120).
+
 ## [0.4.0] - 2026-12-31
 
 ### Upgrading from 0.3

@@ -12,6 +12,7 @@ pub mod contract_check;
 pub mod deps;
 pub mod effect_check;
 pub mod effect_names;
+pub mod expanded_body;
 pub mod fitted;
 pub mod flow;
 pub mod generated_items;
