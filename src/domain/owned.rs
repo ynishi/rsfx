@@ -27,9 +27,9 @@
 //! `!=`, or one of the two values of `assert_eq!` and the like.
 //!
 //! Checked is all the code of the program: the bodies of functions and methods, with or without an
-//! ABI, in an `impl` of a trait and in a trait, the values of a `const` and a `static`, the
-//! contracts, and the expressions in types and in the discriminants of an `enum`. The code that a
-//! macro of the program generates counts as written at the call.
+//! ABI, in an `impl` of a trait and in a trait, the values of a `const` and a `static`, also in
+//! `thread_local!`, the contracts, and the expressions in types and in the discriminants of an
+//! `enum`. The code that a macro of the program generates counts as written at the call.
 //!
 //! ## Diagnostics
 //!
@@ -52,6 +52,7 @@ use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 
 use crate::domain::ast::{Diagnostic, FnDecl, Item, Program};
+use crate::domain::changes::in_impl;
 use crate::domain::code::RsfxCode;
 use crate::domain::generated_items::CodeText;
 use crate::domain::macro_code::{
@@ -467,7 +468,7 @@ fn check_declarations(
                 for member in &block.raw_items {
                     let mut all = Declarations::new(symbols, module);
                     all.owner.clone_from(&owner);
-                    let text = format!("impl T {{ {} }}", member.text);
+                    let text = in_impl(&member.text);
                     // Text that cannot be parsed is reported elsewhere, here and below.
                     if let Ok(read) = syn::parse_str::<syn::ItemImpl>(&text) {
                         read.items.iter().for_each(|item| all.visit_impl_item(item));

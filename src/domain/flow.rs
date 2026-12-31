@@ -41,7 +41,7 @@ use crate::domain::types::{
     self, BodyTypes, Copies, copies, inserted_type_args, is_container, is_inserting, is_iterator,
     iteration_item,
 };
-use crate::domain::used_args::{Counted, start_of_path};
+use crate::domain::used_args::{CallArgs, Counted, OtherNames, start_of_path};
 
 /// Source edits for the generated Rust: each replaces a piece of the body's text. The key is the
 /// range of the piece and the byte the edit refers to (`0`: no byte, as for a capability). The
@@ -82,6 +82,7 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
         available.insert_mut(symbols.used_as(&using.name), using.is_mut);
     }
     let mut walk = Walk {
+        placed,
         func,
         module: &placed.module,
         owner: placed.owner.as_deref(),
@@ -117,6 +118,7 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
         statements_of: BTreeMap::new(),
         cfgs: BTreeMap::new(),
         reading: Rc::new(reading_of(placed, symbols)),
+        others: OtherNames::default(),
         behind_ref: false,
         frames: Vec::new(),
         is_value: placed.nameless,
@@ -363,6 +365,7 @@ struct CapabilityArg {
 }
 
 struct Walk<'a> {
+    placed: &'a Placed<'a>,
     func: &'a FnDecl,
     module: &'a str,
     owner: Option<&'a str>,
@@ -422,7 +425,11 @@ struct Walk<'a> {
     /// The `#[cfg(..)]`s of each statement that has any, by its start. Code inserted before the
     /// statement gets the same `#[cfg(..)]`s.
     cfgs: BTreeMap<usize, String>,
+    /// The types in the body. In the arguments of a macro that was expanded, they are those in its
+    /// expansion.
     reading: Rc<BodyTypes>,
+    /// What the expansions of the calls so far have of their arguments in another meaning.
+    others: OtherNames,
     /// In a pattern that starts with `&`: nothing is moved.
     behind_ref: bool,
     /// The constructs that enclose the current position, the innermost last.
@@ -3746,9 +3753,18 @@ impl Walk<'_> {
     /// used.
     fn place_unchecked(&mut self, expr: &Expr) -> (Option<Ty>, Place) {
         // An argument of a macro that does not count ([`Counted::part_of`]) has no value, although
-        // the reading has a type for it.
-        if let Expr::Verbatim(_) = expr {
-            return (None, Place::Temp);
+        // the reading has a type for it. A variable of the macro keeps its value.
+        if let Expr::Verbatim(tokens) = expr {
+            let mut tokens = tokens.clone().into_iter();
+            let place = match (tokens.next(), tokens.next()) {
+                (Some(TokenTree::Ident(name)), None)
+                    if self.others.has_variable(name.span().byte_range().start) =>
+                {
+                    Place::Inside
+                }
+                _ => Place::Temp,
+            };
+            return (None, place);
         }
         let (ty, place) = self.place_of(expr);
         let read = self.reading.expr(expr.span());
@@ -4731,8 +4747,11 @@ impl Walk<'_> {
         let line = self.line(mac.path.span());
         let types = Rc::clone(&self.reading);
         let counted = self.counted.clone();
-        let (args, hidden) =
+        let (mut args, hidden) =
             self.read_code(|reader| reader.call(mac, counted, position, types, line));
+        if let CallArgs::Expanded(used) = &mut args {
+            self.read_again(used.take_others());
+        }
         let at = start_of_path(None, &mac.path);
         // Of a call that does not count, only what counts among its arguments is walked.
         let is_counted = self.counted.item(at);
@@ -4764,6 +4783,20 @@ impl Walk<'_> {
         self.args_of.pop();
         self.counted = around;
         value
+    }
+
+    /// Infers the types in the body again, if some of those among the arguments of a call are others
+    /// in its expansion.
+    fn read_again(&mut self, others: OtherNames) {
+        if others.is_empty() {
+            return;
+        }
+        let is_new = others.differs_from(self.reading.exprs());
+        self.others.add(others);
+        if is_new {
+            let types = types::infer_with(self.placed, self.symbols, self.symbols, &self.others);
+            self.reading = Rc::new(self.reading.with_types_of(types));
+        }
     }
 
     /// Walks what counts of the arguments of a macro call, and then its exit from the function, if

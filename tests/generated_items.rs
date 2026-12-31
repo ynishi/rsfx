@@ -1029,10 +1029,66 @@ fn a_macro_without_end_ends() {
             "endless-through-another",
             "macro_rules! low { () => { fn a() {} }; }\nmacro_rules! d { () => { low!(); d!(); }; }",
         ),
+        (
+            "endless-with-more-arguments",
+            "macro_rules! d { ($($t:tt)*) => { fn a() {} d!($($t)* a); }; }",
+        ),
+        (
+            "endless-with-more-arguments-in-a-block",
+            "macro_rules! d { ($($t:tt)*) => { { fn a() {} d!($($t)* a); } }; }",
+        ),
     ] {
         let src = format!("{rules}\nfn f() {{ d!(); }}\nfn main() {{}}\n");
         let out = rsfx("check", name, &src);
         assert_eq!(out.status.code(), Some(1), "{name}: {out:?}");
+    }
+}
+
+/// More calls inside one another than `rsfx` expands, each in a block that declares an item. All the
+/// rules are read then, also in the scope of what they declare.
+#[test]
+fn a_macro_that_calls_itself_too_often_ends() {
+    let calls = "x ".repeat(200);
+    // Each of the arms leads to each other one.
+    let arms =
+        (0..6).map(|n| format!("(@{n} $($t:tt)*) => {{ {{ fn a{n}() {{}} d!($($t)*); }} }}; "));
+    let arms: String = arms.collect();
+    let cases = [
+        (
+            "deep",
+            W0408,
+            "macro_rules! d { () => {}; (x $($t:tt)*) => { fn a() {} { d!($($t)*); } }; }".to_string(),
+        ),
+        (
+            "deep-effect",
+            BOTH,
+            "macro_rules! d { () => { now(); }; (x $($t:tt)*) => { fn a() {} { d!($($t)*); } }; }".to_string(),
+        ),
+        // `y` is the import only in the block of the other arm.
+        (
+            "deep-import",
+            BOTH,
+            "fn y() -> u32 { 1 }\nmacro_rules! d { () => { y(); }; (x $($t:tt)*) => { { use now as y; d!($($t)*); } }; }".to_string(),
+        ),
+        (
+            "deep-import-through-another",
+            BOTH,
+            "fn y() -> u32 { 1 }\nmacro_rules! low { () => { y(); }; }\n\
+             macro_rules! d { () => { low!(); }; (x $($t:tt)*) => { { fn y() -> u32 { 1 } e!($($t)*); } }; }\n\
+             macro_rules! e { () => { low!(); }; (x $($t:tt)*) => { { use now as y; d!($($t)*); } }; }".to_string(),
+        ),
+        (
+            "deep-arms",
+            BOTH,
+            format!("macro_rules! d {{ () => {{ now(); }}; {arms}(x $($t:tt)*) => {{ d!($($t)*); }}; }}"),
+        ),
+    ];
+    for (name, expected, rules) in cases {
+        let src = format!(
+            "#![recursion_limit = \"512\"]\n{NOW}{rules}\nfn f() with {{}} {{ d!({calls}); }}\nfn main() {{}}\n"
+        );
+        let (output, codes) = check(&format!("often-{name}"), &src);
+        assert_eq!(codes, expected, "{name}: {output}");
     }
 }
 

@@ -47,7 +47,7 @@ and this project adheres to
 - `#[require_contracts]` now also applies to a public `extern "C"` function or method, which cannot have a contract. A program that was accepted may now be rejected (`E0403`): add `#[no_contract = "<reason>"]`, which such a function now accepts (#90).
 - `Self` in an `extern "C"` method now refers to the type of its `impl`. A program that was accepted may now be rejected (`E0101`) if such a method calls a function that has an effect through it (`Self::say()`), as in any other method (#90).
 - `#[owns(..)]` now finds the construction of an owned type in all the code of the program. A program that was accepted may now be rejected (`E0405`) if it constructs one outside the module
-  - in an `impl` of a trait, a default method, an `extern "C"` function, a contract, the value of a `const` or a `static`, or an expression in a type,
+  - in an `impl` of a trait, a default method, an `extern "C"` function, a contract, the value of a `const` or of a `static` (also one of `thread_local!`), or an expression in a type,
   - in an expression that `rsfx` did not read, such as a tuple, an array, a `loop`, an `unsafe` block or the arguments of `vec!`,
   - through a `use .. as` or a `type` alias, or as `Self { .. }`, or
   - as a unit struct, as any variant of an owned enum (`Status::Open`), or by a constructor that is passed on as a function (`.map(Line)`).
@@ -61,7 +61,7 @@ and this project adheres to
 
   Declare the effect, or change the code as if it were written without the macro (#88).
 - `W0408` now also warns about a call in a function body or in a contract that `rsfx` cannot expand, if it may generate an item: what uses that item is not checked (#88).
-- A `#[linear]` value in the arguments of a `macro_rules!` of the program, or of `stringify!`, is now consumed only if the expansion consumes it. A program that was accepted may now be rejected (`E0201`) if it passes such a value only to a macro that drops the argument (`ignore!(t.close())`), or that declares a variable of its own with the same name (`m!(t, t + 1)` with `let $n = 3; $e`): consume the value outside the macro (#100).
+- A `#[linear]` value in the arguments of a `macro_rules!` of the program, or of `stringify!`, is no longer consumed by an argument that the expansion does not have. One that it has still counts as it is written at the call, not as the macro uses it. A program that was accepted may now be rejected (`E0201`) if it passes such a value only to a macro that drops the argument (`ignore!(t.close())`), or that declares a variable of its own with the same name (`m!(t, t + 1)` with `let $n = 3; $e`): consume the value outside the macro (#100).
 
 ### Fixed
 
@@ -85,8 +85,9 @@ and this project adheres to
 - `#[no_alloc]` no longer mistakes a trait that a type or a trait of a body names for another trait of the same name: neither `std::iter::Iterator` for an `Iterator` of the program, nor `b::Mk` for `a::Mk` (`E0404`) (#93).
 - `#[owns(..)]` no longer mistakes a type for an owned type because it has the same name (`E0405`, `E0406`), nor a function of the type, such as `Item::new(1)`, for its construction (`E0405`) (#90).
 - An item that a call of a `macro_rules!` in a function body generates now shadows one of the same name in the module or in the standard library: a use of it is no longer rejected (`E0101`, `E0201`, `E0404`, `E0405`, `E0408`) for what the other one does. If `rsfx` cannot expand the call, a name that an item of it may have is no longer taken for that of an item outside the block (#88).
-- A macro called in a function body that declares an item and calls itself without end no longer makes `rsfx` overflow its stack (#88).
+- A macro called in a function body that declares an item and calls itself, without end or more often than `rsfx` expands, no longer makes `rsfx` overflow its stack, also if the arguments change with each call (#88).
 - An argument of a macro call in a body or in a contract is no longer checked if the macro drops it, passes it to `stringify!`, or puts it under a `#[cfg(..)]` that does not hold, nor for what a name in it means outside the macro if it means something else in the expansion. Such an argument was rejected for an effect (`E0101`, `E0107`, `E0204`), a grade (`E0301`), an allocation (`E0404`), or a `return`, `?` or `.await` while a `#[linear]` value is held (`E0201`, `E0203`) (#100).
+- What a macro argument computes from a name that is a variable or an item of the macro now has the type that it has in the expansion: with `let $x = 5u32; $e`, the `x` of `m!(t, { let x = t; x + 1 })` is no longer a `#[linear]` value that is not consumed (`E0201`) because the `t` outside the macro is one. If that of the macro is linear, the message names its type (#100).
 - A call with a capability in the arguments of `stringify!`, or of a macro that drops it, is no longer rewritten: `stringify!(put(1))` was the text `put(1, &*__eff_Store)` (#100).
 
 ## [0.3.0] - 2026-12-29

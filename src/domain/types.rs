@@ -10,6 +10,7 @@
 //! reads the body as tokens. The code that a macro call generates is read by [`infer_generated`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 
 use proc_macro2::{Delimiter, Ident, Span, TokenStream, TokenTree};
 use syn::spanned::Spanned;
@@ -27,6 +28,7 @@ use crate::domain::symbols::{
     ARRAY, Found, Home, Imports, Placed, Receiver, SLICE, Shape, Symbols, Ty, bounds_of, names_of,
     names_of_expr, params_of, type_params,
 };
+use crate::domain::used_args::{OtherNames, start_of_path};
 
 /// The return types of the functions of the program.
 pub trait ReturnTypes {
@@ -129,6 +131,24 @@ impl BodyTypes {
     pub fn pat(&self, span: Span) -> Option<&Ty> {
         self.pats.get(&at(span))
     }
+
+    /// The expressions whose type is known, by their range in the text.
+    pub(crate) fn exprs(&self) -> impl Iterator<Item = (Range<usize>, &Ty)> {
+        let all = self.exprs.iter();
+        all.map(|((start, end), ty)| (*start..*end, ty))
+    }
+
+    /// The same names and variables, with the types of `other`.
+    pub(crate) fn with_types_of(&self, other: Self) -> Self {
+        Self {
+            receivers: self.receivers.clone(),
+            names: self.names.clone(),
+            bindings: self.bindings.clone(),
+            given: self.given.clone(),
+            exprs: other.exprs,
+            pats: other.pats,
+        }
+    }
 }
 
 fn at(span: Span) -> (usize, usize) {
@@ -148,6 +168,16 @@ pub fn uses_in(func: &FnDecl) -> Imports {
 
 /// Infers the types in a piece of code of the program.
 pub fn infer_types(placed: &Placed<'_>, symbols: &Symbols, returns: &dyn ReturnTypes) -> BodyTypes {
+    infer_with(placed, symbols, returns, &OtherNames::default())
+}
+
+/// The same, where these names among the arguments of macro calls refer to something else.
+pub(crate) fn infer_with(
+    placed: &Placed<'_>,
+    symbols: &Symbols,
+    returns: &dyn ReturnTypes,
+    others: &OtherNames,
+) -> BodyTypes {
     let func = &*placed.func;
     // A body that cannot be parsed is reported elsewhere.
     let Ok(body) = parse_body(&func.body, func.body_span.line) else {
@@ -166,6 +196,7 @@ pub fn infer_types(placed: &Placed<'_>, symbols: &Symbols, returns: &dyn ReturnT
         symbols,
         returns,
         within: None,
+        others: Some(others),
         vars: Vec::new(),
         reading: BodyTypes::default(),
     };
@@ -234,6 +265,7 @@ pub fn infer_generated<'a>(
         symbols,
         returns,
         within: Some(code.within),
+        others: None,
         vars: vars.collect(),
         reading: BodyTypes::default(),
     };
@@ -328,6 +360,8 @@ struct Inferrer<'a> {
     returns: &'a dyn ReturnTypes,
     /// `None`: it is the body itself.
     within: Option<&'a dyn Within<'a>>,
+    /// What refers to something else in the code of macros (`None`: it is such code).
+    others: Option<&'a OtherNames>,
     vars: Vec<Var>,
     reading: BodyTypes,
 }
@@ -1078,6 +1112,8 @@ impl Inferrer<'_> {
     /// caller.
     fn expr(&mut self, expr: &Expr) -> Option<Ty> {
         let ty = self.type_of(expr);
+        let there = self.others.and_then(|others| others.type_of(expr));
+        let ty = there.unwrap_or(ty);
         if let Some(ty) = ty.as_ref().filter(|ty| ty.is_known()) {
             self.reading.exprs.insert(at(expr.span()), ty.clone());
         }
@@ -1304,7 +1340,9 @@ impl Inferrer<'_> {
         match arg? {
             Expr::Closure(closure) => self.closure(closure, given),
             Expr::Path(path) => {
-                if self.variable(path).is_some() {
+                let at = start_of_path(path.qself.as_ref(), &path.path);
+                let is_other = self.others.is_some_and(|others| others.has_path(at));
+                if self.variable(path).is_some() || is_other {
                     return None;
                 }
                 let names = names_of_expr(path);

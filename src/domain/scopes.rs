@@ -721,6 +721,13 @@ enum TypeHead {
 #[derive(Debug, Clone)]
 pub struct BlockItems(Rc<BlockScope>);
 
+impl BlockItems {
+    /// Whether they have no effect on any path.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// The scopes that enclose the current place in the body of a function of `module`, the innermost
 /// last.
 #[derive(Clone)]

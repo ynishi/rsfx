@@ -993,6 +993,282 @@ fn a_dropped_argument_consumes_no_linear_value() {
     ]);
 }
 
+/// A second linear type, and macros whose variable takes the name of an argument.
+const OTHER_TYPE: &str = "#[linear]\nstruct U(u32);\n\
+                          impl U { fn end(self) -> u32 { let U(n) = self; n } }\n";
+const LET_NUMBER: &str = "macro_rules! m { ($x:ident, $e:expr) => {{ let $x = 5u32; $e }}; }\n";
+const LET_UNTYPED: &str = "macro_rules! m { ($x:ident, $e:expr) => {{ let $x = 5; $e }}; }\n";
+const LET_OPTION: &str = "macro_rules! m { ($x:ident, $e:expr) => {{ let $x = Some(5); $e }}; }\n";
+const LET_VEC: &str = "macro_rules! m { ($x:ident, $e:expr) => {{ let $x = vec![5]; $e }}; }\n";
+const LET_U: &str = "macro_rules! m { ($x:ident, $e:expr) => {{ let $x = U(1); $e }}; }\n";
+const LET_OPTION_U: &str =
+    "macro_rules! m { ($x:ident, $e:expr) => {{ let $x = Some(U(1)); $e }}; }\n";
+const LET_VEC_U: &str =
+    "macro_rules! m { ($x:ident, $e:expr) => {{ let $x = vec![U(1)]; $e }}; }\n";
+
+/// The `t` outside the macro is linear, and that in the expansion is not.
+#[test]
+fn what_an_argument_makes_of_a_variable_of_the_macro_has_its_type() {
+    const WITH_T: &str = "fn f(t: T) -> u32 { let n = m!(t, ";
+    const THEN_T: &str = "); n + t.close() }";
+    for (name, rules) in [("number", LET_NUMBER), ("untyped", LET_UNTYPED)] {
+        for (form, arg) in [
+            ("let", "{ let x = t; x + 1 }"),
+            ("let_if", "{ let x = t; if x > 3 { 1 } else { x } }"),
+            ("let_twice", "{ let x = t; let y = x; y + 1 }"),
+            ("tuple", "{ let x = (t, 1); x.0 + x.1 }"),
+            ("tuple_pattern", "{ let (x, y) = (t, 1); x + y }"),
+            ("block", "{ let x = { t }; x + 1 }"),
+            ("call", "{ let x = Some(t).unwrap(); x + 1 }"),
+            ("vec", "{ let x = vec![t]; x[0] + 1 }"),
+            ("match", "match t { x => x + 1 }"),
+            ("match_value", "{ let x = match t { x => x }; x + 1 }"),
+            ("closure", "{ let g = || { let x = t; x + 1 }; g() }"),
+            ("wildcard", "{ let _ = t; 1u32 }"),
+            ("inner_call", "id!({ let x = t; x + 1 })"),
+        ] {
+            let name = format!("type_{name}_{form}");
+            let (found, output) = check(&name, &[LINEAR, ID, rules, WITH_T, arg, THEN_T]);
+            assert!(found.is_empty(), "{name}: {output}");
+        }
+    }
+    const WITH_OPTION: &str = "fn f(t: Option<T>) -> u32 { let n = m!(t, ";
+    const THEN_OPTION: &str = "); n + match t { Some(t) => t.close(), None => 0 } }";
+    assert_codes(&[
+        (
+            "type_if_let",
+            "",
+            &[
+                LINEAR,
+                LET_OPTION,
+                WITH_OPTION,
+                "if let Some(x) = t { x + 1 } else { 0 }",
+                THEN_OPTION,
+            ],
+        ),
+        (
+            "type_closure_parameter",
+            "",
+            &[
+                LINEAR,
+                LET_OPTION,
+                WITH_OPTION,
+                "t.map(|x| x + 1).unwrap()",
+                THEN_OPTION,
+            ],
+        ),
+        (
+            "type_for",
+            "",
+            &[
+                LINEAR,
+                LET_VEC,
+                "fn f(t: Vec<T>) -> u32 { let mut n = m!(t, { let mut n = 0; for x in t { n += x; } n }); for t in t { n += t.close(); } n }",
+            ],
+        ),
+        // Only the last macro has the argument as code.
+        (
+            "type_passed_on",
+            "",
+            &[
+                LINEAR,
+                LET_NUMBER,
+                "macro_rules! on { ($x:ident, $e:expr) => { m!($x, $e) }; }\n",
+                "fn f(t: T) -> u32 { let n = on!(t, { let x = t; x + 1 }); n + t.close() }",
+            ],
+        ),
+        (
+            "type_as_text",
+            "",
+            &[
+                LINEAR,
+                "macro_rules! m { ($x:ident, $e:expr) => {{ let _ = stringify!($e); let $x = 5u32; $e }}; }\n",
+                WITH_T,
+                "{ let x = t; x + 1 }",
+                THEN_T,
+            ],
+        ),
+        // The macro consumes its value after the argument.
+        (
+            "type_wildcard_kept",
+            "",
+            &[
+                LINEAR,
+                OTHER_TYPE,
+                "macro_rules! m { ($x:ident, $e:expr) => {{ let $x = U(1); let n = $e; n + $x.end() }}; }\n",
+                WITH_T,
+                "{ let _ = t; 1u32 }",
+                THEN_T,
+            ],
+        ),
+        (
+            "type_wildcard_kept_same_type",
+            "",
+            &[
+                LINEAR,
+                "macro_rules! m { ($x:ident, $e:expr) => {{ let $x = open(); let n = $e; n + $x.close() }}; }\n",
+                WITH_T,
+                "{ let _ = t; 1u32 }",
+                THEN_T,
+            ],
+        ),
+        (
+            "type_of_item",
+            "",
+            &[
+                LINEAR,
+                "macro_rules! m { ($x:ident, $e:expr) => {{ fn $x() -> u32 { 5 } $e }}; }\n",
+                "fn f() -> u32 { let n = m!(open, { let x = open(); x + 1 }); n + open().close() }",
+            ],
+        ),
+        (
+            "type_of_item_passed",
+            "",
+            &[
+                LINEAR,
+                "fn made(id: u32) -> T { T { id } }\n",
+                "macro_rules! m { ($x:ident, $e:expr) => {{ fn $x(n: u32) -> u32 { n } $e }}; }\n",
+                "fn f() -> u32 { let n = m!(made, { let x = Some(1).map(made); x.unwrap() }); n + made(1).close() }",
+            ],
+        ),
+        // The type that this one returns is not inferred.
+        (
+            "type_of_generic_item_passed",
+            "",
+            &[
+                LINEAR,
+                "fn made(id: u32) -> T { T { id } }\n",
+                "macro_rules! m { ($x:ident, $e:expr) => {{ fn $x<X>(n: X) -> X { n } $e }}; }\n",
+                "fn f() -> u32 { let n = m!(made, { let x = Some(1).map_or(0, made); x + 1 }); n + made(1).close() }",
+            ],
+        ),
+    ]);
+}
+
+/// The value of the macro is linear, and the argument drops it.
+#[test]
+fn a_linear_variable_of_the_macro_is_consumed_in_the_argument() {
+    let message = |name: &str, parts: &[&str]| {
+        let (found, output) = check(name, parts);
+        assert_eq!(found.len(), 1, "{name}: {output}");
+        assert_eq!(found[0].0, "E0201", "{name}: {output}");
+        output
+    };
+    for (name, rules, param, arg, rest) in [
+        ("let", LET_U, "T", "{ let x = t; 1u32 }", "t.close()"),
+        (
+            "let_twice",
+            LET_U,
+            "T",
+            "{ let x = t; let y = x; 1u32 }",
+            "t.close()",
+        ),
+        ("match", LET_U, "T", "match t { x => 1u32 }", "t.close()"),
+        (
+            "closure",
+            LET_U,
+            "T",
+            "{ let g = || { let x = t; 1u32 }; g() }",
+            "t.close()",
+        ),
+        (
+            "if_let",
+            LET_OPTION_U,
+            "Option<T>",
+            "if let Some(x) = t { 1u32 } else { 0 }",
+            "t.map_or(0, |t| t.close())",
+        ),
+        (
+            "for",
+            LET_VEC_U,
+            "Vec<T>",
+            "{ for x in t { } 1u32 }",
+            "t.into_iter().map(|t| t.close()).sum::<u32>()",
+        ),
+        // The one outside is not linear.
+        ("plain", LET_U, "u32", "{ let x = t; 1u32 }", "t"),
+    ] {
+        let name = format!("type_u_{name}");
+        let code = format!("fn f(t: {param}) -> u32 {{ let n = m!(t, {arg}); n + {rest} }}");
+        let output = message(&name, &[LINEAR, OTHER_TYPE, rules, &code]);
+        assert!(output.contains(": U`"), "{name}: {output}");
+    }
+    message(
+        "type_u_item",
+        &[
+            LINEAR,
+            OTHER_TYPE,
+            "fn plain() -> u32 { 1 }\n",
+            "macro_rules! m { ($x:ident, $e:expr) => {{ fn $x() -> U { U(1) } $e }}; }\n",
+            "fn f() -> u32 { let n = m!(plain, { let x = plain(); 1u32 }); n + plain() }",
+        ],
+    );
+    assert_codes(&[
+        (
+            "type_u_consumed",
+            "",
+            &[
+                LINEAR,
+                OTHER_TYPE,
+                LET_U,
+                "fn f(t: T) -> u32 { let n = m!(t, { let x = t; x.end() }); n + t.close() }",
+            ],
+        ),
+        // The name still has its own type in code that the macro does not bind it in.
+        (
+            "type_after",
+            "E0201",
+            &[
+                LINEAR,
+                LET_NUMBER,
+                "fn f(t: T) -> u32 { let n = m!(t, { let x = t; x + 1 }); let y = t; n }",
+            ],
+        ),
+        // The argument is in the expansion twice, once with a number and once with a `U`.
+        (
+            "type_twice_of_macro",
+            "E0201",
+            &[
+                LINEAR,
+                OTHER_TYPE,
+                "macro_rules! m { ($x:ident, $e:expr) => {{ let a = { let $x = 5u32; $e }; a + { let $x = U(1); $e } }}; }\n",
+                "fn f(t: u32) -> u32 { m!(t, { let x = t; 1u32 }) }",
+            ],
+        ),
+        // Once with the `t` outside, which is no linear value.
+        (
+            "type_twice_and_outside",
+            "E0201",
+            &[
+                LINEAR,
+                OTHER_TYPE,
+                "macro_rules! m { ($x:ident, $e:expr) => {{ let a = $e; a + { let $x = U(1); $e } }}; }\n",
+                "fn f(t: u32) -> u32 { m!(t, { let x = t; 1u32 }) }",
+            ],
+        ),
+        // Nothing is known of the type of the `t` outside.
+        (
+            "type_u_untyped",
+            "E0201",
+            &[
+                LINEAR,
+                OTHER_TYPE,
+                LET_U,
+                "fn f() -> u32 { let t = 5; let n = m!(t, { let x = t; 1u32 }); n + t }",
+            ],
+        ),
+        (
+            "type_twice",
+            "E0201",
+            &[
+                LINEAR,
+                "macro_rules! m { ($x:ident, $e:expr) => {{ let a = $e; a + { let $x = 5u32; $e } }}; }\n",
+                "fn f(t: T) -> u32 { m!(t, { let x = t; 1u32 }) }",
+            ],
+        ),
+    ]);
+}
+
 #[test]
 fn a_dropped_argument_is_no_exit() {
     assert_codes(&[
@@ -1292,6 +1568,43 @@ fn limits() {
                 LINEAR,
                 "macro_rules! peek { ($n:ident) => { $n.id }; }\n",
                 "fn f(t: T) -> u32 { peek!(t) }",
+            ],
+        ),
+        (
+            "limit_linear_reference",
+            "",
+            &[
+                LINEAR,
+                "macro_rules! m { ($e:expr) => { (&$e).id }; }\n",
+                "fn f(t: T) -> u32 { m!(t) }",
+            ],
+        ),
+        // The macro discards `t`, or uses it on one of the paths only.
+        (
+            "limit_linear_wildcard",
+            "",
+            &[
+                LINEAR,
+                "macro_rules! m { ($e:expr) => {{ let _ = $e; 1u32 }}; }\n",
+                "fn f(t: T) -> u32 { m!(t) }",
+            ],
+        ),
+        (
+            "limit_linear_statement",
+            "",
+            &[
+                LINEAR,
+                "macro_rules! m { ($e:expr) => {{ $e; 1u32 }}; }\n",
+                "fn f(t: T) -> u32 { m!(t) }",
+            ],
+        ),
+        (
+            "limit_linear_branch",
+            "",
+            &[
+                LINEAR,
+                "macro_rules! m { ($c:expr, $e:expr) => { if $c { $e } else { 1u32 } }; }\n",
+                "fn f(t: T, c: bool) -> u32 { m!(c, t.close()) }",
             ],
         ),
         // The capability that is added to the call does not match the rules any more.

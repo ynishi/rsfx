@@ -74,6 +74,7 @@
 //! a macro call in an expression, a statement or an item
 //!   a macro of the body or of the program --> its piece: again as above
 //!   one of the standard library           --> its arguments, parsed as expressions
+//!   `thread_local!`                       --> its arguments, parsed as `static`s
 //!   any other                             --> Unknown: it may use its arguments as patterns
 //! a macro call in a pattern or a type     --> Unknown, in all the code that it leads to
 //! ```
@@ -108,7 +109,7 @@ use crate::domain::macros::{
 use crate::domain::scopes::{BlockItems, Construction, Namespace, Resolved, Scopes};
 use crate::domain::symbols::{
     Callee, Fields, Found, Home, Symbols, Ty, idents_of, is_for_any_type, is_std, names_of,
-    type_params,
+    thread_locals, type_params,
 };
 use crate::domain::trait_impls::{derived_methods, derives_in, may_derive_clone};
 use crate::domain::types::{
@@ -1677,8 +1678,13 @@ impl<'r> Within<'r> for InPiece<'r> {
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Unit {
     Piece(usize),
-    Rules(MacroId),
+    /// With the scopes around the call that are themselves in the rules of macros.
+    Rules(MacroId, Vec<ScopeInRules>),
 }
+
+/// A scope in the rules of a macro: the macro, and the position of its `{` there. Each time that the
+/// rules are read, it declares the same.
+type ScopeInRules = (MacroId, usize);
 
 /// Some code of macros that was read: the [scopes](Scopes::marks) in which it was, the call in the
 /// body, and the variables around it.
@@ -1720,9 +1726,17 @@ pub(crate) struct CodeReader<'a, V> {
     call: Option<CallSite>,
     /// What the code read for it has of its arguments.
     used: UsedArgs,
+    /// The tokens of its arguments that were read as code: the text, and the position in it. A text
+    /// may also have some that only another macro gets.
+    read_as_code: BTreeSet<(usize, usize)>,
     code_read: CodeRead,
     /// The numbers of the pieces around the current token.
     open: Vec<usize>,
+    /// The scopes around the current token that are in the rules of macros, which are the innermost
+    /// ones: `None` for one that declares nothing.
+    in_rules: Vec<Option<ScopeInRules>>,
+    /// The macros around the current token all of whose rules are read.
+    open_rules: Vec<MacroId>,
     /// The texts read for it: their scopes are told apart by their address.
     kept: Vec<Rc<Text>>,
     types: TypeCache,
@@ -1771,8 +1785,11 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
             },
             call: None,
             used: UsedArgs::default(),
+            read_as_code: BTreeSet::new(),
             code_read: CodeRead::default(),
             open: Vec::new(),
+            in_rules: Vec::new(),
+            open_rules: Vec::new(),
             kept: Vec::new(),
             types: TypeCache::default(),
             places: BTreeMap::new(),
@@ -1958,7 +1975,14 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
                 let is_of_body = written.is_some_and(|written| written.origin.is_call_site());
                 self.scopes.enter(items, 0);
                 self.generated.push(!is_of_body);
-                self.tokens(group.stream(), lines);
+                if let CodeText::Rules(definition) = &text.code {
+                    let scope = (definition.id().clone(), at);
+                    self.in_rules.push((!items.is_empty()).then_some(scope));
+                    self.tokens(group.stream(), lines);
+                    self.in_rules.pop();
+                } else {
+                    self.tokens(group.stream(), lines);
+                }
                 self.generated.pop();
                 self.scopes.leave();
             }
@@ -2052,9 +2076,11 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
             return;
         }
         for token in tokens {
-            let written = self.text.written(start_of(token));
+            let place = start_of(token);
+            let written = self.text.written(place);
             if let Some(Source::Body(at)) = written.map(|written| written.source()) {
                 self.used.add_token(at);
+                self.read_as_code.insert((self.text.id, place));
             }
         }
     }
@@ -2077,6 +2103,9 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
         };
         if is_same {
             self.used.add_variable(at);
+        } else if let Some(NameUse::Variable(_)) = types.names.get(&place) {
+            // The name in a pattern, which binds a variable, refers to none.
+            self.used.add_other_variable(at);
         }
     }
 
@@ -2100,8 +2129,9 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
             && self
                 .scopes
                 .resolves_alike(path, Namespace::Value, |scope| !self.generated[scope]);
-        if is_same {
-            self.used.add_item(at);
+        match is_same {
+            true => self.used.add_item(at),
+            false => self.used.add_other_item(at),
         }
         is_same && is_direct
     }
@@ -2285,6 +2315,13 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
         if definition.as_ref().is_some_and(is_of_body) {
             return Some(place);
         }
+        if definition.is_none() {
+            // The values of `thread_local!` are those of `static`s.
+            let mut roles = self.text.roles.borrow_mut();
+            for item in thread_locals(&mac) {
+                roles.visit_item_static(&item);
+            }
+        }
         let kind = self.environment.symbols.kind_of_macro(&BodyCall {
             path: call.path,
             args: &call.args,
@@ -2347,6 +2384,9 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
                 let is_cut = std::mem::take(&mut self.code_read).is_cut;
                 if is_cut {
                     self.rules(&called.definition);
+                } else if self.used.has_others() {
+                    let types = self.types_of_args(args);
+                    self.used.set_types(args, types);
                 }
                 is_expanded = !is_cut && called.is_known;
                 self.use_definitions(expansion.defines());
@@ -2358,11 +2398,53 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
         self.code_read = CodeRead::default();
         self.types = TypeCache::default();
         self.kept.clear();
+        self.read_as_code.clear();
         let used = std::mem::take(&mut self.used);
         match is_expanded {
             true => CallArgs::Expanded(used),
             false => CallArgs::NotExpanded,
         }
+    }
+
+    /// The types that the arguments of the call have in the code that was read for it. `args` are the
+    /// positions of their tokens. Of an expression that has several types there, a linear one is
+    /// taken: that value must be consumed.
+    fn types_of_args(&self, args: &[usize]) -> BTreeMap<(usize, usize), Ty> {
+        let numbers = args.iter().enumerate();
+        let numbers: HashMap<usize, usize> = numbers.map(|(number, at)| (*at, number)).collect();
+        let mut types: BTreeMap<(usize, usize), Ty> = BTreeMap::new();
+        for text in &self.kept {
+            let CodeText::Piece {
+                expansion, number, ..
+            } = &text.code
+            else {
+                continue;
+            };
+            let tokens = &expansion.piece(*number).tokens;
+            let mut exprs: Vec<_> = text.types.exprs().collect();
+            exprs.sort_by_key(|(range, _)| (range.start, range.end));
+            for (range, ty) in exprs {
+                if !self.read_as_code.contains(&(text.id, range.start)) {
+                    continue;
+                }
+                let numbers = tokens.range(range).map(|(_, token)| {
+                    let Source::Body(at) = token.written.source() else {
+                        return None;
+                    };
+                    numbers.get(&at).copied()
+                });
+                let Some((first, last)) = one_after_another(numbers) else {
+                    continue;
+                };
+                let is_linear = |ty: &Ty| self.environment.symbols.is_linear(ty);
+                let known = types.entry((args[first], args[last]));
+                let known = known.or_insert_with(|| ty.clone());
+                if !is_linear(known) && is_linear(ty) {
+                    *known = ty.clone();
+                }
+            }
+        }
+        types
     }
 
     /// Marks the arguments in the rules of macros that are in scope after the call in the body: what
@@ -2464,12 +2546,33 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
             self.code_read.is_cut = true;
             return false;
         }
-        let marks = if is_full {
-            Vec::new()
-        } else {
-            self.scopes.marks()
-        };
-        let read = (unit, marks, call.place, variables);
+        let read = (unit, self.scopes.marks(), call.place, variables);
+        self.code_read.all.insert(read)
+    }
+
+    /// The same for all the rules of a macro. The scopes in rules are told apart by where they are
+    /// written, as they are entered anew with each reading of the rules: so a macro that calls
+    /// itself in a block with an item comes to an end, too.
+    fn are_rules_to_read(&mut self, id: &MacroId, call: &CallSite) -> bool {
+        let (mut in_rules, mut marks) = (Vec::new(), Vec::new());
+        if self.code_read.all.len() < MAX_READ {
+            // Of a scope that is entered more than once, only the innermost one matters, as in
+            // `Scopes::marks`.
+            for scope in self.in_rules.iter().rev().flatten() {
+                if !in_rules.contains(scope) {
+                    in_rules.push(scope.clone());
+                }
+            }
+            // A macro whose rules are being read leads to itself, in any order of its blocks, which
+            // are too many to read. What each of the blocks declares is seen without the others.
+            if self.open_rules.contains(id) {
+                in_rules.truncate(1);
+            }
+            let around = self.scopes.depth() - self.in_rules.len();
+            marks = self.scopes.marks_among(|scope| scope < around);
+        }
+        let unit = Unit::Rules(id.clone(), in_rules);
+        let read = (unit, marks, call.place, String::new());
         self.code_read.all.insert(read)
     }
 
@@ -2568,8 +2671,7 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
         let Some(call) = self.call.clone() else {
             return;
         };
-        let unit = Unit::Rules(definition.id().clone());
-        if !self.is_to_read(unit, &call, String::new()) {
+        if !self.are_rules_to_read(definition.id(), &call) {
             return;
         }
         let defined = self.definitions.of(definition);
@@ -2594,7 +2696,9 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
         let roles = Roles::default();
         let syntax = Syntax::Blocks(&blocks);
         let text = self.new_text(code, Rc::new(types), BTreeMap::new(), &syntax, roles);
+        self.open_rules.push(definition.id().clone());
         self.code_of_macro(definition.plain.clone(), text, defined, call.line);
+        self.open_rules.pop();
     }
 
     /// Reads the rules of the macro that a call in the rules of another one names.
@@ -2653,6 +2757,13 @@ struct MacroCall<'t> {
     /// [`CodeReader::place_of`]
     place: Option<CallPlace>,
     site: Site,
+}
+
+/// The first and the last of these numbers, if each is known and one more than the one before.
+fn one_after_another(mut numbers: impl Iterator<Item = Option<usize>>) -> Option<(usize, usize)> {
+    let first = numbers.next()??;
+    let last = numbers.try_fold(first, |last, next| next.filter(|next| *next == last + 1))?;
+    Some((first, last))
 }
 
 /// Whether a receiver of the type `ty` in generated code was read as such where it is written, with

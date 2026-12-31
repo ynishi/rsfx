@@ -56,7 +56,7 @@ fn add() {
 }
 ```
 
-This applies wherever the code is written: in any function or method, in a contract, in the value of a `const`, and in the code that a macro of the program generates. Every variant of an owned enum counts, also one without fields (`Status::Open`), and so does a constructor that is passed on as a function (`.map(Line)`). A pattern, a call of a function of the type (`Item::new(1)`), and a comparison (`status == Status::Open`, `assert_eq!`, `matches!`) do not construct a value. `rsfx` does not check the arguments of a macro of another crate, nor a macro of the program that it cannot expand.
+This applies wherever the code is written: in any function or method, in a contract, in the value of a `const` or of a `static` (also one of `thread_local!`), and in the code that a macro of the program generates. Every variant of an owned enum counts, also one without fields (`Status::Open`), and so does a constructor that is passed on as a function (`.map(Line)`). A pattern, a call of a function of the type (`Item::new(1)`), and a comparison (`status == Status::Open`, `assert_eq!`, `matches!`) do not construct a value. `rsfx` does not check the arguments of a macro of another crate, nor a macro of the program that it cannot expand.
 
 A list with two roots or none, or with types that contain each other in a cycle, is `E0406`.
 

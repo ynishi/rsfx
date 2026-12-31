@@ -472,6 +472,73 @@ fn code_in_types_and_discriminants_is_checked() {
     )]);
 }
 
+/// The value of a `static` of `thread_local!` is that of a `static`.
+#[test]
+fn the_values_of_thread_locals_are_checked() {
+    assert_constructs(&[
+        (
+            "thread-local-module",
+            "thread_local! { static L: order::Line = order::Line(1); }",
+        ),
+        (
+            "thread-local-body",
+            "fn f() { thread_local! { static L: order::Line = order::Line(1); } }",
+        ),
+        (
+            "thread-local-path",
+            "std::thread_local! { static L: order::Line = order::Line(1) }",
+        ),
+        (
+            "thread-local-const",
+            "thread_local! { static L: order::Line = const { order::Line(1) }; }",
+        ),
+        (
+            "thread-local-inside",
+            "use std::cell::RefCell; thread_local! { static L: RefCell<order::Line> = RefCell::new(order::Line(1)); }",
+        ),
+        (
+            "thread-local-second",
+            "thread_local! { static K: u8 = 1; pub static L: order::Line = order::Line(1); }",
+        ),
+        (
+            "thread-local-macro-value",
+            "thread_local! { static L: order::Line = id!(order::Line(1)); }",
+        ),
+        (
+            "thread-local-from-macro",
+            "macro_rules! l { ($e:expr) => { thread_local! { static L: order::Line = $e; } }; } fn f() { l!(order::Line(1)); }",
+        ),
+        (
+            "thread-local-from-macro-in-module",
+            "macro_rules! l { () => { thread_local! { static L: order::Line = order::Line(1); } }; } l!();",
+        ),
+        // One of the program that keeps its arguments.
+        (
+            "thread-local-own-kept",
+            "macro_rules! thread_local { ($($t:tt)*) => { $($t)* }; } fn f() { thread_local! { static L: order::Line = order::Line(1); } }",
+        ),
+    ]);
+    assert_accepted(&[
+        (
+            "thread-local-new",
+            "thread_local! { static L: order::Item = order::Item::new(1); }",
+        ),
+        (
+            "thread-local-new-in-body",
+            "fn f() { thread_local! { static L: order::Item = order::Item::new(1); } }",
+        ),
+        (
+            "thread-local-own-dropped",
+            "macro_rules! thread_local { ($($t:tt)*) => {}; } fn f() { thread_local! { static L: order::Line = order::Line(1); } }",
+        ),
+    ]);
+    let inside = "#[owns(Order, Line)]\nmod order {\n    pub struct Order(pub Line);\n    pub struct Line(pub u32);\n    \
+                  thread_local! { static L: Line = Line(1); }\n    \
+                  pub fn f() { thread_local! { static L: Line = Line(1); } }\n}\nfn main() {}\n";
+    let (is_ok, output) = check("thread-local-owner", inside);
+    assert!(is_ok && errors(&output).is_empty(), "{output}");
+}
+
 /// What a macro does with its arguments may be unknown, and which of its rules applies.
 #[test]
 fn code_whose_use_is_unknown_is_not_reported() {
@@ -494,6 +561,11 @@ fn code_whose_use_is_unknown_is_not_reported() {
             "fn f() { other::assert_matches!(order::item(), order::Item { quantity: 1 }); }",
         ),
         ("unknown-value", "fn f() { other::run!(order::Line(1)); }"),
+        // It is not the one of the standard library, and none of its rules matches.
+        (
+            "unknown-thread-local",
+            "macro_rules! thread_local { (x) => {}; } fn f() { thread_local! { static L: order::Line = order::Line(1); } }",
+        ),
         (
             "unknown-block",
             "fn f() { other::run!({ order::Line(1) }); }",

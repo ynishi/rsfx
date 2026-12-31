@@ -22,6 +22,19 @@
 //! to and makes the marks. [`Counted`] applies them. An argument without a mark counts as absent: it
 //! has no effect, is no exit from the function, and consumes no linear value.
 //!
+//! ## Types
+//!
+//! A name without a mark may still be in the expansion and refer to something else there, such as a
+//! variable of the macro. The code around it that does count has the types of the expansion:
+//!
+//! ```text
+//! macro_rules! m { ($x:ident, $e:expr) => {{ let $x = 5u32; $e }}; }
+//! m!(t, { let x = t; x + 1 })      `t` is the `5u32` of the macro, so `x` is a `u32`, whatever
+//!                                  type the `t` around the call has
+//! ```
+//!
+//! [`OtherNames`] has these names and types. The types in the body are inferred again with them.
+//!
 //! ## A call among the arguments of another one
 //!
 //! [`Counted::within`] decides what counts among the arguments of the inner call:
@@ -38,7 +51,7 @@
 //!   a mark                                                    not have this call, or has its code
 //! ```
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -47,6 +60,9 @@ use quote::ToTokens;
 use syn::spanned::Spanned;
 use syn::visit_mut::{self, VisitMut};
 use syn::{Expr, Item, Stmt};
+
+use crate::domain::macro_code::is_same_type;
+use crate::domain::symbols::Ty;
 
 /// What the expansion of a macro call has of the arguments, by their position in the body.
 #[derive(Debug, Default)]
@@ -58,6 +74,105 @@ pub(crate) struct UsedArgs {
     variables: BTreeSet<usize>,
     /// Every token that is in the expansion as code.
     tokens: BTreeSet<usize>,
+    /// What refers in the expansion to something else.
+    others: OtherNames,
+}
+
+/// The names among the arguments of macro calls that refer in the expansions to something else than
+/// where they are written, and the types that the arguments have in these expansions. The positions
+/// are those in the body.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OtherNames {
+    /// The first token of each path that refers to another item, or to none where it is written.
+    items: BTreeSet<usize>,
+    /// The names that refer to a variable in the expansion.
+    variables: BTreeSet<usize>,
+    /// Every token of the arguments.
+    tokens: BTreeSet<usize>,
+    /// The type of each expression whose type is known in an expansion, by the positions of its
+    /// first and its last token. That of a group is where it opens.
+    types: BTreeMap<(usize, usize), Ty>,
+}
+
+impl OtherNames {
+    /// Whether no argument has a name that refers to something else.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+
+    /// Whether the name at this position refers to a variable of the expansion.
+    pub(crate) fn has_variable(&self, at: usize) -> bool {
+        self.variables.contains(&at)
+    }
+
+    /// Whether the path that starts at this position refers to something else in the expansion.
+    pub(crate) fn has_path(&self, at: usize) -> bool {
+        self.items.contains(&at) || self.variables.contains(&at)
+    }
+
+    /// Adds those of another call.
+    pub(crate) fn add(&mut self, other: Self) {
+        self.items.extend(other.items);
+        self.variables.extend(other.variables);
+        self.tokens.extend(other.tokens);
+        self.types.extend(other.types);
+    }
+
+    /// The first and the last token of the code in this range (`None`: it does not start among the
+    /// arguments).
+    fn ends(&self, range: Range<usize>) -> Option<(usize, usize)> {
+        let mut all = self.tokens.range(range.clone());
+        let first = all.next().filter(|first| **first == range.start)?;
+        Some((*first, *all.next_back().unwrap_or(first)))
+    }
+
+    /// The type that an expression has in the expansion, if that may be another one than where it is
+    /// written (`Some(None)`: it is not known).
+    pub(crate) fn type_of(&self, expr: &Expr) -> Option<Option<Ty>> {
+        let ends = self.ends(expr.span().byte_range())?;
+        if let Some(ty) = self.types.get(&ends) {
+            return Some(Some(ty.clone()));
+        }
+        self.names(expr).then_some(None)
+    }
+
+    /// Whether what the expression names, calls or constructs is something else in the expansion.
+    fn names(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Path(path) => self.has_path(start_of_path(path.qself.as_ref(), &path.path)),
+            Expr::Struct(literal) => {
+                self.has_path(start_of_path(literal.qself.as_ref(), &literal.path))
+            }
+            Expr::Call(call) => self.names(&call.func),
+            Expr::Paren(inner) => self.names(&inner.expr),
+            Expr::Group(inner) => self.names(&inner.expr),
+            _ => false,
+        }
+    }
+
+    /// Whether these types, inferred where the expressions are written, are not those in the
+    /// expansion.
+    pub(crate) fn differs_from<'t>(
+        &self,
+        written: impl Iterator<Item = (Range<usize>, &'t Ty)>,
+    ) -> bool {
+        if !self.items.is_empty() {
+            return true;
+        }
+        let mut same = 0;
+        for (range, ty) in written {
+            let Some(ends) = self.ends(range) else {
+                continue;
+            };
+            match self.types.get(&ends) {
+                Some(there) if is_same_type(there, ty) => same += 1,
+                Some(_) => return true,
+                None if self.variables.contains(&ends.0) => return true,
+                None => {}
+            }
+        }
+        same < self.types.len()
+    }
 }
 
 impl UsedArgs {
@@ -71,6 +186,32 @@ impl UsedArgs {
 
     pub(crate) fn add_token(&mut self, at: usize) {
         self.tokens.insert(at);
+    }
+
+    /// Adds a path that refers to another item in the expansion.
+    pub(crate) fn add_other_item(&mut self, at: usize) {
+        self.others.items.insert(at);
+    }
+
+    /// Adds a name that refers in the expansion to another variable, or to one only there.
+    pub(crate) fn add_other_variable(&mut self, at: usize) {
+        self.others.variables.insert(at);
+    }
+
+    /// Whether a name refers to something else.
+    pub(crate) fn has_others(&self) -> bool {
+        !self.others.items.is_empty() || !self.others.variables.is_empty()
+    }
+
+    /// Sets the types that the arguments, with the tokens at `args`, have in the expansion.
+    pub(crate) fn set_types(&mut self, args: &[usize], types: BTreeMap<(usize, usize), Ty>) {
+        self.others.tokens = args.iter().copied().collect();
+        self.others.types = types;
+    }
+
+    /// Takes what refers to something else.
+    pub(crate) fn take_others(&mut self) -> OtherNames {
+        std::mem::take(&mut self.others)
     }
 
     /// Adds a token of which it is not known what becomes of it.
