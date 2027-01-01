@@ -12,6 +12,8 @@
 //!                                                    CodeOfFn::location --> Location: the line, the
 //!                                                                           macro and the place for
 //!                                                                           a diagnostic
+//!                                                    written_*, copies --> where an edit of the
+//!                                                                          generated Rust is written
 //! ```
 //!
 //! ## The place of a call
@@ -52,6 +54,7 @@
 //! theirs. [`SourceMap::defined_at`] leads from such an origin to the place where the macro is
 //! defined, whose variables its rules see.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::rc::Rc;
@@ -72,6 +75,7 @@ use crate::domain::macros::{
     ends_definitions, is_certainly_of, local_definition, parse_all,
 };
 use crate::domain::symbols::{Placed, Symbols, names_of};
+use crate::domain::written::{Places, StatementPlace};
 
 /// The maximum number of bytes that the code of macros may add to one body. A macro that calls
 /// another one twice doubles its code at each level.
@@ -83,9 +87,10 @@ const MAX_ADDED: usize = 60_000;
 /// maximum.
 ///
 /// The checks walk the tree recursively, and one that is too deep overflows the stack. The tests
-/// `a_macro_that_is_nested_deeply_does_not_overflow_the_stack` and
-/// `a_macro_with_a_long_chain_does_not_overflow_the_stack` check that this value fits the default
-/// stack of a thread.
+/// `a_macro_that_is_nested_deeply_does_not_overflow_the_stack`,
+/// `a_macro_with_a_long_chain_does_not_overflow_the_stack` and
+/// `code_of_macros_that_is_nested_to_the_maximum_does_not_overflow_the_stack` check that this value
+/// fits the default stack of a thread.
 const MAX_NESTING: usize = 60;
 
 /// A function body, the value of a `const` or a `static`, or a contract, in which the code that its
@@ -127,7 +132,10 @@ impl ExpandedBody {
         if splices.is_empty() {
             return Some(as_written(body, lines));
         }
-        let mut writer = Writer::default();
+        let mut writer = Writer {
+            places: Places::new(&body, tokens.clone()),
+            ..Writer::default()
+        };
         let mut from = Copied {
             text: written,
             at: 0,
@@ -156,6 +164,7 @@ impl ExpandedBody {
             "a call is neither replaced nor kept: {}",
             writer.text
         );
+        writer.places.read_text(text.clone(), &calls);
         Some(Self {
             body: expanded,
             tokens: text,
@@ -167,6 +176,7 @@ impl ExpandedBody {
                     calls: writer.calls,
                     definitions: writer.definitions,
                     macros: writer.macros,
+                    places: writer.places,
                 }),
             },
             calls: Rc::new(calls),
@@ -179,10 +189,36 @@ impl ExpandedBody {
         CodeText::Body(Rc::clone(&self.calls))
     }
 
-    /// Whether this call in the text is one that stays of a macro of the body or of the program, or
-    /// may be one.
-    pub fn has_call(&self, call: &syn::Macro) -> bool {
-        self.calls.at(bang_of(call)).is_some()
+    /// Why this call in the text [stays](self) there (`None`: neither the body nor the program
+    /// defines its macro).
+    pub fn staying(&self, call: &syn::Macro) -> Option<Staying<'_>> {
+        let call = self.calls.at(bang_of(call))?;
+        if !is_certainly_of(call.is_known, call.is_certain) {
+            return Some(Staying::Uncertain);
+        }
+        Some(match &call.code {
+            CodeOfCall::Expanded(expansion) => Staying::Large(expansion),
+            CodeOfCall::Rules(_) | CodeOfCall::Left => Staying::Own,
+        })
+    }
+
+    /// Whether the arguments of this call in the text are not code.
+    pub fn takes_no_code(&self, call: &syn::Macro) -> bool {
+        self.calls.takes_no_code(bang_of(call))
+    }
+
+    /// The macros whose rules the code of this call in the text may be from
+    /// ([`Macros::macros_behind`]). `module` is that of the body.
+    pub fn macros_of_call(
+        &self,
+        call: &syn::Macro,
+        macros: &Macros,
+        module: &str,
+    ) -> Vec<Rc<Definition>> {
+        let called = self.calls.at(bang_of(call));
+        called.map_or_else(Vec::new, |called| {
+            macros.macros_behind(called, &call.tokens, module)
+        })
     }
 
     /// The macros whose rules the code of the calls that stay may be from
@@ -220,7 +256,7 @@ impl ExpandedBody {
         }
         let func = &*placed.func;
         let message = format!(
-            "the macro calls in function `{}` are not expanded for `#[no_swallow]` and `#[no_wildcard_match]`, because rsfx cannot parse the body with their code in it: these rules do not check that code",
+            "the macro calls in function `{}` are not expanded, because rsfx cannot parse the body with their code in it: `#[no_swallow]` and `#[no_wildcard_match]` do not check that code, and the checks of effects and linear values only search it for effects",
             func.name
         );
         let line = func.body_span.line;
@@ -228,6 +264,19 @@ impl ExpandedBody {
         warning.name_macro(placed.expanded_from.as_deref());
         Some(warning)
     }
+}
+
+/// Why a call of a macro of the body or of the program, or what may be one, is in the text.
+#[derive(Clone, Copy)]
+pub enum Staying<'c> {
+    /// It cannot be expanded.
+    Own,
+    /// It is not certain which macro it is one of.
+    Uncertain,
+    /// It can be expanded, but its code does not fit: it exceeds [`MAX_ADDED`] or [`MAX_NESTING`],
+    /// leads back to itself or cannot be parsed in its place. So are the calls among the arguments
+    /// of another one that stays.
+    Large(&'c Expansion),
 }
 
 /// The macros whose rules the code of the calls among some tokens of `module` may be from
@@ -287,6 +336,8 @@ struct Expanded {
     definitions: BTreeMap<usize, usize>,
     /// The macros of modules whose rules have tokens in the text, by their number in the program.
     macros: BTreeMap<usize, Rc<Definition>>,
+    /// For the edits.
+    places: Places,
 }
 
 /// A token of the text.
@@ -429,6 +480,88 @@ impl SourceMap {
     /// macro is defined there (`None` also for a macro of a module).
     pub fn defined_at(&self, number: usize) -> Option<usize> {
         self.expanded.as_ref()?.definitions.get(&number).copied()
+    }
+
+    // ---- where an edit of the text can be written ----
+
+    fn places(&self) -> Option<&Places> {
+        self.expanded.as_ref().map(|expanded| &expanded.places)
+    }
+
+    /// The start of the token at this position in the body as written, outside of the rules of a
+    /// macro (`None`: it is from such rules).
+    pub fn written_start(&self, at: usize) -> Option<usize> {
+        match self.places() {
+            None => Some(at),
+            Some(places) => Some(places.token(at)?.start),
+        }
+    }
+
+    /// The opening and the closing delimiter in the body as written of the group that opens at this
+    /// position (`None`: the rules of a macro have them). `close` is that in the text.
+    pub fn written_delimiters(&self, open: usize, close: usize) -> Option<(usize, usize)> {
+        match self.places() {
+            None => Some((open, close)),
+            Some(places) => places.token(open).map(|group| (group.start, group.end - 1)),
+        }
+    }
+
+    /// The same tokens in the body as written, if it has them one after another.
+    pub fn written_range(&self, range: &Range<usize>) -> Option<Range<usize>> {
+        match self.places() {
+            None => Some(range.clone()),
+            Some(places) => places.range(range),
+        }
+    }
+
+    /// The same code in the body as written, where the code of a call may stand for the call.
+    pub fn written_code(&self, range: &Range<usize>) -> Option<Range<usize>> {
+        match self.places() {
+            None => Some(range.clone()),
+            Some(places) => places.code(range),
+        }
+    }
+
+    /// From the token at `start` up to the one at `next`, or up to the call that generates it, in
+    /// the body as written.
+    pub fn written_up_to(&self, start: usize, next: usize) -> Option<Range<usize>> {
+        match self.places() {
+            None => Some(start..next),
+            Some(places) => places.up_to(start, next),
+        }
+    }
+
+    /// Where a statement can be inserted in the body as written before the one at `at`, which is in
+    /// the block whose `{` is at `block`: in the same block, before that statement or before the one
+    /// with the call that generates it.
+    pub fn written_statement(&self, block: usize, at: usize) -> Option<StatementPlace<'_>> {
+        let Some(places) = self.places() else {
+            return Some(StatementPlace {
+                at,
+                cfg_of_call: None,
+            });
+        };
+        let token = self.token(at);
+        let call = token.calls.map(|calls| calls.at_call_site);
+        places.statement(block, at, call.unwrap_or(token.written.at))
+    }
+
+    /// Where a statement can be inserted in the body as written at the start of the block whose `{`
+    /// is at `brace`. In the text, that is at `first`.
+    pub fn written_block_start(&self, brace: usize, first: usize) -> Option<usize> {
+        match self.places() {
+            None => Some(first),
+            Some(places) => places.block_start(brace),
+        }
+    }
+
+    /// The positions in the code of the text of the same token of the body as written, if the token
+    /// at this position is one.
+    pub fn copies(&self, at: usize) -> Cow<'_, [usize]> {
+        match self.places() {
+            None => Cow::Owned(vec![at]),
+            Some(places) => Cow::Borrowed(places.copies(at)),
+        }
     }
 }
 
@@ -832,11 +965,11 @@ impl<'ast> Visit<'ast> for Sites {
 // ---- the calls among tokens ----
 
 /// A macro call among some tokens.
-struct TokenCall {
+pub(crate) struct TokenCall {
     /// The position of its `!`.
-    bang: usize,
+    pub(crate) bang: usize,
     /// From its path to the end of its arguments.
-    range: Range<usize>,
+    pub(crate) range: Range<usize>,
     args: TokenStream,
 }
 
@@ -848,7 +981,7 @@ enum Arguments {
 }
 
 /// The call whose `!` is at this index.
-fn call_at(tokens: &[TokenTree], bang: usize) -> Option<TokenCall> {
+pub(crate) fn call_at(tokens: &[TokenTree], bang: usize) -> Option<TokenCall> {
     let (path, args) = call_before(tokens, bang)?;
     // Between the names of the path are two tokens each.
     let mut first = (bang + 2).checked_sub(3 * path.len())?;
@@ -867,7 +1000,7 @@ fn call_at(tokens: &[TokenTree], bang: usize) -> Option<TokenCall> {
     })
 }
 
-fn start_of(token: &TokenTree) -> usize {
+pub(crate) fn start_of(token: &TokenTree) -> usize {
     token.span().byte_range().start
 }
 
@@ -1179,6 +1312,22 @@ struct Copied<'t> {
     frame: Option<&'t Frame<'t>>,
 }
 
+impl Copied<'_> {
+    /// Where this token is written (`None`: the expansion added it). Of a group, that is where its
+    /// delimiters are.
+    fn source(&self, token: &TokenTree) -> Option<Source> {
+        let at = start_of(token);
+        let Some(frame) = self.frame else {
+            return Some(Source::Body(at));
+        };
+        let token = match token {
+            TokenTree::Group(_) => frame.delimiter(at),
+            _ => frame.token(at),
+        };
+        token.map(|token| token.written.source())
+    }
+}
+
 #[derive(Default)]
 struct Writer {
     text: String,
@@ -1205,6 +1354,8 @@ struct Writer {
     /// The opening delimiters that no text has: they count as the next token.
     waiting: Vec<usize>,
     last: Option<SourceToken>,
+    /// [`Expanded::places`]
+    places: Places,
 }
 
 impl Writer {
@@ -1252,13 +1403,19 @@ impl Writer {
                 let name = name.span().byte_range().start;
                 self.define(frame, name, new(name));
             }
-            self.token(from, token, new(start));
+            let new_start = new(start);
+            self.token(from, token, new_start);
             if let TokenTree::Group(group) = token {
                 let before = self.generated.len();
                 self.copy(from, group.stream());
                 if ends_definitions(&tokens, at) {
                     self.generated.truncate(before);
                 }
+            }
+            // The code of a call in a group has another length than the call.
+            let end = self.text.len() + (token.span().byte_range().end - from.at);
+            if let Some(Source::Body(written)) = from.source(token) {
+                self.places.add_token(new_start..end, written);
             }
             at += 1;
         }
@@ -1375,7 +1532,8 @@ impl Writer {
             }
         };
         let bang = bang.map(|bang| bang.written);
-        let in_body = match (bang.as_ref().map(Written::source), parent) {
+        let bang_source = bang.as_ref().map(Written::source);
+        let in_body = match (bang_source, parent) {
             (Some(Source::Body(at)), _) => at,
             (_, Some(parent)) => parent.calls.in_body,
             (_, None) => splice.bang,
@@ -1395,6 +1553,7 @@ impl Writer {
         };
 
         let (before, behind) = plan.place.around(plan.needs_semicolon);
+        let start = self.text.len();
         self.text.push_str(before);
         if plan.place.is_in_parentheses() {
             self.waiting.push(self.text.len() - 1);
@@ -1421,6 +1580,12 @@ impl Writer {
             self.add_like_last(self.text.len());
         }
         self.text.push_str(behind);
+        if let Some(Source::Body(bang)) = bang_source {
+            let code = &self.text[start..];
+            let first = code.len() - code.trim_start().len();
+            let end = start + code.trim_end().len();
+            self.places.add_call(start + first..end, bang);
+        }
     }
 }
 
@@ -1835,6 +2000,106 @@ fn f() {
                 own[1].place,
                 (TextKind::Body, SourcePlace::Body(_))
             ));
+        });
+    }
+
+    /// The first group behind each token with this text, in order.
+    fn groups_behind(body: &ExpandedBody, text: &str) -> Vec<Range<usize>> {
+        fn collect(tokens: TokenStream, text: &str, found: &mut Vec<Range<usize>>) {
+            let mut is_behind = false;
+            for token in tokens {
+                if let TokenTree::Group(group) = &token {
+                    if is_behind {
+                        found.push(group.span().byte_range());
+                    }
+                    collect(group.stream(), text, found);
+                }
+                is_behind = token.to_string() == text;
+            }
+        }
+        let mut found = Vec::new();
+        collect(body.tokens.clone(), text, &mut found);
+        found
+    }
+
+    #[test]
+    fn code_leads_to_where_an_edit_of_it_is_written() {
+        let written = "{
+    macro_rules! own { () => { of_body(5) }; }
+    let x = m!(arg(1), two - three);
+    let y = pair!(-, 7);
+    let z = stringify!(m!(arg(1))).len() + text!(arg(2));
+    own!();
+}";
+        let rules = "macro_rules! m { ($a:expr, $($t:tt)*) => { $a + rule($($t)*) + $a }; }
+macro_rules! pair { ($a:tt, $b:tt) => { $a $b }; }
+macro_rules! text { ($e:expr) => { ($e, stringify!($e)).0 }; }\n";
+        with_code(&format!("{rules}fn f() {written}\n"), false, |body, _| {
+            let map = &body.map;
+            let show = |range: Option<Range<usize>>| range.map(|range| &written[range]);
+            let args = positions_of(body, "arg");
+            let groups = groups_behind(body, "arg");
+            let first = written.find("arg").unwrap();
+
+            // A token, and its copies: the one in `stringify!` is another one, and is not code.
+            assert_eq!(map.written_start(args[0]), Some(first));
+            assert_eq!(map.written_start(args[1]), Some(first));
+            assert_eq!(*map.copies(args[0]), args[..2]);
+            assert_eq!(map.copies(args[2]).len(), 0);
+            assert_eq!(*map.copies(args[3]), args[3..4]);
+            let (open, close) = (groups[1].start, groups[1].end - 1);
+            let delimiters = map.written_delimiters(open, close);
+            assert_eq!(delimiters, Some((first + 3, first + 5)));
+
+            // What the rules of a macro write, also those of a macro of the body.
+            let rule = positions_of(body, "rule")[0];
+            let of_body = *positions_of(body, "of_body").last().unwrap();
+            for (at, group) in [
+                (rule, groups_behind(body, "rule").pop().unwrap()),
+                (of_body, groups_behind(body, "of_body").pop().unwrap()),
+            ] {
+                assert_eq!(map.written_start(at), None);
+                assert_eq!(map.copies(at).len(), 0);
+                assert_eq!(map.written_delimiters(group.start, group.end - 1), None);
+            }
+
+            // Several tokens: only if they are one after another there as well.
+            let call = args[0]..groups[0].end;
+            assert_eq!(show(map.written_range(&call)), Some("arg(1)"));
+            let two = positions_of(body, "two")[0];
+            let three = positions_of(body, "three")[0];
+            let both = map.written_range(&(two..three + 5));
+            assert_eq!(show(both), Some("two - three"));
+            assert_eq!(map.written_range(&(args[0]..rule)), None);
+            let (minus, seven) = (positions_of(body, "-")[1], positions_of(body, "7")[0]);
+            assert_eq!(show(map.written_range(&(seven..seven + 1))), Some("7"));
+            assert_eq!(map.written_range(&(minus..seven + 1)), None);
+
+            // The whole code of a call is the call.
+            let [value, _] = groups_behind(body, "=").try_into().unwrap();
+            assert_eq!(map.written_range(&value), None);
+            let expected = Some("m!(arg(1), two - three)");
+            assert_eq!(show(map.written_code(&value)), expected);
+            let x = positions_of(body, "x")[0];
+            assert_eq!(show(map.written_up_to(x, value.start)), Some("x = "));
+            assert_eq!(map.written_up_to(x, args[0]), None);
+            // The first `;` is in the rules of `own!`.
+            let statement = positions_of(body, "let")[0]..positions_of(body, ";")[1] + 1;
+            let expected = Some("let x = m!(arg(1), two - three);");
+            assert_eq!(show(map.written_code(&statement)), expected);
+
+            // Before a statement, or before the call that generates it.
+            let block = positions_of(body, "macro_rules")[0];
+            let brace = body.body.block.brace_token.span.open().byte_range().start;
+            assert!(brace < block);
+            let own = map.written_statement(brace, statement.start).unwrap();
+            assert_eq!(own.cfg_of_call, None);
+            assert!(written[own.at..].starts_with("let x"));
+            let called = map.written_statement(brace, of_body).unwrap();
+            assert_eq!(called.cfg_of_call, Some(""));
+            assert!(written[called.at..].starts_with("own!()"));
+            let in_rules = groups_behind(body, "rule").pop().unwrap().start;
+            assert_eq!(map.written_statement(in_rules, of_body), None);
         });
     }
 

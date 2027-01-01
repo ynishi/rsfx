@@ -1014,7 +1014,8 @@ fn an_error_names_the_item_at_its_use_and_the_macro_for_its_code() {
     assert_eq!(output.matches("error[E0101]").count(), 2, "{output}");
     for expected in [
         "main.rsfx:5: function `f` calls function `abs` requiring effect `Ffi`",
-        "main.rsfx:8: function `g` calls macro `t` requiring effect `Clock`",
+        "main.rsfx:8: function `g` calls function `std::time::Instant::now` requiring effect `Clock`",
+        "(in the expansion of `t!`)",
     ] {
         assert!(output.contains(expected), "{expected}\n{output}");
     }

@@ -2,6 +2,42 @@
 //! effect is used, the current state of each indexed effect, whether each linear value was
 //! consumed, and what each call means. The lowering edits the source according to the call
 //! meanings.
+//!
+//! The walk reads the [`ExpandedBody`]: the code of the macros stands in the place of their calls and
+//! is walked like written code. Every position is one of this text.
+//!
+//! ```text
+//! ExpandedBody --> Walk --> diagnostics: the line, the macro and the place of a token
+//!                    |                   (CodeOfFn::location), each place once
+//!                    +----> TextEdits --> Edits of the body as written
+//!                    |                \-> E0107: rsfx cannot write the edit
+//!                    +----> moves: written at once, or the destructuring is recorded (spent)
+//! ```
+//!
+//! ## Names
+//!
+//! A variable and a label have a name and the [`Origin`] of its token, as in `rustc`: what the rules
+//! of a macro bind is not what the code around the call names alike ([`innermost_variable`]).
+//!
+//! ## The calls that stay
+//!
+//! Some calls [stay](crate::domain::expanded_body) in the text with their arguments:
+//!
+//! ```text
+//!                             its arguments              its code
+//! cannot be expanded          all, as written            the rules are searched for effects
+//! which macro is not certain  the same                   the same
+//! is too large                those that its code has,   its code is searched for effects
+//!                             with the same meaning
+//! ```
+//!
+//! An argument that means something else in the code of a call that is too large is searched there
+//! for effects, and does not count where it is written ([`used_args`](crate::domain::used_args)).
+//!
+//! The code of such a call may leave the function or a loop ([`leaving`](crate::domain::leaving)).
+//! The state after it then counts only as long as no other path is certain ([`State::doubts`]):
+//! without knowing what the call does, the walk does not report a linear value that it might
+//! consume.
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -9,7 +45,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::rc::Rc;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use proc_macro2::{Ident, Span, TokenStream, TokenTree};
 use quote::ToTokens;
 use syn::parse::Parser;
@@ -23,12 +59,17 @@ use crate::domain::ast::{
 use crate::domain::body::{Body, parse_body, take_blocks};
 use crate::domain::cfg;
 use crate::domain::code::RsfxCode;
-use crate::domain::generated_items::{CallPosition, CodeText, bang_of};
-use crate::domain::leaving::{MacroExit, macro_exit};
+use crate::domain::edits::{Purpose, Spot, TextEdits, Unwritable, Why};
+use crate::domain::expanded_body::{CodeOfFn, ExpandedBody, SourcePlace, Staying, TextKind};
+use crate::domain::generated_items::{CallPosition, bang_of};
+use crate::domain::leaving::{
+    MacroExit, args_may_leave, expansion_may_leave, macro_exit, rules_may_leave,
+};
 use crate::domain::macro_args::{MacroArgs, macro_args, matches_args, std_macro};
 use crate::domain::macro_code::{
     CodeReader, Context, Environment, Members, Method, NameVisitor, Role, Site as NameSite,
 };
+use crate::domain::macros::Origin;
 use crate::domain::pattern::{field_at, is_irrefutable, is_plain, is_rest};
 use crate::domain::scopes::{LocalItem, Namespace, Resolved, Scopes};
 use crate::domain::spent::{Destructured, Step, Use};
@@ -38,15 +79,15 @@ use crate::domain::symbols::{
     any_of, is_console_macro, names_of, names_of_expr, params_of,
 };
 use crate::domain::types::{
-    self, BodyTypes, Copies, copies, inserted_type_args, is_container, is_inserting, is_iterator,
-    iteration_item,
+    self, BodyTypes, Copies, copies, innermost_variable, inserted_type_args, is_container,
+    is_inserting, is_iterator, iteration_item,
 };
 use crate::domain::used_args::{CallArgs, Counted, OtherNames, start_of_path};
 
-/// Source edits for the generated Rust: each replaces a piece of the body's text. The key is the
-/// range of the piece and the byte the edit refers to (`0`: no byte, as for a capability). The
-/// second traversal of a loop makes the same edit again, which replaces the first. Different edits
-/// at one position are ordered as in the source.
+/// Source edits for the generated Rust: each replaces a piece of the body as it is written. The key
+/// is the range of the piece and the byte the edit refers to (`0`: no byte, as for a capability).
+/// The second traversal of a loop makes the same edit again, which replaces the first. Different
+/// edits at one position are ordered as in the source.
 pub type Edits = BTreeMap<(usize, usize, usize), String>;
 
 pub struct Analysis {
@@ -76,7 +117,11 @@ pub struct Analysis {
 
 pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
     let func = &*placed.func;
-    let body = parse_body(&func.body, func.body_span.line)?;
+    let Some(code) = symbols.expanded_body(placed) else {
+        parse_body(&func.body, func.body_span.line)?;
+        return Err(anyhow!("rsfx cannot read the body of `{}`", func.name));
+    };
+    let body = &code.body;
     let mut available = func.effects.clone();
     for using in body.usings.values() {
         available.insert_mut(symbols.used_as(&using.name), using.is_mut);
@@ -88,7 +133,9 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
         owner: placed.owner.as_deref(),
         owner_type: placed.owner_type(),
         symbols,
-        body: &body,
+        body,
+        code: &code,
+        place: CodeOfFn::new(placed, Rc::clone(&code), TextKind::Body),
         available,
         port_effects: symbols.parameter_effects(placed),
         open: symbols.open_effects(func, &placed.module),
@@ -98,12 +145,16 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
         unrestricted: placed.handles.is_some(),
         in_async: false,
         lowered: placed.lowered,
-        scopes: Scopes::new(symbols, &placed.module, CodeText::of(placed, symbols)),
+        scopes: Scopes::new(symbols, &placed.module, code.text()),
         members: OnceCell::new(),
         counted: Counted::All,
+        others: OtherNames::default(),
         args_of: Vec::new(),
         state: State::start(func),
+        next_doubt: 0,
+        uncounted: BTreeSet::new(),
         loops: Vec::new(),
+        macros: BTreeMap::new(),
         floor: None,
         exits: Vec::new(),
         next_var: 0,
@@ -113,23 +164,27 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
         reported_state_errors: BTreeSet::new(),
         diagnostics: Vec::new(),
         missing: Vec::new(),
-        edits: Edits::new(),
+        edits: TextEdits::default(),
         moves: Edits::new(),
         statements_of: BTreeMap::new(),
         cfgs: BTreeMap::new(),
-        reading: Rc::new(reading_of(placed, symbols)),
-        others: OtherNames::default(),
+        reading: Rc::new(reading_of(placed, &code, symbols)),
         behind_ref: false,
         frames: Vec::new(),
         is_value: placed.nameless,
         inner_fns: Vec::new(),
     };
     walk.function();
+    let (edits, unwritable) = std::mem::take(&mut walk.edits).into_written(&code.map);
+    for one in &unwritable {
+        walk.report_unwritable(one);
+    }
     let covers = |held: &Effect, effect: &Effect| held != effect && walk.covers(held, effect);
-    let diagnostics = merge_missing_effects(walk.diagnostics.clone(), &walk.missing, covers);
+    let diagnostics = walk.diagnostics.iter().map(|(one, _)| one.clone());
+    let diagnostics = merge_missing_effects(diagnostics.collect(), &walk.missing, covers);
     Ok(Analysis {
         diagnostics,
-        edits: walk.edits,
+        edits,
         moves: walk.moves,
     })
 }
@@ -191,22 +246,51 @@ fn merge_missing_effects(
     kept.into_iter().flatten().collect()
 }
 
-/// Returns the types in the body, for expressions the walk cannot type itself: it stops at
-/// containers.
+/// Returns the types in the body as written.
 pub fn read(placed: &Placed<'_>, symbols: &Symbols) -> BodyTypes {
     types::infer_types(placed, symbols, symbols)
 }
 
-/// The same, where a contract knows the parameters of its function as variables.
-fn reading_of(placed: &Placed<'_>, symbols: &Symbols) -> BodyTypes {
-    let mut reading = read(placed, symbols);
-    if let Some(with_args) = &placed.with_args {
-        let with_args = read(with_args, symbols);
+/// The types in the expanded body, for expressions the walk cannot type itself: it stops at
+/// containers. A contract knows the parameters of its function as variables.
+fn reading_of(placed: &Placed<'_>, code: &ExpandedBody, symbols: &Symbols) -> BodyTypes {
+    let mut reading = types::infer_expanded(code, placed, symbols, symbols);
+    if let Some(with_args) = &placed.with_args
+        && let Some(code) = symbols.expanded_body(with_args)
+    {
+        let with_args = types::infer_expanded(&code, with_args, symbols, symbols);
         reading.names = with_args.names;
         reading.bindings = with_args.bindings;
         reading.given = with_args.given;
     }
     reading
+}
+
+/// What a diagnostic has the line of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Line {
+    /// The function, or its parameters.
+    Head,
+    /// The token at this position of the text.
+    Of(usize),
+}
+
+/// The name of a variable or of a label. Only a name of the same origin refers to it
+/// ([`innermost_variable`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct LocalName {
+    text: String,
+    origin: Origin,
+}
+
+impl LocalName {
+    /// A name that no macro generates.
+    fn plain(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            origin: Origin::default(),
+        }
+    }
 }
 
 /// How often an effect was used: at least `min`, at most `max` times (`None`: unbounded).
@@ -283,9 +367,9 @@ enum Holds {
 #[derive(Debug, Clone)]
 struct Var {
     id: usize,
-    name: String,
+    name: LocalName,
     ty: Option<Ty>,
-    line: usize,
+    line: Line,
     holds: Holds,
     /// The linear structs that patterns destructured on some control-flow path to here, where the
     /// generated Rust moves nothing: rustc lets them be used again, so the walk reports that.
@@ -298,12 +382,23 @@ struct State {
     vars: Vec<Var>,
     usage: Usage,
     index: BTreeMap<Effect, String>,
+    /// The calls on the way to here that may have left the function or a loop instead, each with a
+    /// number of its own. Where two paths join, one that has more of them than the other does not
+    /// count ([`Self::is_surer_than`]).
+    doubts: BTreeSet<usize>,
 }
 
 impl State {
+    /// Whether the other path has every doubt of this one, and more: then it may not get to where the
+    /// two join, and this one does, as far as its doubts are those from before the paths parted.
+    fn is_surer_than(&self, other: &BTreeSet<usize>) -> bool {
+        self.doubts.is_subset(other) && self.doubts.len() < other.len()
+    }
+
     fn start(func: &FnDecl) -> Self {
         Self {
             reachable: true,
+            doubts: BTreeSet::new(),
             vars: Vec::new(),
             usage: Usage::new(),
             index: func
@@ -316,7 +411,7 @@ impl State {
 }
 
 struct Loop {
-    label: Option<String>,
+    label: Option<LocalName>,
     is_block: bool,
     base: usize,
     breaks: Vec<State>,
@@ -334,6 +429,8 @@ struct Exit {
     usage: Usage,
     index: BTreeMap<Effect, String>,
     is_error: bool,
+    /// [`State::doubts`]
+    doubts: BTreeSet<usize>,
 }
 
 /// Where the value of an expression is.
@@ -372,7 +469,11 @@ struct Walk<'a> {
     /// The same type, with its home.
     owner_type: Option<Ty>,
     symbols: &'a Symbols,
+    /// The tree of `code`.
     body: &'a Body,
+    code: &'a ExpandedBody,
+    /// `code` with its place in the file.
+    place: CodeOfFn,
     available: EffectSet,
     /// The effects of the ports the function receives as ordinary arguments (it has no `with`).
     port_effects: BTreeSet<Effect>,
@@ -382,7 +483,7 @@ struct Walk<'a> {
     /// holds it, mapped to the capability the closure receives instead.
     withheld: BTreeMap<Effect, Effect>,
     /// The parameters that are closures: they run with the function's capabilities.
-    closure_params: BTreeSet<String>,
+    closure_params: BTreeSet<LocalName>,
     /// The trait that bounds each type parameter.
     bounds: HashMap<String, Ty>,
     /// In a handler: any effect is allowed here.
@@ -395,12 +496,22 @@ struct Walk<'a> {
     scopes: Scopes<'a>,
     /// [`Self::members`], once it was asked for.
     members: OnceCell<Members>,
-    /// Which code counts at the current position: only a part of the arguments of a macro.
+    /// Which code counts at the current place: less than all of it among the arguments of a call that
+    /// is too large.
     counted: Counted,
-    /// The macro calls whose arguments the walk is in, by the position of their `!`.
+    /// What refers to something else in the code of such a call than where it is written.
+    others: OtherNames,
+    /// The calls whose arguments the walk is in, by the position of their `!`.
     args_of: Vec<usize>,
     state: State,
+    /// The number of the next one of [`State::doubts`].
+    next_doubt: usize,
+    /// The effects with a use on a path that does not count because of its [`State::doubts`].
+    uncounted: BTreeSet<Effect>,
     loops: Vec<Loop>,
+    /// How many variables and loops are around each `macro_rules!` of the body, by the position of
+    /// its name. As long as the macro is in scope, they are the first ones.
+    macros: BTreeMap<usize, (usize, usize)>,
     /// Inside a closure: the index of its first variable. `return` and `?` exit only the closure.
     floor: Option<usize>,
     exits: Vec<Exit>,
@@ -414,22 +525,23 @@ struct Walk<'a> {
     /// Inside a closure or an `async` block: the destructured fields of the enclosing variables on
     /// the paths that exit it through `return` or `?`, by their index in [`State::vars`].
     destructured_on_exit: Vec<BTreeSet<Destructured>>,
-    diagnostics: Vec<Diagnostic>,
+    /// Each with the place that it is about.
+    diagnostics: Vec<(Diagnostic, (TextKind, SourcePlace))>,
     missing: Vec<(Diagnostic, Effect)>,
-    edits: Edits,
-    /// See [`Analysis::moves`].
+    /// The edits for capabilities. Their positions are those of the text.
+    edits: TextEdits,
+    /// See [`Analysis::moves`]. Their positions are those of the body as written: a move has edits
+    /// at several places, and is written only if it can be at all of them
+    /// ([`Walk::can_write_moves`]).
     moves: Edits,
-    /// Maps the start of a value to the start of the statement in which it is the first expression
-    /// ([`first_scrutinee`]).
+    /// Maps the start of a value to where the statement in which it is the first expression
+    /// ([`first_scrutinee`]) starts in the body as written, if that has the statement.
     statements_of: BTreeMap<usize, usize>,
-    /// The `#[cfg(..)]`s of each statement that has any, by its start. Code inserted before the
-    /// statement gets the same `#[cfg(..)]`s.
+    /// The `#[cfg(..)]`s of each statement of the body as written that has any, by its start. Code
+    /// inserted before the statement gets the same `#[cfg(..)]`s.
     cfgs: BTreeMap<usize, String>,
-    /// The types in the body. In the arguments of a macro that was expanded, they are those in its
-    /// expansion.
+    /// The types in the body.
     reading: Rc<BodyTypes>,
-    /// What the expansions of the calls so far have of their arguments in another meaning.
-    others: OtherNames,
     /// In a pattern that starts with `&`: nothing is moved.
     behind_ref: bool,
     /// The constructs that enclose the current position, the innermost last.
@@ -501,7 +613,7 @@ struct InnerFn {
     /// The number of scopes around it: those of its body come after them.
     depth: usize,
     /// Its parameters, with their types where these are known.
-    params: Vec<(String, Option<Ty>)>,
+    params: Vec<(LocalName, Option<Ty>)>,
 }
 
 /// What the root name of a place refers to.
@@ -526,8 +638,12 @@ enum Moves {
 #[derive(Debug, Clone, Copy)]
 enum Frame {
     /// The statements of a block: it declares the variables from `base` on, and `statement` is
-    /// where the current statement starts.
-    Block { base: usize, statement: usize },
+    /// where one can be inserted before the current statement in the body as written (`None`:
+    /// nowhere, because the block is from the rules of a macro).
+    Block {
+        base: usize,
+        statement: Option<usize>,
+    },
     /// The names bound by an arm, a condition, a loop's head or a closure's parameters, from
     /// `base` on. `in_body`: the walk is inside the block where they are in scope, no longer
     /// before it. An arm or a closure whose body is not a block has no such block.
@@ -556,10 +672,19 @@ impl Frame {
     }
 }
 
+/// The code that runs where a pattern matched, by its position in the body as written: it gets the
+/// statements that destructure a moved value.
+enum Matched {
+    /// They are inserted here.
+    At(usize),
+    /// It is an expression, and gets a block around it.
+    Expr(Range<usize>),
+}
+
 /// Where the value that an inner pattern moved is held.
 #[derive(Debug, Clone, Copy)]
 enum Home {
-    /// In a variable that is declared before the statement that starts here.
+    /// In a variable that is declared here in the body as written, before a statement.
     Before(usize),
     /// In the binding that received it, in the body or after the condition.
     InBody,
@@ -615,7 +740,8 @@ enum Destructure {
     Kept(Destructured),
 }
 
-/// A struct pattern that receives its value by a move: see [`Walk::classify_destructures`].
+/// A struct pattern that receives its value by a move: see [`Walk::classify_destructures`]. Its
+/// positions are those of the body as written.
 struct Part {
     /// Where it starts: one position, or one in each alternative of an or-pattern.
     at: Vec<usize>,
@@ -660,15 +786,16 @@ impl Walk<'_> {
                 Receiver::Ref => ty.referenced(),
                 _ => ty,
             });
-            self.bind("self", ty, func.span.line);
+            self.bind(LocalName::plain("self"), ty, Line::Head);
         }
         for param in &params.typed {
             let is_closure = is_closure_type(&param.ty, &params.closure_type_params);
             if is_closure && let Pat::Ident(name) = &*param.pat {
-                self.closure_params.insert(name.ident.to_string());
+                let name = LocalName::plain(&name.ident.to_string());
+                self.closure_params.insert(name);
             }
             let ty = self.ty(&param.ty);
-            self.bind_pat_at(&param.pat, Some(&ty), Place::Temp, func.span.line);
+            self.bind_pat_at(&param.pat, Some(&ty), Place::Temp, Line::Head);
         }
         for (param, _) in self
             .open
@@ -682,7 +809,7 @@ impl Walk<'_> {
                     "function `{}` has the type parameter `{param}` in its `with`, but no `#[effect] trait` bounds it",
                     func.name
                 ),
-                func.span.line,
+                Line::Head,
             );
         }
         let body = self.body;
@@ -690,14 +817,13 @@ impl Walk<'_> {
         for using in body.usings.values() {
             let effect = symbols.used_as(&using.name);
             if !symbols.effects.values().any(|e| *e == effect) {
-                let line =
-                    func.body_span.line + func.body[..using.header.start].matches('\n').count();
                 let message = format!(
                     "`using {}` names no `#[effect]` trait or struct",
                     using.name
                 );
-                self.diagnostics
-                    .push(Diagnostic::new(RsfxCode::E0106, message, line).about(About::Name));
+                let (one, place) =
+                    self.located(RsfxCode::E0106, message, Line::Of(using.header.start));
+                self.add((one.about(About::Name), place));
             }
         }
         let used = body.usings.values();
@@ -712,7 +838,7 @@ impl Walk<'_> {
                         "function `{}` takes `{effect}` as a capability, but that struct has type parameters; let it hold a `&dyn` of the trait, or take it as an argument",
                         func.name
                     ),
-                    func.span.line,
+                    Line::Head,
                 );
             }
         }
@@ -735,15 +861,21 @@ impl Walk<'_> {
                     .map(|exit| (used(&exit.usage, effect), exit.is_error))
                     .find(|(count, is_error)| !count.at_most(n) || (!is_error && count.min != n));
                 if let Some((count, _)) = broken {
+                    let uncounted = match self.uncounted.contains(effect) {
+                        true => {
+                            ", not counting its uses on a path with a macro call that may leave the function or a loop"
+                        }
+                        false => "",
+                    };
                     let effect = self.shown(effect);
                     self.report(
                         RsfxCode::E0301,
                         format!(
-                            "function `{}` declares `{effect}[{n}]`, but invokes `{effect}` {}",
+                            "function `{}` declares `{effect}[{n}]`, but invokes `{effect}` {}{uncounted}",
                             func.name,
                             count.describe()
                         ),
-                        func.span.line,
+                        Line::Head,
                     );
                 }
             }
@@ -762,7 +894,7 @@ impl Walk<'_> {
                         "function `{}` must end `{effect}` in state `{to}`, but ended in `{end}`",
                         func.name
                     ),
-                    func.span.line,
+                    Line::Head,
                 );
             }
         }
@@ -770,8 +902,22 @@ impl Walk<'_> {
 
     // ---- source locations ----
 
-    fn line(&self, span: Span) -> usize {
-        self.func.body_span.line + span.start().line - 1
+    fn line(&self, span: Span) -> Line {
+        Line::Of(span.byte_range().start)
+    }
+
+    /// The name at this token of the text.
+    fn name(&self, name: &Ident) -> LocalName {
+        self.name_in(name.span(), name.to_string())
+    }
+
+    /// A name that is in the token of this span, such as in a format string.
+    fn name_in(&self, token: Span, text: String) -> LocalName {
+        let written = self.code.map.written(token.byte_range().start);
+        LocalName {
+            text,
+            origin: written.map(|written| written.origin).unwrap_or_default(),
+        }
     }
 
     /// The name of an effect as this function writes it.
@@ -780,23 +926,104 @@ impl Walk<'_> {
     }
 
     /// Reports an effect that the function uses but lacks, or has only immutably.
-    fn report_missing(&mut self, code: RsfxCode, effect: &Effect, message: String, line: usize) {
-        self.missing
-            .push((Diagnostic::new(code, message.clone(), line), effect.clone()));
-        self.report(code, message, line);
+    fn report_missing(&mut self, code: RsfxCode, effect: &Effect, message: String, line: Line) {
+        let one = self.located(code, message, line);
+        self.missing.push((one.0.clone(), effect.clone()));
+        self.add(one);
     }
 
-    fn report(&mut self, code: RsfxCode, message: String, line: usize) {
-        self.diagnostics.push(Diagnostic::new(code, message, line));
+    fn report(&mut self, code: RsfxCode, message: String, line: Line) {
+        let one = self.located(code, message, line);
+        self.add(one);
     }
 
-    fn edit(&mut self, range: Range<usize>, text: String) {
-        self.edits.insert((range.start, range.end, 0), text);
+    /// A diagnostic with its line, its macro and its place.
+    fn located(
+        &self,
+        code: RsfxCode,
+        message: String,
+        line: Line,
+    ) -> (Diagnostic, (TextKind, SourcePlace)) {
+        let location = match line {
+            Line::Head => self.place.location_in_head(0),
+            Line::Of(at) => self.place.location(at),
+        };
+        let mut one = Diagnostic::new(code, message, location.line);
+        // The macro that generates the whole function is added to all of its diagnostics later.
+        if self.placed.expanded_from.is_none() {
+            one.name_macro(location.macro_name.as_deref());
+        }
+        (one, location.place)
+    }
+
+    /// Adds a diagnostic, unless the same is known for its place: a macro may use an argument
+    /// twice, and several calls lead to the same rules.
+    fn add(&mut self, one: (Diagnostic, (TextKind, SourcePlace))) {
+        if !self.diagnostics.contains(&one) {
+            self.diagnostics.push(one);
+        }
+    }
+
+    /// Reports an edit that the generated Rust needs and rsfx cannot write.
+    fn report_unwritable(&mut self, one: &Unwritable) {
+        let does = match &one.purpose {
+            Purpose::Pass { effect, callee } => {
+                format!("passes the capability `{effect}` to `{callee}`")
+            }
+            Purpose::Use { effect } => format!("uses the capability `{effect}`"),
+        };
+        let why = match (one.why, &one.purpose) {
+            (Why::InRules, Purpose::Pass { .. }) => {
+                "in the code of a macro, where rsfx cannot write it; write the call outside of the macro"
+            }
+            (Why::InRules, Purpose::Use { .. }) => {
+                "in the code of a macro, where rsfx cannot write it; write this code outside of the macro"
+            }
+            (Why::CopiesDiffer, _) => {
+                "in an argument that a macro uses more than once, and not each use needs it; bind the value with `let` first"
+            }
+        };
+        let message = format!("function `{}` {does} {why}", self.func.name);
+        self.report(RsfxCode::E0107, message, Line::Of(one.at));
+    }
+
+    /// Makes an edit that passes `effect` to `callee` (`None`: that uses it in another way). If it
+    /// cannot be written, that is reported, unless [`Self::require`] reports that the function lacks
+    /// the effect. It does not for a handler that rsfx does not lower: that may use any effect, but
+    /// has no capability to pass.
+    fn edit(&mut self, spot: Spot, text: String, effect: &Effect, callee: Option<&str>) {
+        let is_checked = self.lowered || !self.unrestricted;
+        let is_reported = is_checked && self.held(effect).is_none();
+        let effect = self.shown(effect);
+        let purpose = match callee {
+            Some(callee) => Purpose::Pass {
+                effect,
+                callee: callee.to_string(),
+            },
+            None => Purpose::Use { effect },
+        };
+        self.edits
+            .add(spot, text, (!is_reported).then_some(purpose));
+    }
+
+    /// Whether the move of a value into patterns can be written: the keyword (`let`, `match`), the
+    /// patterns and the value are in the body as written, and the keyword and the patterns are in the
+    /// code once. The edits at the other places of the move have to be possible as well.
+    fn can_write_moves(&self, keyword: Span, pats: &[&Pat], value: &Expr) -> bool {
+        let map = &self.code.map;
+        let is_once = |at: Span| map.copies(at.byte_range().start).len() == 1;
+        let is_written = |at: Span| map.written_range(&at.byte_range()).is_some();
+        is_once(keyword)
+            && is_written(value.span())
+            && pats
+                .iter()
+                .all(|pat| is_written(pat.span()) && is_once(pat.span()))
     }
 
     /// An irrefutable `pat` destructures the value of `expr`: moves the value out, if it is a
-    /// linear struct in a place that Rust can move out of. Returns whether it moved it.
-    fn move_out(&mut self, pats: &[&Pat], expr: &Expr, ty: Option<&Ty>) -> bool {
+    /// linear struct in a place that Rust can move out of. `keyword` is that of the construct. Returns
+    /// whether it moved it.
+    fn move_out(&mut self, keyword: Span, pats: &[&Pat], expr: &Expr, ty: Option<&Ty>) -> bool {
         let read = self.reading.expr(expr.span());
         let read = read.filter(|_| ty.is_none_or(|ty| !ty.by_ref));
         let ty = self.or_linear(ty.cloned(), read);
@@ -810,12 +1037,16 @@ impl Walk<'_> {
         if !is_struct
             || self.can_move_from(expr) == Moves::Refused
             || !pats.iter().any(|pat| self.destructures(pat))
+            || !self.can_write_moves(keyword, pats, expr)
         {
             return false;
         }
-        let at = expr.span().byte_range();
+        let shown = expr.span().byte_range();
+        let Some(at) = self.code.map.written_range(&shown) else {
+            return false;
+        };
         let value = &self.func.body[at.clone()];
-        let (held, taken) = match self.statements_of.get(&at.start) {
+        let (held, taken) = match self.statements_of.get(&shown.start) {
             Some(&start) => {
                 let is_mut = pats.iter().any(|pat| binds_ref_mut(pat));
                 let word = if is_mut { "mut " } else { "" };
@@ -837,8 +1068,9 @@ impl Walk<'_> {
     /// Returns how to handle each outermost linear struct that `pat` destructures from the value
     /// of `expr`, on the control-flow path where `pat` matches and on no other. Each pattern
     /// receives its value by a move, except in these cases: there is no place to write the move
-    /// (`can_write`, the condition of a `while`, the guard of an arm), Rust would reject it or
-    /// rsfx does not know that it would not, or [`Self::part`] returns `None`. Then the location
+    /// (`can_write`, [`Self::can_write_moves`], the condition of a `while`, the guard of an arm),
+    /// Rust would reject it or rsfx does not know that it would not, or [`Self::part`] returns
+    /// `None`. Then the location
     /// of the struct is recorded. For a struct that only contains linear structs, the locations of
     /// those that the pattern destructures in it are recorded. Empty if `pat` destructures no
     /// linear struct, or if the value may be behind a reference.
@@ -861,7 +1093,7 @@ impl Walk<'_> {
         }
         let used = guard.map(names_used).unwrap_or_default();
         let by = pat.span().byte_range().start;
-        let line = self.line(pat.span());
+        let line = self.place.location(by).line;
         let mut all = Vec::new();
         for one in self.outermost(pat, ty, Linear::Held) {
             let part = if can_move && one.can_move {
@@ -1151,7 +1383,9 @@ impl Walk<'_> {
     /// [`Home::Stays`].
     fn part(&self, sites: &[Site<'_>], used: &BTreeSet<String>, expr: &Expr) -> Option<Part> {
         let first = sites.first()?;
-        let number = first.pat.span().byte_range().start;
+        let written_start =
+            |pat: &Pat| (self.code.map).written_start(pat.span().byte_range().start);
+        let number = written_start(first.pat)?;
         let mut bound = Vec::new();
         for site in sites {
             self.bindings(site.pat, None, &mut bound);
@@ -1182,7 +1416,8 @@ impl Walk<'_> {
         let blanks = if in_guard {
             Vec::new()
         } else {
-            bound.iter().map(|one| self.blank(one)).collect()
+            let blanks = bound.iter().map(|one| self.blank(one));
+            blanks.collect::<Option<Vec<_>>>()?
         };
         let (pattern, can_fail) = if in_guard || bound.is_empty() {
             (None, false)
@@ -1193,8 +1428,8 @@ impl Walk<'_> {
         Some(Part {
             at: sites
                 .iter()
-                .map(|site| site.pat.span().byte_range().start)
-                .collect(),
+                .map(|site| written_start(site.pat))
+                .collect::<Option<Vec<_>>>()?,
             number,
             blanks,
             pattern,
@@ -1583,18 +1818,23 @@ impl Walk<'_> {
         }
     }
 
-    /// The edit that removes a binding from a pattern.
-    fn blank(&self, binding: &Binding<'_>) -> (Range<usize>, String) {
+    /// The edit that removes a binding from a pattern of the body as written (`None`: it is not as
+    /// written).
+    fn blank(&self, binding: &Binding<'_>) -> Option<(Range<usize>, String)> {
+        let map = &self.code.map;
         let name = binding.name.span().byte_range();
-        let (end, text) = match (&binding.name.subpat, &binding.field) {
+        let (range, text) = match (&binding.name.subpat, &binding.field) {
             // `name @ sub` is `sub`.
-            (Some((_, inner)), _) => (inner.span().byte_range().start, String::new()),
-            (None, Some(field)) => (name.end, format!("{field}: _")),
-            (None, None) => (name.end, "_".to_string()),
+            (Some((_, inner)), _) => {
+                let inner = inner.span().byte_range().start;
+                (map.written_up_to(name.start, inner)?, String::new())
+            }
+            (None, Some(field)) => (map.written_range(&name)?, format!("{field}: _")),
+            (None, None) => (map.written_range(&name)?, "_".to_string()),
         };
         // An edit neither adds nor removes lines.
-        let lines = "\n".repeat(self.func.body[name.start..end].matches('\n').count());
-        (name.start..end, text + &lines)
+        let lines = "\n".repeat(self.func.body[range.clone()].matches('\n').count());
+        Some((range, text + &lines))
     }
 
     /// Whether Rust allows moving a value out of the place `expr`. It does not allow a move out of
@@ -1604,8 +1844,8 @@ impl Walk<'_> {
     fn can_move_from(&self, expr: &Expr) -> Moves {
         match expr {
             Expr::Path(path) => {
-                let name = path.path.get_ident().map(ToString::to_string);
-                match name.and_then(|name| self.root(&name)) {
+                let name = path.path.get_ident();
+                match name.and_then(|name| self.root(name)) {
                     None => return Moves::Refused,
                     Some(Root::Var(var)) if self.is_guarded(var) => return Moves::Refused,
                     Some(_) => {}
@@ -1674,24 +1914,57 @@ impl Walk<'_> {
     }
 
     /// What a name refers to at the current position (`None`: no variable or parameter).
-    fn root(&self, name: &str) -> Option<Root<'_>> {
-        // An item of a block entered since the variable was bound shadows it.
-        let var = self.var(name);
-        let var = var.filter(|var| !self.scopes.hides_variable(name, *var));
-        let Some(inner) = self.inner_fns.last() else {
-            return var.map(Root::Var);
+    fn root(&self, name: &Ident) -> Option<Root<'_>> {
+        self.root_of(&self.name(name))
+    }
+
+    fn root_of(&self, name: &LocalName) -> Option<Root<'_>> {
+        let inner = self.inner_fns.last();
+        // The parameters of the innermost function come before its variables.
+        let (base, params) = inner.map_or((0, &[][..]), |inner| (inner.base, &inner.params[..]));
+        let is_it = |at: usize, origin: &Origin| {
+            let one = match at.checked_sub(params.len()) {
+                None => &params[at].0,
+                Some(at) => &self.state.vars[base + at].name,
+            };
+            one.text == name.text && one.origin == *origin
         };
-        if let Some(var) = var.filter(|var| *var >= inner.base) {
-            return Some(Root::Var(var));
+        let around = |number| {
+            let (names, _) = self.macros.get(&self.code.map.defined_at(number)?)?;
+            Some(*names)
+        };
+        let at = innermost_variable(self.names_in_scope(), &name.origin, is_it, around)?;
+        // An item of a block entered since the variable was bound shadows it.
+        match (at.checked_sub(params.len()), inner) {
+            (Some(at), _) => {
+                let var = base + at;
+                (!self.scopes.hides_variable(&name.text, var)).then_some(Root::Var(var))
+            }
+            (None, Some(inner)) => {
+                let ty = params[at].1.as_ref();
+                let is_hidden = self.scopes.hides_since(&name.text, inner.depth);
+                (!is_hidden).then_some(Root::Param(inner, ty))
+            }
+            (None, None) => None,
         }
-        let (_, ty) = inner.params.iter().rev().find(|(one, _)| one == name)?;
-        (!self.scopes.hides_since(name, inner.depth)).then_some(Root::Param(inner, ty.as_ref()))
+    }
+
+    /// The number of variables that the current position sees, with the parameters of a function in
+    /// the body.
+    fn names_in_scope(&self) -> usize {
+        let inner = self.inner_fns.last();
+        let (base, params) = inner.map_or((0, 0), |inner| (inner.base, inner.params.len()));
+        params + self.state.vars.len().saturating_sub(base)
     }
 
     /// The variable a name refers to at the current position (`None`: no variable, as for a
     /// parameter of a function in the body).
-    fn var_at(&self, name: &str) -> Option<usize> {
-        match self.root(name) {
+    fn var_at(&self, name: &Ident) -> Option<usize> {
+        self.var_of(&self.name(name))
+    }
+
+    fn var_of(&self, name: &LocalName) -> Option<usize> {
+        match self.root_of(name) {
             Some(Root::Var(var)) => Some(var),
             Some(Root::Param(..)) | None => None,
         }
@@ -1713,7 +1986,7 @@ impl Walk<'_> {
     fn place_path(&self, expr: &Expr) -> Option<(usize, Vec<String>)> {
         match expr {
             Expr::Path(path) => {
-                let var = self.var_at(&path.path.get_ident()?.to_string())?;
+                let var = self.var_at(path.path.get_ident()?)?;
                 Some((var, Vec::new()))
             }
             Expr::Paren(inner) => self.place_path(&inner.expr),
@@ -1776,7 +2049,7 @@ impl Walk<'_> {
             };
             let message = format!(
                 "linear value `{}` in function `{}` is used again{round}, but the pattern on line {destructured_on} destructured it",
-                self.state.vars[var].name, self.func.name
+                self.state.vars[var].name.text, self.func.name
             );
             self.report(RsfxCode::E0206, message, self.line(at));
         }
@@ -1792,7 +2065,7 @@ impl Walk<'_> {
         let given: Vec<String> = args
             .iter()
             .filter_map(|arg| match arg {
-                Expr::Assign(named) => root_name(&named.left),
+                Expr::Assign(named) => root_name(&named.left).map(ToString::to_string),
                 _ => None,
             })
             .collect();
@@ -1800,7 +2073,7 @@ impl Walk<'_> {
             if given.contains(&shown) {
                 continue;
             }
-            if let Some(var) = self.var_at(&shown) {
+            if let Some(var) = self.var_of(&self.name_in(format.span(), shown)) {
                 let at = format.span();
                 self.record_use_of_var(var, &[], &Use::Whole, at, at.byte_range().start);
             }
@@ -1841,14 +2114,13 @@ impl Walk<'_> {
     fn type_in_place(&self, expr: &Expr) -> Option<Ty> {
         let told = match expr {
             Expr::Paren(inner) => return self.type_in_place(&inner.expr),
-            Expr::Path(path) => {
-                path.path
-                    .get_ident()
-                    .and_then(|name| match self.root(&name.to_string())? {
-                        Root::Var(idx) => self.state.vars[idx].ty.clone(),
-                        Root::Param(_, ty) => ty.cloned(),
-                    })
-            }
+            Expr::Path(path) => path
+                .path
+                .get_ident()
+                .and_then(|name| match self.root(name)? {
+                    Root::Var(idx) => self.state.vars[idx].ty.clone(),
+                    Root::Param(_, ty) => ty.cloned(),
+                }),
             Expr::Field(field) => self.type_in_place(&field.base).and_then(|mut base| {
                 while base.name == "Box"
                     && let Some(inner) = base.args.first()
@@ -1880,7 +2152,7 @@ impl Walk<'_> {
     /// difference cannot be observed.
     fn home_of(&self, expr: &Expr, sites: &[Site<'_>]) -> Home {
         // Where that variable lives. A parameter of the function has no scope but its body.
-        let scope = match root_name(expr).and_then(|name| self.root(&name)) {
+        let scope = match root_name(expr).and_then(|name| self.root(name)) {
             Some(Root::Var(var)) => self
                 .frames
                 .iter()
@@ -1904,7 +2176,10 @@ impl Walk<'_> {
         });
         let around = self.frames.get(from);
         let home = match block {
-            Some(statement) if !matches!(around, Some(Frame::Bare)) => Home::Before(statement),
+            Some(statement) if !matches!(around, Some(Frame::Bare)) => match statement {
+                Some(statement) => Home::Before(statement),
+                None => return Home::Stays,
+            },
             _ => Home::InBody,
         };
         let is_as_long = beyond.is_none()
@@ -1978,8 +2253,26 @@ impl Walk<'_> {
         all.collect()
     }
 
+    /// Where a statement can be inserted at the start of a block, in the body as written.
+    fn written_start_of(&self, block: &syn::Block) -> Option<usize> {
+        let brace = block.brace_token.span.open().byte_range().start;
+        let map = &self.code.map;
+        map.written_block_start(brace, start_of(block))
+    }
+
+    /// The code that runs where the pattern of an arm with this body matched.
+    fn matched_in_arm(&self, body: &Expr) -> Option<Matched> {
+        match body {
+            Expr::Block(inner) => self.written_start_of(&inner.block).map(Matched::At),
+            _ => {
+                let written = self.code.map.written_code(&body.span().byte_range());
+                written.map(Matched::Expr)
+            }
+        }
+    }
+
     /// Edits for the parts of an arm's pattern, where `body` is the arm's body.
-    fn destructure_in_arm(&mut self, parts: &[Part], body: &Expr) {
+    fn destructure_in_arm(&mut self, parts: &[Part], body: &Matched) {
         let Some(number) = parts.first().map(|part| part.number) else {
             return;
         };
@@ -1989,12 +2282,10 @@ impl Walk<'_> {
             return;
         }
         match body {
-            Expr::Block(inner) => {
-                let at = start_of(&inner.block);
-                self.moves.insert((at, at, number), text);
+            Matched::At(at) => {
+                self.moves.insert((*at, *at, number), text);
             }
-            _ => {
-                let at = body.span().byte_range();
+            Matched::Expr(at) => {
                 self.moves
                     .insert((at.start, at.start, number), format!("{{ {text}"));
                 self.moves
@@ -2003,17 +2294,17 @@ impl Walk<'_> {
         }
     }
 
-    /// Edits for the parts of the pattern of a condition (`let P = scrutinee`).
-    fn destructure_in_condition(&mut self, parts: &[Part], scrutinee: &Expr, then: Then<'_>) {
+    /// Edits for the parts of the pattern of a condition (`let P = scrutinee`). More conditions may
+    /// follow: then `then` is the end of this one, and else the start of the code that runs.
+    fn destructure_in_condition(&mut self, parts: &[Part], then: usize, has_more: bool) {
         let Some(number) = parts.first().map(|part| part.number) else {
             return;
         };
         self.receive(parts);
-        if !then.more {
+        if !has_more {
             let text = self.at_start(parts);
             if !text.is_empty() {
-                let at = start_of(then.body);
-                self.moves.insert((at, at, number), text);
+                self.moves.insert((then, then, number), text);
             }
             return;
         }
@@ -2033,20 +2324,18 @@ impl Walk<'_> {
                 behind.push_str(&format!(" && let {pattern} = {from}"));
             }
         }
-        let at = scrutinee.span().byte_range().end;
-        self.moves.insert((at, at, number), behind);
+        self.moves.insert((then, then, number), behind);
     }
 
-    /// Edits for the parts of the pattern of a `let`.
-    fn destructure_in_let(&mut self, parts: &[Part], local: &syn::Local) {
+    /// Edits for the parts of the pattern of a `let`, which ends at `at` in the body as written.
+    fn destructure_in_let(&mut self, parts: &[Part], local: &syn::Local, at: usize) {
         self.receive(parts);
-        let own = local.span().byte_range().start;
-        let at = local.semi_token.span().byte_range().end;
+        let own = self.code.map.written_start(local.span().byte_range().start);
         for part in parts {
             let number = part.number;
             let home = match part.home {
                 // The binding that receives it is already a variable of that block.
-                Home::Before(statement) if statement == own => Home::InBody,
+                Home::Before(statement) if Some(statement) == own => Home::InBody,
                 home => home,
             };
             let text = self.destructuring(part, home);
@@ -2139,7 +2428,7 @@ impl Walk<'_> {
         }
     }
 
-    fn bind(&mut self, name: &str, ty: Option<Ty>, line: usize) {
+    fn bind(&mut self, name: LocalName, ty: Option<Ty>, line: Line) {
         let holds = if self.is_linear(ty.as_ref()) {
             Holds::Linear
         } else {
@@ -2147,19 +2436,13 @@ impl Walk<'_> {
         };
         self.state.vars.push(Var {
             id: self.next_var,
-            name: name.to_string(),
+            name,
             ty,
             line,
             holds,
             destructured: BTreeSet::new(),
         });
         self.next_var += 1;
-    }
-
-    /// The last variable of a name, including one that a function in the body does not see.
-    /// Only [`Self::root`] calls this, and decides what the name refers to.
-    fn var(&self, name: &str) -> Option<usize> {
-        self.state.vars.iter().rposition(|var| var.name == name)
     }
 
     fn take(&mut self, place: Place) {
@@ -2169,7 +2452,7 @@ impl Walk<'_> {
     }
 
     /// A value that nothing moves.
-    fn discard(&mut self, ty: Option<&Ty>, line: usize) {
+    fn discard(&mut self, ty: Option<&Ty>, line: Line) {
         if self.state.reachable
             && self.is_linear(ty)
             && let Some(ty) = ty
@@ -2186,7 +2469,7 @@ impl Walk<'_> {
     }
 
     /// The value at `place` was only borrowed.
-    fn discard_temporary(&mut self, ty: Option<&Ty>, place: Place, line: usize) {
+    fn discard_temporary(&mut self, ty: Option<&Ty>, place: Place, line: Line) {
         if matches!(place, Place::Temp) {
             self.discard(ty, line);
         }
@@ -2197,7 +2480,7 @@ impl Walk<'_> {
             return;
         }
         let ty = var.ty.as_ref().map(Ty::to_string).unwrap_or_default();
-        let message = if var.name == REST {
+        let message = if var.name.text == REST {
             format!(
                 "function `{}` may exit a `for` over linear values (`{ty}`) before it consumes all of them; the rest is dropped",
                 self.func.name
@@ -2205,7 +2488,7 @@ impl Walk<'_> {
         } else {
             format!(
                 "linear value `{}: {ty}` in function `{}` {how}",
-                var.name, self.func.name
+                var.name.text, self.func.name
             )
         };
         self.report(RsfxCode::E0201, message, var.line);
@@ -2275,13 +2558,14 @@ impl Walk<'_> {
                 usage: self.state.usage.clone(),
                 index: self.state.index.clone(),
                 is_error,
+                doubts: self.state.doubts.clone(),
             });
         }
     }
 
     // ---- effects ----
 
-    fn require(&mut self, effect: &Effect, needs_mut: bool, kind: &str, callee: &str, line: usize) {
+    fn require(&mut self, effect: &Effect, needs_mut: bool, kind: &str, callee: &str, line: Line) {
         let needs_param = self.lowered && matches!(kind, OPERATION | LOAN | GIVEN);
         if self.unrestricted && !needs_param {
             return;
@@ -2499,7 +2783,7 @@ impl Walk<'_> {
     }
 
     /// A port passed on as a value: the receiver may use it, so this function needs its effect.
-    fn pass_port(&mut self, ty: Option<&Ty>, line: usize) {
+    fn pass_port(&mut self, ty: Option<&Ty>, line: Line) {
         let ports = ty.map_or_else(Vec::new, |ty| self.symbols.ports(ty));
         for effect in ports {
             if !self.is_port_argument(&effect) {
@@ -2522,7 +2806,8 @@ impl Walk<'_> {
         // The borrower may use it any number of times.
         self.use_effect(&effect, Count { min: 0, max: None });
         let at = loan.and_token.span().byte_range().start..path.span().byte_range().end;
-        self.edit(at, format!("{borrow}*{}", self.capability(&effect)));
+        let text = format!("{borrow}*{}", self.capability(&effect));
+        self.edit(Spot::tokens(at), text, &effect, None);
         Some(Ty::named(&name).referenced())
     }
 
@@ -2543,18 +2828,18 @@ impl Walk<'_> {
             self.line(unary.span()),
         );
         self.use_effect(&effect, Count { min: 0, max: None });
-        self.edit(
-            unary.span().byte_range(),
-            format!("*{}", self.capability(&effect)),
-        );
+        let text = format!("*{}", self.capability(&effect));
+        self.edit(Spot::tokens(unary.span().byte_range()), text, &effect, None);
         Some(Ty::named(&name))
     }
 
     /// The effect that a path in value position names.
     fn capability_named(&self, path: &syn::ExprPath) -> Option<(String, Effect)> {
         let names = names_of_expr(path);
+        let is_variable = |name: &Ident| self.root(name).is_some();
         if names.len() == 1
-            && (self.root(&names[0]).is_some() || self.scopes.value(&names).local.is_some())
+            && (path.path.get_ident().is_some_and(is_variable)
+                || self.scopes.value(&names).local.is_some())
         {
             return None;
         }
@@ -2588,7 +2873,7 @@ impl Walk<'_> {
         effect: &Effect,
         step: &StateTransition,
         callee: &str,
-        line: usize,
+        line: Line,
     ) {
         let Some(current) = self.state.index.get(effect).cloned() else {
             return;
@@ -2612,7 +2897,7 @@ impl Walk<'_> {
     }
 
     /// Reports E0302, once per effect. The state of the indexed effect is unknown from here on.
-    fn report_state_error(&mut self, effect: &Effect, message: String, line: usize) {
+    fn report_state_error(&mut self, effect: &Effect, message: String, line: Line) {
         self.state.index.remove(effect);
         if self.reported_state_errors.insert(effect.clone()) {
             self.report(
@@ -2624,26 +2909,26 @@ impl Walk<'_> {
     }
 
     /// A call to a function of the program: the effects it requires, and the capabilities it is
-    /// passed.
+    /// passed. `line` is that of the name of the function.
     fn call_known(
         &mut self,
         sig: &FnSig,
         callee: &str,
+        line: Line,
         paren: syn::token::Paren,
         has_args: ArgsEnd,
     ) {
-        let line = self.line(paren.span.open());
         match self.as_called(sig) {
             Ok((sig, given)) => {
                 self.require_all(&sig.effects, &sig, callee, line);
-                self.pass_capabilities(&given, paren, has_args);
+                self.pass_capabilities(&given, callee, line, paren, has_args);
             }
             Err(message) => self.report(RsfxCode::E0111, message, line),
         }
     }
 
     /// Requires each effect of a call, counts its use and applies its state transition.
-    fn require_all(&mut self, effects: &EffectSet, sig: &FnSig, callee: &str, line: usize) {
+    fn require_all(&mut self, effects: &EffectSet, sig: &FnSig, callee: &str, line: Line) {
         for spec in effects.specs() {
             let is_given = sig.given.contains(&spec.effect)
                 && self.symbols.is_capability(&spec.effect, &self.open);
@@ -2671,13 +2956,18 @@ impl Walk<'_> {
     fn pass_capabilities(
         &mut self,
         capabilities: &[CapabilityArg],
+        callee: &str,
+        line: Line,
         paren: syn::token::Paren,
         args: ArgsEnd,
     ) {
-        if capabilities.is_empty() {
+        // One that the function lacks is the one to report.
+        let lacks = |one: &&CapabilityArg| self.held(&one.effect).is_none();
+        let lacking = capabilities.iter().find(lacks);
+        let Some(effect) = lacking.or(capabilities.first()).map(|one| &one.effect) else {
             return;
-        }
-        self.check_shared_providers(capabilities, self.line(paren.span.open()));
+        };
+        self.check_shared_providers(capabilities, line);
         let given: Vec<String> = capabilities
             .iter()
             .map(|given| {
@@ -2694,13 +2984,17 @@ impl Walk<'_> {
         } else {
             ""
         };
-        let close = paren.span.close().byte_range().start;
-        self.edit(close..close, format!("{comma}{}", given.join(", ")));
+        let end = Spot::EndOf {
+            open: paren.span.open().byte_range().start,
+            close: paren.span.close().byte_range().start,
+        };
+        let text = format!("{comma}{}", given.join(", "));
+        self.edit(end, text, effect, Some(callee));
     }
 
     /// Two capabilities of one call may come from one provider that covers both, unless one of
     /// them is `mut`.
-    fn check_shared_providers(&mut self, capabilities: &[CapabilityArg], line: usize) {
+    fn check_shared_providers(&mut self, capabilities: &[CapabilityArg], line: Line) {
         let mut from: BTreeMap<Effect, (Effect, bool)> = BTreeMap::new();
         for CapabilityArg { effect, is_mut, .. } in capabilities {
             let Some(held) = self.held(effect) else {
@@ -2726,7 +3020,7 @@ impl Walk<'_> {
         }
     }
 
-    fn call_std(&mut self, effect: &Effect, callee: &str, line: usize) {
+    fn call_std(&mut self, effect: &Effect, callee: &str, line: Line) {
         self.require(effect, false, "function", callee, line);
         self.use_effect(
             effect,
@@ -2737,7 +3031,7 @@ impl Walk<'_> {
         );
     }
 
-    fn use_static(&mut self, name: &str, line: usize) {
+    fn use_static(&mut self, name: &str, line: Line) {
         let effect = static_effect();
         self.require(&effect, false, STATIC, name, line);
         self.use_effect(
@@ -2757,7 +3051,7 @@ impl Walk<'_> {
         ty: Option<&Ty>,
         method: &str,
         callee: &str,
-        line: usize,
+        line: Line,
     ) {
         let ty = ty.filter(|ty| ty.is_known()).cloned();
         let ty = ty.or_else(|| self.reading.expr(value.span()).cloned());
@@ -2774,7 +3068,7 @@ impl Walk<'_> {
         args: &Punctuated<Expr, syn::Token![,]>,
         given: &[Option<Ty>],
         callee: &str,
-        line: usize,
+        line: Line,
     ) {
         for (arg, ty) in args.iter().zip(given) {
             let ty = ty
@@ -2789,7 +3083,7 @@ impl Walk<'_> {
         }
     }
 
-    fn ambiguous(&mut self, callee: &str, line: usize) {
+    fn ambiguous(&mut self, callee: &str, line: Line) {
         self.report(
             RsfxCode::E0105,
             format!(
@@ -2802,14 +3096,32 @@ impl Walk<'_> {
 
     // ---- joining control-flow paths ----
 
-    fn join(&mut self, a: State, b: State, line: usize) -> State {
+    /// Records the effects that a path which does not count uses in another way than `counted`, the
+    /// uses that do.
+    fn leave_uncounted(&mut self, path: &Usage, counted: &Usage) {
+        let effects = path.keys().chain(counted.keys());
+        let others = effects.filter(|effect| used(path, effect) != used(counted, effect));
+        self.uncounted.extend(others.cloned());
+    }
+
+    fn join(&mut self, a: State, b: State, line: Line) -> State {
         if !a.reachable {
             return b;
         }
         if !b.reachable {
             return a;
         }
+        // The other one may have left before it gets here.
+        if b.is_surer_than(&a.doubts) {
+            self.leave_uncounted(&a.usage, &b.usage);
+            return b;
+        }
+        if a.is_surer_than(&b.doubts) {
+            self.leave_uncounted(&b.usage, &a.usage);
+            return a;
+        }
         let mut joined = a;
+        joined.doubts.extend(&b.doubts);
         for (var, other) in joined.vars.iter_mut().zip(&b.vars) {
             let held_nothing = var.holds == Holds::Nothing;
             if var.holds != other.holds {
@@ -2849,7 +3161,7 @@ impl Walk<'_> {
         joined
     }
 
-    fn join_all(&mut self, states: Vec<State>, line: usize) {
+    fn join_all(&mut self, states: Vec<State>, line: Line) {
         let mut states = states.into_iter();
         match states.next() {
             Some(first) => {
@@ -2882,22 +3194,35 @@ impl Walk<'_> {
         // The braces around the value of a `const` or a `static` are not in the text.
         self.frames.push(match std::mem::take(&mut self.is_value) {
             true => Frame::Bare,
-            false => Frame::Block { base, statement: 0 },
+            false => Frame::Block {
+                base,
+                statement: None,
+            },
         });
+        let code = self.code;
+        let brace = block.brace_token.span.open().byte_range().start;
         let mut value = None;
         let mut yielded = false;
         for (idx, stmt) in block.stmts.iter().enumerate() {
             let start = stmt.span().byte_range().start;
+            let written = code.map.written_statement(brace, start);
             if let Some(Frame::Block { statement, .. }) = self.frames.last_mut() {
-                *statement = start;
+                *statement = written.map(|written| written.at);
             }
-            let cfg = cfg::text_of(&cfg::attrs_of(stmt));
-            if !cfg.is_empty() {
-                self.cfgs.insert(start, cfg);
-            }
-            if let Some(value) = first_scrutinee(stmt) {
-                self.statements_of
-                    .insert(value.span().byte_range().start, start);
+            if let Some(written) = written {
+                let cfg = match written.cfg_of_call {
+                    Some(cfg) => cfg.to_string(),
+                    None => cfg::text_of(&cfg::attrs_of(stmt)),
+                };
+                if !cfg.is_empty() {
+                    self.cfgs.insert(written.at, cfg);
+                }
+                if written.cfg_of_call.is_none()
+                    && let Some(value) = first_scrutinee(stmt)
+                {
+                    self.statements_of
+                        .insert(value.span().byte_range().start, written.at);
+                }
             }
             let is_last = idx + 1 == block.stmts.len();
             match stmt {
@@ -2926,8 +3251,8 @@ impl Walk<'_> {
     }
 
     /// An item in a body: its code is checked with the function's, and may use no effect unless it
-    /// is in a handler. The same applies to the code of a macro call in the place of an item or of
-    /// a member.
+    /// is in a handler. The same applies to the code of a macro call in the place of an item or of a
+    /// member.
     fn inner_item(&mut self, item: &syn::Item) {
         let mut blocks = Vec::new();
         let mut values = Vec::new();
@@ -2937,10 +3262,14 @@ impl Walk<'_> {
             syn::Item::Fn(item) => blocks.push((&item.sig, &*item.block, None)),
             syn::Item::Const(item) => values.push(&*item.expr),
             syn::Item::Static(item) => values.push(&*item.expr),
-            // The rules of a `macro_rules!` are read where it is called.
-            syn::Item::Macro(item) if item.ident.is_none() => {
-                calls.push((&item.mac, CallPosition::Module));
-            }
+            syn::Item::Macro(item) => match &item.ident {
+                // The rules of a `macro_rules!` are read where it is called.
+                Some(name) => {
+                    let around = (self.names_in_scope(), self.loops.len());
+                    self.macros.insert(name.span().byte_range().start, around);
+                }
+                None => calls.push((&item.mac, CallPosition::Module)),
+            },
             syn::Item::ForeignMod(block) => {
                 for item in &block.items {
                     if let syn::ForeignItem::Macro(item) = item {
@@ -2993,6 +3322,8 @@ impl Walk<'_> {
         self.unrestricted |= handler;
         let was_lowered = self.lowered;
         self.lowered &= !handler;
+        // No macro that is defined around the item names a variable in it.
+        let macros = std::mem::take(&mut self.macros);
         self.walk_detached(|walk| {
             for (sig, block, owner) in blocks {
                 let inner = InnerFn {
@@ -3027,6 +3358,7 @@ impl Walk<'_> {
                 walk.inner_fns.pop();
             }
         });
+        self.macros.extend(macros);
         self.unrestricted = was_unrestricted;
         self.lowered = was_lowered;
     }
@@ -3037,7 +3369,7 @@ impl Walk<'_> {
         &self,
         sig: &syn::Signature,
         owner: Option<&syn::Type>,
-    ) -> Vec<(String, Option<Ty>)> {
+    ) -> Vec<(LocalName, Option<Ty>)> {
         let owner = owner.map(|ty| self.ty(ty).name);
         let written = |ty: &syn::Type| {
             let ty = match &owner {
@@ -3049,13 +3381,16 @@ impl Walk<'_> {
         let mut all = Vec::new();
         for input in &sig.inputs {
             match input {
-                syn::FnArg::Receiver(this) => all.push(("self".to_string(), written(&this.ty))),
+                syn::FnArg::Receiver(this) => {
+                    let name = self.name_in(this.self_token.span, "self".to_string());
+                    all.push((name, written(&this.ty)));
+                }
                 syn::FnArg::Typed(param) => match &*param.pat {
-                    Pat::Ident(name) => all.push((name.ident.to_string(), written(&param.ty))),
+                    Pat::Ident(name) => all.push((self.name(&name.ident), written(&param.ty))),
                     pat => {
                         let mut bound = Vec::new();
                         self.bindings(pat, None, &mut bound);
-                        let names = bound.iter().map(|one| one.name.ident.to_string());
+                        let names = bound.iter().map(|one| self.name(&one.name.ident));
                         all.extend(names.map(|name| (name, None)));
                     }
                 },
@@ -3074,11 +3409,15 @@ impl Walk<'_> {
         if let Some(using) = self.body.usings.get(&start).cloned() {
             self.value(&init.expr, false);
             let borrow = if using.is_mut { "&mut " } else { "&" };
-            let name = self.symbols.used_as(&using.name).capability_param_name();
-            let value = init.expr.span().byte_range().start;
-            self.edit(start..value, format!("let {name} = {borrow}("));
-            let semi = local.semi_token.span().byte_range().start;
-            self.edit(semi..semi, ")".to_string());
+            let effect = self.symbols.used_as(&using.name);
+            let header = Spot::UpTo {
+                start,
+                next: init.expr.span().byte_range().start,
+            };
+            let text = format!("let {} = {borrow}(", effect.capability_param_name());
+            self.edit(header, text, &effect, None);
+            let semi = Spot::Before(local.semi_token.span().byte_range().start);
+            self.edit(semi, ")".to_string(), &effect, None);
             return;
         }
         let base = self.state.vars.len();
@@ -3091,14 +3430,21 @@ impl Walk<'_> {
             self.value(otherwise, false);
             self.state = bound;
         }
+        let keyword = local.let_token.span();
         let moved = (init.diverge.is_none() || self.cannot_fail(&local.pat))
-            && self.move_out(&[&local.pat], &init.expr, ty.as_ref());
+            && self.move_out(keyword, &[&local.pat], &init.expr, ty.as_ref());
         let mut kept = Vec::new();
         if !moved {
+            let semi = local.semi_token.span().byte_range();
+            let end = self.code.map.written_range(&semi).map(|semi| semi.end);
+            let end = end.filter(|_| self.can_write_moves(keyword, &[&local.pat], &init.expr));
+            let can_write = end.is_some();
             let destructured =
-                self.classify_destructures(&local.pat, &init.expr, ty.as_ref(), None, true);
+                self.classify_destructures(&local.pat, &init.expr, ty.as_ref(), None, can_write);
             let (parts, left) = partition(destructured);
-            self.destructure_in_let(&parts, local);
+            if let Some(end) = end {
+                self.destructure_in_let(&parts, local, end);
+            }
             kept = left;
         }
         self.bind_pat_at(&local.pat, ty.as_ref(), place, line);
@@ -3129,7 +3475,7 @@ impl Walk<'_> {
 
     /// Binds the names of a pattern that matched the value of type `ty` at `place`. A pattern that
     /// destructures a linear value consumes it; `_` moves nothing.
-    fn bind_pat_at(&mut self, pat: &Pat, ty: Option<&Ty>, place: Place, line: usize) {
+    fn bind_pat_at(&mut self, pat: &Pat, ty: Option<&Ty>, place: Place, line: Line) {
         let read = self.reading.pat(pat.span()).filter(|_| !self.behind_ref);
         let read = read.filter(|_| ty.is_none_or(|ty| !ty.by_ref));
         let ty = self.or_linear(ty.cloned(), read);
@@ -3149,12 +3495,17 @@ impl Walk<'_> {
                     self.bind_pat_at(inner, None, Place::Inside, line);
                 }
                 let ty = ty.cloned();
+                // The parameters are not in the text.
+                let name = match line {
+                    Line::Head => LocalName::plain(&ident.ident.to_string()),
+                    Line::Of(_) => self.name(&ident.ident),
+                };
                 if ident.by_ref.is_some() {
                     self.discard_temporary(ty.as_ref(), place, line);
-                    self.bind(&ident.ident.to_string(), ty.map(Ty::referenced), line);
+                    self.bind(name, ty.map(Ty::referenced), line);
                 } else {
                     self.take(place);
-                    self.bind(&ident.ident.to_string(), ty, line);
+                    self.bind(name, ty, line);
                 }
             }
             Pat::Type(typed) => {
@@ -3246,7 +3597,7 @@ impl Walk<'_> {
                         Pat::Rest(_) => self.discard(ty, line),
                         // `rest @ ..`
                         Pat::Ident(name) if name.subpat.is_some() => {
-                            self.bind(&name.ident.to_string(), ty.cloned(), line);
+                            self.bind(self.name(&name.ident), ty.cloned(), line);
                         }
                         _ => self.bind_pat_at(part, part_ty, Place::Temp, line),
                     }
@@ -3262,7 +3613,7 @@ impl Walk<'_> {
         }
     }
 
-    fn bind_field(&mut self, pat: &Pat, owner: &str, field: &str, whole: Option<&Ty>, line: usize) {
+    fn bind_field(&mut self, pat: &Pat, owner: &str, field: &str, whole: Option<&Ty>, line: Line) {
         let ty = self.symbols.field(owner, field, whole);
         self.bind_pat_at(
             pat,
@@ -3278,7 +3629,7 @@ impl Walk<'_> {
         owner: &str,
         named: &BTreeSet<String>,
         whole: Option<&Ty>,
-        line: usize,
+        line: Line,
     ) {
         // A struct's own fields are not linear values: a `#[linear]` struct is destructured as a
         // whole.
@@ -3387,7 +3738,7 @@ impl Walk<'_> {
 
     /// The path where `pat` did not match: a value that is an `Err` or a `None` there holds
     /// nothing linear any more.
-    fn not_matched(&mut self, pat: &Pat, ty: Option<&Ty>, place: Place, line: usize) {
+    fn not_matched(&mut self, pat: &Pat, ty: Option<&Ty>, place: Place, line: Line) {
         if self.matches_every_payload(pat) || self.rest_holds_nothing_linear(ty, &[pat]) {
             self.take(place);
         } else {
@@ -3427,13 +3778,24 @@ impl Walk<'_> {
                 self.record_use(&guard.expr, &Use::By(&guard.pat));
                 let (ty, place) = self.scrutinee(&guard.expr);
                 let before = self.state.clone();
+                let keyword = guard.let_token.span();
                 let moved = self.cannot_fail(&guard.pat)
-                    && self.move_out(&[&guard.pat], &guard.expr, ty.as_ref());
+                    && self.move_out(keyword, &[&guard.pat], &guard.expr, ty.as_ref());
                 // An inner pattern in the guard of an arm or the condition of a `while` moves
                 // nothing: the destructured locations are recorded, as when there is no `then` to
                 // write into.
                 let mut kept = Vec::new();
                 if !moved {
+                    let map = &self.code.map;
+                    let then = then.and_then(|then| {
+                        let at = match then.more {
+                            true => map.written_range(&guard.expr.span().byte_range())?.end,
+                            false => self.written_start_of(then.body)?,
+                        };
+                        Some((at, then.more))
+                    });
+                    let then =
+                        then.filter(|_| self.can_write_moves(keyword, &[&guard.pat], &guard.expr));
                     let destructured = self.classify_destructures(
                         &guard.pat,
                         &guard.expr,
@@ -3442,8 +3804,8 @@ impl Walk<'_> {
                         then.is_some(),
                     );
                     let (parts, left) = partition(destructured);
-                    if let Some(then) = then {
-                        self.destructure_in_condition(&parts, &guard.expr, then);
+                    if let Some((at, has_more)) = then {
+                        self.destructure_in_condition(&parts, at, has_more);
                     }
                     kept = left;
                 }
@@ -3511,7 +3873,7 @@ impl Walk<'_> {
     /// The variable an expression names, if it is a container of linear values.
     fn container_var(&self, expr: &Expr) -> Option<usize> {
         let Expr::Path(path) = expr else { return None };
-        let idx = self.var_at(&path.path.get_ident()?.to_string())?;
+        let idx = self.var_at(path.path.get_ident()?)?;
         let ty = self.state.vars[idx].ty.as_ref()?;
         (is_container(&ty.name) && self.symbols.is_linear(ty)).then_some(idx)
     }
@@ -3589,6 +3951,7 @@ impl Walk<'_> {
 
     fn branch(&mut self, branch: &syn::ExprIf, tail: bool) -> Option<Ty> {
         let base = self.state.vars.len();
+        let exits = self.exits.len();
         let line = self.line(branch.if_token.span);
         self.frames.push(Frame::Scope {
             base,
@@ -3611,20 +3974,22 @@ impl Walk<'_> {
             None => {}
         }
         let after_else = self.state.clone();
-        self.join_exits(vec![after_then, after_else], tail, line);
+        self.join_exits(vec![after_then, after_else], tail, exits, line);
         ty
     }
 
     fn choice(&mut self, choice: &syn::ExprMatch, tail: bool) -> Option<Ty> {
         let base = self.state.vars.len();
+        let exits = self.exits.len();
         // An arm may bind the name of the variable, so determine the variable before the arms.
         let held_in = self.place_path(&choice.expr);
         let (scrutinee, place) = self.scrutinee(&choice.expr);
         // If an arm moves nothing (`_`), the value is still there.
         let arms: Vec<&Pat> = choice.arms.iter().map(|arm| &arm.pat).collect();
         let takes = |pat: &&Pat| self.destructures(pat) || binds_by_value(pat);
-        let moved =
-            arms.iter().all(takes) && self.move_out(&arms, &choice.expr, scrutinee.as_ref());
+        let keyword = choice.match_token.span();
+        let moved = arms.iter().all(takes)
+            && self.move_out(keyword, &arms, &choice.expr, scrutinee.as_ref());
         let mut before = self.state.clone();
         let mut after = Vec::new();
         let mut ty = None;
@@ -3640,15 +4005,20 @@ impl Walk<'_> {
             let mut kept = Vec::new();
             if !moved {
                 let guard = arm.guard.as_ref().map(|(_, guard)| &**guard);
+                let body = self
+                    .matched_in_arm(&arm.body)
+                    .filter(|_| self.can_write_moves(keyword, &[&arm.pat], &choice.expr));
                 let destructured = self.classify_destructures(
                     &arm.pat,
                     &choice.expr,
                     scrutinee.as_ref(),
                     guard,
-                    true,
+                    body.is_some(),
                 );
                 let (parts, left) = partition(destructured);
-                self.destructure_in_arm(&parts, &arm.body);
+                if let Some(body) = &body {
+                    self.destructure_in_arm(&parts, body);
+                }
                 kept = left;
             }
             self.frames.push(Frame::Scope {
@@ -3707,14 +4077,22 @@ impl Walk<'_> {
             self.leave_scope(base);
             after.push(self.state.clone());
         }
-        self.join_exits(after, tail, self.line(choice.match_token.span));
+        self.join_exits(after, tail, exits, self.line(choice.match_token.span));
         ty
     }
 
     /// The branches of a tail expression are separate exits, checked one by one: their indices need
-    /// not agree.
-    fn join_exits(&mut self, mut states: Vec<State>, tail: bool, line: usize) {
+    /// not agree. `exits` is the number of exits before them. As where paths join, one does not
+    /// count if another one is surer.
+    fn join_exits(&mut self, mut states: Vec<State>, tail: bool, exits: usize, line: Line) {
         if tail && self.floor.is_none() {
+            for exit in self.exits.split_off(exits) {
+                let mut reached = states.iter().filter(|state| state.reachable);
+                match reached.find(|state| state.is_surer_than(&exit.doubts)) {
+                    Some(surer) => self.leave_uncounted(&exit.usage, &surer.usage),
+                    None => self.exits.push(exit),
+                }
+            }
             for state in &mut states {
                 state.index.clear();
             }
@@ -3980,7 +4358,7 @@ impl Walk<'_> {
                         .filter(|var| var.holds != Holds::Nothing)
                         .map(|var| {
                             let ty = var.ty.as_ref().map(Ty::to_string).unwrap_or_default();
-                            (var.name.clone(), ty)
+                            (var.name.text.clone(), ty)
                         })
                         .collect();
                     for (name, ty) in held {
@@ -4014,14 +4392,17 @@ impl Walk<'_> {
 
     fn path(&mut self, path: &syn::ExprPath) -> (Option<Ty>, Place) {
         let names = names_of_expr(path);
-        // In a function in the body, a parameter is not the enclosing variable of the same name.
-        if let [name] = names.as_slice()
-            && let Some(idx) = self.var_at(name)
-        {
-            return (self.state.vars[idx].ty.clone(), Place::Var(idx));
+        // In a function in the body, a parameter is neither the enclosing variable nor the function
+        // of the same name.
+        match path.path.get_ident().and_then(|name| self.root(name)) {
+            Some(Root::Var(idx)) => {
+                return (self.state.vars[idx].ty.clone(), Place::Var(idx));
+            }
+            Some(Root::Param(..)) => return (None, Place::Temp),
+            None => {}
         }
-        // The name of an item that the macro declares: it is used only in the code that the macro
-        // generates, which is read there.
+        // The name of an item that a macro declares whose call stays: it is used only in the code
+        // that the macro generates, which is read there.
         let mut calls = self.args_of.iter();
         if calls.any(|call| self.scopes.is_generated_by(&names, *call)) {
             return (None, Place::Temp);
@@ -4083,7 +4464,7 @@ impl Walk<'_> {
 
     /// Assigns a value of `ty` to `left`: for a destructuring assignment (`(x, _) = ..`), to each
     /// place separately.
-    fn assign(&mut self, left: &Expr, ty: Option<Ty>, line: usize) {
+    fn assign(&mut self, left: &Expr, ty: Option<Ty>, line: Line) {
         let parts = match left {
             Expr::Infer(_) => {
                 self.discard(ty.as_ref(), line);
@@ -4169,13 +4550,13 @@ impl Walk<'_> {
         }
     }
 
-    fn assign_place(&mut self, left: &Expr, ty: Option<Ty>, line: usize) {
+    fn assign_place(&mut self, left: &Expr, ty: Option<Ty>, line: Line) {
         // A value constructed here has only the ports whose effects were required, and stays so.
         let into = match left {
             Expr::Field(field) => root_name(&field.base),
             _ => root_name(left),
         };
-        let into = into.and_then(|name| self.var_at(&name));
+        let into = into.and_then(|name| self.var_at(name));
         let into = into.and_then(|idx| self.state.vars[idx].ty.as_ref());
         if into.is_some_and(Ty::holds_constructed) {
             self.pass_port(ty.as_ref(), line);
@@ -4218,12 +4599,13 @@ impl Walk<'_> {
         let callee = names.join("::");
         let last = names.last().map(String::as_str).unwrap_or_default();
 
-        if let [name] = names.as_slice()
+        if let Some(name) = path.path.get_ident()
             && self.root(name).is_some()
         {
             self.values(&call.args);
             // A parameter of a function in the body is not the closure of the same name around it.
-            if self.var_at(name).is_some() && self.closure_params.contains(name) {
+            let var = self.var_at(name).map(|var| &self.state.vars[var].name);
+            if var.is_some_and(|name| self.closure_params.contains(name)) {
                 let own = self.symbols.capabilities(&self.func.effects, &self.open);
                 let own = own.into_iter().map(|(effect, is_mut)| CapabilityArg {
                     effect,
@@ -4231,7 +4613,7 @@ impl Walk<'_> {
                     is_open: false,
                 });
                 let given: Vec<CapabilityArg> = own.collect();
-                self.pass_capabilities(&given, call.paren_token, args);
+                self.pass_capabilities(&given, &callee, line, call.paren_token, args);
             }
             return None;
         }
@@ -4288,12 +4670,15 @@ impl Walk<'_> {
                 self.transition_state(&effect, step, &callee, line);
             }
             if let Some(op_name) = path.path.segments.last() {
-                let start = path.path.span().byte_range().start;
-                let end = op_name.ident.span().byte_range().start;
-                self.edit(start..end, format!("{}.", self.capability(&effect)));
+                let owner = Spot::UpTo {
+                    start: path.path.span().byte_range().start,
+                    next: op_name.ident.span().byte_range().start,
+                };
+                let text = format!("{}.", self.capability(&effect));
+                self.edit(owner, text, &effect, Some(&callee));
             }
             if let Some(sig) = &sig {
-                self.call_known(sig, &callee, call.paren_token, args);
+                self.call_known(sig, &callee, line, call.paren_token, args);
             }
             return op.and_then(|op| op.ret);
         }
@@ -4312,7 +4697,7 @@ impl Walk<'_> {
             }
             Callee::Known(sig) => {
                 self.args(&call.args, Some(sig));
-                self.call_known(sig, &callee, call.paren_token, args);
+                self.call_known(sig, &callee, line, call.paren_token, args);
                 sig.ret.clone()
             }
             Callee::Ambiguous => {
@@ -4418,8 +4803,7 @@ impl Walk<'_> {
 
     /// Whether a capability was borrowed at this span.
     fn is_borrowed(&self, span: Span) -> bool {
-        let at = span.byte_range();
-        self.edits.contains_key(&(at.start, at.end, 0))
+        self.edits.contains(Spot::tokens(span.byte_range()))
     }
 
     /// The type of a value constructed here, marked if it is a port struct.
@@ -4476,7 +4860,8 @@ impl Walk<'_> {
                 }
                 let sig = &*sig;
                 self.args(&call.args, Some(sig));
-                self.call_known(sig, &name, call.paren_token, ArgsEnd::of(&call.args));
+                let args = ArgsEnd::of(&call.args);
+                self.call_known(sig, &name, line, call.paren_token, args);
                 if sig.receiver == Receiver::Ref {
                     self.discard_temporary(ty.as_ref(), place, line);
                 }
@@ -4533,7 +4918,7 @@ impl Walk<'_> {
     }
 
     /// `v.push(..)` and the like: the variable is non-empty from here on.
-    fn fill(&mut self, idx: usize, holds: Holds, line: usize) {
+    fn fill(&mut self, idx: usize, holds: Holds, line: Line) {
         let id = self.next_var;
         self.next_var += 1;
         let var = &mut self.state.vars[idx];
@@ -4551,7 +4936,7 @@ impl Walk<'_> {
         name: &str,
         on: &Ty,
         place: Place,
-        line: usize,
+        line: Line,
     ) -> Option<Ty> {
         let given = self.args(&call.args, None);
         let by_ref = on.by_ref;
@@ -4676,7 +5061,7 @@ impl Walk<'_> {
         name: &str,
         wrapped: &Ty,
         place: Place,
-        line: usize,
+        line: Line,
     ) -> Option<Ty> {
         let payload = wrapped.payload();
         let takes_payload = matches!(
@@ -4742,22 +5127,28 @@ impl Walk<'_> {
 
     /// `position` is `None` for a call that is an expression.
     fn macro_call(&mut self, mac: &syn::Macro, position: Option<CallPosition>) -> Option<Ty> {
-        let path = names_of(&mac.path);
-        let name = path.last().cloned().unwrap_or_default();
-        let line = self.line(mac.path.span());
-        let types = Rc::clone(&self.reading);
-        let counted = self.counted.clone();
-        let (mut args, hidden) =
-            self.read_code(|reader| reader.call(mac, counted, position, types, line));
-        if let CallArgs::Expanded(used) = &mut args {
-            self.read_again(used.take_others());
-        }
+        let code = self.code;
         let at = start_of_path(None, &mac.path);
-        // Of a call that does not count, only what counts among its arguments is walked.
-        let is_counted = self.counted.item(at);
-        if args.is_of_own_macro() {
-            self.hidden(&name, hidden, line);
-        } else if is_counted && name == "include" {
+        let name = names_of(&mac.path).pop().unwrap_or_default();
+        let line = self.line(mac.path.span());
+        // Of a call that does not count, or takes no code, only what counts among its arguments is
+        // walked: the code of the call around it may have them without this one.
+        let takes_no_code = code.takes_no_code(mac);
+        if takes_no_code || !self.counted.item(at) {
+            let args = match takes_no_code {
+                true => CallArgs::NotCode,
+                false => CallArgs::AsWritten,
+            };
+            let counted = self.counted.within(at, args);
+            return match &counted {
+                Counted::Only(all) if all.is_empty() => None,
+                _ => self.args_that_count(mac, &name, counted, false, line),
+            };
+        }
+        if let Some(staying) = code.staying(mac) {
+            return self.staying_call(mac, &name, staying, position, line);
+        }
+        if name == "include" {
             self.report(
                 RsfxCode::E0107,
                 format!(
@@ -4766,7 +5157,7 @@ impl Walk<'_> {
                 ),
                 line,
             );
-        } else if is_counted && is_console_macro(&name) {
+        } else if is_console_macro(&name) {
             self.require(&Effect::Console, false, "macro", &name, line);
             self.use_effect(
                 &Effect::Console,
@@ -4776,17 +5167,68 @@ impl Walk<'_> {
                 },
             );
         }
-        let within = self.counted.within(at, args);
-        let around = std::mem::replace(&mut self.counted, within);
+        let value = self.macro_args(mac, &name, true, line);
+        self.exit_of_macro(mac);
+        value
+    }
+
+    /// Walks the arguments of a macro call, of which this counts. `is_counted`: the call itself does.
+    fn args_that_count(
+        &mut self,
+        mac: &syn::Macro,
+        name: &str,
+        counted: Counted,
+        is_counted: bool,
+        line: Line,
+    ) -> Option<Ty> {
+        let around = std::mem::replace(&mut self.counted, counted);
         self.args_of.push(bang_of(mac));
-        let value = self.macro_args(mac, &name, is_counted, line);
+        let value = self.macro_args(mac, name, is_counted, line);
         self.args_of.pop();
         self.counted = around;
         value
     }
 
+    /// A call of a macro of the body or of the program, or what may be one, whose code is not in the
+    /// text.
+    fn staying_call(
+        &mut self,
+        mac: &syn::Macro,
+        name: &str,
+        staying: Staying<'_>,
+        position: Option<CallPosition>,
+        line: Line,
+    ) -> Option<Ty> {
+        let types = Rc::clone(&self.reading);
+        let counted = self.counted.clone();
+        // What is found has no line of its own here.
+        let (mut args, hidden) =
+            self.read_code(|reader| reader.call(mac, counted, position, types, 0));
+        if let CallArgs::Expanded(used) = &mut args {
+            self.read_again(used.take_others());
+        }
+        self.hidden(name, hidden, line);
+        let counted = self.counted.within(start_of_path(None, &mac.path), args);
+        let value = self.args_that_count(mac, name, counted, true, line);
+        // It may be a macro of another crate.
+        if let Staying::Uncertain = staying {
+            self.exit_of_macro(mac);
+        }
+        let may_leave = match staying {
+            Staying::Large(expansion) => expansion_may_leave(expansion),
+            Staying::Own | Staying::Uncertain => {
+                rules_may_leave(&self.symbols.macros_of_call(self.code, mac, self.module))
+            }
+        };
+        if may_leave || (macro_args(name, mac).is_none() && args_may_leave(mac)) {
+            self.state.doubts.insert(self.next_doubt);
+            self.next_doubt += 1;
+        }
+        value
+    }
+
     /// Infers the types in the body again, if some of those among the arguments of a call are others
-    /// in its expansion.
+    /// in its code.
     fn read_again(&mut self, others: OtherNames) {
         if others.is_empty() {
             return;
@@ -4794,19 +5236,24 @@ impl Walk<'_> {
         let is_new = others.differs_from(self.reading.exprs());
         self.others.add(others);
         if is_new {
-            let types = types::infer_with(self.placed, self.symbols, self.symbols, &self.others);
+            let types = types::infer_expanded_with(
+                self.code,
+                self.placed,
+                self.symbols,
+                self.symbols,
+                &self.others,
+            );
             self.reading = Rc::new(self.reading.with_types_of(types));
         }
     }
 
-    /// Walks what counts of the arguments of a macro call, and then its exit from the function, if
-    /// the call itself counts.
+    /// Walks what counts of the arguments of a macro call. `is_counted`: the call itself does.
     fn macro_args(
         &mut self,
         mac: &syn::Macro,
         name: &str,
         is_counted: bool,
-        line: usize,
+        line: Line,
     ) -> Option<Ty> {
         let Some(args) = macro_args(name, mac) else {
             self.opaque_macro(name, mac, line);
@@ -4825,14 +5272,21 @@ impl Walk<'_> {
         let args: Vec<Expr> = args.collect();
         let mut value = None;
         if only_reads {
-            for text in args.iter().filter_map(text_of) {
-                for shown in names_in_format(&text) {
-                    let names = [shown];
-                    if self.root(&names[0]).is_some() {
+            for format in &args {
+                for shown in text_of(format)
+                    .iter()
+                    .flat_map(|text| names_in_format(text))
+                {
+                    let name = self.name_in(format.span(), shown);
+                    if self.root_of(&name).is_some() {
                         continue;
                     }
-                    if self.scopes.value(&names).is_state() {
-                        self.use_static(&names[0], line);
+                    if self
+                        .scopes
+                        .value(std::slice::from_ref(&name.text))
+                        .is_state()
+                    {
+                        self.use_static(&name.text, line);
                     }
                 }
             }
@@ -4870,10 +5324,18 @@ impl Walk<'_> {
                 value = self.value(arg, false);
             }
         }
-        let value = value.filter(|_| name == "dbg");
-        if !is_counted {
-            return value;
+        if is_counted
+            && matches!(name, "assert" | "ensure")
+            && let Some((idx, true)) = args.first().and_then(|arg| self.emptiness_test(arg))
+        {
+            self.take(Place::Var(idx));
         }
+        value.filter(|_| name == "dbg")
+    }
+
+    /// The exit from the function that a macro of the standard library or of another crate has after
+    /// its arguments.
+    fn exit_of_macro(&mut self, mac: &syn::Macro) {
         // A panic is not an exit that is checked. An error is, so the linear values and the grades
         // are checked there.
         match macro_exit(mac) {
@@ -4889,12 +5351,6 @@ impl Walk<'_> {
             }
             MacroExit::Continues => {}
         }
-        if matches!(name, "assert" | "ensure")
-            && let Some((idx, true)) = args.first().and_then(|arg| self.emptiness_test(arg))
-        {
-            self.take(Place::Var(idx));
-        }
-        value
     }
 
     /// Reads code at this position as tokens. Returns also the effects that it may have.
@@ -4925,27 +5381,27 @@ impl Walk<'_> {
 
     /// A macro whose arguments are not Rust expressions: what counts of them must contain nothing
     /// that the checks track.
-    fn opaque_macro(&mut self, name: &str, mac: &syn::Macro, line: usize) {
+    fn opaque_macro(&mut self, name: &str, mac: &syn::Macro, line: Line) {
         let mut blocks = Vec::new();
         take_blocks(mac.tokens.clone(), &mut blocks);
         let types = Rc::clone(&self.reading);
         let counted = self.counted.clone();
         let ((), mut hidden) =
-            self.read_code(|reader| reader.args(mac, counted, &blocks, types, line));
+            self.read_code(|reader| reader.args(mac, counted, &blocks, types, 0));
         let mut names = Vec::new();
         idents(mac.tokens.clone(), &mut names);
-        let names = names.into_iter();
-        let counted = names.filter(|name| self.counted.variable(name.span().byte_range().start));
-        let linear = counted.map(|name| name.to_string()).find(|name| {
+        let counts = |name: &&Ident| self.counted.variable(name.span().byte_range().start);
+        let linear = names.iter().filter(counts).find(|name| {
             self.var_at(name)
                 .is_some_and(|idx| self.state.vars[idx].holds != Holds::Nothing)
         });
+        let linear = linear.map(ToString::to_string);
         hidden.needs_capability = hidden.needs_capability.or(linear);
         self.hidden(name, hidden, line);
     }
 
     /// Applies what a macro may do at this point.
-    fn hidden(&mut self, name: &str, hidden: Hidden, line: usize) {
+    fn hidden(&mut self, name: &str, hidden: Hidden, line: Line) {
         for effect in &hidden.effects {
             self.require(effect, false, "macro", name, line);
             self.use_effect(effect, Count { min: 0, max: None });
@@ -4985,6 +5441,8 @@ impl Walk<'_> {
         self.loops = loops;
         self.floor = floor;
         self.state.reachable = before.reachable;
+        // What leaves this code does not leave the code around it.
+        self.state.doubts = before.doubts;
         for (effect, count) in &mut self.state.usage {
             let was = used(&before.usage, effect);
             if *count != was {
@@ -5001,7 +5459,12 @@ impl Walk<'_> {
         if let Some(&with) = self.body.with_closures.get(&bar) {
             match hint.capabilities.filter(|given| !given.is_empty()) {
                 Some(given) => {
-                    self.edit(with..bar, String::new());
+                    let effect = &given[0].effect;
+                    let header = Spot::UpTo {
+                        start: with,
+                        next: bar,
+                    };
+                    self.edit(header, String::new(), effect, None);
                     let params: Vec<String> = given
                         .iter()
                         .map(|given| match given.is_open {
@@ -5016,8 +5479,8 @@ impl Walk<'_> {
                     } else {
                         ", "
                     };
-                    let end = closure.or2_token.span().byte_range().start;
-                    self.edit(end..end, format!("{comma}{}", params.join(", ")));
+                    let end = Spot::Before(closure.or2_token.span().byte_range().start);
+                    self.edit(end, format!("{comma}{}", params.join(", ")), effect, None);
                     for one in given.iter().filter(|one| one.is_mut) {
                         // The enclosing capability is borrowed by the caller of the closure.
                         let whole = self.held(&one.effect).filter(|held| *held != one.effect);
@@ -5056,8 +5519,9 @@ impl Walk<'_> {
             } else {
                 ", "
             };
-            let end = closure.or2_token.span().byte_range().start;
-            self.edit(end..end, format!("{comma}{}", params.join(", ")));
+            let end = Spot::Before(closure.or2_token.span().byte_range().start);
+            let text = format!("{comma}{}", params.join(", "));
+            self.edit(end, text, &given[0].effect, None);
         }
         let index = self.state.index.clone();
         let was_async = self.in_async;
@@ -5088,7 +5552,7 @@ impl Walk<'_> {
 
     /// Code that may run any number of times must leave every indexed effect in the state it
     /// found it.
-    fn check_same_index(&mut self, before: &BTreeMap<Effect, String>, within: &str, line: usize) {
+    fn check_same_index(&mut self, before: &BTreeMap<Effect, String>, within: &str, line: Line) {
         for (effect, state) in before {
             if self.state.index.get(effect).is_some_and(|now| now != state) {
                 let shown = self.shown(effect);
@@ -5103,7 +5567,7 @@ impl Walk<'_> {
 
     fn enter_loop(&mut self, label: Option<&syn::Label>, is_block: bool) {
         self.loops.push(Loop {
-            label: label.map(|label| label.name.ident.to_string()),
+            label: label.map(|label| self.name(&label.name.ident)),
             is_block,
             base: self.state.vars.len(),
             breaks: Vec::new(),
@@ -5113,12 +5577,25 @@ impl Walk<'_> {
         });
     }
 
+    /// The loop or the block that a label refers to.
+    fn labeled(&self, name: &LocalName) -> Option<usize> {
+        let is_it = |at: usize, origin: &Origin| {
+            let label = self.loops[at].label.as_ref();
+            label.is_some_and(|label| label.text == name.text && label.origin == *origin)
+        };
+        let around = |number| {
+            let (_, loops) = self.macros.get(&self.code.map.defined_at(number)?)?;
+            Some(*loops)
+        };
+        innermost_variable(self.loops.len(), &name.origin, is_it, around)
+    }
+
     /// `break` (with the type of its value) or `continue` (`None`).
     fn jump(&mut self, label: Option<&syn::Lifetime>, breaks: Option<Option<Ty>>) {
-        let target = self.loops.iter().rposition(|frame| match label {
-            Some(label) => frame.label.as_deref() == Some(&label.ident.to_string()),
-            None => !frame.is_block,
-        });
+        let target = match label {
+            Some(label) => self.labeled(&self.name(&label.ident)),
+            None => self.loops.iter().rposition(|frame| !frame.is_block),
+        };
         let Some(target) = target else {
             self.state.reachable = false;
             return;
@@ -5149,7 +5626,7 @@ impl Walk<'_> {
         label: Option<&syn::Label>,
         head: Head<'_>,
         body: &syn::Block,
-        line: usize,
+        line: Line,
     ) -> Option<Ty> {
         let entry = self.state.clone();
         let diagnostic_count = self.diagnostics.len();
@@ -5166,6 +5643,12 @@ impl Walk<'_> {
 
         self.state = entry.clone();
         for iteration in iterations.iter().filter(|one| one.reachable) {
+            // As where paths join, an iteration that may have left the loop does not count: if the
+            // macro always leaves, there is no second one.
+            if entry.is_surer_than(&iteration.doubts) {
+                self.leave_uncounted(&iteration.usage, &entry.usage);
+                continue;
+            }
             for (var, after) in self.state.vars.iter_mut().zip(&iteration.vars) {
                 // What an iteration destructured is still destructured where the next one starts.
                 var.destructured.extend(after.destructured.iter().cloned());
@@ -5247,7 +5730,7 @@ impl Walk<'_> {
             Head::For(pat, over) => {
                 if let Some(over) = over {
                     let line = self.line(pat.span());
-                    self.bind(REST, Some(over.clone()), line);
+                    self.bind(LocalName::plain(REST), Some(over.clone()), line);
                     if let Some(frame) = self.loops.last_mut() {
                         frame.rest = Some(base);
                     }
@@ -5328,9 +5811,9 @@ pub fn capability_param(effect: &Effect, is_mut: bool, symbols: &Symbols) -> Str
 }
 
 /// The root variable of a place: `a` of `a.b.c`.
-fn root_name(expr: &Expr) -> Option<String> {
+fn root_name(expr: &Expr) -> Option<&Ident> {
     match expr {
-        Expr::Path(path) => path.path.get_ident().map(ToString::to_string),
+        Expr::Path(path) => path.path.get_ident(),
         Expr::Field(field) => root_name(&field.base),
         Expr::Paren(inner) => root_name(&inner.expr),
         Expr::Unary(unary) => root_name(&unary.expr),
@@ -5741,6 +6224,42 @@ fn f(k: bool, n: u8, p: Pass) {header}
         );
         let diags = check_effects(&parse_program(&src).unwrap());
         diags.into_iter().map(|d| d.code.to_string()).collect()
+    }
+
+    /// On the default stack of a thread. The macro calls itself up to the maximum depth of an expanded
+    /// body, each time in the code `step`, and the innermost code is found.
+    #[test]
+    fn code_of_macros_that_is_nested_to_the_maximum_does_not_overflow_the_stack() {
+        for step in [
+            "if k { X } else { 0u64 }",
+            "match n { 0 => X, _ => 0u64 }",
+            "{ let m = X; m }",
+            "Some(X).map_or(0, |m| m)",
+            "(|| X)()",
+            "1u64.max(X)",
+        ] {
+            let mut largest = 0;
+            for levels in 1..=60 {
+                let step = step.replace('X', "deep!($($t)*)");
+                let src = format!(
+                    "macro_rules! deep {{ () => {{ {{ let _ = std::time::Instant::now(); 1u64 }} }}; (a $($t:tt)*) => {{ {step} }}; }}\n\
+                     fn f(k: bool, n: u8) -> u64 with {{}} {{ deep!({}) }}\n",
+                    "a ".repeat(levels)
+                );
+                let check = move || {
+                    let found = check_effects(&parse_program(&src).unwrap());
+                    found.into_iter().map(|one| one.message).collect::<String>()
+                };
+                let thread = std::thread::Builder::new().stack_size(2 << 20);
+                let message = thread.spawn(check).unwrap().join().unwrap();
+                assert!(message.contains("`Clock`"), "{step}: {message}");
+                // The message names the function that the walk finds, and the macro if the call stays.
+                if message.contains("calls function `std::time::Instant::now`") {
+                    largest = levels;
+                }
+            }
+            assert!((10..60).contains(&largest), "{step}: {largest}");
+        }
     }
 
     fn all(header: &str, cases: &[(&str, &[&str])]) {

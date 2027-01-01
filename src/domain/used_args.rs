@@ -1,17 +1,19 @@
 //! What the expansion of a macro call has of the arguments of the call, and so which of the code
 //! among them counts where it is written.
 //!
-//! The arguments are checked where they are written, as capabilities are passed, linear values are
-//! followed and lines are reported there. But only what the expansion has of them is compiled:
+//! In an [`ExpandedBody`](crate::domain::expanded_body::ExpandedBody), the code of most calls stands
+//! in their place, and an argument is there as often as the macro uses it. Only for a call that stays
+//! in the text, [`CodeReader`](crate::domain::macro_code::CodeReader) reads the arguments where they
+//! are written, and what the expansion has of them tells which count:
 //!
 //! ```text
-//! call --> its expansion --> a token of the rules     --> checked in the expansion
-//!     |                 \--> a token of the arguments
-//!     |                        refers to something else --> checked in the expansion
-//!     |                        refers to the same       --> a mark in UsedArgs
-//!     |                                                       |
-//!     \--> the arguments, where they are written <------------/  only what has a mark counts
-//!
+//! call that stays --> its expansion --> a token of the rules     --> checked in the expansion
+//!     |                            \--> a token of the arguments
+//!     |                                   refers to something else --> checked in the expansion
+//!     |                                   refers to the same       --> a mark in UsedArgs
+//!     |                                                                  |
+//!     \--> the arguments, where they are written <-----------------------/  only what has a mark
+//!                                                                           counts
 //! call that cannot be expanded --> all the rules, and all the arguments, are checked
 //! ```
 //!
@@ -33,7 +35,8 @@
 //!                                  type the `t` around the call has
 //! ```
 //!
-//! [`OtherNames`] has these names and types. The types in the body are inferred again with them.
+//! [`OtherNames`] has these names and types. [`flow`](crate::domain::flow) infers the types in the
+//! body again with them.
 //!
 //! ## A call among the arguments of another one
 //!
@@ -242,13 +245,6 @@ pub(crate) enum CallArgs {
     /// A macro of the body or of the program that cannot be expanded. So is a call that was expanded
     /// as one of such a macro, but may be one of another macro of the name.
     NotExpanded,
-}
-
-impl CallArgs {
-    /// Whether the code of a macro of the body or of the program was read for the call.
-    pub(crate) fn is_of_own_macro(&self) -> bool {
-        matches!(self, Self::Expanded(_) | Self::NotExpanded)
-    }
 }
 
 impl Counted {
