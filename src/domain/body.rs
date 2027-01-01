@@ -16,6 +16,7 @@ pub struct Using {
     /// The name as written. [`Symbols::used_as`](crate::domain::symbols::Symbols::used_as)
     /// returns its effect.
     pub name: String,
+    pub name_at: usize,
     pub is_mut: bool,
     /// From `using` to `=`, both included.
     pub header: Range<usize>,
@@ -164,6 +165,7 @@ fn mask(
                     range.start,
                     Using {
                         name: name.to_string(),
+                        name_at: name.span().byte_range().start,
                         is_mut,
                         header: range.start..eq.span().byte_range().end,
                     },

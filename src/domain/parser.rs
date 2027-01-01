@@ -13,10 +13,11 @@ use crate::domain::ast::{
     ModuleContract, Olds, Program, Qualifiers, RawMember, SealedField, Span, StateTransition,
     StructDecl, Visibility,
 };
-use crate::domain::body::parse_body;
+use crate::domain::body::{Body, parse_body};
 use crate::domain::cfg;
 use crate::domain::changes::IN_IMPL;
-use crate::domain::contract_check::{NO_CONTRACT_ATTR, is_no_contract, passed_functions};
+use crate::domain::contract_check::passed_functions;
+use crate::domain::opt_out;
 
 /// Parse an `.rsfx` source file into effect aliases, effect traits, linear structs,
 /// top-level functions, and pass-through Rust items. It resolves no effect or alias names:
@@ -32,6 +33,156 @@ pub fn read_source(source: &str) -> Result<Program> {
     };
     collect_mocks(&mut program);
     Ok(program)
+}
+
+/// The syntax of rsfx in a source that is not Rust, with its position. The parser records it where
+/// it parses it.
+#[derive(Debug, Clone)]
+pub enum Syntax {
+    Clauses(Clauses),
+    /// `type Name = { .. };`
+    EffectAlias {
+        /// From `{` to `}`.
+        at: Range<usize>,
+        row: Row,
+        has_semicolon: bool,
+    },
+    Attr(RowAttr),
+    /// `using [mut] Name = ..`
+    Using {
+        word: Range<usize>,
+        name: String,
+        name_at: usize,
+    },
+    /// The `with` of `with |..| ..`.
+    WithClosure {
+        word: Range<usize>,
+    },
+}
+
+impl Syntax {
+    pub fn starts_at(&self) -> usize {
+        match self {
+            Self::Clauses(clauses) => clauses.region.start,
+            Self::EffectAlias { at, .. } => at.start,
+            Self::Attr(attr) => attr.at.start,
+            Self::Using { word, .. } | Self::WithClosure { word } => word.start,
+        }
+    }
+}
+
+/// The clauses of a function that has at least one.
+#[derive(Debug, Clone)]
+pub struct Clauses {
+    /// From the end of the last token of the signature to the `{` or the `;`. A `where` that is
+    /// written before the return type ends belongs to the signature.
+    pub region: Range<usize>,
+    /// The end of the function: after its body or its `;`.
+    pub end: usize,
+    /// In the order written.
+    pub all: Vec<Clause>,
+    /// The `where` clauses in the region.
+    pub wheres: Vec<Range<usize>>,
+    /// The attributes of the function that name `rustfmt`, each as an outer attribute.
+    pub skip: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Clause {
+    With {
+        at: Range<usize>,
+        row: Row,
+    },
+    /// `requires`, `ensures` or `covers`, with one expression or several.
+    Contract {
+        at: Range<usize>,
+        kind: ContractKind,
+        exprs: Vec<Range<usize>>,
+    },
+}
+
+impl Clause {
+    pub fn at(&self) -> &Range<usize> {
+        match self {
+            Self::With { at, .. } | Self::Contract { at, .. } => at,
+        }
+    }
+}
+
+/// An attribute with arguments that Rust may not accept in an attribute: `#[allow_effects(..)]`,
+/// `#[seal_fields(..)]` or `#[transition(..)]`.
+#[derive(Debug, Clone)]
+pub struct RowAttr {
+    pub at: Range<usize>,
+    pub kind: RowAttrKind,
+    /// The name of the module or the method that has it.
+    pub on: String,
+    pub args: Row,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowAttrKind {
+    AllowEffects,
+    SealFields,
+    Transition,
+}
+
+impl RowAttrKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AllowEffects => "allow_effects",
+            Self::SealFields => "seal_fields",
+            Self::Transition => "transition",
+        }
+    }
+
+    /// The text between the parentheses of an attribute, or `None` if it is not of this kind.
+    fn args_of(self, attr: &str) -> Option<&str> {
+        let after = attr.strip_prefix("#[")?.strip_prefix(self.name())?;
+        after.strip_prefix('(')?.strip_suffix(")]")
+    }
+}
+
+/// The effects of a `with` or an alias, or the arguments of a [`RowAttr`].
+#[derive(Debug, Clone)]
+pub enum Row {
+    /// `with Alias`
+    Alias(String),
+    /// Each entry as written, but with normal spacing.
+    Entries(Vec<String>),
+    /// The whole text with its brackets, because there is a comment in it, or because its arguments
+    /// cannot be parsed.
+    Verbatim(String),
+}
+
+/// Reads the positions of the syntax of rsfx in a source, in their order.
+pub fn read_syntax(source: &str) -> Result<Vec<Syntax>> {
+    let mut parser = Parser::new(source);
+    parser.parse_items(false)?;
+    let mut syntax = parser.syntax;
+    syntax.sort_by_key(Syntax::starts_at);
+    Ok(syntax)
+}
+
+/// Returns the position of each comment in a text, including the doc comments.
+pub fn comments(text: &str) -> Vec<Range<usize>> {
+    let mut parser = Parser::new(text);
+    let mut found = Vec::new();
+    while !parser.is_eof() {
+        let start = parser.pos;
+        if parser.rest().starts_with("//") {
+            parser.consume_line_comment();
+        } else if parser.rest().starts_with("/*") {
+            parser.consume_block_comment();
+        } else {
+            if !parser.consume_opaque().unwrap_or(false) {
+                parser.bump();
+            }
+            continue;
+        }
+        found.push(start..parser.pos);
+    }
+    found
 }
 
 /// Whether [`read_source`] parses this function of plain Rust into a [`FnDecl`], where it is an item
@@ -156,6 +307,10 @@ struct Parser<'a> {
     /// Recorded during parsing and reported by [`Parser::parse_items`]. Entries recorded by a
     /// lookahead parser are discarded with it.
     misplaced: Vec<MisplacedDoc>,
+    /// Recorded and discarded like `misplaced`, with positions in the whole source.
+    syntax: Vec<Syntax>,
+    /// The position of `src` in the whole source.
+    base: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -165,6 +320,46 @@ impl<'a> Parser<'a> {
             pos: 0,
             line: 1,
             misplaced: Vec::new(),
+            syntax: Vec::new(),
+            base: 0,
+        }
+    }
+
+    /// Converts a range of `src` into one of the whole source.
+    fn in_source(&self, at: Range<usize>) -> Range<usize> {
+        self.base + at.start..self.base + at.end
+    }
+
+    /// Records the clauses of a function, if it has any.
+    fn record_clauses(&mut self, clauses: Clauses) {
+        if !clauses.all.is_empty() {
+            self.syntax.push(Syntax::Clauses(clauses));
+        }
+    }
+
+    fn record_attrs(&mut self, attrs: Vec<RowAttr>, on: &str) {
+        self.syntax.extend(attrs.into_iter().map(|attr| {
+            Syntax::Attr(RowAttr {
+                on: on.to_string(),
+                ..attr
+            })
+        }));
+    }
+
+    /// Records the syntax of rsfx in a body whose `{` is at `body_at`.
+    fn record_body(&mut self, body: &Body, body_at: usize) {
+        let at = self.base + body_at;
+        for (start, using) in &body.usings {
+            self.syntax.push(Syntax::Using {
+                word: at + start..at + start + "using".len(),
+                name: using.name.clone(),
+                name_at: at + using.name_at,
+            });
+        }
+        for start in body.with_closures.values() {
+            self.syntax.push(Syntax::WithClosure {
+                word: at + start..at + start + "with".len(),
+            });
         }
     }
 
@@ -336,10 +531,11 @@ impl<'a> Parser<'a> {
     fn parse_inline_mod(&mut self, start_line: usize) -> Result<Item> {
         let mut docs = Vec::new();
         let raw_attrs = self.consume_item_attrs(&mut docs)?;
-        let (attrs, contract) = extract_module_contract(&raw_attrs, start_line)?;
+        let (attrs, contract, row_attrs) = extract_module_contract(&raw_attrs, start_line)?;
         let visibility = self.consume_visibility()?;
         self.consume_keyword("mod");
         let name = self.parse_ident()?;
+        self.record_attrs(row_attrs, &name);
         self.skip_ws_and_comments();
         self.bump();
         let items = self.parse_items(true)?;
@@ -469,13 +665,14 @@ impl<'a> Parser<'a> {
     fn parse_mod_decl(&mut self, start_line: usize) -> Result<Item> {
         let mut docs = Vec::new();
         let raw_attrs = self.consume_item_attrs(&mut docs)?;
-        let (attrs, contract) = extract_module_contract(&raw_attrs, start_line)?;
+        let (attrs, contract, row_attrs) = extract_module_contract(&raw_attrs, start_line)?;
         let visibility = self.consume_visibility()?;
         self.skip_ws_and_comments();
         if !self.consume_keyword("mod") {
             bail!("line {}: expected `mod`", self.line);
         }
         let name = self.parse_ident()?;
+        self.record_attrs(row_attrs, &name);
         self.skip_ws_and_comments();
         if self.bump() != Some(';') {
             bail!("line {}: expected `;` after `mod {name}`", self.line);
@@ -526,11 +723,19 @@ impl<'a> Parser<'a> {
             bail!("line {}: expected `=` in effect alias `{name}`", self.line);
         }
         let raw_effects = self.consume_balanced('{', '}')?;
+        let at = self.in_source(self.pos - raw_effects.len()..self.pos);
         self.skip_ws_and_comments();
-        if self.peek_char() == Some(';') {
+        let has_semicolon = self.peek_char() == Some(';');
+        if has_semicolon {
             self.bump();
         }
-        let effects = parse_effect_set_inner(&raw_effects[1..raw_effects.len() - 1], start_line)?;
+        let (effects, entries) =
+            parse_effect_set_inner(&raw_effects[1..raw_effects.len() - 1], start_line)?;
+        self.syntax.push(Syntax::EffectAlias {
+            at,
+            row: row_of(&raw_effects, Row::Entries(entries)),
+            has_semicolon,
+        });
         Ok(EffectAliasDecl {
             name,
             effects,
@@ -567,6 +772,8 @@ impl<'a> Parser<'a> {
             pos: self.pos,
             line: self.line,
             misplaced: Vec::new(),
+            syntax: Vec::new(),
+            base: self.base,
         }
     }
 
@@ -596,15 +803,22 @@ impl<'a> Parser<'a> {
         Ok(attrs)
     }
 
-    /// Consumes the attributes of an item that rsfx parses (`fn`, `impl`, `mod`).
-    /// [`Parser::consume_docs_after_attr`] reads the doc comments between and after them.
-    fn consume_item_attrs(&mut self, docs: &mut Vec<DocComment>) -> Result<Vec<Attr>> {
+    /// Consumes the attributes of an item that rsfx parses (`fn`, `impl`, `mod`), and returns each
+    /// with its position in the whole source. [`Parser::consume_docs_after_attr`] reads the doc
+    /// comments between and after them.
+    fn consume_item_attrs(
+        &mut self,
+        docs: &mut Vec<DocComment>,
+    ) -> Result<Vec<(Attr, Range<usize>)>> {
         let mut attrs = Vec::new();
-        while let Some(attr) = self.consume_attr()? {
-            attrs.push(attr);
+        loop {
+            let start = self.pos;
+            let Some(attr) = self.consume_attr()? else {
+                return Ok(attrs);
+            };
+            attrs.push((attr, self.in_source(start..self.pos)));
             self.consume_docs_after_attr(docs);
         }
-        Ok(attrs)
     }
 
     /// After an attribute, appends the outer doc comments to `docs`; an inner doc comment there is
@@ -675,7 +889,14 @@ impl<'a> Parser<'a> {
         let body = self.consume_balanced('{', '}')?;
         let text = &self.src[trait_start..self.pos];
         let inside = text.len() - body.len() + 1..text.len() - 1;
-        let (raw_trait, blanked, methods) = read_effect_trait(text, inside, trait_line)?;
+        let base = self.base + trait_start;
+        let EffectTraitText {
+            raw_trait,
+            blanked,
+            methods,
+            syntax,
+        } = read_effect_trait(text, inside, trait_line, base)?;
+        self.syntax.extend(syntax);
 
         Ok(EffectTraitDecl {
             docs,
@@ -806,7 +1027,7 @@ impl<'a> Parser<'a> {
     fn parse_impl(&mut self, start_line: usize) -> Result<ImplBlock> {
         let mut docs = Vec::new();
         let attrs = self.consume_item_attrs(&mut docs)?;
-        let mut header: Vec<String> = attrs.into_iter().map(|attr| attr.text).collect();
+        let mut header: Vec<String> = attrs.into_iter().map(|(attr, _)| attr.text).collect();
         header.push(self.consume_impl_header());
         let header = header.join("\n");
         if self.bump() != Some('{') {
@@ -1047,7 +1268,8 @@ impl<'a> Parser<'a> {
 
     fn parse_fn_decl(&mut self, start_line: usize) -> Result<FnDecl> {
         let mut docs = Vec::new();
-        let mut attrs = self.consume_item_attrs(&mut docs)?;
+        let attrs = self.consume_item_attrs(&mut docs)?;
+        let mut attrs: Vec<Attr> = attrs.into_iter().map(|(attr, _)| attr).collect();
         let head_line = self.line;
         let visibility = self.consume_visibility()?;
         let qualifiers = self.consume_qualifiers();
@@ -1064,6 +1286,7 @@ impl<'a> Parser<'a> {
         self.skip_ws_and_comments();
         let params_line = self.line;
         let params = self.consume_balanced('(', ')')?;
+        let mut signature_end = self.pos;
         self.skip_ws_and_comments();
 
         let mut return_line = head_line;
@@ -1072,7 +1295,9 @@ impl<'a> Parser<'a> {
             self.bump();
             self.skip_ws_and_comments();
             return_line = self.line;
-            Some(self.consume_until_header_clause(true)?)
+            let at = self.consume_until_header_clause(true)?;
+            signature_end = at.end;
+            Some(self.src[at].to_string())
         } else {
             None
         };
@@ -1082,22 +1307,30 @@ impl<'a> Parser<'a> {
         let mut effect_aliases = Vec::new();
         let mut contracts = Vec::new();
         let mut where_line = None;
+        let mut clauses = Vec::new();
+        let mut wheres = Vec::new();
 
         loop {
             self.skip_ws_and_comments();
-            if self.consume_with(&mut effects, &mut effect_aliases)? {
+            let start = self.pos;
+            if let Some(clause) = self.consume_with(&mut effects, &mut effect_aliases)? {
                 declares = true;
+                clauses.push(clause);
             } else if self.starts_with_keyword("where") {
                 // It is appended to the return type, even when none is written.
                 where_line.get_or_insert(self.line);
-                let bounds = self.consume_until_header_clause(true)?;
+                let at = self.consume_until_header_clause(true)?;
+                wheres.push(self.in_source(at.clone()));
+                let bounds = &self.src[at];
                 let returns = return_type.as_deref().unwrap_or("()");
                 return_type = Some(format!("{returns} {bounds}"));
             } else if let Some(kind) = ContractKind::ALL
                 .into_iter()
                 .find(|kind| self.consume_keyword(kind.word()))
             {
-                contracts.extend(self.consume_contracts(kind)?);
+                let (parsed, clause) = self.consume_contracts(kind, start)?;
+                contracts.extend(parsed);
+                clauses.push(clause);
             } else {
                 break;
             }
@@ -1108,7 +1341,19 @@ impl<'a> Parser<'a> {
         let mut body = self.consume_balanced('{', '}')?;
         let (inner_docs, inner_attrs) = take_inner(&mut body, body_start_line);
         attrs.extend(inner_attrs);
-        parse_body(&body, body_start_line)?;
+        let parsed = parse_body(&body, body_start_line)?;
+        self.record_clauses(Clauses {
+            region: self.in_source(signature_end..body_at),
+            end: self.base + self.pos,
+            all: clauses,
+            wheres,
+            skip: attrs
+                .iter()
+                .filter(|attr| names_rustfmt(&attr.text))
+                .map(|attr| attr.text.clone())
+                .collect(),
+        });
+        self.record_body(&parsed, body_at);
 
         Ok(FnDecl {
             docs,
@@ -1137,11 +1382,22 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parses the text after a contract keyword: one expression, or several separated by commas.
-    fn consume_contracts(&mut self, kind: ContractKind) -> Result<Vec<Contract>> {
+    /// Parses the text after a contract keyword, which starts at `start`: one expression, or several
+    /// separated by commas.
+    fn consume_contracts(
+        &mut self,
+        kind: ContractKind,
+        start: usize,
+    ) -> Result<(Vec<Contract>, Clause)> {
         self.skip_ws_and_comments();
         let line = self.line;
-        let text = self.consume_until_header_clause(false)?;
+        let at = self.consume_until_header_clause(false)?;
+        let text = &self.src[at.clone()];
+        let clause = |exprs: Vec<Range<usize>>| Clause::Contract {
+            at: self.in_source(start..at.end),
+            kind,
+            exprs,
+        };
         if text.ends_with(';') {
             bail!(
                 "line {line}: a contract takes no `;`: remove it, so that the body or the next clause follows directly"
@@ -1155,33 +1411,50 @@ impl<'a> Parser<'a> {
             olds: Olds::default(),
         };
         // An expression that cannot be parsed is reported by the code that parses it later.
-        let listed = Listed::parse_terminated
-            .parse_str(&text)
-            .unwrap_or_default();
+        let listed = Listed::parse_terminated.parse_str(text).unwrap_or_default();
         if listed.len() < 2 && !listed.trailing_punct() {
-            return Ok(vec![one(&text, line)]);
+            let whole = self.in_source(at.clone());
+            return Ok((vec![one(text, line)], clause(vec![whole])));
         }
         let of = |expr: &syn::Expr| {
             let span = expr.span();
             one(&text[span.byte_range()], line + span.start().line - 1)
         };
-        Ok(listed.iter().map(of).collect())
+        let place = |expr: &syn::Expr| {
+            let span = expr.span().byte_range();
+            self.in_source(at.start + span.start..at.start + span.end)
+        };
+        let places = listed.iter().map(place).collect();
+        Ok((listed.iter().map(of).collect(), clause(places)))
     }
 
     /// Consumes `with { .. }` or `with Alias`, if present.
-    fn consume_with(&mut self, effects: &mut EffectSet, aliases: &mut Vec<String>) -> Result<bool> {
+    fn consume_with(
+        &mut self,
+        effects: &mut EffectSet,
+        aliases: &mut Vec<String>,
+    ) -> Result<Option<Clause>> {
+        let start = self.pos;
         if !self.consume_keyword("with") {
-            return Ok(false);
+            return Ok(None);
         }
+        let row_start = self.pos;
         self.skip_ws_and_comments();
-        if self.peek_char() == Some('{') {
+        let row = if self.peek_char() == Some('{') {
             let raw_effects = self.consume_balanced('{', '}')?;
             let inner = &raw_effects[1..raw_effects.len() - 1];
-            effects.extend_from(&parse_effect_set_inner(inner, self.line)?);
+            let (declared, entries) = parse_effect_set_inner(inner, self.line)?;
+            effects.extend_from(&declared);
+            Row::Entries(entries)
         } else {
-            aliases.push(self.parse_path()?);
-        }
-        Ok(true)
+            let path = self.parse_path()?;
+            aliases.push(path.clone());
+            Row::Alias(path)
+        };
+        Ok(Some(Clause::With {
+            at: self.in_source(start..self.pos),
+            row: row_of(self.src[row_start..self.pos].trim(), row),
+        }))
     }
 
     /// Parses a path of `::`-separated identifiers.
@@ -1201,10 +1474,11 @@ impl<'a> Parser<'a> {
     }
 
     /// Consumes the return type of a trait method (and its `where` clause), up to its `with`, its
-    /// `;` or its body.
-    fn consume_type_in_trait(&mut self) -> Result<String> {
+    /// `;` or its body. Returns it with the position after its last token.
+    fn consume_type_in_trait(&mut self) -> Result<(String, usize)> {
         self.skip_ws_and_comments();
         let start = self.pos;
+        let mut end = start;
         let mut depth = 0usize;
         while let Some(ch) = self.peek_char() {
             if depth == 0
@@ -1213,16 +1487,24 @@ impl<'a> Parser<'a> {
             {
                 break;
             }
+            let is_comment = self.rest().starts_with("//") || self.rest().starts_with("/*");
             if self.consume_opaque()? {
+                if !is_comment {
+                    end = self.pos;
+                }
                 continue;
             }
-            match self.bump() {
-                Some('(' | '[') => depth += 1,
-                Some(')' | ']') => depth = depth.saturating_sub(1),
+            self.bump();
+            if !ch.is_whitespace() {
+                end = self.pos;
+            }
+            match ch {
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth = depth.saturating_sub(1),
                 _ => {}
             }
         }
-        Ok(self.src[start..self.pos].trim().to_string())
+        Ok((self.src[start..self.pos].trim().to_string(), end))
     }
 
     /// Whether a clause of a function signature starts here. `before` is the preceding text: a type
@@ -1263,7 +1545,9 @@ impl<'a> Parser<'a> {
         ends || continues_expression(after, ahead.rest())
     }
 
-    fn consume_until_header_clause(&mut self, track_angles: bool) -> Result<String> {
+    /// Consumes a type or the expressions of a contract, up to the next clause or the body. Returns
+    /// its range in `src`, without the whitespace and the comments around it.
+    fn consume_until_header_clause(&mut self, track_angles: bool) -> Result<Range<usize>> {
         self.skip_ws_and_comments();
         let start = self.pos;
         // The end of the text without a trailing comment, which would comment out any text appended
@@ -1303,11 +1587,11 @@ impl<'a> Parser<'a> {
                 _ => {}
             }
         }
-        let text = self.src[start..end].trim().to_string();
-        if text.is_empty() {
+        // It starts after the whitespace, and ends with a token.
+        if start == end {
             bail!("line {}: expected expression or type", self.line);
         }
-        Ok(text)
+        Ok(start..end)
     }
 
     /// Consumes an item that rsfx passes through: up to its `;`, or to the `}` of its block. Only a
@@ -1391,17 +1675,30 @@ fn continues_expression(after: &str, next: &str) -> bool {
         && (next.len() == after.len() || operand.starts_with(char::is_whitespace))
 }
 
-fn extract_module_contract(attrs: &[Attr], line: usize) -> Result<(String, ModuleContract)> {
+/// Splits the attributes of a module into those that rsfx passes through, its contract, and the
+/// positions of those with a [`Row`], whose `on` is left empty.
+fn extract_module_contract(
+    attrs: &[(Attr, Range<usize>)],
+    line: usize,
+) -> Result<(String, ModuleContract, Vec<RowAttr>)> {
     let mut pass_through = Vec::new();
     let mut contract = ModuleContract::default();
+    let mut row_attrs = Vec::new();
+    let mut record = |at: &Range<usize>, kind: RowAttrKind, args: Row| {
+        row_attrs.push(RowAttr {
+            at: at.clone(),
+            kind,
+            on: String::new(),
+            args,
+        });
+    };
 
-    for attr in attrs {
+    for (attr, at) in attrs {
         let trimmed = attr.text.trim();
-        if let Some(inner) = trimmed
-            .strip_prefix("#[allow_effects(")
-            .and_then(|s| s.strip_suffix(")]"))
-        {
-            let parsed = parse_effect_set_inner(inner, line)?;
+        if let Some(inner) = RowAttrKind::AllowEffects.args_of(trimmed) {
+            let (parsed, entries) = parse_effect_set_inner(inner, line)?;
+            let args = row_of(trimmed, Row::Entries(entries));
+            record(at, RowAttrKind::AllowEffects, args);
             match &mut contract.allow_effects {
                 Some(existing) => existing.extend_from(&parsed),
                 None => contract.allow_effects = Some(parsed),
@@ -1437,19 +1734,39 @@ fn extract_module_contract(attrs: &[Attr], line: usize) -> Result<(String, Modul
         } else if attr.is_no_wildcard_match() {
             contract.no_wildcard_match = true;
         } else if let Some(sealed) = seal_fields(&attr.text) {
+            let args = match &sealed {
+                Ok(fields) => Row::Entries(fields.iter().map(SealedField::path).collect()),
+                Err(_) => Row::Verbatim(trimmed.to_string()),
+            };
+            record(at, RowAttrKind::SealFields, row_of(trimmed, args));
             contract.seal_fields.push(sealed);
         } else {
             pass_through.push(attr.text.clone());
         }
     }
 
-    Ok((pass_through.join("\n"), contract))
+    Ok((pass_through.join("\n"), contract, row_attrs))
+}
+
+/// The row of a text that was parsed: `parsed`, or the text itself if there is a comment in it.
+fn row_of(text: &str, parsed: Row) -> Row {
+    if comments(text).is_empty() {
+        parsed
+    } else {
+        Row::Verbatim(text.to_string())
+    }
+}
+
+/// Whether an attribute may keep `rustfmt` from formatting its item (`#[rustfmt::skip]`,
+/// `#[cfg_attr(rustfmt, rustfmt_skip)]`).
+fn names_rustfmt(attr: &str) -> bool {
+    attr.contains("rustfmt")
 }
 
 /// Returns the fields a `#[seal_fields(Type::field, ..)]` names, or the error (`None`: it is another
 /// attribute).
 pub fn seal_fields(attr: &str) -> Option<Result<Vec<SealedField>, String>> {
-    if !attr.contains(SEAL_FIELDS) {
+    if !attr.contains(RowAttrKind::SealFields.name()) {
         return None;
     }
     let attrs = syn::Attribute::parse_outer.parse_str(attr).ok()?;
@@ -1467,10 +1784,8 @@ pub fn seal_fields(attr: &str) -> Option<Result<Vec<SealedField>, String>> {
     })
 }
 
-const SEAL_FIELDS: &str = "seal_fields";
-
 pub fn is_seal_fields(attr: &syn::Attribute) -> bool {
-    attr.path().is_ident(SEAL_FIELDS)
+    attr.path().is_ident(RowAttrKind::SealFields.name())
 }
 
 /// `path::Type::field`, or `path::Type::0`.
@@ -1573,18 +1888,22 @@ fn is_doc_attr(text: &str) -> bool {
         .is_some_and(|ch| !unicode_ident::is_xid_continue(ch))
 }
 
-fn parse_effect_set_inner(inner: &str, line: usize) -> Result<EffectSet> {
+/// Returns the effects, and each entry as written but with normal spacing.
+fn parse_effect_set_inner(inner: &str, line: usize) -> Result<(EffectSet, Vec<String>)> {
     let mut effects = EffectSet::empty();
+    let mut entries = Vec::new();
     for part in split_top_level_commas(inner) {
         let trimmed = part.trim();
         if !trimmed.is_empty() {
-            effects.insert_spec(parse_effect_spec(trimmed, line)?);
+            let (spec, entry) = parse_effect_spec(trimmed, line)?;
+            effects.insert_spec(spec);
+            entries.push(entry);
         }
     }
-    Ok(effects)
+    Ok((effects, entries))
 }
 
-fn parse_effect_spec(raw: &str, line: usize) -> Result<EffectSpec> {
+fn parse_effect_spec(raw: &str, line: usize) -> Result<(EffectSpec, String)> {
     let trimmed = raw.trim();
     let (is_mut, s) = if let Some(after_mut) = trimmed.strip_prefix("mut") {
         if after_mut.chars().next().is_some_and(char::is_whitespace) {
@@ -1606,6 +1925,9 @@ fn parse_effect_spec(raw: &str, line: usize) -> Result<EffectSpec> {
     if name.is_empty() {
         bail!("line {line}: empty effect name in `{raw}`");
     }
+    let segments: Vec<&str> = name.split("::").map(str::trim).collect();
+    let name = segments.join("::");
+    let mut entry = format!("{}{name}", if is_mut { "mut " } else { "" });
     let mut rest = s[name_end..].trim();
     let mut grade = EffectGrade::Any;
     let mut transition = None;
@@ -1624,25 +1946,34 @@ fn parse_effect_spec(raw: &str, line: usize) -> Result<EffectSpec> {
                     .map_err(|_| anyhow::anyhow!("line {line}: invalid effect grade `{g}`"))?;
                 EffectGrade::Exact(n)
             };
+            entry.push_str(&format!("[{g}]"));
             rest = tail.trim();
         } else if let Some(after) = rest.strip_prefix('(') {
             let Some((inner, tail)) = after.split_once(')') else {
                 bail!("line {line}: unclosed `(` in effect spec `{raw}`");
             };
-            transition = Some(parse_transition(inner, line)?);
+            let states = parse_transition(inner, line)?;
+            entry.push_str(&format!("({})", transition_entry(&states)));
+            transition = Some(states);
             rest = tail.trim();
         } else {
             bail!("line {line}: unexpected trailing tokens `{rest}` in effect spec `{raw}`");
         }
     }
 
-    let segments: Vec<&str> = name.split("::").map(str::trim).collect();
-    Ok(EffectSpec {
-        effect: Effect::parse(&segments.join("::")),
+    let spec = EffectSpec {
+        effect: Effect::parse(&name),
         is_mut,
         grade,
         transition,
-    })
+    };
+    Ok((spec, entry))
+}
+
+/// A transition as written, but with normal spacing around the `->`. The whitespace in the name of a
+/// state is part of the name.
+fn transition_entry(states: &StateTransition) -> String {
+    format!("{} -> {}", states.from, states.to)
 }
 
 fn parse_transition(raw: &str, line: usize) -> Result<StateTransition> {
@@ -1699,11 +2030,11 @@ fn blank_mark(text: &mut String, mark: Range<usize>, blanked: &mut BTreeSet<usiz
     blanked.extend(last..last + empty);
 }
 
-/// Blanks, as [`blank_mark`] does, the `#[no_contract]` of each function that rsfx reads in Rust
-/// that it passes through ([`passed_functions`]). `rustc` does not know the attribute. With
+/// Blanks, as [`blank_mark`] does, the [opt-outs](opt_out) of each function that rsfx reads in
+/// Rust that it passes through ([`passed_functions`]). `rustc` does not know these attributes. With
 /// `in_impl`, `text` is a member of an `impl`.
-pub fn blank_no_contract(text: &mut String, blanked: &mut BTreeSet<usize>, in_impl: bool) {
-    if !text.contains(NO_CONTRACT_ATTR) {
+pub fn blank_opt_outs(text: &mut String, blanked: &mut BTreeSet<usize>, in_impl: bool) {
+    if !opt_out::occurs_in(text) {
         return;
     }
     let prefix = if in_impl { IN_IMPL } else { "" };
@@ -1714,7 +2045,7 @@ pub fn blank_no_contract(text: &mut String, blanked: &mut BTreeSet<usize>, in_im
     };
     let functions = passed_functions(&file.items);
     let attrs = functions.iter().flat_map(|func| &func.attrs);
-    for attr in attrs.filter(|attr| is_no_contract(attr)) {
+    for attr in attrs.filter(|attr| opt_out::is_opt_out(attr)) {
         let at = attr.span().byte_range();
         blank_mark(
             text,
@@ -1742,15 +2073,27 @@ fn blank(text: &str) -> String {
     text.chars().map(blanks).collect()
 }
 
-/// Returns the trait as Rust, the lines that [`blank_mark`] records, and the trait's methods,
-/// however they are split over lines. `body` is the range of the text inside the trait's braces.
+/// What [`read_effect_trait`] reads.
+struct EffectTraitText {
+    /// The trait as Rust.
+    raw_trait: String,
+    /// The lines that [`blank_mark`] records.
+    blanked: BTreeSet<usize>,
+    methods: Vec<EffectMethod>,
+    syntax: Vec<Syntax>,
+}
+
+/// Reads a trait and its methods, however they are split over lines. `body` is the range of the text
+/// inside the trait's braces, and `base` the position of the text in the whole source.
 fn read_effect_trait(
     text: &str,
     body: Range<usize>,
     first_line: usize,
-) -> Result<(String, BTreeSet<usize>, Vec<EffectMethod>)> {
+    base: usize,
+) -> Result<EffectTraitText> {
     let line_at = |at: usize| first_line + text[..at].matches('\n').count();
     let mut parser = Parser::new(&text[..body.end]);
+    parser.base = base;
     parser.bump_bytes(body.start);
     // The rsfx-specific syntax: its attributes and `with` clauses.
     let mut marks = Vec::new();
@@ -1763,6 +2106,8 @@ fn read_effect_trait(
             break;
         }
         let mut transition = None;
+        let mut row_attrs = Vec::new();
+        let mut skip = Vec::new();
         loop {
             parser.skip_ws_and_comments();
             let start = parser.pos;
@@ -1770,13 +2115,20 @@ fn read_effect_trait(
                 break;
             }
             parser.bump();
-            let attr = parser.consume_balanced('[', ']')?;
-            if let Some(states) = attr
-                .strip_prefix("[transition(")
-                .and_then(|s| s.strip_suffix(")]"))
-            {
-                transition = Some(parse_transition(states, line_at(start))?);
+            let attr = format!("#{}", parser.consume_balanced('[', ']')?);
+            if let Some(states) = RowAttrKind::Transition.args_of(&attr) {
+                let states = parse_transition(states, line_at(start))?;
+                let entries = vec![transition_entry(&states)];
+                row_attrs.push(RowAttr {
+                    at: parser.in_source(start..parser.pos),
+                    kind: RowAttrKind::Transition,
+                    on: String::new(),
+                    args: row_of(&attr, Row::Entries(entries)),
+                });
+                transition = Some(states);
                 marks.push(start..parser.pos);
+            } else if names_rustfmt(&attr) {
+                skip.push(attr);
             }
         }
         let start = parser.pos;
@@ -1785,9 +2137,11 @@ fn read_effect_trait(
         if !parser.consume_keyword("fn") {
             // An associated type or const.
             let _ = parser.consume_raw_item();
+            parser.record_attrs(row_attrs, "");
             continue;
         }
         let name = parser.parse_ident()?;
+        parser.record_attrs(row_attrs, &name);
         parser.skip_ws_and_comments();
         let generics = if parser.peek_char() == Some('<') {
             parser.consume_balanced('<', '>')?
@@ -1796,37 +2150,51 @@ fn read_effect_trait(
         };
         let params = parser.consume_balanced('(', ')')?;
         let params_end = parser.pos - 1;
+        let mut signature_end = parser.pos;
         parser.skip_ws_and_comments();
         let mut return_type = None;
         if parser.rest().starts_with("->") {
             parser.bump_bytes(2);
-            return_type = Some(parser.consume_type_in_trait()?);
+            let (returns, end) = parser.consume_type_in_trait()?;
+            return_type = Some(returns);
+            signature_end = end;
         } else if parser.starts_with_keyword("where") {
-            parser.consume_type_in_trait()?;
+            (_, signature_end) = parser.consume_type_in_trait()?;
         }
         let mut effects = EffectSet::empty();
         let mut effect_aliases = Vec::new();
         parser.skip_ws_and_comments();
-        let mut declares = false;
+        let mut own_clauses = Vec::new();
         loop {
             let clause = parser.pos;
-            if !parser.consume_with(&mut effects, &mut effect_aliases)? {
+            let Some(with) = parser.consume_with(&mut effects, &mut effect_aliases)? else {
                 break;
-            }
-            declares = true;
+            };
+            own_clauses.push(with);
             clauses.push(clause..parser.pos);
             parser.skip_ws_and_comments();
         }
+        let declares = !own_clauses.is_empty();
+        let region = parser.in_source(signature_end..parser.pos);
         let body_range = if parser.peek_char() == Some('{') {
             let body_start = parser.pos;
             let body_line = line_at(body_start);
             let body = parser.consume_balanced('{', '}')?;
-            parse_body(&body, body_line)?;
+            let parsed = parse_body(&body, body_line)?;
+            parser.record_body(&parsed, body_start);
             Some(body_start..parser.pos)
         } else {
             let _ = parser.consume_raw_item();
             None
         };
+        // A `where` after the last `with` is not in the region, so it stays in the signature.
+        parser.record_clauses(Clauses {
+            region,
+            end: base + parser.pos,
+            all: own_clauses,
+            wheres: Vec::new(),
+            skip,
+        });
         methods.push(EffectMethod {
             name,
             generics,
@@ -1851,7 +2219,12 @@ fn read_effect_trait(
     for mark in marks {
         blank_mark(&mut raw, mark, &mut blanked);
     }
-    Ok((raw, blanked, methods))
+    Ok(EffectTraitText {
+        raw_trait: raw,
+        blanked,
+        methods,
+        syntax: parser.syntax,
+    })
 }
 
 /// Whether it is `#[linear]`, with or without arguments.
@@ -1889,6 +2262,15 @@ fn is_ident_start(ch: char) -> bool {
 pub fn is_ident_continue(ch: char) -> bool {
     unicode_ident::is_xid_continue(ch)
 }
+
+/// The keywords of Rust, with the reserved ones, but without `Self`.
+pub const KEYWORDS: [&str; 51] = [
+    "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate",
+    "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if", "impl",
+    "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref",
+    "return", "self", "static", "struct", "super", "trait", "true", "try", "type", "typeof",
+    "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
+];
 
 #[cfg(test)]
 mod tests {

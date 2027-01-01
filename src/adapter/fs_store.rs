@@ -36,6 +36,10 @@ impl SourceStore for FsStore {
         fs::write(path, content).with_context(|| format!("failed to write {}", path.display()))
     }
 
+    fn write_source(&self, path: &Path, content: &str) -> Result<()> {
+        fs::write(path, content).with_context(|| format!("failed to write {}", path.display()))
+    }
+
     fn current_dir(&self) -> Result<PathBuf> {
         env::current_dir().context("failed to determine the current directory")
     }

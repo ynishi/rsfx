@@ -1019,6 +1019,47 @@ fn no_contract_is_left_out_of_passed_through_rust() {
     );
 }
 
+const PASSED_THROUGH_ALLOW_PROGRAM: &str = r#"
+trait Go {
+    fn go(&self);
+}
+
+struct Job;
+
+impl Go for Job {
+    /// Goes.
+    #[allow_swallow = "a reason over \
+                       two lines"]
+    fn go(&self) {}
+}
+
+trait Plain {
+    #[allow_wildcard_match = "on the same line"] fn same_line(&self) {}
+}
+
+fn main() {}
+"#;
+
+#[test]
+fn allow_attributes_are_left_out_of_passed_through_rust() {
+    let name = "passed_through_allow";
+    let rust = emitted(name, PASSED_THROUGH_ALLOW_PROGRAM);
+    assert!(!rust.contains("allow_swallow"), "{rust}");
+    assert!(!rust.contains("allow_wildcard_match"), "{rust}");
+    assert!(!rust.contains("two lines"), "{rust}");
+    assert_precedes(&rust, "/// Goes.", "fn go");
+
+    // The errors of `rustc` behind the attributes keep their lines.
+    let wrong = PASSED_THROUGH_ALLOW_PROGRAM.replace("fn main() {}", "fn main() { 1u8 }");
+    let line = 1 + wrong.lines().position(|line| line.contains("1u8")).unwrap();
+    let out = rsfx(name, "check", &wrong);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        said.contains(&format!("error[E0308] main.rsfx:{line}: ")),
+        "{said}"
+    );
+}
+
 const NO_CONTRACT_WITHOUT_BODY_PROGRAM: &str = r#"
 trait Plain {
     /// Declared.

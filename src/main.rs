@@ -18,6 +18,7 @@ use adapter::cli_view::{
 };
 use adapter::fs_store::{FsStore, read_diff};
 use adapter::rustc::SystemRustc;
+use adapter::rustfmt::SystemRustfmt;
 use adapter::verus::SystemVerus;
 use app::mutate::{LEAST_TIME, MutantReport, MutateOptions, TIME_FACTOR};
 use app::port::RustCompiler;
@@ -131,6 +132,19 @@ enum Command {
         /// Print all mutants with their outcomes as JSON, at the end.
         #[arg(long)]
         json: bool,
+    },
+    /// Format files in place, with the module files that they include, and print the name of each
+    /// file that changes.
+    ///
+    /// `rustfmt` lays out the Rust, with the `rustfmt.toml` that applies to the file, and `rsfx`
+    /// lays out its own syntax. If one file cannot be formatted, no file is changed.
+    Fmt {
+        #[arg(required = true, value_name = "FILE")]
+        files: Vec<PathBuf>,
+        /// Change nothing: print the name of each file that is not formatted, and exit non-zero if
+        /// there is one.
+        #[arg(long)]
+        check: bool,
     },
 }
 
@@ -308,6 +322,20 @@ fn main() -> Result<ExitCode> {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
+            })
+        }
+        Command::Fmt { files, check } => {
+            let report = app::fmt::format_sources(&store, &SystemRustfmt, &files, !check)?;
+            for line in &report.missing {
+                eprintln!("{line}");
+            }
+            for file in &report.changed {
+                println!("{file}");
+            }
+            Ok(if check && !report.changed.is_empty() {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
             })
         }
     }

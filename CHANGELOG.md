@@ -8,12 +8,20 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- `rsfx fmt <file>..` formats `.rsfx` files in place, with the module files that they include. `rustfmt`, which must be in your `PATH`, lays out the Rust, with the `rustfmt.toml` that applies to the file, and `rsfx` lays out its own syntax: clauses, effect rows, `using`, and its attributes. `--check` changes nothing, prints the name of each file that is not formatted, and exits non-zero if there is one (#113).
+
 ### Changed
 
 - `#[no_swallow]` and `#[no_wildcard_match]` now check the code that a call of a `macro_rules!` of the program generates in a function body, and its arguments, as if the code were written there. A program that was accepted may now be rejected (`E0408`, `E0410`) if a macro discards an error or has a catch-all arm, or if it makes the `Result` that the function discards. An `Err` arm that calls a macro which panics is accepted now, and so is one that ends with a macro of which `rsfx` does not know what it does, such as one of another crate. The message has the line of the call and names the macro; for code in an argument, it has the line of that code. The page "Effects & Capabilities" of the documentation lists the calls that are not checked (#105, #120).
 - `#[seal_fields]` now checks the rules of a macro where a function body calls it, with the types known there. A program that was accepted with the warning `W0405` may now be rejected (`E0412`): if the value that a macro makes, or gets as an argument, is one of the sealed struct. The message has the line of the call and names the macro with its module. The warning is gone where the field is one of another struct, or where the macro drops the argument. The rules of a macro are still read where they are written if no call in a body uses them, if a call among the items of a module, or one in a type, a discriminant or a signature, leads to them, or if a call cannot be expanded (#109, #117).
 - `#[no_alloc]` now knows the type of the value that a macro makes, and `Self` in the rules of a macro refers to the type of the `impl` with the call, as in `rustc`. A function that was accepted may now be rejected (`E0404`), and one that was rejected because of a function of the module with the same name is accepted (#107, #108, #117).
 - The messages of `E0404` and `E0405` name the macro if the code is in its rules. For code in an argument, they have the line of that code, and not that of the call (#117).
+
+### Fixed
+
+- `#[allow_swallow]` and `#[allow_wildcard_match]` now work on a method in the `impl` of a trait, on a default method of a trait, and on an `extern "C"` function. They had no effect there, and `rustc` rejected them. On a function without a body they are not needed, so they are `W0403` and `W0404`. In code that a `#[cfg(..)]` removes for `rustc`, such as that of `#[cfg(test)]`, they are checked as well: one without a reason is an error now (#109).
 
 ## [0.4.0] - 2026-12-31
 

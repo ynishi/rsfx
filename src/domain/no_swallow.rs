@@ -9,9 +9,9 @@
 //! `#[no_swallow]` may be placed on a `mod` (inheriting to all functions, methods, and nested
 //! submodules, including external `mod sub;` files) or on an individual function / `impl` method.
 //!
-//! Functions inside raw Rust items (e.g. `impl Drop`) inherit module-level `#[no_swallow]` checks,
-//! but individual `#[no_swallow]` / `#[allow_swallow = "..."]` attributes on raw Rust items are
-//! not read because `symbols::RawCode::method` does not retain item attributes.
+//! Functions in Rust that rsfx passes through (e.g. `impl Drop`) are checked if their module has
+//! `#[no_swallow]`, and take the [opt-out](crate::domain::opt_out). `#[no_swallow]` on such a
+//! function itself is not read, and `rustc` rejects it.
 //!
 //! ## Macro calls
 //!
@@ -48,23 +48,15 @@ use syn::visit::Visit;
 
 use crate::domain::ast::{Attr, Diagnostic, Program};
 use crate::domain::code::RsfxCode;
-use crate::domain::contract_check::{ReasonAttr, parse_reason_attr};
 use crate::domain::expanded_body::{CodeOfFn, ExpandedBody, Location, TextKind, warn_unread};
 use crate::domain::leaving::{MacroExit, is_continuing_in_std, is_logging, macro_exit};
 use crate::domain::macro_code::{Members, Method};
 use crate::domain::no_alloc::ProgramReturns;
-use crate::domain::opt_out::{self, OptOut, OptOutRule};
-use crate::domain::rule_scope::{RuleScope, any_function};
+use crate::domain::opt_out::{self, ALLOW_SWALLOW, OptOut};
+use crate::domain::rule_scope::RuleScope;
 use crate::domain::scopes::Scopes;
 use crate::domain::symbols::{Home, Placed, Symbols, Ty, names_of};
 use crate::domain::types::{self, BodyTypes, ReturnTypes};
-
-/// `#[allow_swallow = "..."]`, the opt-out of `#[no_swallow]`.
-const ALLOW_SWALLOW: OptOutRule = OptOutRule {
-    attr: "allow_swallow",
-    invalid_code: RsfxCode::E0409,
-    unneeded_code: RsfxCode::W0403,
-};
 
 /// Category of silent `Result` error-swallowing pattern detected under `#[no_swallow]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,26 +94,13 @@ pub struct SwallowHit {
     pub location: Location,
 }
 
-/// Parse an outer `#[allow_swallow ...]` attribute.
-///
-/// Returns `None` for inner attributes, non-`allow_swallow` attributes, or syntactically invalid
-/// attributes (which remain in the lowered Rust so `rustc` rejects them).
-pub fn parse_allow_swallow(attr: &Attr) -> Option<ReasonAttr> {
-    parse_reason_attr(attr, ALLOW_SWALLOW.attr)
-}
-
 /// Enforce `#[no_swallow]` ([`E0408`](crate::domain::code::RsfxCode::E0408)) and validate
 /// `#[allow_swallow]` ([`E0409`](crate::domain::code::RsfxCode::E0409),
 /// [`W0403`](crate::domain::code::RsfxCode::W0403)) across
 /// the program, which is given expanded.
 pub fn check_no_swallow(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
     let scope = RuleScope::of(program, |module| module.no_swallow, Attr::is_no_swallow);
-    let has_opt_out = any_function(program, |func| {
-        func.attrs
-            .iter()
-            .any(|attr| parse_allow_swallow(attr).is_some())
-    });
-    if scope.is_empty() && !has_opt_out {
+    if scope.is_empty() && !opt_out::may_occur(program, &ALLOW_SWALLOW) {
         return;
     }
     let (code, _) = symbols.code_of(program);
@@ -132,6 +111,8 @@ pub fn check_no_swallow(program: &Program, symbols: &Symbols, diagnostics: &mut 
         }
         check_fn(placed, scope.covers(placed), symbols, &returns, diagnostics);
     }
+    let unneeded = "not subject to `#[no_swallow]`";
+    opt_out::check_declarations(program, symbols, &ALLOW_SWALLOW, unneeded, diagnostics);
 }
 
 /// What a scan of a body finds.
@@ -725,43 +706,8 @@ fn block_flow(block: &syn::Block, allow_tail_err: bool, macros: &MacroFlows<'_>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::ast::Span;
     use crate::domain::effect_check::check_effects;
     use crate::domain::parser::parse_program;
-
-    #[test]
-    fn parses_allow_swallow_attributes() {
-        let mk = |text: &str, is_inner: bool| Attr {
-            text: text.to_string(),
-            span: Span::new(1),
-            is_inner,
-        };
-        assert_eq!(
-            parse_allow_swallow(&mk(r#"#[allow_swallow = "best-effort cache"]"#, false)),
-            Some(ReasonAttr::Valid("best-effort cache".to_string()))
-        );
-        assert_eq!(
-            parse_allow_swallow(&mk(r#"#[allow_swallow = ""]"#, false)),
-            Some(ReasonAttr::EmptyReason)
-        );
-        assert_eq!(
-            parse_allow_swallow(&mk(r#"#[allow_swallow = "   "]"#, false)),
-            Some(ReasonAttr::EmptyReason)
-        );
-        assert_eq!(
-            parse_allow_swallow(&mk("#[allow_swallow]", false)),
-            Some(ReasonAttr::Malformed)
-        );
-        assert_eq!(
-            parse_allow_swallow(&mk("#[allow_swallow = 42]", false)),
-            Some(ReasonAttr::Malformed)
-        );
-        assert_eq!(
-            parse_allow_swallow(&mk(r#"#![allow_swallow = "inner"]"#, true)),
-            None
-        );
-        assert_eq!(parse_allow_swallow(&mk("#[must_use]", false)), None);
-    }
 
     #[test]
     fn detects_all_five_swallow_patterns_and_allows_option_and_proper_handling() {

@@ -15,7 +15,9 @@ mod bank {
     /// at least one case to succeed, so that the cases do not all end in an error.
     pub fn withdraw(from: &str, amount: u64) -> Result<u64, String>
         with { mut Accounts }
-        ensures result.as_ref().map_or(true, |left| left.checked_add(amount).is_some())
+        ensures result
+            .as_ref()
+            .map_or(true, |left| left.checked_add(amount).is_some())
         covers result.is_ok()
     {
         let has = Accounts::balance(from).ok_or("no such account")?;
@@ -26,9 +28,7 @@ mod bank {
 
     /// The stored balance after the call is not part of `result`, so a property checks it.
     #[property]
-    fn an_error_takes_nothing(from: &str, amount: u64) -> bool
-        with { mut Accounts }
-    {
+    fn an_error_takes_nothing(from: &str, amount: u64) -> bool with { mut Accounts } {
         let before = Accounts::balance(from);
         match withdraw(from, amount) {
             Ok(left) => Accounts::balance(from) == Some(left),
@@ -50,7 +50,9 @@ mod memory {
 
     impl Memory {
         pub fn new() -> Self {
-            Self { all: BTreeMap::new() }
+            Self {
+                all: BTreeMap::new(),
+            }
         }
 
         pub fn open(mut self, name: String, amount: u64) -> Self {

@@ -21,12 +21,12 @@ use crate::domain::ast::{
 };
 use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
-use crate::domain::contract_check::is_no_contract;
 use crate::domain::effect_names::declared_as;
 use crate::domain::expanded_body::{ExpandedBody, macros_behind_calls};
 use crate::domain::macros::{
     BodyCall, BodyCalls, Configured, Definition, MacroKind, Macros, visibility_of,
 };
+use crate::domain::opt_out::is_opt_out;
 use crate::domain::parser::parses_function;
 use crate::domain::scopes::{Namespace, Presence, TextId, Value};
 use crate::domain::std_effects::{
@@ -3940,8 +3940,8 @@ impl<'t> RawCode<'t> {
         placed
     }
 
-    /// A function. Of its attributes it keeps `#[no_contract]`: the other rules of attributes do
-    /// not apply to Rust that rsfx passes through.
+    /// A function. Of its attributes it keeps the [opt-outs](crate::domain::opt_out): the other
+    /// rules of attributes do not apply to Rust that rsfx passes through.
     fn method(
         &self,
         attrs: &[syn::Attribute],
@@ -3954,7 +3954,7 @@ impl<'t> RawCode<'t> {
         placed.nameless = false;
         placed.raw_at = Some(body.byte_range().start);
         let func = placed.func.to_mut();
-        let opt_outs = attrs.iter().filter(|attr| is_no_contract(attr));
+        let opt_outs = attrs.iter().filter(|attr| is_opt_out(attr));
         func.attrs = opt_outs
             .map(|attr| Attr {
                 text: self.slice(attr.span()),

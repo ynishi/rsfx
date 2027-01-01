@@ -9,7 +9,10 @@ mod model {
 
     // Any module may construct a value: nothing is read from the raw text here.
     pub fn header(name: &str, raw: &str) -> Header {
-        Header { name: name.to_string(), raw: raw.to_string() }
+        Header {
+            name: name.to_string(),
+            raw: raw.to_string(),
+        }
     }
 }
 
@@ -34,6 +37,10 @@ mod cache {
 fn main() with { Console } {
     for raw in ["max-age=60", "private, max-age=60"] {
         let header = model::header("cache-control", raw);
-        println!("{}: {raw} -> store: {}", header.name, cache::may_store(&header));
+        println!(
+            "{}: {raw} -> store: {}",
+            header.name,
+            cache::may_store(&header)
+        );
     }
 }
