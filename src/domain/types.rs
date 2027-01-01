@@ -285,6 +285,8 @@ fn infer_in(
         values: None,
         vars: Vec::new(),
         macros: BTreeMap::new(),
+        late: Vec::new(),
+        targets: Vec::new(),
         reading: BodyTypes::default(),
     };
     if params.receiver != Receiver::None {
@@ -331,6 +333,8 @@ pub(crate) fn infer_call(
         values: Some(values),
         vars: variables_outside(code, around, in_rules),
         macros: BTreeMap::new(),
+        late: Vec::new(),
+        targets: Vec::new(),
         reading: BodyTypes::default(),
     };
     let ty = inferrer.root(code.root());
@@ -448,7 +452,93 @@ struct Inferrer<'a> {
     /// The number of variables in scope at each `macro_rules!` read so far, by the position of its
     /// name. As long as the macro is in scope, they are the first ones of `vars`.
     macros: BTreeMap<usize, usize>,
+    /// The variables that get the rest of their type from what is assigned to them.
+    late: Vec<Late>,
+    /// The loops and labeled blocks around the current place, which a `break` may leave.
+    targets: Vec<Target>,
     reading: BodyTypes,
+}
+
+/// A variable whose `let` does not determine its type (`let token;`, `let mut all = None;`).
+struct Late {
+    binding: Binding,
+    /// Whether the `let` gives it a value.
+    initialized: bool,
+    /// The type that it had before the first assignment that added to it.
+    before: Option<Option<Ty>>,
+}
+
+/// What a `break` may leave.
+struct Target {
+    label: Option<(Word, Origin)>,
+    /// A block: a `break` without a label leaves the loop around it.
+    is_block: bool,
+    value: Joined,
+}
+
+/// The type that the values of several places have in common.
+enum Joined {
+    /// There is no value yet.
+    Nothing,
+    Of(Ty),
+    /// One of the values has no known type, or two differ.
+    Lost,
+}
+
+impl Joined {
+    fn add(&mut self, ty: Option<Ty>) {
+        let joined = match (std::mem::replace(self, Self::Lost), ty) {
+            (Self::Nothing, Some(ty)) => Some(ty),
+            (Self::Of(one), Some(other)) => agreed(one, other),
+            _ => None,
+        };
+        if let Some(ty) = joined {
+            *self = Self::Of(ty);
+        }
+    }
+
+    fn ty(self) -> Option<Ty> {
+        match self {
+            Self::Of(ty) => Some(ty),
+            Self::Nothing | Self::Lost => None,
+        }
+    }
+}
+
+/// One type that both describe: each fills in what the other does not know (`Option<_>` and
+/// `Option<u8>`). `None`: they differ.
+fn agreed(one: Ty, other: Ty) -> Option<Ty> {
+    if !one.is_known() {
+        return Some(other);
+    }
+    if !other.is_known() {
+        return Some(one);
+    }
+    let homes_differ =
+        one.home != Home::Unknown && other.home != Home::Unknown && one.home != other.home;
+    if one.name != other.name || one.by_ref != other.by_ref || homes_differ {
+        return None;
+    }
+    let args = match (one.args.is_empty(), other.args.is_empty()) {
+        (true, _) => other.args,
+        (_, true) => one.args,
+        _ if one.args.len() == other.args.len() => {
+            let both = one.args.into_iter().zip(other.args);
+            both.map(|(one, other)| agreed(one, other))
+                .collect::<Option<Vec<_>>>()?
+        }
+        _ => return None,
+    };
+    let home = match one.home {
+        Home::Unknown => other.home,
+        home => home,
+    };
+    Some(Ty { args, home, ..one })
+}
+
+/// Whether any part of the type is unknown.
+fn is_partial(ty: &Ty) -> bool {
+    !ty.is_known() || ty.args.iter().any(is_partial)
 }
 
 fn known(ty: Option<Ty>) -> Option<Ty> {
@@ -1053,16 +1143,7 @@ impl Inferrer<'_> {
                             self.expr(otherwise);
                         }
                     }
-                    // Not `known`: the pattern may annotate what is collected.
-                    match &local.pat {
-                        Pat::Type(typed) => {
-                            let annotated = self
-                                .annotated(&typed.ty)
-                                .map(|named| fill_unknown(named, ty));
-                            self.bind(&typed.pat, annotated);
-                        }
-                        pat => self.bind(pat, ty),
-                    }
+                    self.bind_local(local, ty);
                 }
                 Stmt::Expr(expr, semi) => {
                     let ty = self.expr(expr);
@@ -1344,18 +1425,12 @@ impl Inferrer<'_> {
             },
             Expr::Paren(inner) => self.expr(&inner.expr),
             Expr::Group(inner) => self.expr(&inner.expr),
-            Expr::Reference(inner) => self.expr(&inner.expr).map(Ty::referenced),
+            Expr::Reference(inner) => self.reference_of(&inner.expr),
             Expr::RawAddr(inner) => {
                 self.expr(&inner.expr);
                 None
             }
-            Expr::Unary(unary) => {
-                let ty = self.expr(&unary.expr);
-                match unary.op {
-                    syn::UnOp::Deref(_) => known(ty.map(deref_type)),
-                    _ => ty.map(Ty::owned),
-                }
-            }
+            Expr::Unary(unary) => self.unary_of(unary),
             Expr::Field(field) => {
                 let base = self.expr(&field.base)?;
                 let base = base.pointee();
@@ -1418,17 +1493,15 @@ impl Inferrer<'_> {
             Expr::MethodCall(call) => self.method_call(call),
             Expr::Macro(call) => self.macro_call(&call.mac),
             Expr::Try(inner) => self.expr(&inner.expr).and_then(|ty| ty.payload()),
-            Expr::Block(inner) => self.block(&inner.block),
+            Expr::Block(inner) if inner.label.is_none() => self.block(&inner.block),
+            Expr::Block(inner) => self.labeled_block(inner),
             Expr::Unsafe(inner) => self.block(&inner.block),
             Expr::Const(inner) => self.block(&inner.block),
             Expr::Async(inner) => {
                 self.block(&inner.block);
                 None
             }
-            Expr::Loop(inner) => {
-                self.block(&inner.body);
-                None
-            }
+            Expr::Loop(inner) => self.loop_of(inner),
             Expr::If(branch) => {
                 let base = self.vars.len();
                 self.expr(&branch.cond);
@@ -1442,8 +1515,10 @@ impl Inferrer<'_> {
             }
             Expr::While(turn) => {
                 let base = self.vars.len();
+                self.enter_target(turn.label.as_ref(), false);
                 self.expr(&turn.cond);
                 self.block(&turn.body);
+                self.leave_loop();
                 self.vars.truncate(base);
                 None
             }
@@ -1451,7 +1526,9 @@ impl Inferrer<'_> {
                 let over = self.expr(&turn.expr);
                 let base = self.vars.len();
                 self.bind(&turn.pat, over.as_ref().and_then(iteration_item));
+                self.enter_target(turn.label.as_ref(), false);
                 self.block(&turn.body);
+                self.leave_loop();
                 self.vars.truncate(base);
                 None
             }
@@ -1500,30 +1577,20 @@ impl Inferrer<'_> {
                     }
                 }
             }
-            Expr::Assign(assign) => {
-                self.expr(&assign.left);
-                self.expr(&assign.right);
-                None
-            }
+            Expr::Assign(assign) => self.assignment(assign),
             Expr::Return(leave) => {
                 self.all(leave.expr.as_deref());
                 None
             }
             Expr::Break(leave) => {
-                self.all(leave.expr.as_deref());
+                self.leave_by(leave);
                 None
             }
             Expr::Await(wait) => {
                 self.expr(&wait.base);
                 None
             }
-            Expr::Struct(literal) => {
-                for field in &literal.fields {
-                    self.expr(&field.expr);
-                }
-                self.all(literal.rest.as_deref());
-                self.constructed(&names_of(&literal.path), Construction::Literal)
-            }
+            Expr::Struct(literal) => self.struct_of(literal),
             _ => None,
         }
     }
@@ -1639,7 +1706,7 @@ impl Inferrer<'_> {
             self.variable(path);
             return None;
         }
-        let first = given.into_iter().next().flatten();
+        let first = given.first().cloned().flatten();
         let or_unknown = |ty: Option<Ty>| ty.unwrap_or_else(Ty::unknown);
         match names.iter().map(Word::key).collect::<Vec<_>>().as_slice() {
             ["Some"] => option_of(first),
@@ -1669,7 +1736,7 @@ impl Inferrer<'_> {
                     None => constructed,
                 })
             }
-            _ => self.path_return(&names),
+            _ => self.path_call(&names, given),
         }
     }
 
@@ -2184,6 +2251,302 @@ impl Inferrer<'_> {
         };
         self.all(&call.args);
         Some(given)
+    }
+}
+
+/// The types that come from more than one place: what is assigned to a variable later, what a
+/// `break` gives, what the fields of a literal tell of its type arguments, and a capability used as
+/// a value. A type that these do not determine stays unknown.
+///
+/// The recursion over a body goes through [`Inferrer::type_of`] and the functions that call it
+/// again. What they would keep for these types is in functions of their own, which are not inlined:
+/// it would add to the stack that each level of nesting takes.
+impl Inferrer<'_> {
+    #[inline(never)]
+    fn bind_local(&mut self, local: &syn::Local, ty: Option<Ty>) {
+        let base = self.vars.len();
+        // Not `known`: the pattern may annotate what is collected.
+        match &local.pat {
+            Pat::Type(typed) => {
+                let annotated = self
+                    .annotated(&typed.ty)
+                    .map(|named| fill_unknown(named, ty));
+                self.bind(&typed.pat, annotated);
+            }
+            pat => self.bind(pat, ty),
+        }
+        self.expect_assignments(base, local.init.is_some());
+    }
+
+    #[inline(never)]
+    fn reference_of(&mut self, inner: &Expr) -> Option<Ty> {
+        let ty = self.expr(inner);
+        ty.or_else(|| self.capability(inner)).map(Ty::referenced)
+    }
+
+    #[inline(never)]
+    fn unary_of(&mut self, unary: &syn::ExprUnary) -> Option<Ty> {
+        let ty = self.expr(&unary.expr);
+        match unary.op {
+            // `*Struct`: a copy of the capability for an `#[effect] struct`.
+            syn::UnOp::Deref(_) => {
+                known(ty.map(deref_type)).or_else(|| self.copied_capability(&unary.expr))
+            }
+            _ => ty.map(Ty::owned),
+        }
+    }
+
+    #[inline(never)]
+    fn loop_of(&mut self, inner: &syn::ExprLoop) -> Option<Ty> {
+        self.enter_target(inner.label.as_ref(), false);
+        self.block(&inner.body);
+        self.leave_target().ty()
+    }
+
+    /// Leaves a `while` or a `for`, which have no value.
+    #[inline(never)]
+    fn leave_loop(&mut self) {
+        self.targets.pop();
+    }
+
+    #[inline(never)]
+    fn assignment(&mut self, assign: &syn::ExprAssign) -> Option<Ty> {
+        self.expr(&assign.left);
+        let ty = self.expr(&assign.right);
+        let ty = self.given_value(&assign.right, ty);
+        self.assign(&assign.left, ty);
+        None
+    }
+
+    #[inline(never)]
+    fn struct_of(&mut self, literal: &syn::ExprStruct) -> Option<Ty> {
+        let mut given = Vec::new();
+        for field in &literal.fields {
+            let ty = self.expr(&field.expr);
+            given.push((member(&field.member), known(ty)));
+        }
+        self.all(literal.rest.as_deref());
+        let names = names_of(&literal.path);
+        let ty = self.constructed(&names, Construction::Literal)?;
+        Some(self.with_field_args(ty, &names, Namespace::Type, &given))
+    }
+
+    /// The type of a call of a path that is no function of the standard library: `args` are the
+    /// types of its arguments.
+    #[inline(never)]
+    fn path_call(&self, names: &[Word], args: Vec<Option<Ty>>) -> Option<Ty> {
+        let ty = self.path_return(names)?;
+        let args = args.into_iter().enumerate();
+        let args = args.map(|(at, ty)| (Word::from_source(&at.to_string()), known(ty)));
+        let args: Vec<_> = args.collect();
+        Some(self.with_field_args(ty, names, Namespace::Value, &args))
+    }
+
+    /// Lets the variables of a `let`, those from `base` on, whose types are not complete, get the
+    /// rest from assignments.
+    #[inline(never)]
+    fn expect_assignments(&mut self, base: usize, initialized: bool) {
+        for var in &self.vars[base..] {
+            if var.ty.as_ref().is_none_or(is_partial)
+                && let Some(binding) = var.binding.clone()
+            {
+                self.late.push(Late {
+                    binding,
+                    initialized,
+                    before: None,
+                });
+            }
+        }
+    }
+
+    /// The type of a value that is assigned or broken with: `None` alone is an `Option` of
+    /// something.
+    fn given_value(&self, value: &Expr, ty: Option<Ty>) -> Option<Ty> {
+        known(ty).or_else(|| {
+            let Expr::Path(path) = value else {
+                return None;
+            };
+            let is_variable = path
+                .path
+                .get_ident()
+                .is_some_and(|name| self.var_named(name).is_some());
+            let is_none = path.path.get_ident().is_some_and(|name| name == "None");
+            (is_none && !is_variable).then(|| option_of(None)).flatten()
+        })
+    }
+
+    /// Takes the type of a value for the places it is assigned to. Of a destructuring assignment,
+    /// the parts of tuples and arrays are followed.
+    fn assign(&mut self, left: &Expr, ty: Option<Ty>) {
+        match left {
+            Expr::Path(path) => {
+                if let Some(name) = path.path.get_ident()
+                    && let Some(var) = self.var_named(name)
+                {
+                    self.assign_variable(var, ty);
+                }
+            }
+            Expr::Paren(inner) => self.assign(&inner.expr, ty),
+            Expr::Group(inner) => self.assign(&inner.expr, ty),
+            Expr::Tuple(parts) => {
+                let whole = ty
+                    .filter(|ty| ty.is_tuple() && !ty.by_ref && ty.args.len() == parts.elems.len());
+                for (at, part) in parts.elems.iter().enumerate() {
+                    let of = whole.as_ref().and_then(|whole| arg(whole, at));
+                    self.assign(part, of);
+                }
+            }
+            Expr::Array(parts) => {
+                let whole = ty.filter(|ty| ty.name == ARRAY && !ty.by_ref);
+                let of = whole.and_then(|whole| arg(&whole, 0));
+                for part in &parts.elems {
+                    self.assign(part, of.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn assign_variable(&mut self, var: usize, ty: Option<Ty>) {
+        let Some(binding) = &self.vars[var].binding else {
+            return;
+        };
+        let Some(at) = self.late.iter().rposition(|late| late.binding == *binding) else {
+            return;
+        };
+        let now = self.vars[var].ty.clone();
+        // A reference is coerced to the type of the first value, which may not be known.
+        let coerced = |ty: &Ty| ty.by_ref && now.is_none() && self.late[at].initialized;
+        let joined = ty.filter(|ty| !coerced(ty)).and_then(|ty| match &now {
+            Some(now) => agreed(now.clone(), ty),
+            None => Some(ty),
+        });
+        match joined {
+            Some(joined) => {
+                self.late[at].before.get_or_insert(now);
+                self.vars[var].ty = Some(joined);
+            }
+            None => {
+                if let Some(before) = self.late.remove(at).before {
+                    self.vars[var].ty = before;
+                }
+            }
+        }
+    }
+
+    fn label_of(&self, label: &syn::Lifetime) -> (Word, Origin) {
+        (Word::of(&label.ident), self.origin_of(&label.ident))
+    }
+
+    #[inline(never)]
+    fn enter_target(&mut self, label: Option<&syn::Label>, is_block: bool) {
+        let label = label.map(|label| self.label_of(&label.name));
+        self.targets.push(Target {
+            label,
+            is_block,
+            value: Joined::Nothing,
+        });
+    }
+
+    /// The values that left it.
+    fn leave_target(&mut self) -> Joined {
+        let target = self.targets.pop();
+        target.map_or(Joined::Lost, |target| target.value)
+    }
+
+    #[inline(never)]
+    fn leave_by(&mut self, leave: &syn::ExprBreak) {
+        let value = leave.expr.as_deref().map(|value| {
+            let ty = self.expr(value);
+            self.given_value(value, ty)
+        });
+        let label = leave.label.as_ref().map(|label| self.label_of(label));
+        let target = self.targets.iter_mut().rev().find(|target| match &label {
+            Some(label) => target.label.as_ref() == Some(label),
+            None => !target.is_block,
+        });
+        if let Some(target) = target {
+            target.value.add(value.flatten());
+        }
+    }
+
+    /// The type of the last expression of the block, which the values of its `break`s complete. If
+    /// it has none, that of the `break`s.
+    #[inline(never)]
+    fn labeled_block(&mut self, inner: &syn::ExprBlock) -> Option<Ty> {
+        self.enter_target(inner.label.as_ref(), true);
+        let last = self.block(&inner.block);
+        let broken = self.leave_target().ty();
+        match (known(last.clone()), broken) {
+            (Some(last), Some(broken)) => Some(agreed(last.clone(), broken).unwrap_or(last)),
+            (None, Some(broken)) => Some(broken),
+            (_, None) => last,
+        }
+    }
+
+    /// Adds the type arguments that the fields of a new struct or variant determine, if only one
+    /// declaration has its name. `given` are the types of the values of the fields.
+    fn with_field_args(
+        &self,
+        mut ty: Ty,
+        names: &[Word],
+        namespace: Namespace,
+        given: &[(Word, Option<Ty>)],
+    ) -> Ty {
+        if !ty.args.is_empty() || !self.symbols.is_only_one(&ty.home) {
+            return ty;
+        }
+        let owner = match self.scopes.shape(names, namespace, self.owner.as_ref()) {
+            Shape::Struct(home) if home == ty.home => FieldsOf::of_struct(&ty.name),
+            Shape::Variant { of, name } if of == ty.home => FieldsOf::of_variant(&ty.name, &name),
+            _ => return ty,
+        };
+        // The check of linear values follows a variable as a whole: it would take a use of one
+        // field of it for no use. So an argument that holds a linear value stays unknown.
+        let given = given.iter().map(|(field, ty)| {
+            let ty = ty.clone().filter(|ty| !self.symbols.is_linear(ty));
+            (field.clone(), ty)
+        });
+        let given: Vec<_> = given.collect();
+        ty.args = self.symbols.constructed_type(&owner, &given).args;
+        ty
+    }
+
+    /// The type of the capability that a path in value position names: an effect, or a type
+    /// parameter that one bounds.
+    fn capability(&self, value: &Expr) -> Option<Ty> {
+        let Expr::Path(path) = value else {
+            return None;
+        };
+        if path.qself.is_some() {
+            return None;
+        }
+        let names = names_of_expr(path);
+        let is_variable = path
+            .path
+            .get_ident()
+            .is_some_and(|name| self.var_named(name).is_some());
+        let is_local = matches!(
+            self.scopes.resolve(&names, Namespace::Value),
+            Resolved::Local(_)
+        );
+        if is_variable || is_local {
+            return None;
+        }
+        let written = syn::Type::Path(syn::TypePath {
+            qself: None,
+            path: path.path.clone(),
+        });
+        let ty = self.annotated(&written)?;
+        let effect = self.symbols.effects.get(&ty.name)?;
+        let is_type = self.symbols.types.contains(&ty.name);
+        (!is_type || self.symbols.is_port_struct(effect)).then_some(ty)
+    }
+
+    fn copied_capability(&self, value: &Expr) -> Option<Ty> {
+        let ty = self.capability(value)?;
+        let effect = self.symbols.effects.get(&ty.name)?;
+        self.symbols.is_port_struct(effect).then_some(ty)
     }
 }
 
