@@ -551,7 +551,7 @@ fn option_of(ty: Option<Ty>) -> Option<Ty> {
 }
 
 fn iterator_of(ty: Option<Ty>) -> Option<Ty> {
-    Some(Ty::with(ITERATOR, vec![ty.unwrap_or_else(Ty::unknown)]))
+    Some(Ty::built_in(ITERATOR, vec![ty.unwrap_or_else(Ty::unknown)]))
 }
 
 fn arg(ty: &Ty, at: usize) -> Option<Ty> {
@@ -616,7 +616,7 @@ fn deref_type(ty: Ty) -> Ty {
 fn as_deref_type(ty: Ty) -> Ty {
     match ty.std_key() {
         "String" => Ty::std("str", Vec::new()),
-        "Vec" => Ty::with(SLICE, ty.args),
+        "Vec" => Ty::built_in(SLICE, ty.args),
         "Box" | "Rc" | "Arc" => arg(&ty, 0).unwrap_or_else(Ty::unknown),
         _ => ty,
     }
@@ -644,8 +644,8 @@ fn fill_unknown(annotated: Ty, inferred: Option<Ty>) -> Ty {
         // `collect::<Result<Vec<_>, _>>()`
         if annotated.is_wrapper() && item.name == annotated.name {
             let mut parts = item.args.into_iter();
-            let all = Ty::with(COLLECTED, vec![parts.next().unwrap_or_else(Ty::unknown)]);
-            let inferred = Ty::with(
+            let all = Ty::built_in(COLLECTED, vec![parts.next().unwrap_or_else(Ty::unknown)]);
+            let inferred = Ty::unplaced(
                 annotated.name.written(),
                 std::iter::once(all).chain(parts).collect(),
             );
@@ -859,7 +859,7 @@ impl Inferrer<'_> {
         let known = self.scopes.constructed(names, by, self.owner.as_ref());
         known.or_else(|| {
             let (shape, home) = self.named_alike(names, Namespace::Type)?;
-            Some(Ty::named(shape.of.name.written()).at(home))
+            Some(Ty::placed(shape.of.name.written(), Vec::new(), home))
         })
     }
 
@@ -1474,7 +1474,7 @@ impl Inferrer<'_> {
             Expr::Range(range) => {
                 let ends = self.all(range.start.iter().chain(&range.end).map(|end| &**end));
                 let of = ends.into_iter().flatten().next();
-                Some(Ty::with(RANGE, vec![of.unwrap_or_else(Ty::unknown)]))
+                Some(Ty::built_in(RANGE, vec![of.unwrap_or_else(Ty::unknown)]))
             }
             Expr::Tuple(parts) => {
                 let parts = self.all(&parts.elems);
@@ -1482,12 +1482,12 @@ impl Inferrer<'_> {
             }
             Expr::Array(parts) => {
                 let of = self.all(&parts.elems).into_iter().fold(None, join);
-                Some(Ty::with(ARRAY, vec![of.unwrap_or_else(Ty::unknown)]))
+                Some(Ty::built_in(ARRAY, vec![of.unwrap_or_else(Ty::unknown)]))
             }
             Expr::Repeat(repeat) => {
                 let of = self.expr(&repeat.expr);
                 self.expr(&repeat.len);
-                Some(Ty::with(ARRAY, vec![of.unwrap_or_else(Ty::unknown)]))
+                Some(Ty::built_in(ARRAY, vec![of.unwrap_or_else(Ty::unknown)]))
             }
             Expr::Cast(cast) => {
                 self.expr(&cast.expr);
@@ -1901,7 +1901,7 @@ impl Inferrer<'_> {
         let whole = |ty: Option<Ty>| {
             let args = std::iter::once(ty).chain((!is_option).then(|| error.clone()));
             let args = args.map(|ty| ty.unwrap_or_else(Ty::unknown)).collect();
-            Some(Ty::with(on.name.written(), args).at(on.home.clone()))
+            Some(Ty::placed(on.name.written(), args, on.home.clone()))
         };
         let result = |ok: Option<Ty>, error: Option<Ty>| {
             let args = [ok, error].map(|ty| ty.unwrap_or_else(Ty::unknown));
@@ -1981,7 +1981,7 @@ impl Inferrer<'_> {
             "and" => first.and_then(|other| self.expr(other)),
             "as_ref" | "as_mut" => {
                 let args = on.args.iter().cloned().map(Ty::referenced).collect();
-                Some(Ty::with(on.name.written(), args).at(on.home.clone()))
+                Some(Ty::placed(on.name.written(), args, on.home.clone()))
             }
             "as_deref" | "as_deref_mut" => whole(inside.map(as_deref_type)),
             "clone" | "take" | "replace" => {
@@ -2066,7 +2066,10 @@ impl Inferrer<'_> {
             }
             "partition" => {
                 self.callable_return(first, &[borrowed]);
-                let part = Some(Ty::with(COLLECTED, vec![item.unwrap_or_else(Ty::unknown)]));
+                let part = Some(Ty::built_in(
+                    COLLECTED,
+                    vec![item.unwrap_or_else(Ty::unknown)],
+                ));
                 Some(Ty::tuple(vec![part.clone(), part]))
             }
             "enumerate" => iterator_of(Some(Ty::tuple(vec![
@@ -2086,7 +2089,7 @@ impl Inferrer<'_> {
             }
             "by_ref" => iterator_of(item).map(Ty::referenced),
             "unzip" => {
-                let all = |part| Some(Ty::with(COLLECTED, vec![part]));
+                let all = |part| Some(Ty::built_in(COLLECTED, vec![part]));
                 let parts = item.filter(Ty::is_tuple)?.args;
                 Some(Ty::tuple(parts.into_iter().map(all).collect()))
             }
@@ -2104,7 +2107,10 @@ impl Inferrer<'_> {
             "count" | "len" => Some(Ty::std("usize", Vec::new())),
             "sum" | "product" => item.map(Ty::owned),
             "collect" => {
-                let inferred = Some(Ty::with(COLLECTED, vec![item.unwrap_or_else(Ty::unknown)]));
+                let inferred = Some(Ty::built_in(
+                    COLLECTED,
+                    vec![item.unwrap_or_else(Ty::unknown)],
+                ));
                 let turbofish = call.turbofish.as_ref().and_then(|fish| fish.args.first());
                 match turbofish {
                     Some(syn::GenericArgument::Type(named)) => self
@@ -2142,7 +2148,7 @@ impl Inferrer<'_> {
             "split_once" | "rsplit_once" => option_of(Some(Ty::tuple(vec![text(), text()]))),
             "split_at" => Some(Ty::tuple(vec![text(), text()])),
             "find" | "rfind" => option_of(Some(Ty::std("usize", Vec::new()))),
-            "as_bytes" => Some(Ty::with(SLICE, vec![Ty::std("u8", Vec::new())]).referenced()),
+            "as_bytes" => Some(Ty::built_in(SLICE, vec![Ty::std("u8", Vec::new())]).referenced()),
             "into_bytes" => Some(Ty::std("Vec", vec![Ty::std("u8", Vec::new())])),
             "to_uppercase" | "to_lowercase" | "to_ascii_uppercase" | "to_ascii_lowercase"
             | "replace" | "replacen" | "repeat" | "to_string" | "to_owned" => {

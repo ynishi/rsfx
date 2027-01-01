@@ -392,24 +392,33 @@ pub const SLICE: &str = "[]";
 pub const ARRAY: &str = "[;]";
 
 impl Ty {
-    pub fn named(name: &str) -> Self {
-        Self::with(name, Vec::new())
-    }
-
-    pub fn with(name: &str, args: Vec<Ty>) -> Self {
+    /// A type of this name, declared at `home`.
+    pub fn placed(name: &str, args: Vec<Ty>, home: Home) -> Self {
         Self {
             name: Word::from_source(name),
             args,
             by_ref: false,
             also: Vec::new(),
             is_constructed: false,
-            home: Home::Unknown,
+            home,
         }
+    }
+
+    /// A type of which only the name is known, and not where it is declared. It is told from other
+    /// types by its name alone, so a caller that knows the place gives it with [`Self::placed`] or
+    /// one of the constructors built on it.
+    pub fn unplaced(name: &str, args: Vec<Ty>) -> Self {
+        Self::placed(name, args, Home::Unknown)
+    }
+
+    /// A type that no declaration makes, as a tuple, a slice or the unknown type: it has no place.
+    pub fn built_in(name: &str, args: Vec<Ty>) -> Self {
+        Self::placed(name, args, Home::Unknown)
     }
 
     /// A type of the standard library.
     pub fn std(name: &str, args: Vec<Ty>) -> Self {
-        Self::with(name, args).at(Home::Outside)
+        Self::placed(name, args, Home::Outside)
     }
 
     /// The name, if it may be that of the type of the standard library: a type that a module or a
@@ -423,12 +432,12 @@ impl Ty {
 
     /// The type that `of` names, without type arguments.
     pub fn from_ref(of: &TypeRef) -> Self {
-        Self::named(of.name.written()).at(of.home.clone())
+        Self::placed(of.name.written(), Vec::new(), of.home.clone())
     }
 
     /// The type that the program declares as `key`.
     pub fn declared(key: &TypeKey, args: Vec<Ty>) -> Self {
-        Self::with(key.name.written(), args).at(key.home())
+        Self::placed(key.name.written(), args, key.home())
     }
 
     /// What it names, without its type arguments.
@@ -480,8 +489,8 @@ impl Ty {
 
     /// The type as a path writes it, to resolve where it is written.
     pub fn written(path: Vec<Word>) -> Self {
-        let name = path.last().map_or(UNKNOWN, Word::written);
-        Self::named(name).at(Home::Written(path))
+        let name = path.last().map_or(UNKNOWN, Word::written).to_string();
+        Self::placed(&name, Vec::new(), Home::Written(path))
     }
 
     pub fn at(mut self, home: Home) -> Self {
@@ -490,8 +499,8 @@ impl Ty {
     }
 
     pub fn tuple(parts: Vec<Option<Ty>>) -> Self {
-        let unknown = || Self::named(UNKNOWN);
-        Self::with(
+        let unknown = Self::unknown;
+        Self::built_in(
             TUPLE,
             parts
                 .into_iter()
@@ -501,13 +510,13 @@ impl Ty {
     }
 
     pub fn unknown() -> Self {
-        Self::named(UNKNOWN)
+        Self::built_in(UNKNOWN, Vec::new())
     }
 
     /// A type parameter in scope, under a name that no type has: a type of the program may be named
     /// as the parameter is.
     pub fn param(name: &str) -> Self {
-        Self::named(&format!("<{name}>"))
+        Self::built_in(&format!("<{name}>"), Vec::new())
     }
 
     /// The name of the parameter, if it is one ([`Self::param`]).
@@ -561,7 +570,7 @@ impl Ty {
     /// standard library, whatever its name. Its `home` is [`Home::Body`] if it is known which one
     /// it is.
     pub fn local(args: Vec<Ty>) -> Self {
-        Self::with(LOCAL, args)
+        Self::built_in(LOCAL, args)
     }
 
     /// Whether it is a type declared in a function body ([`Self::local`]).
@@ -621,7 +630,7 @@ impl Ty {
             let by_ref = self.by_ref;
             match args.get(idx).filter(|arg| arg.is_known()) {
                 Some(arg) => self = arg.clone(),
-                None if forget => self = Self::named(UNKNOWN),
+                None if forget => self = Self::unknown(),
                 None => {}
             }
             self.by_ref |= by_ref;
@@ -665,7 +674,7 @@ impl Ty {
         match ty {
             syn::Type::Path(path) => {
                 let Some(last) = path.path.segments.last() else {
-                    return Self::named(UNKNOWN);
+                    return Self::unknown();
                 };
                 // An associated type of a type that a path names: its arguments are the type,
                 // and the trait, to be resolved where they are written.
@@ -701,22 +710,22 @@ impl Ty {
                         .collect(),
                     _ => Vec::new(),
                 };
-                Self::with(Word::of(&last.ident).written(), args)
-                    .at(Home::Written(names_of(&path.path)))
+                let home = Home::Written(names_of(&path.path));
+                Self::placed(Word::of(&last.ident).written(), args, home)
             }
             syn::Type::Reference(inner) => Self::read(&inner.elem, full).referenced(),
             syn::Type::Paren(inner) => Self::read(&inner.elem, full),
             syn::Type::Group(inner) => Self::read(&inner.elem, full),
-            syn::Type::Tuple(tuple) => Self::with(
+            syn::Type::Tuple(tuple) => Self::built_in(
                 TUPLE,
                 tuple.elems.iter().map(|ty| Self::read(ty, full)).collect(),
             ),
             // The trait is all that is known of the value.
             syn::Type::TraitObject(ty) => Self::of_bounds(&ty.bounds).with_item(&ty.bounds, full),
             syn::Type::ImplTrait(ty) => Self::of_bounds(&ty.bounds).with_item(&ty.bounds, full),
-            syn::Type::Slice(ty) if full => Self::with(SLICE, vec![Self::read(&ty.elem, full)]),
-            syn::Type::Array(ty) if full => Self::with(ARRAY, vec![Self::read(&ty.elem, full)]),
-            _ => Self::named(UNKNOWN),
+            syn::Type::Slice(ty) if full => Self::built_in(SLICE, vec![Self::read(&ty.elem, full)]),
+            syn::Type::Array(ty) if full => Self::built_in(ARRAY, vec![Self::read(&ty.elem, full)]),
+            _ => Self::unknown(),
         }
     }
 
@@ -762,6 +771,7 @@ impl Ty {
         let first = paths
             .next()
             .unwrap_or_else(|| vec![Word::from_source(UNKNOWN)]);
+        let name = first.last().map_or(UNKNOWN, Word::written).to_string();
         Self {
             also: paths
                 .filter_map(|path| {
@@ -772,9 +782,8 @@ impl Ty {
                     })
                 })
                 .collect(),
-            ..Self::named(first.last().map_or(UNKNOWN, Word::written))
+            ..Self::placed(&name, Vec::new(), Home::Bound(first))
         }
-        .at(Home::Bound(first))
     }
 
     /// The type a method call auto-derefs to through `Box`, `Rc` and `Arc`.
@@ -855,8 +864,28 @@ pub enum Shadowing<'a> {
     Declared(&'a str),
 }
 
+/// A function of the list that a call may lead to, by its place in it. The list has, in this order,
+/// the functions of the program that have code (as [`Symbols::code_of`] gives them), the
+/// operations of the effects, and the functions of `extern` blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FnId(usize);
+
+/// What a function of the list is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// A function of the program that has code.
+    Code,
+    /// An operation of an effect.
+    Operation,
+    /// A function of an `extern` block.
+    Foreign,
+}
+
 #[derive(Debug, Clone)]
 pub struct FnSig {
+    pub source: Source,
+    /// Whether it implements a method of an effect ([`Placed::handles`]).
+    pub handles: bool,
     pub module: String,
     /// The type whose `impl` contains the function.
     pub owner: Option<Word>,
@@ -1271,7 +1300,8 @@ impl Placed<'_> {
             Home::Own { name, .. } => name,
             _ => name,
         };
-        Some(Ty::named(name.written()).at(self.owner_home.clone()))
+        let home = self.owner_home.clone();
+        Some(Ty::placed(name.written(), Vec::new(), home))
     }
 
     /// Makes it the body of an operation: it gets the `with` that the operation declares.
@@ -1422,8 +1452,9 @@ impl Symbols {
     /// Where the trait of an `impl` in this module is declared.
     fn trait_home(&self, path: &syn::Path, module: &str) -> Home {
         let names = names_of(path);
-        let of_trait = Ty::named(names.last().map_or("", Word::written));
-        let of_trait = of_trait.at(self.home_among(self.expand(&names, module)));
+        let name = names.last().map_or("", Word::written);
+        let home = self.home_among(self.expand(&names, module));
+        let of_trait = Ty::placed(name, Vec::new(), home);
         of_trait.or_of_prelude().home
     }
 
@@ -1480,6 +1511,8 @@ impl Symbols {
                 effects.insert_mut(effect.clone(), params.changes_self);
             }
             fns.push(FnSig {
+                source: Source::Code,
+                handles: placed.handles.is_some(),
                 receiver: params.receiver,
                 effects,
                 name: func.name.clone(),
@@ -1515,9 +1548,11 @@ impl Symbols {
                 effects.insert_mut(effect.clone(), sig.takes_mut);
                 effects.extend_from(&sig.given);
                 fns.push(FnSig {
+                    source: Source::Operation,
+                    handles: false,
                     module: String::new(),
                     owner: Some(name.clone()),
-                    owner_ty: Some(Ty::named(name.written()).at(owner_home.clone())),
+                    owner_ty: Some(Ty::placed(name.written(), Vec::new(), owner_home.clone())),
                     name: op.clone(),
                     receiver: Receiver::Ref,
                     effects,
@@ -1538,12 +1573,24 @@ impl Symbols {
         symbols
     }
 
+    /// The function at `id`.
+    pub fn sig(&self, id: FnId) -> &FnSig {
+        &self.fns[id.0]
+    }
+
+    /// The list of the functions that a call may lead to.
+    pub fn sigs(&self) -> impl Iterator<Item = (FnId, &FnSig)> {
+        self.fns.iter().enumerate().map(|(at, sig)| (FnId(at), sig))
+    }
+
     /// The signature of a function of an `extern` block: its body is unknown, so a call of it has
     /// the `Ffi` effect.
     pub fn foreign_sig(module: &str, name: &Word) -> FnSig {
         let mut effects = EffectSet::empty();
         effects.insert_mut(ImplicitEffect::Ffi.into(), false);
         FnSig {
+            source: Source::Foreign,
+            handles: false,
             module: module.to_string(),
             owner: None,
             owner_ty: None,
@@ -1740,7 +1787,9 @@ impl Symbols {
                 if is_clone {
                     for name in all.names_behind(name) {
                         // The name may be that of a `type Name = ..;` of the module.
-                        let resolved = self.resolve_type(Ty::named(name.written()), module).name;
+                        let resolved = self
+                            .resolve_type(Ty::unplaced(name.written(), Vec::new()), module)
+                            .name;
                         self.clones.extend([name, resolved]);
                     }
                 }
@@ -2239,7 +2288,7 @@ impl Symbols {
     }
 
     /// The type parameters of the type.
-    fn params_of_type(&self, of: &TypeRef) -> &[Word] {
+    pub fn params_of_type(&self, of: &TypeRef) -> &[Word] {
         let all = self.meant_by(of).same(|key| &self.infos[key].params);
         all.map_or(&[], Vec::as_slice)
     }
@@ -2624,12 +2673,10 @@ impl Symbols {
         let args = self.params_of_type(&owner.of).iter().map(of);
         let args: Vec<Option<Ty>> = args.collect();
         if args.iter().all(Option::is_none) {
-            return Ty::named(name).at(home);
+            return Ty::placed(name, Vec::new(), home);
         }
-        let args = args
-            .into_iter()
-            .map(|arg| arg.unwrap_or_else(|| Ty::named(UNKNOWN)));
-        Ty::with(name, args.collect()).at(home)
+        let args = args.into_iter().map(|arg| arg.unwrap_or_else(Ty::unknown));
+        Ty::placed(name, args.collect(), home)
     }
 
     /// The variants of the type of `ty`, each with whether it contains a linear value (`None`: it
@@ -3859,7 +3906,8 @@ impl Symbols {
     /// The type or trait that is the effect, under the name that declares it.
     pub fn type_of_effect(&self, effect: &Effect, name: &Word) -> Ty {
         let home = self.effect_homes.get(effect);
-        Ty::named(name.written()).at(home.map_or(Home::Unknown, TypeKey::home))
+        let home = home.map_or(Home::Unknown, TypeKey::home);
+        Ty::placed(name.written(), Vec::new(), home)
     }
 
     /// The effect of the `#[effect] struct` that the type is.
@@ -4355,20 +4403,28 @@ impl Symbols {
     }
 
     fn function_at(&self, place: &Found, owner: Option<&Ty>) -> Callee<'_> {
+        choose(self.sigs_of(&self.path_candidates(place, owner)))
+    }
+
+    fn sigs_of(&self, all: &[FnId]) -> Vec<&FnSig> {
+        all.iter().map(|id| self.sig(*id)).collect()
+    }
+
+    /// The functions that one resolution of a path names by its last segment and what is before
+    /// it.
+    pub fn path_candidates(&self, place: &Found, owner: Option<&Ty>) -> Vec<FnId> {
         let Some((name, qualifiers)) = place.path.split_last() else {
-            return Callee::Unknown;
+            return Vec::new();
         };
         let of = self.qualifier_of(qualifiers, &place.module, owner);
-        choose(
-            self.fns
-                .iter()
-                .filter(|sig| sig.name == *name)
-                .filter(|sig| match &of {
-                    Some(of) => sig.may_be_of(of),
-                    None => sig.owner.is_none() && sig.module == place.module,
-                })
-                .collect(),
-        )
+        self.sigs()
+            .filter(|(_, sig)| sig.name == *name)
+            .filter(|(_, sig)| match &of {
+                Some(of) => sig.may_be_of(of),
+                None => sig.owner.is_none() && sig.module == place.module,
+            })
+            .map(|(id, _)| id)
+            .collect()
     }
 
     /// Whether `name(..)` in `module` calls an item of the program with that name: a function, a
@@ -4403,28 +4459,46 @@ impl Symbols {
     /// points to, unless an `impl` for the pointer itself has the method.
     pub fn method_receiver<'t>(&self, ty: &'t Ty, name: &Word) -> &'t Ty {
         match ty.args.first() {
-            Some(inner) if matches!(ty.std_key(), "Box" | "Rc" | "Arc") => {
-                let is_for_pointer = self.fns.iter().any(|sig| {
-                    let of = sig.owner_ty.as_ref();
-                    sig.name == *name
-                        && sig.receiver != Receiver::None
-                        && sig.may_be_of(&ty.type_ref())
-                        && of.is_some_and(|of| fits_args(&of.args, &ty.args))
-                });
-                if is_for_pointer {
-                    ty
-                } else {
-                    self.method_receiver(inner, name)
-                }
+            Some(inner)
+                if matches!(ty.std_key(), "Box" | "Rc" | "Arc")
+                    && !self.is_implemented_for_pointer(ty, name) =>
+            {
+                self.method_receiver(inner, name)
             }
             _ => ty,
         }
+    }
+
+    /// Whether an `impl` for this `Box`, `Rc` or `Arc` itself has the method `name`.
+    pub fn is_implemented_for_pointer(&self, ty: &Ty, name: &Word) -> bool {
+        matches!(ty.std_key(), "Box" | "Rc" | "Arc")
+            && self.fns.iter().any(|sig| {
+                let of = sig.owner_ty.as_ref();
+                sig.name == *name
+                    && sig.receiver != Receiver::None
+                    && sig.may_be_of(&ty.type_ref())
+                    && of.is_some_and(|of| fits_args(&of.args, &ty.args))
+            })
     }
 
     /// The method `name` of a value of type `ty` (`None`: the type is not known here).
     pub fn method(&self, ty: Option<&Ty>, name: &Word) -> Callee<'_> {
         let ty = ty.map(|ty| self.method_receiver(ty, name));
         let ty = ty.filter(|ty| ty.is_known());
+        let callee = choose(self.sigs_of(&self.method_candidates(ty, name)));
+        let outside = || {
+            let ty = ty.filter(|ty| !self.is_program_type(ty))?;
+            outside_effect(ty, name.key())
+        };
+        match (callee, std_method_effect(ty, name.key()).or_else(outside)) {
+            (Callee::Unknown, Some(effect)) => Callee::Std(effect),
+            (callee, _) => callee,
+        }
+    }
+
+    /// The methods `name` that the declarations of `ty` have, and those of the supertraits of an
+    /// effect (`None`: each method of the name that is not of a handler).
+    pub fn method_candidates(&self, ty: Option<&Ty>, name: &Word) -> Vec<FnId> {
         // A method of a trait may be one of its supertraits.
         let through: Vec<&Effect> = ty
             .into_iter()
@@ -4441,25 +4515,29 @@ impl Symbols {
                         effect.is_some_and(|effect| through.contains(&effect))
                     }))
         };
-        let callee = choose(
-            self.fns
-                .iter()
-                .filter(|sig| sig.receiver != Receiver::None && sig.name == *name)
-                .filter(|sig| match ty {
-                    Some(ty) => owned_by(sig, ty),
-                    // Names like `len` and `get` are operations of many effects.
-                    None => !sig.handler,
-                })
-                .collect(),
-        );
-        let outside = || {
-            let ty = ty.filter(|ty| !self.is_program_type(ty))?;
-            outside_effect(ty, name.key())
-        };
-        match (callee, std_method_effect(ty, name.key()).or_else(outside)) {
-            (Callee::Unknown, Some(effect)) => Callee::Std(effect),
-            (callee, _) => callee,
-        }
+        self.sigs()
+            .filter(|(_, sig)| sig.receiver != Receiver::None && sig.name == *name)
+            .filter(|(_, sig)| match ty {
+                Some(ty) => owned_by(sig, ty),
+                // Names like `len` and `get` are operations of many effects.
+                None => !sig.handler,
+            })
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// The operation `name` of an effect or of a supertrait of it, in the list.
+    pub fn op_id(&self, effect: &Effect, name: &Word) -> Option<FnId> {
+        let mut all = std::iter::once(effect).chain(self.supers.get(effect).into_iter().flatten());
+        all.find_map(|effect| {
+            let is_it = |sig: &FnSig| {
+                let of = sig.owner_ty.as_ref().map(Ty::type_ref);
+                sig.source == Source::Operation
+                    && sig.name == *name
+                    && of.and_then(|of| self.effect_of(&of)) == Some(effect)
+            };
+            self.sigs().find(|(_, sig)| is_it(sig)).map(|(id, _)| id)
+        })
     }
 
     /// The method `name` that the modules provide for a type declared in a body (`None`: they

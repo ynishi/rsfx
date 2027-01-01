@@ -259,6 +259,108 @@ pub fn std_method_effect(owner: Option<&Ty>, name: &str) -> Option<Effect> {
     }
 }
 
+/// The methods that each type of the standard library has through a trait.
+const OF_EVERY_TYPE: &[&str] = &[
+    "clone",
+    "clone_from",
+    "to_owned",
+    "to_string",
+    "into",
+    "try_into",
+    "borrow",
+    "borrow_mut",
+    "as_ref",
+    "as_mut",
+    "deref",
+    "deref_mut",
+    "type_id",
+    "eq",
+    "ne",
+    "cmp",
+    "partial_cmp",
+    "lt",
+    "le",
+    "gt",
+    "ge",
+    "max",
+    "min",
+    "clamp",
+    "hash",
+    "fmt",
+];
+
+/// For a type of the standard library that dereferences to its type argument: the methods that
+/// are its own, besides [`OF_EVERY_TYPE`] (`None`: it is no type of this table, and a method of
+/// what it dereferences to is not looked for).
+fn own_methods_of_pointer(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "Box" | "Rc" | "Arc" => &["downcast", "next"],
+        "Pin" => &["set", "get_mut", "get_ref", "into_ref", "poll"],
+        "LazyLock" | "LazyCell" => &["force", "get"],
+        "ManuallyDrop" => &["into_inner", "take", "drop"],
+        "AssertUnwindSafe" | "Ref" | "RefMut" | "MutexGuard" | "RwLockReadGuard"
+        | "RwLockWriteGuard" => &[],
+        _ => return None,
+    })
+}
+
+/// Whether a method call of `name` on a pointer type of this name ends at a method of the
+/// standard library (`None`: it is no pointer type of the table).
+pub fn is_method_of_pointer(pointer: &str, name: &str) -> Option<bool> {
+    let own = own_methods_of_pointer(pointer)?;
+    Some(OF_EVERY_TYPE.contains(&name) || own.contains(&name))
+}
+
+/// Where `Self` is in the signature of a method of a trait of the standard library.
+pub struct StdSelf {
+    /// The position among the arguments of a call by a path (the receiver is the first) of a
+    /// parameter that is `Self`, with the number of references around it.
+    pub param: Option<(usize, usize)>,
+    /// Whether the return type is exactly `Self`.
+    pub returns: bool,
+}
+
+/// [`StdSelf`] of `of::name` (`None`: it is not in the table, and `Self` is not known).
+pub fn std_trait_self(of: &str, name: &str) -> Option<StdSelf> {
+    let at = |param: Option<(usize, usize)>, returns: bool| Some(StdSelf { param, returns });
+    let receiver = |references: usize| at(Some((0, references)), false);
+    match (of, name) {
+        ("Default", "default") | ("From", "from") | ("FromIterator", "from_iter") => at(None, true),
+        ("TryFrom", "try_from") | ("FromStr", "from_str") => at(None, false),
+        ("Clone", "clone") => at(Some((0, 1)), true),
+        ("Clone", "clone_from") => receiver(1),
+        ("Into", "into") | ("TryInto", "try_into") | ("IntoIterator", "into_iter") => receiver(0),
+        ("ToString", "to_string")
+        | ("ToOwned", "to_owned")
+        | ("AsRef", "as_ref")
+        | ("AsMut", "as_mut")
+        | ("Borrow", "borrow")
+        | ("BorrowMut", "borrow_mut")
+        | ("Deref", "deref")
+        | ("DerefMut", "deref_mut")
+        | ("Iterator", "next")
+        | ("Extend", "extend")
+        | ("PartialEq", "eq" | "ne")
+        | ("PartialOrd", "partial_cmp" | "lt" | "le" | "gt" | "ge")
+        | ("Ord", "cmp" | "max" | "min" | "clamp")
+        | ("Hash", "hash")
+        | ("Display" | "Debug", "fmt")
+        | ("Drop", "drop")
+        | ("Read", _)
+        | ("Write", _)
+        | ("Seek", _)
+        | ("BufRead", _)
+        | ("IndexMut", "index_mut")
+        | ("Index", "index") => receiver(1),
+        (
+            "Add" | "Sub" | "Mul" | "Div" | "Rem" | "Neg" | "Not" | "BitAnd" | "BitOr" | "BitXor"
+            | "Shl" | "Shr",
+            _,
+        ) => receiver(0),
+        _ => None,
+    }
+}
+
 /// The effect of the external resource that a type of the standard library represents: an open
 /// file, a socket, a child process, the other end of a channel. `dyn Write` and `impl Read` have
 /// none here, because they may be in memory.

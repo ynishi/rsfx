@@ -249,7 +249,7 @@ impl MatchScanner<'_> {
         let Some((names, _)) = path_of(pat) else {
             return false;
         };
-        let written = Ty::named("").at(Home::Written(names));
+        let written = Ty::placed("", Vec::new(), Home::Written(names));
         self.scopes.resolve_type(written, self.owner.as_ref()).home == Home::Outside
     }
 

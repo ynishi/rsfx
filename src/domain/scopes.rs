@@ -987,7 +987,8 @@ impl<'a> Scopes<'a> {
     /// The type that `Self` refers to in a trait declared here.
     pub fn owner_in_trait(&self, item: &syn::ItemTrait) -> Ty {
         let name = Word::of(&item.ident);
-        let of = Ty::named(name.written()).at(Home::Written(vec![name]));
+        let home = Home::Written(vec![name.clone()]);
+        let of = Ty::placed(name.written(), Vec::new(), home);
         self.resolve_type(of, None)
     }
 
@@ -1077,11 +1078,10 @@ impl<'a> Scopes<'a> {
         if let Some(owner) = owner.filter(|_| path.first().is_some_and(|first| first == "Self")) {
             return Some(self.own_type(owner).owned());
         }
-        let ty = match &home {
-            Home::Own { name, .. } => Ty::named(name.written()),
-            _ => Ty::local(Vec::new()),
-        };
-        Some(ty.at(home))
+        Some(match &home {
+            Home::Own { name, .. } => Ty::placed(name.written(), Vec::new(), home.clone()),
+            _ => Ty::local(Vec::new()).at(home),
+        })
     }
 
     /// The type that `Self` refers to, under the name of its declaration.
@@ -1876,9 +1876,12 @@ mod tests {
         let is = |ret: Option<Ty>, ty: Ty| ret.is_some_and(|ret| ret.same_shape(&ty));
         assert!(is(ret(&[own], "c::open"), Ty::local(Vec::new())));
         let renamed = "{ mod c { use std::fs::File as F; pub fn open() -> F { todo!() } } }";
-        assert!(is(ret(&[renamed], "c::open"), Ty::named("File")));
+        assert!(is(
+            ret(&[renamed], "c::open"),
+            Ty::unplaced("File", Vec::new())
+        ));
         let shadowed = ["{ fn open() -> File { todo!() } }", "{ struct File; }"];
-        assert!(is(ret(&shadowed, "open"), Ty::named("File")));
+        assert!(is(ret(&shadowed, "open"), Ty::unplaced("File", Vec::new())));
     }
 
     #[test]
@@ -2039,8 +2042,11 @@ mod tests {
             module: module.to_string(),
             name: Word::from_source("E"),
         };
-        assert_eq!(symbols.enums_of(&Ty::named("E")), [of("a"), of("b")]);
-        assert!(symbols.enums_of(&Ty::named("F")).is_empty());
+        assert_eq!(
+            symbols.enums_of(&Ty::unplaced("E", Vec::new())),
+            [of("a"), of("b")]
+        );
+        assert!(symbols.enums_of(&Ty::unplaced("F", Vec::new())).is_empty());
         let scopes = scopes_of(&symbols);
         let shape = scopes.shape(&names("b::E::B"), Namespace::Value, None);
         let expected = Shape::Variant {
