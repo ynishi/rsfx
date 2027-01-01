@@ -32,6 +32,7 @@ use crate::domain::macros::Configured;
 use crate::domain::own_types::display_type;
 use crate::domain::symbols::{Symbols, head_of, names_of, submodule};
 use crate::domain::type_decls::{Head, Key, TypeDecls, arguments_of, is_lifetime_arg};
+use crate::domain::word::Word;
 
 /// How the return value of a generator contains the value of the type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,7 +124,7 @@ fn marked_members(text: &str) -> Vec<MarkedMember> {
         if marks().next().is_some() {
             let mut with_arguments = marks().filter(|attr| has_arguments(attr));
             all.push(MarkedMember {
-                name: sig.ident.to_string(),
+                name: Word::of(&sig.ident).written().to_string(),
                 line: sig.fn_token.span.start().line,
                 with_arguments: with_arguments
                     .next()
@@ -188,14 +189,14 @@ impl Collector<'_> {
                     for func in &block.methods {
                         if func.attrs.iter().any(Attr::is_generator) {
                             let line = func.head_span.line;
-                            self.method(&func.name, line, line_with_arguments(func), file);
+                            self.method(func.name.written(), line, line_with_arguments(func), file);
                         }
                     }
                 }
                 Item::RawRust { text, span, .. } => self.members(text, span.line, file),
                 Item::EffectTrait(decl) => self.members(&decl.raw_trait, decl.span.line, file),
                 Item::ModInline { name, program, .. } => {
-                    self.module(program, &submodule(module, name), file);
+                    self.module(program, &submodule(module, name.key()), file);
                 }
                 _ => {}
             }
@@ -230,7 +231,7 @@ impl Collector<'_> {
     fn function(&mut self, func: &FnDecl, module: &str, file: Option<&str>) {
         let line = func.head_span.line;
         if let Some(line) = line_with_arguments(func) {
-            return self.report(&func.name, ARGUMENTS, line, file);
+            return self.report(func.name.written(), ARGUMENTS, line, file);
         }
         // rustc reports a head that does not parse.
         let Ok(head) = syn::parse_str::<syn::ItemFn>(&head_of(func)) else {
@@ -240,14 +241,16 @@ impl Collector<'_> {
         let made = made.map_or_else(|| self.types.made_by(&head.sig, module), Err);
         let (key, output, type_name) = match made {
             Ok(made) => made,
-            Err(why) => return self.report(&func.name, &why, line, file),
+            Err(why) => return self.report(func.name.written(), &why, line, file),
         };
         if let Some(first) = self.found.by_type.get(&key) {
             let why = format!(
                 "`{}` already has the generator `{}` ({}), and a type can have only one",
-                key.1, first.name, self.locations[&key]
+                key.1.written(),
+                first.name,
+                self.locations[&key]
             );
-            return self.report(&func.name, &why, line, file);
+            return self.report(func.name.written(), &why, line, file);
         }
         let location = match file {
             Some(file) => format!("{file}:{line}"),
@@ -256,7 +259,7 @@ impl Collector<'_> {
         self.locations.insert(key.clone(), location);
         let generator = Generator {
             module: module.to_string(),
-            name: func.name.clone(),
+            name: func.name.written().to_string(),
             cfg: cfg::text_in(&func.attr_text()),
             sig: head.sig,
             type_name,
@@ -332,11 +335,11 @@ impl Types<'_> {
         };
         let decl = &self.decls.types[&key];
         if decl.is_port {
-            return Err(format!("`{}` holds capabilities", key.1));
+            return Err(format!("`{}` holds capabilities", key.1.written()));
         }
         let mut params = decl.generics.params.iter();
         if params.any(|param| !matches!(param, syn::GenericParam::Lifetime(_))) {
-            return Err(format!("the type `{}` is generic", key.1));
+            return Err(format!("the type `{}` is generic", key.1.written()));
         }
         if let Some(written) = written {
             let mut written = written.clone();
@@ -353,7 +356,7 @@ impl Types<'_> {
             return Err(format!(
                 "it returns `{}`, an `impl Trait` in a `type` that contains `{}`: write the `Option` or the `Result` itself",
                 display_type(&returned),
-                key.1
+                key.1.written()
             ));
         }
         Ok((key, output, TypeName::Within(returned)))
@@ -370,7 +373,12 @@ impl Types<'_> {
             let of_type = self.decls.types.get(&key);
             let of_alias = || {
                 let params = &self.decls.aliases.get(&key)?.params;
-                Some(params.iter().filter(|name| name.starts_with('\'')).count())
+                Some(
+                    params
+                        .iter()
+                        .filter(|name| name.key().starts_with('\''))
+                        .count(),
+                )
             };
             of_type
                 .map(|decl| decl.generics.lifetimes().count())

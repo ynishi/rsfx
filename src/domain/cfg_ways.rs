@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::rc::Rc;
 
-use quote::{ToTokens, quote};
+use quote::quote;
 use serde::Serialize;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
@@ -47,6 +47,7 @@ use crate::domain::macros::{BodyCall, Configured, Definition, MacroKind, Macros,
 use crate::domain::std_effects::std_effect;
 use crate::domain::symbols::{Imports, is_std, is_within, names_of, parent, seen_in, submodule};
 use crate::domain::targets::{TARGETS, Target};
+use crate::domain::word::{Word, is_name, text_key};
 
 /// The information from the package manifest about a program in the package.
 #[derive(Debug, Clone, Default)]
@@ -242,7 +243,7 @@ impl Collected {
 
     /// Records the pairs of definitions of one name in one scope.
     fn add_pairs(&mut self, all: &[Def], module: &str, file: Option<&str>) {
-        let mut by_name: BTreeMap<&str, Vec<&Def>> = BTreeMap::new();
+        let mut by_name: BTreeMap<&Word, Vec<&Def>> = BTreeMap::new();
         for def in all {
             by_name.entry(&def.name).or_default().push(def);
         }
@@ -251,7 +252,7 @@ impl Collected {
                 // rustc reports a duplicate that no `#[cfg(..)]` separates.
                 let others = all[at + 1..].iter().filter(|other| other.cfg != one.cfg);
                 self.pairs.extend(others.map(|other| NamePair {
-                    name: name.to_string(),
+                    name: name.written().to_string(),
                     both: [one, other].map(|def| (def.cfg.clone(), def.binding.clone())),
                     module: module.to_string(),
                     file: file.map(str::to_string),
@@ -335,7 +336,7 @@ fn collect_program(
         match item {
             Item::Function(func) => collect_fn(func, own, module, file, macros, collected),
             Item::ModInline { name, program, .. } => {
-                let module = submodule(module, name);
+                let module = submodule(module, name.key());
                 collect_program(program, &module, file, own, macros, collected);
             }
             Item::LinearStruct(decl, _) | Item::EffectStruct(decl) => {
@@ -466,7 +467,7 @@ impl<'ast> Visit<'ast> for ConflictVisitor<'_> {
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        if mac.path.is_ident("compile_error") {
+        if is_name(&mac.path, "compile_error") {
             let (pred, line) = (self.text.pred(mac), self.text.line(mac));
             let file = self.text.file.map(str::to_string);
             self.collected.compile_errors.push((pred, file, line));
@@ -504,7 +505,7 @@ impl<'ast> Visit<'ast> for ConflictVisitor<'_> {
     fn visit_fields_named(&mut self, fields: &'ast syn::FieldsNamed) {
         let all = fields.named.iter().filter_map(|field| {
             Some(Def {
-                name: field.ident.as_ref()?.to_string(),
+                name: Word::of(field.ident.as_ref()?),
                 binding: Binding::Namespaces(VALUE),
                 visible_in: String::new(),
                 cfg: self.text.pred(field),
@@ -517,7 +518,7 @@ impl<'ast> Visit<'ast> for ConflictVisitor<'_> {
 
     fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
         let all = item.variants.iter().map(|variant| Def {
-            name: variant.ident.to_string(),
+            name: Word::of(&variant.ident),
             binding: Binding::Namespaces(TYPE),
             visible_in: String::new(),
             cfg: self.text.pred(variant),
@@ -540,12 +541,12 @@ enum Binding {
     /// An item in these namespaces.
     Namespaces(u8),
     /// The target of a `use` of this path.
-    Use(Vec<String>),
+    Use(Vec<Word>),
 }
 
 /// One definition of a name in a module, a block, a struct, or an `impl`.
 struct Def {
-    name: String,
+    name: Word,
     binding: Binding,
     /// The module in which the definition is visible, including its submodules.
     visible_in: String,
@@ -604,7 +605,7 @@ impl Declarations {
                         cfg: own.clone(),
                         line: span.line,
                     });
-                    self.collect(program, &submodule(module, name), file, own);
+                    self.collect(program, &submodule(module, name.key()), file, own);
                 }
                 Item::ModDecl {
                     name,
@@ -680,11 +681,11 @@ impl Declarations {
         while let [first, behind @ ..] = rest
             && !behind.is_empty()
         {
-            module = match first.as_str() {
+            module = match first.key() {
                 "crate" => String::new(),
                 "self" => module,
                 "super" => parent(&module).to_string(),
-                _ => submodule(&module, first),
+                _ => submodule(&module, first.key()),
             };
             rest = behind;
         }
@@ -752,16 +753,17 @@ impl Presence {
     }
 
     /// Guesses the namespace of an item that is not part of the program.
-    fn external(path: &[String], kind: u8) -> Self {
-        let starts_uppercase = |name: &String| name.starts_with(char::is_uppercase);
+    fn external(path: &[Word], kind: u8) -> Self {
+        let starts_uppercase = |name: &Word| name.key().starts_with(char::is_uppercase);
         let Some((name, before)) = path.split_last() else {
             return Self::known(false);
         };
         let known = |kinds: u8| Self::known(kinds & kind != 0);
         let likely = |kinds: u8| Self::both(false, kinds & kind != 0);
-        let is_std_path = path.first().is_some_and(|first| is_std(first));
+        let is_std_path = path.first().is_some_and(|first| is_std(first.key()));
         // An all-caps name is a constant; so is `std::f64::consts::E`.
-        let is_all_caps = !name.contains(char::is_lowercase) && (name.len() > 1 || is_std_path);
+        let is_all_caps =
+            !name.key().contains(char::is_lowercase) && (name.key().len() > 1 || is_std_path);
         match (
             starts_uppercase(name),
             before.last().is_some_and(starts_uppercase),
@@ -822,7 +824,7 @@ fn defs(item: &syn::Item, text: &SourceText<'_>) -> Vec<Def> {
     let seen_in = seen_in(vis_of(item), text.module);
     let one = |name: &syn::Ident, binding: Binding| {
         vec![Def {
-            name: name.to_string(),
+            name: Word::of(name),
             binding,
             visible_in: seen_in.clone(),
             cfg: cfg.clone(),
@@ -833,7 +835,7 @@ fn defs(item: &syn::Item, text: &SourceText<'_>) -> Vec<Def> {
         syn::Item::Use(item) => {
             let mut uses = Imports::default();
             uses.add(&item.tree, &mut Vec::new());
-            let names: BTreeMap<String, Vec<String>> = uses.names.into_iter().collect();
+            let names: BTreeMap<Word, Vec<Word>> = uses.names.into_iter().collect();
             let names = names.into_iter().map(|(name, path)| Def {
                 name,
                 binding: Binding::Use(path),
@@ -866,7 +868,7 @@ fn defs(item: &syn::Item, text: &SourceText<'_>) -> Vec<Def> {
         syn::Item::Impl(item) => {
             let methods = item.items.iter().filter_map(|one| match one {
                 syn::ImplItem::Fn(method) => {
-                    Some((method.sig.ident.to_string(), text.pred(one), text.line(one)))
+                    Some((Word::of(&method.sig.ident), text.pred(one), text.line(one)))
                 }
                 _ => None,
             });
@@ -885,7 +887,7 @@ fn expanded_methods(
     enclosing: &Pred,
     module: &str,
     file: Option<&str>,
-) -> Vec<(String, Pred, usize)> {
+) -> Vec<(Word, Pred, usize)> {
     let mut all = Vec::new();
     let members = block.raw_items.iter();
     for member in members.filter(|member| member.expanded_from.is_some()) {
@@ -904,7 +906,7 @@ fn expanded_methods(
         };
         all.extend(read.items.iter().filter_map(|one| match one {
             syn::ImplItem::Fn(method) => {
-                Some((method.sig.ident.to_string(), text.pred(one), text.line(one)))
+                Some((Word::of(&method.sig.ident), text.pred(one), text.line(one)))
             }
             _ => None,
         }));
@@ -916,7 +918,7 @@ fn expanded_methods(
 /// blocks with the same header.
 fn impl_defs(
     head: &syn::ItemImpl,
-    methods: impl Iterator<Item = (String, Pred, usize)>,
+    methods: impl Iterator<Item = (Word, Pred, usize)>,
     cfg: &Pred,
     line: usize,
 ) -> Vec<Def> {
@@ -924,16 +926,18 @@ fn impl_defs(
     let ty = &head.self_ty;
     if let Some((not, of, _)) = &head.trait_ {
         return vec![Def {
-            name: quote!(impl #generics #not #of for #ty #behind).to_string(),
+            name: Word::from_source(&text_key(
+                &quote!(impl #generics #not #of for #ty #behind).to_string(),
+            )),
             binding: Binding::Namespaces(TYPE),
             visible_in: String::new(),
             cfg: cfg.clone(),
             line,
         }];
     }
-    let head = quote!(#generics #ty #behind).to_token_stream().to_string();
+    let head = text_key(&quote!(#generics #ty #behind).to_string());
     let methods = methods.map(|(name, cfg, line)| Def {
-        name: format!("{head}::{name}"),
+        name: Word::from_source(&format!("{head}::{}", name.key())),
         binding: Binding::Namespaces(VALUE),
         visible_in: String::new(),
         cfg,

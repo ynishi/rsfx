@@ -137,9 +137,10 @@ use crate::domain::cfg_strip::{
 };
 use crate::domain::changes::in_impl;
 use crate::domain::macro_args::{std_macro, takes_no_code};
-use crate::domain::parser::KEYWORDS;
 use crate::domain::scopes::TextId;
-use crate::domain::symbols::{Imports, bare, idents_of, is_std, module_at, names_of, submodule};
+use crate::domain::symbols::{Imports, idents_of, is_std, module_at, names_of, submodule};
+use crate::domain::word::KEYWORDS;
+use crate::domain::word::{Word, is_name, path_key};
 
 /// The maximum depth of nested macro expansion.
 const MAX_DEPTH: usize = 8;
@@ -192,9 +193,9 @@ pub struct Configured<'a> {
 /// A macro call that is not expanded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unexpanded {
-    pub name: String,
+    pub name: Word,
     /// The macro of the call written in the program, if this call is in its expansion.
-    pub expanded_from: Option<String>,
+    pub expanded_from: Option<Word>,
     pub why: NotExpanded,
     pub file: Option<String>,
     /// The line of the call written in the program.
@@ -253,7 +254,7 @@ pub struct GatedCode {
     /// The predicate of the code inside the expansion.
     pub pred: Pred,
     /// The macro of the call written in the program, and the file and line of that call.
-    pub expanded_from: String,
+    pub expanded_from: Word,
     pub file: Option<String>,
     pub line: usize,
 }
@@ -264,9 +265,9 @@ type Expanded = Result<Rc<Expansion>, NotExpanded>;
 #[derive(Default, Clone)]
 pub struct Macros {
     /// The macro of each name in scope at the end of each module.
-    at_end: HashMap<String, BTreeMap<String, MacroDef>>,
+    at_end: HashMap<String, BTreeMap<Word, MacroDef>>,
     /// Every definition of each name, in program order.
-    all: BTreeMap<String, Vec<MacroDef>>,
+    all: BTreeMap<Word, Vec<MacroDef>>,
     /// For [`Self::kind_of`].
     uses: ProgramUses,
     /// The configuration of the program, if one was given.
@@ -290,7 +291,7 @@ struct ProgramUses {
 #[derive(Default, Clone)]
 struct Uses {
     /// The paths that are imported by each name.
-    names: BTreeMap<String, BTreeSet<Vec<String>>>,
+    names: BTreeMap<Word, BTreeSet<Vec<Word>>>,
     /// Whether there is one that cannot be parsed: it may import any name.
     has_unknown: bool,
 }
@@ -352,7 +353,7 @@ impl MacroKind {
 #[derive(Clone)]
 struct MacroDef {
     module: String,
-    name: String,
+    name: Word,
     definition: Rc<Definition>,
     /// Its `#[cfg(..)]`s, with the enclosing ones. Trivially true if a configuration was given.
     cfg: Pred,
@@ -474,7 +475,7 @@ impl Written {
 /// The rules of a `macro_rules!`, as a text of their own.
 pub struct Definition {
     id: MacroId,
-    name: String,
+    name: Word,
     /// With the units of [`opaque`]: the rules of a macro in an expansion may have some.
     rules: TokenStream,
     /// The same tokens without the units.
@@ -501,7 +502,7 @@ impl Definition {
     /// `written` returns where the token at a position of the defining text is written.
     fn new(
         id: MacroId,
-        name: String,
+        name: Word,
         rules: &TokenStream,
         name_at: Option<usize>,
         written: impl Fn(usize) -> Option<Written>,
@@ -538,7 +539,7 @@ impl Definition {
     }
 
     /// A macro of this module, the one of this number in the program.
-    fn of_program(number: usize, name: String, rules: &TokenStream, module: &str) -> Self {
+    fn of_program(number: usize, name: Word, rules: &TokenStream, module: &str) -> Self {
         // The rules are the text in which their tokens are written.
         let mut one = Self::new(MacroId::Program(number), name, rules, None, |at| {
             Some(Written::at_call_site(at))
@@ -559,7 +560,7 @@ impl Definition {
         let text = with_kinds(rules.clone()).to_string();
         let id = MacroId::Body(Rc::new((positions.collect(), name.to_string(), text)));
         let written = |at| Some(Written::at_call_site(at));
-        Self::new(id, name.to_string(), rules, Some(at), written)
+        Self::new(id, Word::of(name), rules, Some(at), written)
     }
 
     /// A macro that the expansion of a call defines. `tokens` are those of the expansion.
@@ -573,12 +574,13 @@ impl Definition {
         let text = with_kinds(rules.clone()).to_string();
         let id = MacroId::Generated(Rc::new((name.to_string(), text, all.collect())));
         let at = name.span().byte_range().start;
-        Self::new(id, name.to_string(), rules, Some(at), written)
+        Self::new(id, Word::of(name), rules, Some(at), written)
     }
 
     /// A macro without rules that shadows the others of its name.
-    pub fn without_rules(name: String) -> Self {
-        let id = MacroId::Generated(Rc::new((name.clone(), String::new(), Vec::new())));
+    pub fn without_rules(name: Word) -> Self {
+        let written = name.written().to_string();
+        let id = MacroId::Generated(Rc::new((written, String::new(), Vec::new())));
         Self::new(id, name, &TokenStream::new(), None, |_| None)
     }
 
@@ -586,7 +588,7 @@ impl Definition {
         &self.id
     }
 
-    pub fn name(&self) -> &str {
+    pub fn name(&self) -> &Word {
         &self.name
     }
 
@@ -654,12 +656,12 @@ enum Lookup<'a> {
 
 impl Macros {
     fn new(
-        at_end: HashMap<String, BTreeMap<String, MacroDef>>,
+        at_end: HashMap<String, BTreeMap<Word, MacroDef>>,
         found: Vec<MacroDef>,
         uses: ProgramUses,
         cfg: Option<&KnownCfg>,
     ) -> Self {
-        let mut all: BTreeMap<String, Vec<MacroDef>> = BTreeMap::new();
+        let mut all: BTreeMap<Word, Vec<MacroDef>> = BTreeMap::new();
         for one in found {
             all.entry(one.name.clone()).or_default().push(one);
         }
@@ -680,13 +682,13 @@ impl Macros {
 
     /// Returns the rules of the macro that `path` resolves to in a function body of `module`
     /// (`None`: the program defines no macro of its last name). `$crate` is written as `crate`.
-    pub fn rules(&self, path: &[String], module: &str) -> Option<&TokenStream> {
+    pub fn rules(&self, path: &[Word], module: &str) -> Option<&TokenStream> {
         self.definition(path, module)
             .map(|one| &one.definition.plain)
     }
 
     /// Returns the macro that `path` resolves to in a module, as [`Self::rules`].
-    fn definition(&self, path: &[String], module: &str) -> Option<&MacroDef> {
+    fn definition(&self, path: &[Word], module: &str) -> Option<&MacroDef> {
         match self.look_up_in_body(path, module) {
             Lookup::Found(all) | Lookup::Guess(all) => all.into_iter().next(),
             Lookup::Missing => None,
@@ -694,8 +696,8 @@ impl Macros {
     }
 
     /// Resolves the path of a call in a function body of `module`.
-    fn look_up_in_body(&self, path: &[String], module: &str) -> Lookup<'_> {
-        let at_end = |name: &str| self.at_end.get(module).and_then(|names| names.get(name));
+    fn look_up_in_body(&self, path: &[Word], module: &str) -> Lookup<'_> {
+        let at_end = |name: &Word| self.at_end.get(module).and_then(|names| names.get(name));
         self.look_up(path, module, |name| at_end(name).into_iter().collect())
     }
 
@@ -703,7 +705,7 @@ impl Macros {
     /// of. In this order:
     ///
     /// ```text
-    /// one of the names `hidden`, or one that also occurs as `r#name` --> Unknown
+    /// one of the names `hidden`                           --> Unknown
     /// a macro of the body                                   --> Own
     /// any name, if it is unknown what a `use` imports       --> Unknown
     /// a name that a `use` imports --> from `std`, by its own name --> the last line
@@ -725,14 +727,14 @@ impl Macros {
     ///
     /// A glob `use` and a `#[macro_use] extern crate` are not taken into account: a macro that they
     /// import by the name of one of the standard library counts as that one.
-    pub fn kind_of(&self, call: &BodyCall<'_>, hidden: &BTreeSet<String>) -> MacroKind {
+    pub fn kind_of(&self, call: &BodyCall<'_>, hidden: &BTreeSet<Word>) -> MacroKind {
         let Some((name, modules)) = call.path.split_last() else {
             return MacroKind::Unknown;
         };
         if !modules.is_empty() {
             return self.kind_by_path(call);
         }
-        if hidden.contains(name) || self.may_be_raw(name, call, hidden) {
+        if hidden.contains(name) {
             return MacroKind::Unknown;
         }
         if let Some(local) = local_macro(call) {
@@ -768,22 +770,10 @@ impl Macros {
         matches!(self.kind_of(call, &BTreeSet::new()), MacroKind::Own(own) if own.id == definition.id)
     }
 
-    /// Whether a macro is defined or imported as `r#name`, which is the same name.
-    fn may_be_raw(&self, name: &str, call: &BodyCall<'_>, hidden: &BTreeSet<String>) -> bool {
-        let raw = format!("r#{name}");
-        let uses = &self.uses;
-        let in_module = [&uses.of_modules, &uses.in_bodies].map(|all| all.get(call.module));
-        let mut all = in_module.into_iter().flatten().chain([&uses.in_rules]);
-        hidden.contains(&raw)
-            || call.local.iter().any(|one| one.name == raw)
-            || self.all.contains_key(&raw)
-            || all.any(|uses| uses.names.contains_key(&raw))
-    }
-
     /// The kind of a macro that `use`s of these paths import into `module` by this name.
-    fn kind_by_use(&self, name: &str, paths: &BTreeSet<Vec<String>>, module: &str) -> MacroKind {
+    fn kind_by_use(&self, name: &Word, paths: &BTreeSet<Vec<Word>>, module: &str) -> MacroKind {
         if paths.iter().all(|path| is_std_path(path, name)) {
-            return standard_kind(name);
+            return standard_kind(name.key());
         }
         let mut paths = paths.iter();
         match (paths.next(), paths.next()) {
@@ -801,18 +791,23 @@ impl Macros {
     /// with that name, if there is one, where neither the body nor the program defines a macro of
     /// the name. Unlike for [`Self::kind_of`], a `use` that cannot be parsed counts as none of the
     /// name: it is rarely one of a macro.
-    pub fn is_of_std(&self, path: &[String], module: &str) -> bool {
+    pub fn is_of_std(&self, path: &[Word], module: &str) -> bool {
         let Some((name, modules)) = path.split_last() else {
             return false;
         };
         if let Some(first) = modules.first() {
-            return is_std(first);
+            return is_std(first.key());
         }
         let uses = &self.uses;
         let in_module = [&uses.of_modules, &uses.in_bodies].map(|all| all.get(module));
         let all = in_module.into_iter().flatten().chain([&uses.in_rules]);
         let mut paths = all.filter_map(|uses| uses.names.get(name)).flatten();
         paths.all(|path| is_std_path(path, name))
+    }
+
+    /// Whether the program defines a macro of this name.
+    pub fn defines(&self, name: &Word) -> bool {
+        self.all.contains_key(name)
     }
 
     /// The kind of the macro of a call, without the `use`s and the macros of the body.
@@ -824,8 +819,8 @@ impl Macros {
             Lookup::Found(found) => MacroKind::own(&found),
             Lookup::Guess(found) if modules.is_empty() => MacroKind::own(&found),
             Lookup::Guess(_) => MacroKind::Unknown,
-            Lookup::Missing if modules.first().is_none_or(|first| is_std(first)) => {
-                standard_kind(name)
+            Lookup::Missing if modules.first().is_none_or(|first| is_std(first.key())) => {
+                standard_kind(name.key())
             }
             Lookup::Missing => MacroKind::Unknown,
         }
@@ -835,9 +830,9 @@ impl Macros {
     /// scope of the call.
     fn look_up<'a>(
         &'a self,
-        path: &[String],
+        path: &[Word],
         module: &str,
-        in_scope: impl FnOnce(&str) -> Vec<&'a MacroDef>,
+        in_scope: impl FnOnce(&Word) -> Vec<&'a MacroDef>,
     ) -> Lookup<'a> {
         let Some((name, modules)) = path.split_last() else {
             return Lookup::Missing;
@@ -847,11 +842,11 @@ impl Macros {
             Some(first) => {
                 let target = module_at(modules, module);
                 let in_target = self.defined(name, |of| of == target);
-                let is_exact = matches!(first.as_str(), "crate" | "self" | "super");
+                let is_exact = matches!(first.key(), "crate" | "self" | "super");
                 if is_exact || !in_target.is_empty() {
                     in_target
                 } else {
-                    let suffix = format!("::{}", modules.join("::"));
+                    let suffix = format!("::{}", path_key(modules));
                     self.defined(name, |of| format!("::{of}").ends_with(&suffix))
                 }
             }
@@ -867,7 +862,7 @@ impl Macros {
     }
 
     /// Returns the macros named `name` of the modules that `accepts` accepts, the last one first.
-    fn defined(&self, name: &str, accepts: impl Fn(&str) -> bool) -> Vec<&MacroDef> {
+    fn defined(&self, name: &Word, accepts: impl Fn(&str) -> bool) -> Vec<&MacroDef> {
         let all = self.all.get(name).into_iter().flatten().rev();
         all.filter(|one| accepts(&one.module)).collect()
     }
@@ -935,7 +930,7 @@ impl Macros {
         args: &TokenStream,
         module: &str,
     ) -> Vec<Rc<Definition>> {
-        let may_be = |path: &[String], resolved: Option<(Rc<Definition>, bool)>| match resolved {
+        let may_be = |path: &[Word], resolved: Option<(Rc<Definition>, bool)>| match resolved {
             Some((definition, true)) => vec![definition],
             Some((_, false)) => {
                 let all = self.definitions_named(path, &called.local);
@@ -974,7 +969,7 @@ impl Macros {
     pub fn definitions_at(
         &self,
         module: &str,
-        name: &str,
+        name: &Word,
         rules: &TokenStream,
     ) -> Vec<Rc<Definition>> {
         let mut spans = Vec::new();
@@ -991,7 +986,7 @@ impl Macros {
     /// The names that an item may have in the code that a call of this macro generates, as far as
     /// the arguments of the call and the rules of the macro, and of those that these call, show
     /// them.
-    fn names_declared(&self, definition: &Definition, call: &BodyCall<'_>) -> BTreeSet<String> {
+    fn names_declared(&self, definition: &Definition, call: &BodyCall<'_>) -> BTreeSet<Word> {
         let mut called = NamedPaths::default();
         let mut followed = BTreeSet::from([definition.id.clone()]);
         let mut texts = vec![call.args.clone(), definition.plain.clone()];
@@ -1058,7 +1053,7 @@ impl Macros {
     /// its name.
     fn definitions_named<'a>(
         &'a self,
-        path: &[String],
+        path: &[Word],
         local: LocalMacros<'a>,
     ) -> Vec<&'a Rc<Definition>> {
         let local = local.iter().rev();
@@ -1131,8 +1126,8 @@ impl Macros {
 
     /// Whether a `cfg` is in a call, or in the rules of a macro that it may lead to, or whether
     /// these define a macro, which a later call may lead to.
-    fn may_lead_to_cfg(&self, path: &[String], args: &TokenStream, local: LocalMacros<'_>) -> bool {
-        let definitions = |path: &[String]| {
+    fn may_lead_to_cfg(&self, path: &[Word], args: &TokenStream, local: LocalMacros<'_>) -> bool {
+        let definitions = |path: &[Word]| {
             let all = self.definitions_named(path, local).into_iter();
             all.map(|one| &one.rules).collect::<Vec<_>>()
         };
@@ -1147,7 +1142,7 @@ impl Macros {
             for tokens in left.drain(..) {
                 named.collect(plain(tokens.clone()));
             }
-            let next: Vec<Vec<String>> = named
+            let next: Vec<Vec<Word>> = named
                 .may_be_called()
                 .filter(|path| !followed.contains(*path))
                 .cloned()
@@ -1210,7 +1205,7 @@ impl CallsOfBody<'_> {
         }
     }
 
-    fn call(&mut self, path: &[String], args: &TokenStream, bang: usize) {
+    fn call(&mut self, path: &[Word], args: &TokenStream, bang: usize) {
         if let Some(known) = self.staying.expanded.get(&bang) {
             let definition = &known.expansion.piece(known.number).definition;
             let call = CallInBody {
@@ -1298,7 +1293,7 @@ impl CallsOfBody<'_> {
 }
 
 /// Collects the identifiers in the arguments of the macro calls among some tokens.
-fn collect_passed(tokens: TokenStream, names: &mut Vec<String>) {
+fn collect_passed(tokens: TokenStream, names: &mut Vec<Word>) {
     let tokens: Vec<TokenTree> = tokens.into_iter().collect();
     for (at, token) in tokens.iter().enumerate() {
         let TokenTree::Group(group) = token else {
@@ -1314,7 +1309,7 @@ fn collect_passed(tokens: TokenStream, names: &mut Vec<String>) {
 
 /// Collects the names that an item among some tokens may have: what follows the word that declares
 /// it, and what a `use` imports. A metavariable may stand for any of the names in `given`.
-fn collect_declared(tokens: TokenStream, given: &[String], names: &mut BTreeSet<String>) {
+fn collect_declared(tokens: TokenStream, given: &[Word], names: &mut BTreeSet<Word>) {
     let tokens: Vec<TokenTree> = tokens.into_iter().collect();
     for (at, token) in tokens.iter().enumerate() {
         let word = match token {
@@ -1322,7 +1317,7 @@ fn collect_declared(tokens: TokenStream, given: &[String], names: &mut BTreeSet<
                 collect_declared(group.stream(), given, names);
                 continue;
             }
-            TokenTree::Ident(word) => word.to_string(),
+            TokenTree::Ident(word) => Word::of(word),
             _ => continue,
         };
         if word == "use" {
@@ -1334,12 +1329,12 @@ fn collect_declared(tokens: TokenStream, given: &[String], names: &mut BTreeSet<
         // `*const T`, `'static` and `<const N: usize>` declare no item.
         let is_in_type = matches!(at.checked_sub(1).map(|at| &tokens[at]),
             Some(TokenTree::Punct(p)) if matches!(p.as_char(), '*' | '\'' | '<'));
-        if is_in_type || !DECLARING.contains(&word.as_str()) {
+        if is_in_type || !DECLARING.contains(&word.key()) {
             continue;
         }
         let is_mut = matches!(tokens.get(at + 1), Some(TokenTree::Ident(word)) if word == "mut");
         match tokens.get(at + 1 + usize::from(is_mut)) {
-            Some(TokenTree::Ident(name)) => add_name(&name.to_string(), names),
+            Some(TokenTree::Ident(name)) => add_name(&Word::of(name), names),
             Some(TokenTree::Punct(p)) if p.as_char() == '$' => {
                 given.iter().for_each(|name| add_name(name, names));
             }
@@ -1354,7 +1349,7 @@ const DECLARING: [&str; 9] = [
 ];
 
 /// Collects the names that the tree of a `use` imports, as [`collect_declared`].
-fn collect_imported(tree: &[TokenTree], given: &[String], names: &mut BTreeSet<String>) {
+fn collect_imported(tree: &[TokenTree], given: &[Word], names: &mut BTreeSet<Word>) {
     let is_word =
         |at: usize, word: &str| matches!(tree.get(at), Some(TokenTree::Ident(one)) if one == word);
     for (at, token) in tree.iter().enumerate() {
@@ -1372,7 +1367,7 @@ fn collect_imported(tree: &[TokenTree], given: &[String], names: &mut BTreeSet<S
                 let is_itself = matches!(tree.get(at + 3), Some(TokenTree::Group(group))
                     if group.stream().into_iter().any(|one| matches!(one, TokenTree::Ident(one) if one == "self")));
                 if (!is_module || is_itself) && !is_word(at + 1, "as") {
-                    add_name(&name.to_string(), names);
+                    add_name(&Word::of(name), names);
                 }
             }
             _ => {}
@@ -1380,10 +1375,10 @@ fn collect_imported(tree: &[TokenTree], given: &[String], names: &mut BTreeSet<S
     }
 }
 
-/// Adds the name of an item, without `r#`, unless it is a keyword (`const fn`).
-fn add_name(name: &str, names: &mut BTreeSet<String>) {
-    if !is_reserved(name) {
-        names.insert(bare(name).to_string());
+/// Adds the name of an item, unless it is a keyword (`const fn`).
+fn add_name(name: &Word, names: &mut BTreeSet<Word>) {
+    if !is_reserved(name.key()) {
+        names.insert(name.clone());
     }
 }
 
@@ -1395,8 +1390,8 @@ fn local_macro(call: &BodyCall<'_>) -> Option<Rc<Definition>> {
 }
 
 /// Whether a path that a `use` imports is one of the standard library with this name.
-fn is_std_path(path: &[String], name: &str) -> bool {
-    matches!(path, [first, .., last] if is_std(first) && last == name)
+fn is_std_path(path: &[Word], name: &Word) -> bool {
+    matches!(path, [first, .., last] if is_std(first.key()) && last == name)
 }
 
 /// What a name is that only the standard library may define.
@@ -1473,7 +1468,7 @@ impl Comparison<'_> {
     /// (`None`: they do not lead to the same macro).
     fn are_args_code(
         &mut self,
-        path: &[String],
+        path: &[Word],
         args: &TokenStream,
         bangs: [&TokenTree; 2],
     ) -> Option<bool> {
@@ -1519,7 +1514,7 @@ impl Comparison<'_> {
 
 /// The path and the arguments of the macro call whose `!` is at this index (`None`: it is none of a
 /// call).
-pub fn call_before(tokens: &[TokenTree], bang: usize) -> Option<(Vec<String>, TokenStream)> {
+pub fn call_before(tokens: &[TokenTree], bang: usize) -> Option<(Vec<Word>, TokenStream)> {
     let args = args_at(tokens, bang)?;
     let mut start = bang.checked_sub(1)?;
     while let [
@@ -1538,12 +1533,12 @@ pub fn call_before(tokens: &[TokenTree], bang: usize) -> Option<(Vec<String>, To
 }
 
 /// The names of the `macro_rules!`s among some tokens, at any depth.
-pub fn macro_names(tokens: TokenStream) -> BTreeSet<String> {
+pub fn macro_names(tokens: TokenStream) -> BTreeSet<Word> {
     let tokens: Vec<TokenTree> = tokens.into_iter().collect();
     let mut names = BTreeSet::new();
     for (at, token) in tokens.iter().enumerate() {
         if let Some((name, _)) = local_definition(&tokens[at..]) {
-            names.insert(name.to_string());
+            names.insert(Word::of(name));
         }
         if let TokenTree::Group(group) = token {
             names.append(&mut macro_names(group.stream()));
@@ -1567,7 +1562,7 @@ pub type LocalMacros<'a> = &'a [Rc<Definition>];
 /// A macro call in a function body, or in a contract.
 #[derive(Clone, Copy)]
 pub struct BodyCall<'a> {
-    pub path: &'a [String],
+    pub path: &'a [Word],
     pub args: &'a TokenStream,
     pub module: &'a str,
     pub local: LocalMacros<'a>,
@@ -1613,7 +1608,7 @@ impl Expansion {
     }
 
     /// The names that an item in the code of this piece, and of those that it leads to, may have.
-    pub fn names_declared(&self, number: usize) -> BTreeSet<String> {
+    pub fn names_declared(&self, number: usize) -> BTreeSet<Word> {
         let mut names = BTreeSet::new();
         let mut followed = BTreeSet::from([number]);
         let mut left = vec![number];
@@ -1680,7 +1675,7 @@ impl Piece {
         });
         let tokens = tokens.collect();
         Self::new(
-            Rc::new(Definition::without_rules(String::new())),
+            Rc::new(Definition::without_rules(Word::default())),
             code,
             tokens,
         )
@@ -1766,7 +1761,7 @@ pub struct Missing {
     /// Whether the scope or the path of the call determines the macro.
     pub is_certain: bool,
     /// The names that an item in the code may have.
-    pub names: BTreeSet<String>,
+    pub names: BTreeSet<Word>,
 }
 
 /// A call in the code of a macro that cannot be expanded, as [`Called::Rules`] has it.
@@ -1926,7 +1921,7 @@ type SameCalls = (
     MacroId,
     String,
     Vec<Option<Written>>,
-    BTreeMap<String, Vec<MacroId>>,
+    BTreeMap<Word, Vec<MacroId>>,
 );
 
 /// `visible` are the macros in scope at the call that are none of the program.
@@ -1936,7 +1931,7 @@ fn same_calls(
     visible: &[Rc<Definition>],
     purpose: Purpose,
 ) -> SameCalls {
-    let mut in_scope: BTreeMap<String, Vec<MacroId>> = BTreeMap::new();
+    let mut in_scope: BTreeMap<Word, Vec<MacroId>> = BTreeMap::new();
     for one in visible {
         let all = in_scope.entry(one.name.clone()).or_default();
         if purpose == Purpose::Code {
@@ -2134,7 +2129,7 @@ impl<'a> Expander<'a> {
     /// expansion.
     fn expand_call(
         &mut self,
-        path: &[String],
+        path: &[Word],
         args: &TokenStream,
         place: (usize, usize),
         visible: &mut Vec<Rc<Definition>>,
@@ -2363,8 +2358,8 @@ fn relabeled(tokens: TokenStream) -> Option<(TokenStream, Vec<(usize, proc_macro
 /// The paths among some tokens, by whether they are those of macro calls.
 #[derive(Default)]
 struct NamedPaths {
-    called: BTreeSet<Vec<String>>,
-    others: BTreeSet<Vec<String>>,
+    called: BTreeSet<Vec<Word>>,
+    others: BTreeSet<Vec<Word>>,
     /// Whether a metavariable is called (`$m!(..)`): any of the other paths may be its value.
     calls_variable: bool,
 }
@@ -2396,18 +2391,18 @@ impl NamedPaths {
         }
     }
 
-    fn may_be_called(&self) -> impl Iterator<Item = &Vec<String>> {
+    fn may_be_called(&self) -> impl Iterator<Item = &Vec<Word>> {
         let others = self.others.iter().filter(|_| self.calls_variable);
         self.called.iter().chain(others)
     }
 }
 
 /// The path of names that starts at the identifier `at`, and the index after it.
-fn path_at(tokens: &[TokenTree], at: usize) -> (Vec<String>, usize) {
+fn path_at(tokens: &[TokenTree], at: usize) -> (Vec<Word>, usize) {
     let mut path = Vec::new();
     let mut end = at;
     while let Some(TokenTree::Ident(name)) = tokens.get(end) {
-        path.push(name.to_string());
+        path.push(Word::of(name));
         end += 1;
         let is_longer = is_punct(tokens.get(end), ':')
             && is_punct(tokens.get(end + 1), ':')
@@ -2421,7 +2416,7 @@ fn path_at(tokens: &[TokenTree], at: usize) -> (Vec<String>, usize) {
 }
 
 /// The path that a unit of [`opaque`] consists of (`None`: it is another group).
-fn passed_path(group: &Group) -> Option<Vec<String>> {
+fn passed_path(group: &Group) -> Option<Vec<Word>> {
     if group.delimiter() != Delimiter::None {
         return None;
     }
@@ -2460,7 +2455,7 @@ pub fn local_definition(tokens: &[TokenTree]) -> Option<(&Ident, TokenStream)> {
 fn mentions_cfg_or_macro(tokens: &TokenStream) -> bool {
     tokens.clone().into_iter().any(|token| match token {
         TokenTree::Group(group) => mentions_cfg_or_macro(&group.stream()),
-        TokenTree::Ident(name) => name == "cfg" || name == "macro_rules",
+        TokenTree::Ident(name) => Word::of(&name) == "cfg" || name == "macro_rules",
         _ => false,
     })
 }
@@ -2478,7 +2473,7 @@ fn collect_source_macros(
         match item {
             Item::ModInline { name, program, .. } => {
                 let own = enclosing.as_ref().map(|outer| outer.and(&of_item(item)));
-                collect_source_macros(program, &submodule(module, name), own.as_ref(), found);
+                collect_source_macros(program, &submodule(module, name.key()), own.as_ref(), found);
             }
             Item::RawRust { text, .. } => {
                 for item in &items_in(text) {
@@ -2498,7 +2493,7 @@ fn uses_of(program: &Program) -> ProgramUses {
         for item in &program.items {
             match item {
                 Item::ModInline { name, program, .. } => {
-                    for_each_text(program, &submodule(module, name), visit);
+                    for_each_text(program, &submodule(module, name.key()), visit);
                 }
                 Item::Function(func) => visit(&func.body, module, true),
                 Item::RawRust { text, .. } => visit(text, module, false),
@@ -2611,7 +2606,7 @@ fn macro_def(
     let syn::Item::Macro(item) = item else {
         return None;
     };
-    let name = item.ident.as_ref()?.to_string();
+    let name = Word::of(item.ident.as_ref()?);
     let definition = Definition::of_program(number, name.clone(), &item.mac.tokens, module);
     Some(MacroDef {
         module: module.to_string(),
@@ -2732,7 +2727,7 @@ struct Walk<'c> {
     /// The definitions found so far, in the source and in expansions.
     found: Vec<MacroDef>,
     /// The names in scope at the end of each module traversed so far.
-    ends: Vec<(String, BTreeMap<String, MacroDef>)>,
+    ends: Vec<(String, BTreeMap<Word, MacroDef>)>,
     /// The `#[cfg(..)]`s that enclose the current code. Trivially true if a configuration was
     /// given.
     gate: Pred,
@@ -2748,7 +2743,7 @@ struct Walk<'c> {
 /// The current call written in the program, whose expansion may contain other calls.
 #[derive(Default)]
 struct WrittenCall {
-    name: String,
+    name: Word,
     line: usize,
     /// The number of calls expanded for it.
     calls: usize,
@@ -2760,7 +2755,7 @@ struct WrittenCall {
 
 /// A call by a path that does not lead to a macro known in this pass.
 struct UnresolvedCall {
-    path: Vec<String>,
+    path: Vec<Word>,
     module: String,
     unexpanded: Unexpanded,
 }
@@ -2831,7 +2826,7 @@ struct Edit {
     range: Range<usize>,
     replacement: String,
     /// The name of the macro.
-    name: String,
+    name: Word,
 }
 
 /// The positions of the replacements in the edited text. The edits are in the order of the text.
@@ -2855,7 +2850,7 @@ fn positions(edits: &[Edit]) -> Vec<MemberExpansion> {
 struct CallSite<'a> {
     module: &'a str,
     /// The name of the macro of the outermost call.
-    outermost: &'a str,
+    outermost: &'a Word,
     span: Span,
 }
 
@@ -2894,7 +2889,7 @@ impl Walk<'_> {
                 program,
                 span,
             } => {
-                let inner = submodule(module, name);
+                let inner = submodule(module, name.key());
                 let mark = self.names.len();
                 let program = self.program(program, &inner);
                 self.leave(inner, mark, attrs);
@@ -3024,9 +3019,9 @@ impl Walk<'_> {
         depth: usize,
     ) -> Option<(bool, Vec<(Pred, TokenStream)>)> {
         let path = names_of(&call.path);
-        let in_scope = |name: &str| {
+        let in_scope = |name: &Word| {
             let names = self.names.iter().rev();
-            names.filter(|one| one.name == name).collect()
+            names.filter(|one| one.name == *name).collect()
         };
         let (is_found, rules) = match self.known.look_up(&path, module, in_scope) {
             Lookup::Found(all) => (true, alternatives(&all, &self.gate)),
@@ -3357,8 +3352,8 @@ impl Walk<'_> {
                     ..
                 }) => {
                     push_raw_rust(std::mem::take(rest), site, items);
-                    let name = ident.to_string();
-                    let module = submodule(site.module, &name);
+                    let name = Word::of(&ident);
+                    let module = submodule(site.module, name.key());
                     let inside = CallSite {
                         module: &module,
                         outermost: site.outermost,
@@ -3411,7 +3406,7 @@ impl Walk<'_> {
         depth: usize,
     ) -> Vec<Item> {
         let inner_cfgs = attrs.iter().filter(|attr| {
-            matches!(attr.style, syn::AttrStyle::Inner(_)) && attr.path().is_ident("cfg")
+            matches!(attr.style, syn::AttrStyle::Inner(_)) && is_name(attr.path(), "cfg")
         });
         let inner_cfgs: Vec<syn::Attribute> = inner_cfgs.cloned().collect();
         let pred = Pred::of(&inner_cfgs);
@@ -3452,7 +3447,7 @@ fn parse_with_cfgs<T: Parse + ToTokens>(tokens: TokenStream, cfgs: &str) -> syn:
 }
 
 /// The last segment of the path of a call.
-fn name_of(call: &syn::Macro) -> String {
+fn name_of(call: &syn::Macro) -> Word {
     names_of(&call.path).pop().unwrap_or_default()
 }
 
@@ -3477,7 +3472,7 @@ fn raw_rust(text: String, site: CallSite<'_>) -> Item {
         text,
         text_at: 0,
         blanked: BTreeSet::new(),
-        expanded_from: Some(site.outermost.to_string()),
+        expanded_from: Some(site.outermost.clone()),
         members_from: Vec::new(),
         span: site.span,
     }
@@ -3524,7 +3519,7 @@ fn outer_text(attrs: &[syn::Attribute]) -> String {
 
 fn is_macro_use(attrs: &str) -> bool {
     let read = syn::Attribute::parse_outer.parse_str(attrs);
-    read.is_ok_and(|all| all.iter().any(|attr| attr.path().is_ident("macro_use")))
+    read.is_ok_and(|all| all.iter().any(|attr| is_name(attr.path(), "macro_use")))
 }
 
 /// The visibility of an item of raw Rust.
@@ -3862,7 +3857,7 @@ enum Part {
     Group(Delimiter, proc_macro2::Span, Vec<Part>),
     /// `$name:kind` in a matcher, and `$name` in a transcriber.
     Name {
-        name: String,
+        name: Word,
         /// `None`, in a matcher: the specifier is unknown, such as `expr_2021`.
         kind: Option<Kind>,
         /// The tokens `$name`.
@@ -3884,7 +3879,7 @@ enum Value {
     Each(Vec<Value>),
 }
 
-type Bindings = BTreeMap<String, Value>;
+type Bindings = BTreeMap<Word, Value>;
 
 fn is_punct(token: Option<&TokenTree>, ch: char) -> bool {
     matches!(token, Some(TokenTree::Punct(p)) if p.as_char() == ch)
@@ -3913,12 +3908,12 @@ fn parts(tokens: TokenStream, is_matcher: bool) -> Option<Vec<Part>> {
                             if is_matcher && is_punct(Some(colon), ':') =>
                         {
                             at += 2;
-                            Kind::named(&kind.to_string())
+                            Kind::named(Word::of(kind).key())
                         }
                         _ => None,
                     };
                     all.push(Part::Name {
-                        name: name.to_string(),
+                        name: Word::of(name),
                         kind,
                         written: [token.clone(), TokenTree::Ident(name.clone())],
                     });
@@ -3977,14 +3972,14 @@ enum Step {
     Open(Delimiter),
     Close,
     Fragment {
-        name: String,
+        name: Word,
         kind: Option<Kind>,
         /// The number of enclosing repetitions.
         depth: usize,
     },
     /// The start of a repetition. `behind` is the step after it.
     Repeat {
-        names: Vec<String>,
+        names: Vec<Word>,
         depth: usize,
         may_be_skipped: bool,
         behind: usize,
@@ -4243,9 +4238,9 @@ fn match_steps(steps: &[Step], input: TokenStream) -> Result<Option<Bindings>, N
 }
 
 /// Binds a name in the current one of `depth` nested repetitions.
-fn bind(bindings: &mut Bindings, name: &str, depth: usize, value: Value) {
+fn bind(bindings: &mut Bindings, name: &Word, depth: usize, value: Value) {
     if depth == 0 {
-        bindings.insert(name.to_string(), value);
+        bindings.insert(name.clone(), value);
         return;
     }
     let mut current = bindings.get_mut(name);
@@ -4273,7 +4268,7 @@ fn captured(kind: Kind, tokens: Vec<TokenTree>) -> TokenStream {
     TokenStream::from(opaque(kind, code))
 }
 
-fn names_in(parts: &[Part], names: &mut Vec<String>) {
+fn names_in(parts: &[Part], names: &mut Vec<Word>) {
     for part in parts {
         match part {
             Part::Token(_) => {}
@@ -4605,7 +4600,7 @@ fn transcribe(parts: &[Part], bindings: &Bindings) -> Option<TokenStream> {
             } => {
                 let mut names = Vec::new();
                 names_in(inner, &mut names);
-                let each: Vec<(&String, &Vec<Value>)> = names
+                let each: Vec<(&Word, &Vec<Value>)> = names
                     .iter()
                     .filter_map(|name| match bindings.get(name) {
                         Some(Value::Each(each)) => Some((name, each)),
@@ -4636,7 +4631,7 @@ mod tests {
     use crate::domain::parser::parse_program;
 
     fn rules_of(macros: &Macros, path: &str, module: &str) -> Option<String> {
-        let path: Vec<String> = path.split("::").map(str::to_string).collect();
+        let path: Vec<Word> = path.split("::").map(Word::from_source).collect();
         let rules = macros.rules(&path, module)?;
         Some(rules.to_string().replace(' ', ""))
     }
@@ -4650,7 +4645,7 @@ mod tests {
                     text,
                     expanded_from,
                     ..
-                } => Some((text.as_str(), expanded_from.as_deref())),
+                } => Some((text.as_str(), expanded_from.as_ref().map(Word::written))),
                 _ => None,
             })
             .collect()
@@ -4810,7 +4805,7 @@ mod tests {
     /// The name, the reason and the line of each call that is not expanded.
     fn reasons(all: &[Unexpanded]) -> Vec<(&str, NotExpanded, usize)> {
         let all = all.iter();
-        all.map(|one| (one.name.as_str(), one.why, one.span.line))
+        all.map(|one| (one.name.written(), one.why, one.span.line))
             .collect()
     }
 
@@ -4928,7 +4923,9 @@ mod tests {
             .items
             .iter()
             .filter_map(|item| match item {
-                Item::ModInline { name, program, .. } => Some((name.as_str(), program.items.len())),
+                Item::ModInline { name, program, .. } => {
+                    Some((name.written(), program.items.len()))
+                }
                 _ => None,
             })
             .collect();
@@ -4962,7 +4959,7 @@ mod tests {
         let [gated] = result.gated.as_slice() else {
             panic!("{:?}", result.gated);
         };
-        assert_eq!((gated.expanded_from.as_str(), gated.line), ("m", 4));
+        assert_eq!((gated.expanded_from.written(), gated.line), ("m", 4));
         assert_eq!(gated.pred.to_string(), "all(c)");
         assert_eq!(gated.enclosing.to_string(), "all(d, b)");
     }
@@ -5005,7 +5002,7 @@ mod tests {
 
     /// Why a call in a body at the root is not expanded.
     fn why_not_generated(macros: &Macros, name: &str, args: &str) -> Option<NotExpanded> {
-        let (path, args) = ([name.to_string()], args.parse().unwrap());
+        let (path, args) = ([Word::from_source(name)], args.parse().unwrap());
         let call = BodyCall {
             path: &path,
             args: &args,
@@ -5057,14 +5054,14 @@ mod tests {
             let CodeOfCall::Rules(missing) = &calls.at(1).unwrap().code else {
                 panic!("expanded: {rules}");
             };
-            let names: Vec<&str> = missing.names.iter().map(String::as_str).collect();
+            let names: Vec<&str> = missing.names.iter().map(Word::key).collect();
             assert_eq!(names.join(" "), expected, "{rules}");
         }
     }
 
     /// The code that a call in a body at the root generates, as text ([`Macros::code_of_call`]).
     fn generated(macros: &Macros, name: &str, args: &str) -> Option<String> {
-        let (path, args) = ([name.to_string()], args.parse().unwrap());
+        let (path, args) = ([Word::from_source(name)], args.parse().unwrap());
         let call = BodyCall {
             path: &path,
             args: &args,
@@ -5165,7 +5162,7 @@ mod tests {
 
     /// The number of pieces of a call in a body at the root.
     fn pieces(macros: &Macros, name: &str, args: &str) -> usize {
-        let (path, args) = ([name.to_string()], args.parse().unwrap());
+        let (path, args) = ([Word::from_source(name)], args.parse().unwrap());
         let call = BodyCall {
             path: &path,
             args: &args,
@@ -5312,7 +5309,7 @@ mod tests {
             .map(|one| {
                 (
                     one.text.as_str(),
-                    one.expanded_from.as_deref(),
+                    one.expanded_from.as_ref().map(Word::written),
                     one.span.line,
                 )
             })
@@ -5390,7 +5387,7 @@ mod tests {
                 program,
                 span,
                 ..
-            } => Some((name.as_str(), visibility, program, span.line)),
+            } => Some((name.written(), visibility, program, span.line)),
             _ => None,
         });
         let (name, visibility, within, line) = found.unwrap();
@@ -6076,7 +6073,7 @@ mod tests {
             match item {
                 Item::RawRust { text, .. } => all.push(text.clone()),
                 Item::ModInline { name, program, .. } => {
-                    all.push(format!("mod {name} {{"));
+                    all.push(format!("mod {} {{", name.written()));
                     texts_of(program, all);
                     all.push("}".to_string());
                 }
@@ -6261,11 +6258,11 @@ mod tests {
         assert_eq!(kind("vec", "uses", &local), "own vec");
         assert_eq!(kind("std::vec", "uses", &local), "standard");
         // So may one of the hidden names.
-        let hidden = BTreeSet::from(["vec".to_string()]);
+        let hidden = BTreeSet::from([Word::from_source("vec")]);
         let kind = |path: &str| kind_in(&macros, path, "uses", &[], &hidden);
         assert_eq!(kind("vec"), "unknown");
         assert_eq!(kind("std::vec"), "standard");
-        let hidden = BTreeSet::from(["r#vec".to_string()]);
+        let hidden = BTreeSet::from([Word::from_source("r#vec")]);
         assert_eq!(kind_in(&macros, "vec", "uses", &[], &hidden), "unknown");
         let raw = Rc::new(Definition::in_body(
             &Ident::new_raw("vec", proc_macro2::Span::call_site()),
@@ -6273,7 +6270,7 @@ mod tests {
         ));
         assert_eq!(
             kind_in(&macros, "vec", "uses", &[raw], &BTreeSet::new()),
-            "unknown"
+            "own r#vec"
         );
     }
 
@@ -6283,9 +6280,9 @@ mod tests {
         path: &str,
         module: &str,
         local: LocalMacros<'_>,
-        hidden: &BTreeSet<String>,
+        hidden: &BTreeSet<Word>,
     ) -> String {
-        let path: Vec<String> = path.split("::").map(str::to_string).collect();
+        let path: Vec<Word> = path.split("::").map(Word::from_source).collect();
         let call = BodyCall {
             path: &path,
             args: &TokenStream::new(),
@@ -6294,7 +6291,7 @@ mod tests {
         };
         match macros.kind_of(&call, hidden) {
             MacroKind::Standard => "standard".to_string(),
-            MacroKind::Own(definition) => format!("own {}", definition.name),
+            MacroKind::Own(definition) => format!("own {}", definition.name.written()),
             MacroKind::NotCode => "not code".to_string(),
             MacroKind::Unknown => "unknown".to_string(),
         }
@@ -6374,7 +6371,7 @@ mod tests {
             // A raw identifier is the same name.
             ("use dep::a as r#vec;", "vec", "unknown"),
             ("fn f() { use dep::a as r#vec; }", "vec", "unknown"),
-            ("macro_rules! r#vec { () => {}; }", "vec", "unknown"),
+            ("macro_rules! r#vec { () => {}; }", "vec", "own r#vec"),
             ("use dep::a as r#vec;", "format", "standard"),
             ("fn f() { x!(use dep::vec); }", "vec", "unknown"),
             ("mod n { fn f() { x!(use dep::vec); } }", "vec", "standard"),
@@ -6437,7 +6434,7 @@ mod tests {
             kept.collect()
         }
         let expand = |args: &TokenStream| {
-            let path = ["m".to_string()];
+            let path = [Word::from_source("m")];
             let call = BodyCall {
                 path: &path,
                 args,

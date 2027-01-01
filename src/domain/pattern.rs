@@ -8,7 +8,7 @@ pub fn is_irrefutable(pat: &Pat) -> bool {
     match pat {
         // A capitalized name is a unit variant or a constant.
         Pat::Ident(ident) => {
-            !ident.ident.to_string().starts_with(char::is_uppercase)
+            !Word::of(&ident.ident).key().starts_with(char::is_uppercase)
                 && ident
                     .subpat
                     .as_ref()
@@ -50,3 +50,4 @@ pub fn field_at(idx: usize, rest: Option<usize>, parts: usize, fields: usize) ->
         _ => idx,
     }
 }
+use crate::domain::word::Word;

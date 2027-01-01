@@ -4,11 +4,12 @@
 use crate::domain::ast::{Effect, ImplicitEffect};
 use crate::domain::scopes::Namespace;
 use crate::domain::symbols::{Ty, is_std};
+use crate::domain::word::Word;
 
 /// The effect of a path to a function (or an associated function) of the standard library, with
 /// its `use`s resolved: `std::fs::write`, `std::time::Instant::now`.
-pub fn std_effect(path: &[String]) -> Option<Effect> {
-    let path: Vec<&str> = path.iter().map(String::as_str).collect();
+pub fn std_effect(path: &[Word]) -> Option<Effect> {
+    let path: Vec<&str> = path.iter().map(Word::key).collect();
     let (root, path) = path.split_first()?;
     if !is_std(root) {
         return None;
@@ -45,8 +46,8 @@ pub fn std_effect(path: &[String]) -> Option<Effect> {
 /// The namespace of an item of the standard library, for its modules and for the functions and types
 /// that [`std_effect`] covers (`None`: not listed here). [`std_effect`] does not tell whether such
 /// an item exists: for it, `std::fs::anything` has an effect.
-pub fn std_namespace(path: &[String]) -> Option<Namespace> {
-    let path: Vec<&str> = path.iter().map(String::as_str).collect();
+pub fn std_namespace(path: &[Word]) -> Option<Namespace> {
+    let path: Vec<&str> = path.iter().map(Word::key).collect();
     let (root, path) = path.split_first()?;
     if !is_std(root) {
         return None;
@@ -241,7 +242,7 @@ fn is_std_module(path: &[&str]) -> bool {
 /// The effect of a method of the standard library that performs I/O although its receiver is a
 /// plain value. `owner`: the receiver type, where it is known.
 pub fn std_method_effect(owner: Option<&Ty>, name: &str) -> Option<Effect> {
-    let on = |types: &[&str]| owner.is_none_or(|owner| types.contains(&owner.name.as_str()));
+    let on = |types: &[&str]| owner.is_none_or(|owner| types.contains(&owner.name.key()));
     match name {
         "exists" | "try_exists" | "metadata" | "symlink_metadata" | "read_dir" | "read_link"
         | "canonicalize" | "is_file" | "is_dir" | "is_symlink"
@@ -260,7 +261,7 @@ pub fn std_method_effect(owner: Option<&Ty>, name: &str) -> Option<Effect> {
 /// none here, because they may be in memory.
 pub fn outside(ty: &Ty) -> Option<Effect> {
     let ty = ty.pointee();
-    Some(match ty.name.as_str() {
+    Some(match ty.name.key() {
         "BufReader" | "BufWriter" | "LineWriter" | "Take" | "Chain" | "Lines" | "Split"
         | "Bytes" => {
             return ty.args.first().and_then(outside);
@@ -284,7 +285,7 @@ pub fn outside(ty: &Ty) -> Option<Effect> {
 /// The effect of a method called on such a value; not every method accesses the resource.
 pub fn outside_effect(ty: &Ty, name: &str) -> Option<Effect> {
     let ty = ty.pointee();
-    let reaches = match ty.name.as_str() {
+    let reaches = match ty.name.key() {
         "File" => {
             is_io(name)
                 || matches!(
@@ -389,8 +390,8 @@ fn is_of_socket(name: &str) -> bool {
 
 /// Whether a function of the standard library reads from or writes to its arguments:
 /// `std::io::copy`, `std::io::Write::write_all`. Returns the equivalent method name.
-pub fn io_function(path: &[String]) -> Option<&str> {
-    let path: Vec<&str> = path.iter().map(String::as_str).collect();
+pub fn io_function(path: &[Word]) -> Option<&str> {
+    let path: Vec<&str> = path.iter().map(Word::key).collect();
     match path.as_slice() {
         [root, "io", "copy" | "read_to_string"] if is_std(root) => Some("read"),
         [root, "io", "Read" | "BufRead" | "Write" | "Seek", method] if is_std(root) => Some(method),

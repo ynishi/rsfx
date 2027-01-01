@@ -65,6 +65,7 @@ use crate::domain::ast::{
     UnresolvedEffect, Why, param_names,
 };
 use crate::domain::symbols::{parent, submodule};
+use crate::domain::word::{Word, path_key};
 
 /// Resolves every name in a `with`, an `#[allow_effects(..)]` and an alias, and records in
 /// [`Program::shadowed_effects`] the effects of rsfx whose names the program declares. Call it once, on the
@@ -83,12 +84,13 @@ pub fn declared_as<'a>(
     declared: impl Iterator<Item = &'a str> + Clone,
 ) -> Option<&'a str> {
     let parsed = Effect::parse(name);
-    let exact = declared.clone().find(|one| *one == name);
+    let word = Word::from_source(name);
+    let exact = declared.clone().find(|one| word == Word::from_source(one));
     exact.or_else(|| declared.clone().find(|one| Effect::parse(one) == parsed))
 }
 
 /// A module and a name.
-type Key = (String, String);
+type Key = (String, Word);
 
 /// The expansion of each alias that was requested.
 type AliasCache = BTreeMap<Key, Resolved>;
@@ -111,8 +113,8 @@ enum Resolution<'a> {
 #[derive(Clone, Copy)]
 struct Scope<'s> {
     module: &'s str,
-    fn_params: &'s [String],
-    block_params: &'s [String],
+    fn_params: &'s [Word],
+    block_params: &'s [Word],
     /// The alias whose body is being resolved.
     alias_body: Option<&'s Key>,
 }
@@ -162,7 +164,7 @@ impl Resolved {
     }
 
     fn reject(&mut self, name: &str, why: Why) {
-        let name = name.to_string();
+        let name = Word::from_source(name);
         let one = UnresolvedEffect { name, why };
         // It may be written in more than one `with` of a signature.
         if !self.unresolved.contains(&one) {
@@ -211,7 +213,7 @@ impl Resolver {
                 }
                 Item::ModDecl { .. } => self.has_unread_modules = true,
                 Item::ModInline { name, program, .. } => {
-                    self.collect(program, &submodule(module, name));
+                    self.collect(program, &submodule(module, name.key()));
                 }
                 _ => {}
             }
@@ -220,15 +222,17 @@ impl Resolver {
 
     /// The names of the effects the program declares.
     fn declared(&self) -> impl Iterator<Item = &str> + Clone {
-        self.effects.iter().map(|(_, name)| name.as_str())
+        self.effects.iter().map(|(_, name)| name.written())
     }
 
     /// Returns the effects of rsfx whose name a declared effect has, each with that name.
-    fn shadowed_effects(&self) -> BTreeMap<Effect, String> {
+    fn shadowed_effects(&self) -> BTreeMap<Effect, Word> {
         let mut taken = BTreeMap::new();
         for name in self.declared() {
-            if let Some(of_rsfx) = Effect::of_rsfx(name) {
-                taken.entry(of_rsfx).or_insert_with(|| name.to_string());
+            if let Some(of_rsfx) = Effect::of_rsfx(Word::from_source(name).key()) {
+                taken
+                    .entry(of_rsfx)
+                    .or_insert_with(|| Word::from_source(name));
             }
         }
         taken
@@ -281,7 +285,7 @@ impl Resolver {
                     program,
                     ..
                 } => {
-                    let child = submodule(module, name);
+                    let child = submodule(module, name.key());
                     if let Some(allow) = &contract.allow_effects {
                         let resolved = self.in_braces(allow, &Scope::of_module(&child), cache);
                         // An incomplete ceiling sets none; that of the parent applies.
@@ -300,7 +304,7 @@ impl Resolver {
         &self,
         func: &mut FnDecl,
         module: &str,
-        block_params: &[String],
+        block_params: &[Word],
         cache: &mut AliasCache,
     ) {
         let fn_params = func.type_params();
@@ -426,7 +430,9 @@ impl Resolver {
                 let Effect::Custom(name) = effect else {
                     continue;
                 };
-                if let Resolution::Alias(next) = self.resolve_name(name, &scope, Form::InBraces) {
+                if let Resolution::Alias(next) =
+                    self.resolve_name(name.written(), &scope, Form::InBraces)
+                {
                     open.push(&next.key);
                 }
             }
@@ -440,17 +446,17 @@ impl Resolver {
             return Resolution::Unresolved(Why::TypeArguments);
         }
         if let Form::InBraces = form {
-            let params = scope.fn_params.iter().map(String::as_str);
+            let params = scope.fn_params.iter().map(Word::written);
             if let Some(param) = declared_as(name, params) {
-                return Resolution::Effect(Effect::Custom(param.to_string()));
+                return Resolution::Effect(Effect::Custom(Word::from_source(param)));
             }
             let built_in = Effect::parse(name);
             if !matches!(built_in, Effect::Custom(_)) {
                 let own = declared_as(name, self.declared());
-                let own = own.map(|own| Effect::Custom(own.to_string()));
+                let own = own.map(|own| Effect::Custom(Word::from_source(own)));
                 return Resolution::Effect(own.unwrap_or(built_in));
             }
-            if scope.block_params.iter().any(|param| param == name) {
+            if scope.block_params.contains(&Word::from_source(name)) {
                 return Resolution::Unresolved(Why::ParamOfBlock);
             }
         }
@@ -475,7 +481,11 @@ impl Resolver {
 
     fn lookup(&self, name: &str, scope: &Scope<'_>, form: Form) -> Option<Resolution<'_>> {
         match name.rsplit_once("::") {
-            Some((prefix, short)) => self.lookup_path(prefix, short, scope, form),
+            Some((prefix, short)) => {
+                // A module is identified by the keys of its path.
+                let prefix: Vec<Word> = prefix.split("::").map(Word::from_source).collect();
+                self.lookup_path(&path_key(&prefix), short, scope, form)
+            }
             None => self.lookup_name(name, scope, form),
         }
     }
@@ -494,9 +504,10 @@ impl Resolver {
         if let Some(alias) = alias {
             return Some(resolve_alias(alias));
         }
-        let is_effect = modules
-            .iter()
-            .any(|module| self.effects.contains(&(module.clone(), short.to_string())));
+        let is_effect = modules.iter().any(|module| {
+            self.effects
+                .contains(&(module.clone(), Word::from_source(short)))
+        });
         if is_effect {
             return Some(Resolution::Unresolved(match form {
                 Form::InBraces => Why::PathToEffect(short.to_string()),
@@ -504,7 +515,8 @@ impl Resolver {
             }));
         }
         // `std::Clock`: the effect of rsfx, whatever the program declares.
-        let of_rsfx = Effect::of_rsfx(short).filter(|_| prefix == "std")?;
+        let of_rsfx =
+            Effect::of_rsfx(Word::from_source(short).key()).filter(|_| prefix == "std")?;
         Some(match form {
             Form::InBraces => Resolution::Effect(of_rsfx),
             Form::Bare => Resolution::Unresolved(Why::NotAnAlias(format!("std::{short}"))),
@@ -517,12 +529,13 @@ impl Resolver {
         if let Some(alias) = enclosing {
             return Some(resolve_alias(alias));
         }
-        let implicit = ImplicitEffect::from_name(name);
-        let is_declared = self.declared().any(|effect| effect == name);
+        let word = Word::from_source(name);
+        let implicit = ImplicitEffect::from_name(word.key());
+        let is_declared = self.effects.iter().any(|(_, effect)| *effect == word);
         let is_effect = is_declared || implicit.is_some();
         if let Form::InBraces = form {
             if is_declared {
-                return Some(Resolution::Effect(Effect::Custom(name.to_string())));
+                return Some(Resolution::Effect(Effect::Custom(word)));
             }
             if let Some(implicit) = implicit {
                 return Some(Resolution::Effect(implicit.into()));
@@ -532,7 +545,9 @@ impl Resolver {
         let others: Vec<&Alias> = self
             .aliases
             .values()
-            .filter(|alias| alias.key.1 == name && scope.alias_body != Some(&alias.key))
+            .filter(|alias| {
+                alias.key.1 == Word::from_source(name) && scope.alias_body != Some(&alias.key)
+            })
             .collect();
         match others.as_slice() {
             [] => {}
@@ -546,20 +561,22 @@ impl Resolver {
             return None;
         }
         let is_built_in = !matches!(Effect::parse(name), Effect::Custom(_));
-        let is_param = scope.fn_params.iter().any(|param| param == name);
+        let is_param = scope.fn_params.contains(&Word::from_source(name));
         (is_effect || is_built_in || is_param)
             .then(|| Resolution::Unresolved(Why::NotAnAlias(name.to_string())))
     }
 
     fn alias_at(&self, module: &str, name: &str, alias_body: Option<&Key>) -> Option<&Alias> {
-        let alias = self.aliases.get(&(module.to_string(), name.to_string()))?;
+        let alias = self
+            .aliases
+            .get(&(module.to_string(), Word::from_source(name)))?;
         (alias_body != Some(&alias.key)).then_some(alias)
     }
 }
 
 fn resolve_alias(alias: &Alias) -> Resolution<'_> {
     if alias.is_duplicate {
-        let path = submodule(&alias.key.0, &alias.key.1);
+        let path = submodule(&alias.key.0, alias.key.1.written());
         Resolution::Unresolved(Why::Duplicate(path))
     } else {
         Resolution::Alias(alias)
@@ -600,7 +617,7 @@ fn candidate_modules(prefix: &str, from: &str) -> Vec<String> {
 }
 
 /// Returns the type parameters of the header of an `impl`.
-fn impl_params(header: &str) -> Vec<String> {
+fn impl_params(header: &str) -> Vec<Word> {
     // rustc reports a header that cannot be parsed.
     syn::parse_str::<syn::ItemImpl>(&format!("{header} {{}}"))
         .map(|item| param_names(&item.generics))
@@ -608,7 +625,7 @@ fn impl_params(header: &str) -> Vec<String> {
 }
 
 /// Returns the type parameters of an `#[effect] trait`.
-fn trait_params(raw_trait: &str) -> Vec<String> {
+fn trait_params(raw_trait: &str) -> Vec<Word> {
     syn::parse_str::<syn::ItemTrait>(raw_trait)
         .map(|item| param_names(&item.generics))
         .unwrap_or_default()
@@ -618,6 +635,7 @@ fn trait_params(raw_trait: &str) -> Vec<String> {
 mod tests {
     use crate::domain::effect_check::check_effects;
     use crate::domain::parser::parse_program;
+    use crate::domain::word::Word;
 
     /// The diagnostics of `check_effects`, as `code line: message`.
     fn diagnostics(source: &str) -> Vec<String> {
@@ -1043,12 +1061,12 @@ mod tests {
             };
             assert_eq!(
                 f.effects.iter().collect::<Vec<_>>(),
-                [&Effect::Custom(name.to_string())],
+                [&Effect::Custom(Word::from_source(name))],
                 "{name}"
             );
             let taken =
                 Effect::of_rsfx(name).and_then(|of_rsfx| program.shadowed_effects.get(&of_rsfx));
-            assert_eq!(taken.map(String::as_str), Some(name), "{name}");
+            assert_eq!(taken.map(Word::written), Some(name), "{name}");
         }
         for path in [
             "std::fs::read",
@@ -1061,7 +1079,7 @@ mod tests {
             "std::thread::spawn",
             "std::collections::hash_map::RandomState::new",
         ] {
-            let parts: Vec<String> = path.split("::").map(str::to_string).collect();
+            let parts: Vec<Word> = path.split("::").map(Word::from_source).collect();
             let effect = std_effect(&parts);
             assert!(
                 matches!(&effect, Some(effect) if !matches!(effect, Effect::Custom(_))),

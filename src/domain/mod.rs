@@ -55,4 +55,5 @@ pub mod type_decls;
 pub mod types;
 pub mod unified_diff;
 pub mod verus_lower;
+pub mod word;
 pub mod written;

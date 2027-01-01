@@ -33,6 +33,7 @@ use crate::domain::ast::{Diagnostic, Item, Program, StructDecl, param_names};
 use crate::domain::code::RsfxCode;
 use crate::domain::symbols::{Symbols, TypeAt, names_of, seen_in, submodule};
 use crate::domain::trait_impls::{StdTrait, TraitImpl};
+use crate::domain::word::Word;
 
 /// Reports ([`E0205`](crate::domain::code::RsfxCode::E0205)) a `#[linear(ghost)]` struct that has
 /// run-time data or behavior, and warns ([`W0407`](crate::domain::code::RsfxCode::W0407)) about one
@@ -52,11 +53,11 @@ pub fn check_ghosts(
     diagnostics.extend(drops.map(|one| {
         let message = format!(
             "ghost `{}` has an `impl Drop`, but a `#[linear(ghost)]` struct must have no run-time behavior: remove the `impl`",
-            one.name
+            one.name.written()
         );
         let diagnostic = Diagnostic::new(RsfxCode::E0205, message, one.line);
         let mut diagnostic = diagnostic.in_file(one.file.as_deref());
-        diagnostic.name_macro(one.expanded_from.as_deref());
+        diagnostic.name_macro(one.expanded_from.as_ref().map(Word::written));
         diagnostic
     }));
 }
@@ -83,7 +84,12 @@ fn check_structs(
                 diagnostics.extend(found.map(|diagnostic| diagnostic.in_file(file)));
             }
             Item::ModInline { name, program, .. } => {
-                check_structs(program, &submodule(module, name), symbols, diagnostics);
+                check_structs(
+                    program,
+                    &submodule(module, name.key()),
+                    symbols,
+                    diagnostics,
+                );
             }
             _ => {}
         }
@@ -104,13 +110,13 @@ fn sized_fields(
             continue;
         }
         let name = match &field.ident {
-            Some(name) => name.to_string(),
+            Some(name) => Word::of(name).written().to_string(),
             None => idx.to_string(),
         };
         let ty = &decl.raw_struct[field.ty.span().byte_range()];
         let message = format!(
             "ghost `{}` holds `{ty}` in `{name}`: a `#[linear(ghost)]` struct must be zero-sized, and may hold only `()`, `PhantomData<..>` and other `#[linear(ghost)]` structs",
-            decl.name
+            decl.name.written()
         );
         let line = decl.span.line + field.span().start().line - 1;
         found.push(Diagnostic::new(RsfxCode::E0205, message, line));
@@ -129,7 +135,7 @@ fn constructible_outside(
     if !is_seen_outside(&item.vis) || !item.fields.iter().all(|field| is_seen_outside(&field.vis)) {
         return None;
     }
-    let name = &decl.name;
+    let name = decl.name.written();
     let fix = match item.fields.is_empty() {
         true => format!("give it a private field (`struct {name}(());`)"),
         false => "make one of its fields private".to_string(),
@@ -142,7 +148,7 @@ fn constructible_outside(
 }
 
 /// Whether this type is known to be zero-sized.
-fn is_zero_sized(ty: &syn::Type, params: &[String], module: &str, symbols: &Symbols) -> bool {
+fn is_zero_sized(ty: &syn::Type, params: &[Word], module: &str, symbols: &Symbols) -> bool {
     match ty {
         syn::Type::Paren(inner) => is_zero_sized(&inner.elem, params, module, symbols),
         syn::Type::Tuple(tuple) => tuple.elems.is_empty(),

@@ -54,6 +54,7 @@ use crate::domain::name_tokens::{read_rules, read_tokens};
 use crate::domain::scopes::{Construction, Namespace, Resolved, Scopes};
 use crate::domain::symbols::{Ty, names_of, thread_locals};
 use crate::domain::types::{Around, AroundMacro, AroundMacros, BodyTypes, Passed, macros_of_text};
+use crate::domain::word::Word;
 
 /// A name that refers to no variable. The same one may be found again at the same
 /// [place](Location::place).
@@ -62,15 +63,15 @@ pub(crate) enum Name<'n> {
     /// neither called nor a value of its own, such as an operand: a function of that name is not
     /// called there.
     Path {
-        path: &'n [String],
+        path: &'n [Word],
         role: Role,
         resolved: Resolved,
         may_call: bool,
     },
     /// A method call. `ty` is the type of the receiver, if it was inferred.
-    Method { name: &'n str, ty: Option<Ty> },
+    Method { name: &'n Word, ty: Option<Ty> },
     /// A call of a macro that neither the body nor the program defines.
-    Macro { path: &'n [String] },
+    Macro { path: &'n [Word] },
 }
 
 /// Receives each name, with what holds around it.
@@ -82,7 +83,7 @@ pub(crate) struct Context<'r, 'a> {
     /// The type that `Self` refers to: none in the rules of a macro of a module that cannot be
     /// expanded.
     pub(crate) owner: Option<&'r Ty>,
-    pub(crate) bounds: &'r HashMap<String, Ty>,
+    pub(crate) bounds: &'r HashMap<Word, Ty>,
     pub(crate) members: &'r Members,
 }
 
@@ -123,7 +124,7 @@ pub(crate) struct PathAt {
 
 /// A macro call in the current text.
 pub(crate) struct CallAt {
-    pub(crate) path: Vec<String>,
+    pub(crate) path: Vec<Word>,
     /// The positions of the first and the last token of the path.
     pub(crate) first: usize,
     pub(crate) last: usize,
@@ -184,7 +185,7 @@ pub(crate) struct Here<'h, 'a> {
     pub(crate) body: (&'h Rc<CodeOfFn>, &'h Rc<BodyTypes>),
     pub(crate) scopes: &'h Scopes<'a>,
     pub(crate) owner: Option<&'h Ty>,
-    pub(crate) bounds: &'h HashMap<String, Ty>,
+    pub(crate) bounds: &'h HashMap<Word, Ty>,
     /// What the text declares, and what its `{`s mean for names.
     pub(crate) members: &'h Members,
     pub(crate) braces: &'h Rc<HashMap<usize, Brace>>,
@@ -269,7 +270,7 @@ pub(crate) struct Reader<'r, 'a> {
     /// What is around the current place.
     pub(crate) scopes: Scopes<'a>,
     pub(crate) owner: Option<Ty>,
-    pub(crate) bounds: HashMap<String, Ty>,
+    pub(crate) bounds: HashMap<Word, Ty>,
     /// The functions and the types that the texts read so far declare.
     members: Members,
     /// What the `{`s of the text mean for names, by their position.
@@ -346,7 +347,7 @@ impl<'r, 'a> Reader<'r, 'a> {
     /// Reports a path that refers to no variable.
     pub(crate) fn report_path(
         &mut self,
-        path: &[String],
+        path: &[Word],
         role: Role,
         may_call: bool,
         location: Location,
@@ -362,12 +363,12 @@ impl<'r, 'a> Reader<'r, 'a> {
         }
     }
 
-    pub(crate) fn report_method(&mut self, name: &str, ty: Option<Ty>, location: Location) {
+    pub(crate) fn report_method(&mut self, name: &Word, ty: Option<Ty>, location: Location) {
         self.report(Name::Method { name, ty }, location);
     }
 
     /// Reports the call of a macro that neither the body nor the program defines.
-    pub(crate) fn report_macro(&mut self, path: &[String], location: Location) {
+    pub(crate) fn report_macro(&mut self, path: &[Word], location: Location) {
         self.report(Name::Macro { path }, location);
     }
 
@@ -380,7 +381,7 @@ impl<'r, 'a> Reader<'r, 'a> {
     }
 
     /// Reads a path in an expression.
-    pub(crate) fn path(&mut self, path: &[String], at: &PathAt) {
+    pub(crate) fn path(&mut self, path: &[Word], at: &PathAt) {
         let known = self.types.names.get(&at.first);
         let is_variable = path.len() == 1
             && at.role != Role::Makes(Construction::Literal)
@@ -401,7 +402,7 @@ impl<'r, 'a> Reader<'r, 'a> {
     }
 
     /// Reads the name of a method call, which is at this position.
-    pub(crate) fn method(&mut self, name: &str, at: usize) {
+    pub(crate) fn method(&mut self, name: &Word, at: usize) {
         let ty = self.types.receivers.get(&at).cloned();
         let location = self.text.location(at);
         self.report_method(name, ty, location);
@@ -624,7 +625,7 @@ impl<'r, 'a> Reader<'r, 'a> {
 
     /// Reads the arguments of a macro call as they are written.
     fn args(&mut self, mac: &syn::Macro, call: &CallAt) {
-        let name = call.path.last().map_or("", String::as_str);
+        let name = call.path.last().map_or("", Word::key);
         let is_own = self.text.code().calls().at(call.bang).is_some();
         // The values of `thread_local!` are those of `static`s.
         let statics = match is_own {
@@ -788,7 +789,7 @@ fn end_of_path(path: &syn::Path) -> Option<usize> {
 
 /// The segments of a path in an expression: `<a::T<U> as Trait>::c` is `T::c` with its modules, and
 /// a type without a name is `_`.
-fn names_in_path(qself: Option<&syn::QSelf>, path: &syn::Path) -> Vec<String> {
+fn names_in_path(qself: Option<&syn::QSelf>, path: &syn::Path) -> Vec<Word> {
     let names = names_of(path);
     let Some(of) = qself else {
         return names;
@@ -798,14 +799,14 @@ fn names_in_path(qself: Option<&syn::QSelf>, path: &syn::Path) -> Vec<String> {
     all
 }
 
-fn names_of_type(ty: &syn::Type) -> Vec<String> {
+fn names_of_type(ty: &syn::Type) -> Vec<Word> {
     match ty {
         syn::Type::Path(path) => match &path.qself {
             Some(of) => names_of_type(&of.ty),
             None => names_of(&path.path),
         },
         syn::Type::Reference(inner) => names_of_type(&inner.elem),
-        _ => vec!["_".to_string()],
+        _ => vec![Word::from_source("_")],
     }
 }
 
@@ -856,7 +857,7 @@ impl<'ast> Visit<'ast> for Reader<'_, '_> {
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
         self.visit_expr(&call.receiver);
         let at = call.method.span().byte_range().start;
-        self.method(&call.method.to_string(), at);
+        self.method(&Word::of(&call.method), at);
         if let Some(generics) = &call.turbofish {
             self.visit_angle_bracketed_generic_arguments(generics);
         }

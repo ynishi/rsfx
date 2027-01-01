@@ -67,9 +67,10 @@ use crate::domain::symbols::{
     names_of, params_of, submodule,
 };
 use crate::domain::types::{Around, BodyTypes, Passed, infer_call, infer_expanded};
+use crate::domain::word::Word;
 
 /// The declaration of a type: its module and its name.
-type Key = (String, String);
+type Key = (String, Word);
 
 /// The modules that own each type. Several may own one: each of them may construct it.
 type Owners = BTreeMap<Key, BTreeSet<String>>;
@@ -105,18 +106,18 @@ pub fn check_owned(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<D
 struct Listed<'a> {
     symbols: &'a Symbols,
     module: &'a str,
-    names: BTreeMap<&'a str, Option<Key>>,
+    names: BTreeMap<&'a Word, Option<Key>>,
 }
 
 impl<'a> Listed<'a> {
-    fn new(owns: &'a BTreeSet<String>, module: &'a str, symbols: &'a Symbols) -> Self {
+    fn new(owns: &'a BTreeSet<Word>, module: &'a str, symbols: &'a Symbols) -> Self {
         let mut listed = Self {
             symbols,
             module,
             names: BTreeMap::new(),
         };
         for name in owns {
-            let path: Vec<String> = name.split("::").map(str::to_string).collect();
+            let path: Vec<Word> = name.written().split("::").map(Word::from_source).collect();
             let key = listed.key_of(&path);
             listed.names.insert(name, key);
         }
@@ -124,7 +125,7 @@ impl<'a> Listed<'a> {
     }
 
     /// The declaration that a path written in the module refers to.
-    fn key_of(&self, path: &[String]) -> Option<Key> {
+    fn key_of(&self, path: &[Word]) -> Option<Key> {
         match self.symbols.home_of(path, self.module, &Imports::default()) {
             Home::Own { module, name } => Some((module, name)),
             _ => None,
@@ -133,7 +134,7 @@ impl<'a> Listed<'a> {
 
     /// The listed names of the type that a path refers to. Where neither is resolved, the last name
     /// of the path decides.
-    fn named_by(&self, path: &[String]) -> impl Iterator<Item = &'a str> {
+    fn named_by(&self, path: &[Word]) -> impl Iterator<Item = &'a Word> {
         let key = self.key_of(path);
         let last = path.last();
         let names = self.names.iter().filter(move |(name, known)| match known {
@@ -165,7 +166,7 @@ fn check_ownership_graphs(
         else {
             continue;
         };
-        let mod_path = submodule(parent_path, name);
+        let mod_path = submodule(parent_path, name.key());
         let sub_file = sub.file.as_deref().or(file);
 
         if let Some(owns) = &contract.owns
@@ -194,29 +195,37 @@ fn check_ownership_graphs(
 }
 
 /// The aggregate root among the listed names, or why there is not exactly one.
-fn root_of<'a>(program: &Program, listed: &Listed<'a>) -> Result<&'a str, String> {
+fn root_of<'a>(program: &Program, listed: &Listed<'a>) -> Result<&'a Word, String> {
     let edges = extract_ownership_edges(program, listed);
     if let Some(cycle) = find_ownership_cycle(listed, &edges) {
         return Err(format!(
             "has cyclic `#[owns(...)]` ownership: {}",
-            cycle.join(" -> ")
+            cycle
+                .iter()
+                .map(|name| name.written())
+                .collect::<Vec<_>>()
+                .join(" -> ")
         ));
     }
-    let contained: BTreeSet<&str> = edges.values().flatten().copied().collect();
+    let contained: BTreeSet<&Word> = edges.values().flatten().copied().collect();
     let names = listed.names.keys().copied();
-    let roots: Vec<&str> = names.filter(|name| !contained.contains(name)).collect();
+    let roots: Vec<&Word> = names.filter(|name| !contained.contains(name)).collect();
     match roots.as_slice() {
         [root] => Ok(root),
         _ => Err(format!(
             "must have exactly one aggregate root in `#[owns(...)]`, found {} ({})",
             roots.len(),
-            roots.join(", ")
+            roots
+                .iter()
+                .map(|name| name.written())
+                .collect::<Vec<_>>()
+                .join(", ")
         )),
     }
 }
 
 /// Which listed types the fields of each listed type contain.
-type Edges<'a> = BTreeMap<&'a str, BTreeSet<&'a str>>;
+type Edges<'a> = BTreeMap<&'a Word, BTreeSet<&'a Word>>;
 
 fn extract_ownership_edges<'a>(program: &Program, listed: &Listed<'a>) -> Edges<'a> {
     let mut edges = Edges::new();
@@ -240,15 +249,15 @@ fn extract_ownership_edges<'a>(program: &Program, listed: &Listed<'a>) -> Edges<
                 }
                 _ => continue,
             };
-            let params: Vec<String> = generics
+            let params: Vec<Word> = generics
                 .type_params()
-                .map(|param| param.ident.to_string())
+                .map(|param| Word::of(&param.ident))
                 .collect();
             let mut targets = BTreeSet::new();
             for field in fields.iter().flatten() {
                 collect_owned_type_refs(&field.ty, listed, &params, &mut targets);
             }
-            for owner in listed.named_by(&[owner.to_string()]) {
+            for owner in listed.named_by(&[Word::of(&owner)]) {
                 edges.entry(owner).or_default().extend(&targets);
             }
         }
@@ -260,8 +269,8 @@ fn extract_ownership_edges<'a>(program: &Program, listed: &Listed<'a>) -> Edges<
 fn collect_owned_type_refs<'a>(
     ty: &syn::Type,
     listed: &Listed<'a>,
-    params: &[String],
-    out: &mut BTreeSet<&'a str>,
+    params: &[Word],
+    out: &mut BTreeSet<&'a Word>,
 ) {
     match ty {
         syn::Type::Path(tp) => {
@@ -293,9 +302,9 @@ fn collect_owned_type_refs<'a>(
     }
 }
 
-fn find_ownership_cycle<'a>(listed: &Listed<'a>, edges: &Edges<'a>) -> Option<Vec<&'a str>> {
+fn find_ownership_cycle<'a>(listed: &Listed<'a>, edges: &Edges<'a>) -> Option<Vec<&'a Word>> {
     // 0 = unvisited, 1 = visiting, 2 = done
-    let mut color: BTreeMap<&str, u8> = listed.names.keys().map(|name| (*name, 0)).collect();
+    let mut color: BTreeMap<&Word, u8> = listed.names.keys().map(|name| (*name, 0)).collect();
     let mut stack = Vec::new();
     for start in listed.names.keys().copied() {
         if color[start] == 0
@@ -308,11 +317,11 @@ fn find_ownership_cycle<'a>(listed: &Listed<'a>, edges: &Edges<'a>) -> Option<Ve
 }
 
 fn dfs_cycle<'a>(
-    node: &'a str,
+    node: &'a Word,
     edges: &Edges<'a>,
-    color: &mut BTreeMap<&'a str, u8>,
-    stack: &mut Vec<&'a str>,
-) -> Option<Vec<&'a str>> {
+    color: &mut BTreeMap<&'a Word, u8>,
+    stack: &mut Vec<&'a Word>,
+) -> Option<Vec<&'a Word>> {
     color.insert(node, 1);
     stack.push(node);
     for next in edges.get(node).into_iter().flatten().copied() {
@@ -375,9 +384,9 @@ fn check_code(
         read(contract, TextKind::Contract(number));
     }
     let subject = if placed.nameless {
-        format!("the value of `{}`", func.name)
+        format!("the value of `{}`", func.name.written())
     } else {
-        format!("function `{}`", func.name)
+        format!("function `{}`", func.name.written())
     };
     let file = symbols.file_of(&placed.module);
     report(constructions.found, &subject, file, diagnostics);
@@ -393,7 +402,8 @@ fn report(
         let by: Vec<String> = by.iter().map(|module| format!("`{module}`")).collect();
         let modules = if by.len() == 1 { "module" } else { "modules" };
         let message = format!(
-            "{subject} constructs owned type `{name}` outside its owning {modules} {}",
+            "{subject} constructs owned type `{}` outside its owning {modules} {}",
+            name.written(),
             by.join(", ")
         );
         let mut diagnostic = Diagnostic::new(RsfxCode::E0405, message, site.line).in_file(file);
@@ -485,7 +495,12 @@ fn check_declarations(
                     if let Ok(read) = syn::parse_str::<syn::ItemImpl>(&all.source) {
                         read.items.iter().for_each(|item| all.visit_impl_item(item));
                     }
-                    let from = |_| member.expanded_from.clone();
+                    let from = |_| {
+                        member
+                            .expanded_from
+                            .as_ref()
+                            .map(|one| one.written().to_string())
+                    };
                     check(all, LinesInFile::From(member.span.line), &from);
                 }
             }
@@ -498,16 +513,16 @@ fn check_declarations(
             } => {
                 all.text(text);
                 let from = |at| {
-                    let whole = expanded_from.as_deref();
-                    whole
-                        .or_else(|| macro_at(members_from, at))
-                        .map(str::to_string)
+                    let whole = expanded_from.as_ref();
+                    let from = whole.or_else(|| macro_at(members_from, at));
+                    from.map(|one| one.written().to_string())
                 };
                 check(all, LinesInFile::From(span.line), &from);
             }
             Item::EffectTrait(decl) => {
                 all.text(&decl.raw_trait);
-                let from = |at| macro_at(&decl.members_from, at).map(str::to_string);
+                let from =
+                    |at| macro_at(&decl.members_from, at).map(|one| one.written().to_string());
                 check(all, LinesInFile::From(decl.span.line), &from);
             }
             Item::LinearStruct(decl, _) | Item::EffectStruct(decl) => {
@@ -519,7 +534,7 @@ fn check_declarations(
     }
     for item in &program.items {
         if let Item::ModInline { name, program, .. } = item {
-            let inner = submodule(module, name);
+            let inner = submodule(module, name.key());
             check_declarations(program, &inner, owners, symbols, returns, diagnostics);
         }
     }
@@ -575,13 +590,13 @@ impl<'a> Declarations<'a> {
     fn function(&mut self, func: &FnDecl) {
         self.source = head_of(func);
         if let Ok(head) = syn::parse_str::<syn::ItemFn>(&self.source) {
-            self.subject = format!("function `{}`", func.name);
+            self.subject = format!("function `{}`", func.name.written());
             visit::visit_signature(self, &head.sig);
         }
     }
 
     fn declaration_of(&mut self, name: &syn::Ident) {
-        self.subject = format!("the declaration of `{name}`");
+        self.subject = format!("the declaration of `{}`", Word::of(name).written());
     }
 }
 
@@ -620,7 +635,7 @@ impl<'ast> Visit<'ast> for Declarations<'_> {
     }
 
     fn visit_signature(&mut self, sig: &'ast syn::Signature) {
-        let name = format!("function `{}`", sig.ident);
+        let name = format!("function `{}`", Word::of(&sig.ident).written());
         let outer = std::mem::replace(&mut self.subject, name);
         visit::visit_signature(self, sig);
         self.subject = outer;
@@ -665,7 +680,7 @@ impl<'ast> Visit<'ast> for Declarations<'_> {
 /// Where a value of an owned type is constructed outside of the modules that own the type.
 struct Construct<'a> {
     /// The name of the type.
-    name: &'a str,
+    name: &'a Word,
     by: &'a BTreeSet<String>,
     site: Location,
 }
@@ -711,7 +726,7 @@ impl<'a> Constructions<'a> {
         );
     }
 
-    fn add(&mut self, path: &[String], role: Role, context: &Context<'_, '_>, site: Location) {
+    fn add(&mut self, path: &[Word], role: Role, context: &Context<'_, '_>, site: Location) {
         let Some(Home::Own { module, name }) = made(path, role, context).map(|ty| ty.home) else {
             return;
         };
@@ -728,7 +743,7 @@ impl<'a> Constructions<'a> {
 }
 
 /// The type of the value that an expression makes with a path in this role.
-fn made(path: &[String], role: Role, context: &Context<'_, '_>) -> Option<Ty> {
+fn made(path: &[Word], role: Role, context: &Context<'_, '_>) -> Option<Ty> {
     let by = |by| context.scopes.constructed(path, by, context.owner);
     match role {
         // A constructor passed on as a function: what calls it makes the value.

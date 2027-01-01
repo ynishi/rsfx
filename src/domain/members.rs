@@ -30,6 +30,7 @@ use crate::domain::symbols::{
 };
 use crate::domain::trait_impls::{derived_methods, derives_in, may_derive_clone};
 use crate::domain::types::ReturnTypes;
+use crate::domain::word::Word;
 
 /// What is known around the function bodies of a check.
 #[derive(Clone, Copy)]
@@ -50,9 +51,9 @@ pub(crate) enum Brace {
 }
 
 /// A type as written, by the segments of its path.
-pub(crate) fn written(path: Vec<String>) -> Ty {
-    let name = path.last().cloned().unwrap_or_default();
-    Ty::named(&name).at(Home::Written(path))
+pub(crate) fn written(path: Vec<Word>) -> Ty {
+    let name = path.last().map_or("", Word::written);
+    Ty::named(name).at(Home::Written(path))
 }
 
 /// The functions that the `impl`s and the traits of a body declare, and what a clone of a value of
@@ -82,7 +83,7 @@ pub(crate) fn written(path: Vec<String>) -> Ty {
 pub(crate) struct Members {
     /// The names of the functions of every `impl`, for a type of which it is not known which one of
     /// the body it is.
-    pub(crate) names: BTreeSet<String>,
+    pub(crate) names: BTreeSet<Word>,
     /// What each type and each trait of the body has, by its [`Home::Body`], and what the body
     /// declares for a type of a module, by its [`Home::Own`].
     of: HashMap<Home, Declared>,
@@ -95,7 +96,7 @@ pub(crate) struct Members {
 #[derive(Clone, Default)]
 struct Declared {
     /// Each with whether it takes `self`: only then is it a method.
-    functions: BTreeMap<String, bool>,
+    functions: BTreeMap<Word, bool>,
     /// The traits that the type implements, or the supertraits of the trait.
     traits: Vec<Ty>,
     /// What it dereferences to: several, if it depends on the type arguments or on `#[cfg(..)]`.
@@ -119,7 +120,7 @@ struct Parametric {
     ty: Ty,
     /// The type arguments of the other type: the name of each that is a type parameter
     /// ([`Ty::param`]), and an empty text for another one.
-    params: Vec<String>,
+    params: Vec<Word>,
 }
 
 /// A field of a type of the body.
@@ -221,7 +222,7 @@ impl Members {
     pub(crate) fn find<T>(
         &self,
         of: &Home,
-        name: &str,
+        name: &Word,
         takes_self: bool,
         provided: impl FnOnce(&[Ty], bool) -> Option<T>,
     ) -> Member<T> {
@@ -236,7 +237,7 @@ impl Members {
     pub(crate) fn method<T>(
         &self,
         ty: &Ty,
-        name: &str,
+        name: &Word,
         provided: impl Fn(&[Ty], bool) -> Option<T>,
     ) -> Method<T> {
         let mut ty = ty.pointee().clone();
@@ -254,7 +255,7 @@ impl Members {
                 Member::Unknown => {}
             }
             let own = self.of.get(&ty.home);
-            if own.is_some_and(|own| own.derived.contains(name)) {
+            if own.is_some_and(|own| own.derived.contains(name.key())) {
                 return Method::OfBody;
             }
             let Some(target) = self.target_of(&ty) else {
@@ -276,7 +277,7 @@ impl Members {
         &self,
         symbols: &'s Symbols,
         ty: &Ty,
-        name: &str,
+        name: &Word,
     ) -> Method<Callee<'s>> {
         self.method(ty, name, |traits, is_trait| {
             symbols.method_of_traits(traits, is_trait, name)
@@ -285,7 +286,7 @@ impl Members {
 
     /// Whether an `impl` of the body declares a method `name` of the type at `of`, one of the body
     /// or of a module.
-    pub(crate) fn declares_method(&self, of: &Home, name: &str) -> bool {
+    pub(crate) fn declares_method(&self, of: &Home, name: &Word) -> bool {
         let function = self.of.get(of).and_then(|own| own.functions.get(name));
         function.is_some_and(|is_method| *is_method)
     }
@@ -320,7 +321,7 @@ impl Members {
     fn traits_outside(
         &self,
         of: &Home,
-        name: &str,
+        name: &Word,
         takes_self: bool,
         is_trait: bool,
     ) -> Option<Vec<Ty>> {
@@ -351,7 +352,7 @@ impl Members {
 }
 
 impl Declared {
-    fn add_functions(&mut self, functions: BTreeMap<String, bool>) {
+    fn add_functions(&mut self, functions: BTreeMap<Word, bool>) {
         for (name, is_method) in functions {
             *self.functions.entry(name).or_default() |= is_method;
         }
@@ -378,7 +379,9 @@ impl Parametric {
     /// it is for, as [`Scopes::owner_in_impl`] has it.
     fn target_of_impl(block: &syn::ItemImpl, members: &[&syn::ImplItem], of: &Ty) -> Self {
         let written = members.iter().find_map(|item| match item {
-            syn::ImplItem::Type(item) if item.ident == "Target" => Some(Ty::full(&item.ty)),
+            syn::ImplItem::Type(item) if Word::of(&item.ident) == "Target" => {
+                Some(Ty::full(&item.ty))
+            }
             _ => None,
         });
         let written = written.unwrap_or_else(Ty::unknown);
@@ -388,7 +391,7 @@ impl Parametric {
             params: args
                 .map(|arg| match arg.param_name() {
                     Some(_) => arg.name.clone(),
-                    None => String::new(),
+                    None => Word::from_source(""),
                 })
                 .collect(),
         }
@@ -413,8 +416,8 @@ impl Parametric {
 }
 
 /// The name of a function, with whether it takes `self`.
-fn named_function(sig: &syn::Signature) -> (String, bool) {
-    (sig.ident.to_string(), sig.receiver().is_some())
+fn named_function(sig: &syn::Signature) -> (Word, bool) {
+    (Word::of(&sig.ident), sig.receiver().is_some())
 }
 
 /// Whether the code that the macro calls of a body lead to may have an `impl Deref`
@@ -526,7 +529,7 @@ impl DerefSearch<'_> {
     fn is_in(&mut self, tokens: TokenStream, is_code: bool) -> bool {
         let tokens: Vec<TokenTree> = tokens.into_iter().collect();
         tokens.iter().enumerate().any(|(at, token)| match token {
-            TokenTree::Ident(name) => name == "Deref",
+            TokenTree::Ident(name) => Word::of(name) == "Deref",
             TokenTree::Punct(p) if p.as_char() == '!' => self.is_at_call(&tokens, at, is_code),
             TokenTree::Group(group) => {
                 // `$(..)*` repeats what is in it.
@@ -558,7 +561,7 @@ impl DerefSearch<'_> {
 
     /// The same for a call with this path. `is_statement`: it may be in the place of a statement or
     /// an item.
-    fn is_in_call(&mut self, path: &[String], args: &TokenStream, is_statement: bool) -> bool {
+    fn is_in_call(&mut self, path: &[Word], args: &TokenStream, is_statement: bool) -> bool {
         let call = BodyCall {
             path,
             args,
@@ -566,7 +569,10 @@ impl DerefSearch<'_> {
             local: &self.local,
         };
         // Which of the macros of the body of one name it is depends on the place of the call.
-        let named = self.local.iter().filter(|one| path == [one.name()]);
+        let named = self
+            .local
+            .iter()
+            .filter(|one| matches!(path, [only] if only == one.name()));
         let mut called: Vec<Rc<Definition>> = named.cloned().collect();
         if called.is_empty() {
             called.extend(self.symbols.definition_of(&call));
@@ -575,7 +581,7 @@ impl DerefSearch<'_> {
             let is_known = matches!(
                 self.symbols.kind_of_macro(&call),
                 MacroKind::Standard | MacroKind::NotCode
-            ) || path.last().is_some_and(|name| is_macro_of_std(name));
+            ) || path.last().is_some_and(|name| is_macro_of_std(name.key()));
             return !is_known && is_statement;
         }
         called
@@ -690,19 +696,26 @@ impl<'s, 'a> Braces<'s, 'a> {
     }
 
     fn declare_struct(&mut self, item: &syn::ItemStruct) {
-        let fields = [(item.ident.to_string(), &item.fields)];
+        let fields = [(Word::of(&item.ident).written().to_string(), &item.fields)];
         self.add_type(&item.ident, &item.attrs, &item.generics, fields);
     }
 
     fn declare_enum(&mut self, item: &syn::ItemEnum) {
         let variants = item.variants.iter();
-        let fields = variants.map(|one| (format!("{}::{}", item.ident, one.ident), &one.fields));
+        let fields = variants.map(|one| {
+            let owner = format!(
+                "{}::{}",
+                Word::of(&item.ident).written(),
+                Word::of(&one.ident).written()
+            );
+            (owner, &one.fields)
+        });
         self.add_type(&item.ident, &item.attrs, &item.generics, fields);
     }
 
     fn declare_union(&mut self, item: &syn::ItemUnion) {
         let fields = syn::Fields::Named(item.fields.clone());
-        let fields = [(item.ident.to_string(), &fields)];
+        let fields = [(Word::of(&item.ident).written().to_string(), &fields)];
         self.add_type(&item.ident, &item.attrs, &item.generics, fields);
     }
 
@@ -722,7 +735,7 @@ impl<'s, 'a> Braces<'s, 'a> {
             syn::ImplItem::Fn(item) => Some(named_function(&item.sig)),
             _ => None,
         });
-        let functions: BTreeMap<String, bool> = functions.collect();
+        let functions: BTreeMap<Word, bool> = functions.collect();
         self.members.names.extend(functions.keys().cloned());
         let of = self.scopes.owner_in_impl(item, None);
         let deref = item.trait_.as_ref();
@@ -795,7 +808,7 @@ impl<'s, 'a> Braces<'s, 'a> {
         let resolved = self.scopes.resolve(&names_of(path), Namespace::Type);
         let (found, _) = resolved.parts();
         let is_deref = |one: &Found| match one.path.as_slice() {
-            [root, module, name] => is_std(root) && module == "ops" && name == "Deref",
+            [root, module, name] => is_std(root.key()) && module == "ops" && name == "Deref",
             _ => false,
         };
         // A trait of the module shadows what a `use ..::*` imports.
@@ -817,16 +830,16 @@ impl<'s, 'a> Braces<'s, 'a> {
         fields: impl IntoIterator<Item = (String, &'f syn::Fields)>,
     ) {
         let params = type_params(generics);
-        let mut of = written(vec![name.to_string()]);
-        of.args = params.iter().map(|param| Ty::param(param)).collect();
-        let names: Vec<String> = of.args.iter().map(|param| param.name.clone()).collect();
+        let mut of = written(vec![Word::of(name)]);
+        of.args = params.iter().map(|param| Ty::param(param.key())).collect();
+        let names: Vec<Word> = of.args.iter().map(|param| param.name.clone()).collect();
         // What `Self` refers to in the fields.
         let of = self.scopes.resolve_type(of, None);
-        let found = |names: &[String]| self.scopes.resolve(names, Namespace::Type).parts().0;
+        let found = |names: &[Word]| self.scopes.resolve(names, Namespace::Type).parts().0;
         let derives_clone = may_derive_clone(attrs, &found);
         let derives = attrs.iter().flat_map(|attr| derives_in(&attr.meta));
         let derives: Vec<_> = derives
-            .map(|path| path.last().and_then(|name| derived_methods(name)))
+            .map(|path| path.last().and_then(|name| derived_methods(name.key())))
             .collect();
         let names_deref = |attr: &syn::Attribute| {
             let mut names = Vec::new();
@@ -839,7 +852,7 @@ impl<'s, 'a> Braces<'s, 'a> {
             for (name, field) in Fields::of(fields).names.iter().zip(fields) {
                 let ty = Ty::full(&field.ty).mark_params(&params);
                 all.push(LocalField {
-                    shown: format!("{owner}.{name}"),
+                    shown: format!("{owner}.{}", name.written()),
                     ty: Parametric {
                         ty: self.scopes.resolve_type(ty, Some(&of)),
                         params: names.clone(),

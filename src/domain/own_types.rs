@@ -16,6 +16,7 @@ use crate::domain::symbols::{Symbols, head_of, names_of, submodule};
 use crate::domain::type_decls::{
     Head, Key, Scoped, TypeDecl, TypeDecls, TypeScope, arguments_of, written_module,
 };
+use crate::domain::word::{Word, is_name, path_key};
 
 /// The maximum depth of `type Name = ..;` aliases that are resolved.
 const MOST_ALIASES: usize = 8;
@@ -102,7 +103,7 @@ impl ParamGen {
                             let of = &slice.elem;
                             syn::parse_quote!(::std::vec::Vec<#of>)
                         }
-                        syn::Type::Path(path) if path.path.is_ident("str") => {
+                        syn::Type::Path(path) if is_name(&path.path, "str") => {
                             syn::parse_quote!(::std::string::String)
                         }
                         // Generate the concrete type that replaces the `impl Trait`.
@@ -199,7 +200,7 @@ fn function(
             return None;
         };
         let last = bound.path.segments.last()?;
-        match (last.ident.to_string().as_str(), &last.arguments) {
+        match (Word::of(&last.ident).key(), &last.arguments) {
             ("Fn" | "FnMut" | "FnOnce", syn::PathArguments::Parenthesized(args))
                 if of.is_none() =>
             {
@@ -237,7 +238,7 @@ fn adapt_fn_return(ty: &syn::Type, scope: &TypeScope<'_>) -> (syn::Type, FnRetur
         syn::Type::Group(inner) => adapt_fn_return(&inner.elem, scope),
         syn::Type::Reference(reference) if reference.mutability.is_none() => match &*reference.elem
         {
-            syn::Type::Path(path) if path.path.is_ident("str") => (
+            syn::Type::Path(path) if is_name(&path.path, "str") => (
                 syn::parse_quote!(::std::string::String),
                 FnReturn::LeakStr,
                 syn::parse_quote!(&'static str),
@@ -316,7 +317,7 @@ struct OwnType {
     header: String,
     /// ` where T: Ord`
     where_clause: String,
-    params: Vec<String>,
+    params: Vec<Word>,
     /// The indices of the type parameters that a constructor bounds more than the type declaration
     /// does.
     extra_bounded: BTreeSet<usize>,
@@ -457,7 +458,7 @@ impl<'a> OwnTypes<'a> {
                         .find(|key| !ranks.contains_key(*key));
                     missing.map(|(_, name)| match *name == key.1 {
                         true => "it is recursive and has no base case".to_string(),
-                        false => format!("it requires a `{name}`"),
+                        false => format!("it requires a `{}`", name.written()),
                     })
                 }
             });
@@ -494,7 +495,7 @@ impl<'a> OwnTypes<'a> {
             syn::Type::Group(inner) => self.needs(&inner.elem, at, optional, depth, all),
             syn::Type::Array(array) => self.needs(&array.elem, at, optional, depth, all),
             syn::Type::Reference(reference) if is_static(reference) => match &*reference.elem {
-                syn::Type::Path(path) if path.path.is_ident("str") => Ok(()),
+                syn::Type::Path(path) if is_name(&path.path, "str") => Ok(()),
                 syn::Type::Slice(slice) => self.needs(&slice.elem, at, true, depth, all),
                 of => self.needs(of, at, optional, depth, all),
             },
@@ -583,14 +584,14 @@ impl<'a> OwnTypes<'a> {
                     .first()
                     .map_or(names.as_slice(), |found| found.path.as_slice());
                 let in_std = match resolved {
-                    [name] if PRELUDE.contains(&name.as_str()) => name,
-                    [first, .., name] if ["std", "core", "alloc"].contains(&first.as_str()) => name,
+                    [name] if PRELUDE.contains(&name.key()) => name,
+                    [first, .., name] if ["std", "core", "alloc"].contains(&first.key()) => name,
                     _ => return none(),
                 };
                 let is_io_result = in_std == "Result"
                     && args.len() == 1
                     && resolved.iter().any(|segment| segment == "io");
-                let optional = match (in_std.as_str(), args.len()) {
+                let optional = match (in_std.key(), args.len()) {
                     ("Option" | "Vec" | "VecDeque" | "BTreeSet" | "HashSet", 1)
                     | ("BTreeMap" | "HashMap", 2) => true,
                     ("Box" | "Rc" | "Arc", 1) | ("Result", 2) => optional,
@@ -612,9 +613,9 @@ impl<'a> OwnTypes<'a> {
         &self,
         ty: &syn::Type,
         module: &str,
-        owner: Option<&str>,
+        owner: Option<&Word>,
     ) -> Result<BTreeSet<Key>, String> {
-        let at = (module.to_string(), owner.unwrap_or_default().to_string());
+        let at = (module.to_string(), owner.cloned().unwrap_or_default());
         let mut all = Needs::default();
         let cannot_generate = |ty: &str, reason: Option<&str>| {
             let reason = reason
@@ -626,7 +627,10 @@ impl<'a> OwnTypes<'a> {
             .map_err(|ty| cannot_generate(&ty, None))?;
         let needed: BTreeSet<Key> = all.own.into_iter().chain(all.optional).collect();
         match needed.iter().find(|key| !self.ranks.contains_key(*key)) {
-            Some(key) => Err(cannot_generate(&key.1, self.reason(key).as_deref())),
+            Some(key) => Err(cannot_generate(
+                key.1.written(),
+                self.reason(key).as_deref(),
+            )),
             None => Ok(needed),
         }
     }
@@ -658,7 +662,7 @@ impl<'a> OwnTypes<'a> {
             }
             out.entry(own.scope.0.clone())
                 .or_default()
-                .push_str(&own.generator_impl(&key.1, &ranks));
+                .push_str(&own.generator_impl(key.1.written(), &ranks));
         }
         out
     }
@@ -808,15 +812,15 @@ fn is_plain(ty: &syn::Type) -> bool {
         return false;
     };
     // The types that `type_for` chooses.
-    let written = names_of(&path.path).join("::");
+    let written = path_key(&names_of(&path.path));
     if path.path.leading_colon.is_some()
         && ["std::string::String", "core::primitive::u64"].contains(&written.as_str())
     {
         return true;
     }
     path.path.get_ident().is_some_and(|name| {
-        let name = name.to_string();
-        PRELUDE.contains(&name.as_str()) && !["f32", "f64"].contains(&name.as_str())
+        let name = Word::of(name);
+        PRELUDE.contains(&name.key()) && !["f32", "f64"].contains(&name.key())
     })
 }
 
@@ -875,7 +879,7 @@ impl TypeDecl {
             self.read_generator(&mut own, generator, &scope);
             return own;
         }
-        self.read_generics(name, &mut own);
+        self.read_generics(name.written(), &mut own);
         // If other code can construct it from its fields, any field values are valid. Otherwise only
         // the values that its constructors return are tested.
         let has = |only_public: bool| {
@@ -908,8 +912,8 @@ impl TypeDecl {
         }
         for (variant, fields) in &self.shapes {
             let path = match variant {
-                Some(variant) => format!("{name}::{variant}"),
-                None => name.to_string(),
+                Some(variant) => format!("{}::{}", name.written(), variant.written()),
+                None => name.written().to_string(),
             };
             let param_gen = |field: &syn::Field| ParamGen {
                 generated: instantiation.instantiate(&field.ty),
@@ -927,7 +931,7 @@ impl TypeDecl {
                             .named
                             .iter()
                             .flat_map(|field| &field.ident)
-                            .map(ToString::to_string)
+                            .map(|name| Word::of(name).written().to_string())
                             .collect(),
                     ),
                     _ => None,
@@ -984,7 +988,7 @@ impl TypeDecl {
             is_method: false,
         }];
         own.cfg.push_str(&generator.cfg);
-        own.scope = (generator.module.clone(), String::new());
+        own.scope = (generator.module.clone(), Word::default());
         own.has_generator = true;
         own.header = header;
     }
@@ -997,20 +1001,21 @@ impl TypeDecl {
                 syn::GenericParam::Const(param) => {
                     let (name, ty) = (&param.ident, param.ty.to_token_stream());
                     generics.push(format!("const {name}: {ty}"));
-                    args.push(name.to_string());
+                    args.push(Word::of(name).written().to_string());
                 }
                 syn::GenericParam::Type(param) => {
-                    let name = param.ident.to_string();
+                    let word = Word::of(&param.ident);
+                    let name = word.written();
                     let bounds: String = self
-                        .bounds(&name)
+                        .bounds(&word)
                         .iter()
                         .map(|bound| format!("{bound} + "))
                         .collect();
                     generics.push(format!(
                         "{name}: {bounds}crate::__rsfx::__RsfxGen + 'static"
                     ));
-                    args.push(name.clone());
-                    own.params.push(name);
+                    args.push(name.to_string());
+                    own.params.push(word.clone());
                 }
             }
         }
@@ -1031,7 +1036,7 @@ impl TypeDecl {
         let mut of_types: Vec<String> = Vec::new();
         for (at, bound) in bounds {
             own.extra_bounded.insert(*at);
-            of_types.push(format!("{}: {bound}", own.params[*at]));
+            of_types.push(format!("{}: {bound}", own.params[*at].written()));
         }
         if !of_types.is_empty() {
             own.where_clause = format!(" where {}", of_types.join(", "));
@@ -1039,11 +1044,11 @@ impl TypeDecl {
     }
 
     /// Returns the trait bounds of one of its type parameters.
-    fn bounds(&self, name: &str) -> Vec<String> {
+    fn bounds(&self, name: &Word) -> Vec<String> {
         let param = self
             .generics
             .type_params()
-            .find(|param| param.ident == name);
+            .find(|param| Word::of(&param.ident) == *name);
         param.map_or_else(Vec::new, |param| traits_of(&self.generics, param))
     }
 }
@@ -1068,7 +1073,7 @@ impl Found<'_> {
     fn derived_defaults(&mut self) {
         for (key, declared) in &self.decls.types {
             let derives_default = declared.attrs.iter().any(|attr| {
-                attr.path().is_ident("derive")
+                is_name(attr.path(), "derive")
                     && attr.meta.to_token_stream().to_string().contains("Default")
             });
             // A derived `Default` of a generic type has bounds on the type parameters, too.
@@ -1076,7 +1081,7 @@ impl Found<'_> {
                 self.constructors
                     .entry(key.clone())
                     .or_default()
-                    .push(default_of(&key.1));
+                    .push(default_of(key.1.written()));
             }
         }
     }
@@ -1110,7 +1115,7 @@ impl Found<'_> {
                 }
                 Item::ModInline { name, program, .. } => {
                     if let Some(written) = written_module(written, name) {
-                        self.module(program, written, &submodule(module, name));
+                        self.module(program, written, &submodule(module, name.key()));
                     }
                 }
                 _ => {}
@@ -1188,8 +1193,8 @@ impl Found<'_> {
             let param = block
                 .generics
                 .type_params()
-                .find(|param| param.ident == *arg)?;
-            let declared_bounds = declared.bounds(&own.ident.to_string());
+                .find(|param| Word::of(&param.ident) == Word::of(arg))?;
+            let declared_bounds = declared.bounds(&Word::of(&own.ident));
             let more = traits_of(&block.generics, param)
                 .into_iter()
                 .filter(|bound| !declared_bounds.contains(bound));
@@ -1204,18 +1209,13 @@ impl Found<'_> {
                     "Ord",
                     "Hash",
                 ];
-                let name = bound
-                    .rsplit("::")
-                    .next()
-                    .unwrap_or(&bound)
-                    .trim()
-                    .to_string();
-                if !COMMON.contains(&name.as_str()) {
+                let name = bound.rsplit("::").next().unwrap_or(&bound).trim();
+                if !COMMON.contains(&Word::from_source(name).key()) {
                     return None;
                 }
                 extra_bounds.push((at, bound));
             }
-            names.push((arg.to_string(), own.ident.clone()));
+            names.push((Word::of(arg), own.ident.clone()));
         }
         Some((Instantiation::renaming(names), extra_bounds))
     }
@@ -1241,18 +1241,18 @@ impl Found<'_> {
         else {
             return;
         };
-        let name = last.ident.to_string();
+        let name = Word::of(&last.ident);
         let key = (module.to_string(), name.clone());
         let Some((names, extra_bounds)) = self.names_in(block, &last.arguments, &key) else {
             return;
         };
         let kept = Pred::of(&block.attrs).is_none() && Pred::of(attrs).is_none();
         if let Some((_, of_trait, _)) = &block.trait_ {
-            if kept && of_trait.is_ident("Default") && sig.ident == "default" {
+            if kept && is_name(of_trait, "Default") && Word::of(&sig.ident) == "default" {
                 self.constructors
                     .entry(key)
                     .or_default()
-                    .push(default_of(&name));
+                    .push(default_of(name.written()));
             }
             return;
         }
@@ -1267,9 +1267,10 @@ impl Found<'_> {
         let is_mutator =
             receiver.is_some_and(|this| this.reference.is_some() && this.mutability.is_some());
         let itself = |ty: &syn::Type| {
-            let same =
-                |path: &syn::Path| path.segments.len() == 1 && path.segments[0].ident == name;
-            matches!(ty, syn::Type::Path(path) if path.path.is_ident("Self") || same(&path.path))
+            let same = |path: &syn::Path| {
+                path.segments.len() == 1 && Word::of(&path.segments[0].ident) == name
+            };
+            matches!(ty, syn::Type::Path(path) if is_name(&path.path, "Self") || same(&path.path))
         };
         let scope = self.decls.scope(self.symbols, module);
         // A `type` names one instance of a type with type parameters, and this `impl` is for all.
@@ -1310,7 +1311,7 @@ impl Found<'_> {
             return;
         };
         let ctor = Constructor {
-            path: format!("{name}::{}", sig.ident),
+            path: format!("{}::{}", name.written(), Word::of(&sig.ident).written()),
             turbofish: instantiation.turbofish.clone(),
             fields: None,
             is_unit: false,
@@ -1376,6 +1377,6 @@ fn signature(func: &FnDecl) -> Option<syn::Signature> {
         return None;
     }
     let mut sig = syn::parse_str::<syn::ItemFn>(&head_of(func)).ok()?.sig;
-    sig.ident = syn::parse_str(&func.name).ok()?;
+    sig.ident = syn::parse_str(func.name.written()).ok()?;
     Some(sig)
 }

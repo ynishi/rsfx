@@ -78,6 +78,7 @@ use crate::domain::symbols::{
     Declaration, Home, Placed, Shape, Symbols, Ty, names_of, names_of_expr,
 };
 use crate::domain::types::{self, BodyTypes, ReturnTypes};
+use crate::domain::word::Word;
 
 /// A `match` that hides variants behind a catch-all arm.
 struct Hit {
@@ -142,7 +143,7 @@ fn check_fn(
     };
     let (name, attrs) = (&func.name, &func.attrs);
     let rule = &ALLOW_WILDCARD_MATCH;
-    let opt_out = opt_out::check(name, attrs, file, rule, unneeded, diagnostics);
+    let opt_out = opt_out::check(name.written(), attrs, file, rule, unneeded, diagnostics);
     if opt_out == OptOut::Exempt {
         return;
     }
@@ -154,7 +155,8 @@ fn check_fn(
     for hit in hits {
         let message = format!(
             "function `{}` is in a `#[no_wildcard_match]` scope and hides {} behind a catch-all arm",
-            func.name, hit.hidden
+            func.name.written(),
+            hit.hidden
         );
         let Location {
             line, macro_name, ..
@@ -186,7 +188,7 @@ fn scan_matches(placed: &Placed<'_>, symbols: &Symbols, returns: &dyn ReturnType
 /// A variant of an enum of the program.
 struct Variant {
     of: Home,
-    name: String,
+    name: Word,
 }
 
 struct MatchScanner<'a> {
@@ -202,11 +204,9 @@ struct MatchScanner<'a> {
 
 impl MatchScanner<'_> {
     /// The variants of an enum of the program, in declaration order.
-    fn variants_of(&self, home: &Home) -> Option<Vec<&str>> {
+    fn variants_of(&self, home: &Home) -> Option<Vec<&Word>> {
         match self.scopes.declaration(home)? {
-            Declaration::Enum(variants) => {
-                Some(variants.iter().map(|(name, _)| name.as_str()).collect())
-            }
+            Declaration::Enum(variants) => Some(variants.iter().map(|(name, _)| name).collect()),
             Declaration::Struct(_) | Declaration::Other => None,
         }
     }
@@ -267,7 +267,7 @@ impl MatchScanner<'_> {
                 };
                 let has_it = |of: &&Home| {
                     let variants = self.variants_of(of).unwrap_or_default();
-                    variants.contains(&name.as_str())
+                    variants.contains(&name)
                 };
                 scrutinee.iter().find(has_it).map(|of| Variant {
                     of: of.clone(),
@@ -281,10 +281,7 @@ impl MatchScanner<'_> {
     /// or `Some` / `Ok` / `Err`.
     fn descends_into(&self, path: &syn::Path, namespace: Namespace) -> bool {
         let names = names_of(path);
-        if matches!(
-            names.last().map(String::as_str),
-            Some("Some" | "Ok" | "Err")
-        ) {
+        if matches!(names.last().map(Word::key), Some("Some" | "Ok" | "Err")) {
             return true;
         }
         let shape = self.scopes.shape(&names, namespace, self.owner.as_ref());
@@ -360,7 +357,7 @@ impl MatchScanner<'_> {
             let names: Vec<String> = names.into_iter().collect();
             return format!("variants of {}", names.join(", "));
         };
-        let covered: BTreeSet<String> = arm_alternatives
+        let covered: BTreeSet<Word> = arm_alternatives
             .iter()
             .filter(|(unguarded, alternative)| *unguarded && is_irrefutable_payload(alternative))
             .filter_map(|(_, alternative)| self.variant_of(alternative, scrutinee))
@@ -373,7 +370,7 @@ impl MatchScanner<'_> {
             .unwrap_or_default()
             .into_iter()
             .filter(|variant| !covered.contains(*variant))
-            .map(|variant| format!("`{name}::{variant}`"))
+            .map(|variant| format!("`{name}::{}`", variant.written()))
             .collect();
         if missing.is_empty() {
             format!("any variant added to `{name}` later")
@@ -424,19 +421,19 @@ impl MatchScanner<'_> {
 /// The name of an enum of the program, as the diagnostics show it.
 fn name_of(of: &Home) -> &str {
     match of {
-        Home::Own { name, .. } | Home::Body { name, .. } => name,
+        Home::Own { name, .. } | Home::Body { name, .. } => name.written(),
         Home::Unknown | Home::Written(_) | Home::Bound(_) | Home::Outside => "_",
     }
 }
 
 /// The path of a pattern that may name a variant, and the namespace of its last segment.
-fn path_of(pat: &Pat) -> Option<(Vec<String>, Namespace)> {
+fn path_of(pat: &Pat) -> Option<(Vec<Word>, Namespace)> {
     match pat {
         Pat::Path(path) => Some((names_of_expr(path), Namespace::Value)),
         Pat::TupleStruct(parts) => Some((names_of(&parts.path), Namespace::Value)),
         Pat::Struct(parts) => Some((names_of(&parts.path), Namespace::Type)),
         Pat::Ident(ident) if is_plain(ident) => {
-            Some((vec![ident.ident.to_string()], Namespace::Value))
+            Some((vec![Word::of(&ident.ident)], Namespace::Value))
         }
         _ => None,
     }

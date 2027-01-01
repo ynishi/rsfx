@@ -7,6 +7,7 @@ use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::{ContractSubstance, classify_contract};
 use crate::domain::opt_out::{self, NO_CONTRACT, OptOut};
 use crate::domain::symbols::{Placed, Symbols, submodule};
+use crate::domain::word::Word;
 
 /// Why a function outside the contract obligation needs no `#[no_contract]`.
 const NOT_SUBJECT: &str = "not subject to `#[require_contracts]`";
@@ -101,9 +102,11 @@ fn walk_module(
                 ..
             } => {
                 for UnresolvedEffect { name: effect, why } in &contract.unresolved {
-                    if let Some(why) = why.message(effect) {
+                    if let Some(why) = why.message(effect.written()) {
                         let message = format!(
-                            "module `{name}` names `{effect}` in `#[allow_effects(..)]`, {why}"
+                            "module `{}` names `{}` in `#[allow_effects(..)]`, {why}",
+                            name.written(),
+                            effect.written()
                         );
                         let diagnostic = Diagnostic::new(RsfxCode::E0103, message, span.line);
                         diagnostics.push(diagnostic.in_file(file));
@@ -112,7 +115,7 @@ fn walk_module(
 
                 let next_ceiling = narrow_effect_ceiling(effect_ceiling, contract);
                 let next_req = require_contracts || contract.require_contracts;
-                let next_path = submodule(mod_path, name);
+                let next_path = submodule(mod_path, name.key());
 
                 walk_module(
                     sub,
@@ -190,7 +193,7 @@ fn walk_module(
 /// Says of the diagnostics of a function which macro generated it, if one did.
 fn name_expansion(placed: &Placed<'_>, diagnostics: &mut [Diagnostic]) {
     for diagnostic in diagnostics {
-        diagnostic.name_macro(placed.expanded_from.as_deref());
+        diagnostic.name_macro(placed.expanded_from.as_ref().map(Word::written));
         if placed.expanded_from.is_some() && diagnostic.code == RsfxCode::E0403 {
             diagnostic.message.push_str(
                 "; a macro cannot generate a contract, so write the function outside the macro",
@@ -224,7 +227,7 @@ fn collect_ceilings(
         } = item
         {
             let narrowed = narrow_effect_ceiling(ceiling, contract);
-            let inner = submodule(module, name);
+            let inner = submodule(module, name.key());
             collect_ceilings(sub, &inner, narrowed.as_ref().or(ceiling), out);
         }
     }
@@ -279,7 +282,7 @@ pub fn check_port_params(
             RsfxCode::E0401,
             format!(
                 "function `{}` in module `{}` takes a {port} of effect `{effect}`, which is forbidden by `#[allow_effects(...)]`",
-                func.name, placed.module
+                func.name.written(), placed.module
             ),
             func.span.line,
         ));
@@ -343,7 +346,7 @@ fn check_fn_against_module_contract(
                             RsfxCode::E0401,
                             format!(
                                 "function `{}` in module `{mod_name}` declares effect `{effect}` which is forbidden by `#[allow_effects(...)]`",
-                                func.name
+                                func.name.written()
                             ),
                             func.span.line,
                         )
@@ -356,7 +359,7 @@ fn check_fn_against_module_contract(
                             RsfxCode::E0401,
                             format!(
                                 "function `{}` in module `{mod_name}` declares mutable effect `mut {effect}`, but `#[allow_effects(...)]` only permits immutable `{effect}`",
-                                func.name
+                                func.name.written()
                             ),
                             func.span.line,
                         )
@@ -395,23 +398,30 @@ fn check_contract_obligation(
         None
     };
     let (name, attrs) = (&func.name, &func.attrs);
-    let no_contract = opt_out::check(name, attrs, file, &NO_CONTRACT, unneeded, diagnostics);
+    let no_contract = opt_out::check(
+        name.written(),
+        attrs,
+        file,
+        &NO_CONTRACT,
+        unneeded,
+        diagnostics,
+    );
 
     if is_e0403_target && !has_substantive_contract && no_contract == OptOut::Absent {
         let message = if is_foreign {
             format!(
                 "public function `{}` in `#[require_contracts]` module `{mod_name}` has an ABI (`extern`), so it cannot have a contract; write `#[no_contract = \"<reason>\"]`",
-                func.name
+                func.name.written()
             )
         } else if func.requires_and_ensures().next().is_none() {
             format!(
                 "public function `{}` in `#[require_contracts]` module `{mod_name}` must declare at least one `requires` or `ensures` contract",
-                func.name
+                func.name.written()
             )
         } else {
             format!(
                 "public function `{}` in `#[require_contracts]` module `{mod_name}` has only vacuous contracts; vacuous contracts do not satisfy `#[require_contracts]`",
-                func.name
+                func.name.written()
             )
         };
         diagnostics.push(Diagnostic::new(RsfxCode::E0403, message, func.span.line).in_file(file));

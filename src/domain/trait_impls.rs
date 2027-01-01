@@ -25,6 +25,7 @@ use crate::domain::symbols::{
     Found, Imports, MAX_STEPS, Symbols, TypeAt, idents_of, is_param_alias, macro_at, names_of,
     submodule,
 };
+use crate::domain::word::{Word, is_name};
 
 /// A standard library trait that affects whether a value is duplicated or dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,13 +74,13 @@ impl StdTrait {
 pub struct TraitImpl {
     pub of: StdTrait,
     /// The struct.
-    pub name: String,
+    pub name: Word,
     pub mark: LinearMark,
     /// The line of the `impl`.
     pub line: usize,
     pub file: Option<String>,
     /// The macro of the program that it was expanded from.
-    pub expanded_from: Option<String>,
+    pub expanded_from: Option<Word>,
 }
 
 /// Returns each `impl` of one of these traits for a `#[linear]` struct, wherever it is.
@@ -95,9 +96,9 @@ pub fn impls_for_linear(program: &Program, symbols: &Symbols) -> Vec<TraitImpl> 
 /// what a path resolves to where the attribute is. A trait of the program does not shadow a macro,
 /// so a path names the derive macro of a trait if its last segment does, or if a `use` resolves it
 /// to the standard trait.
-pub fn derived_by(attr: &syn::Meta, found: &impl Fn(&[String]) -> Vec<Found>) -> Vec<StdTrait> {
-    let of_path = |names: Vec<String>| {
-        let by_name = names.last().and_then(|last| StdTrait::by_name(last));
+pub fn derived_by(attr: &syn::Meta, found: &impl Fn(&[Word]) -> Vec<Found>) -> Vec<StdTrait> {
+    let of_path = |names: Vec<Word>| {
+        let by_name = names.last().and_then(|last| StdTrait::by_name(last.key()));
         by_name.or_else(|| found(&names).iter().find_map(|found| of_std(&found.path)))
     };
     let derived = derives_in(attr).into_iter();
@@ -105,13 +106,13 @@ pub fn derived_by(attr: &syn::Meta, found: &impl Fn(&[String]) -> Vec<Found>) ->
 }
 
 /// The paths of the derive macros that an attribute names, by itself or under a `cfg_attr`.
-pub fn derives_in(attr: &syn::Meta) -> Vec<Vec<String>> {
+pub fn derives_in(attr: &syn::Meta) -> Vec<Vec<Word>> {
     type Metas = syn::punctuated::Punctuated<syn::Meta, syn::Token![,]>;
     let syn::Meta::List(list) = attr else {
         return Vec::new();
     };
-    let is_derive = list.path.is_ident("derive");
-    if !is_derive && !list.path.is_ident("cfg_attr") {
+    let is_derive = is_name(&list.path, "derive");
+    if !is_derive && !is_name(&list.path, "cfg_attr") {
         return Vec::new();
     }
     // rustc reports what cannot be parsed.
@@ -143,10 +144,7 @@ pub fn derived_methods(name: &str) -> Option<&'static [&'static str]> {
 
 /// Whether the attributes of a type may give it an `impl Clone`: one derives it, or one of another
 /// crate names the trait, as `#[derivative(Clone)]` does. `found` as in [`derived_by`].
-pub fn may_derive_clone(
-    attrs: &[syn::Attribute],
-    found: &impl Fn(&[String]) -> Vec<Found>,
-) -> bool {
+pub fn may_derive_clone(attrs: &[syn::Attribute], found: &impl Fn(&[Word]) -> Vec<Found>) -> bool {
     attrs.iter().any(|attr| {
         let mut names = Vec::new();
         if let syn::Meta::List(list) = &attr.meta {
@@ -158,14 +156,14 @@ pub fn may_derive_clone(
 }
 
 /// The trait that a path into `std` or `core` names.
-fn of_std(path: &[String]) -> Option<StdTrait> {
+fn of_std(path: &[Word]) -> Option<StdTrait> {
     let (root, inside) = path.split_first()?;
-    if !matches!(root.as_str(), "std" | "core") {
+    if !matches!(root.key(), "std" | "core") {
         return None;
     }
     match inside {
-        [parent, name] => StdTrait::by_name(name).filter(|of| of.std_module() == parent),
-        [prelude, _, name] if prelude == "prelude" => StdTrait::by_name(name),
+        [parent, name] => StdTrait::by_name(name.key()).filter(|of| parent == of.std_module()),
+        [prelude, _, name] if prelude == "prelude" => StdTrait::by_name(name.key()),
         _ => None,
     }
 }
@@ -191,7 +189,7 @@ fn collect_impls(program: &Program, module: &str, symbols: &Symbols, found: &mut
                 ..
             } => {
                 let impls = Impls {
-                    expanded_from: expanded_from.as_deref(),
+                    expanded_from: expanded_from.as_ref(),
                     members_from,
                     ..impls(span.line)
                 };
@@ -207,14 +205,14 @@ fn collect_impls(program: &Program, module: &str, symbols: &Symbols, found: &mut
                 for member in &block.raw_items {
                     let text = format!("impl T {{ {} }}", member.text);
                     let impls = Impls {
-                        expanded_from: member.expanded_from.as_deref(),
+                        expanded_from: member.expanded_from.as_ref(),
                         ..impls(member.span.line)
                     };
                     found.extend(impls.in_text(&text));
                 }
             }
             Item::ModInline { name, program, .. } => {
-                collect_impls(program, &submodule(module, name), symbols, found);
+                collect_impls(program, &submodule(module, name.key()), symbols, found);
             }
             _ => {}
         }
@@ -227,10 +225,10 @@ fn collect_impls(program: &Program, module: &str, symbols: &Symbols, found: &mut
 struct Scope {
     uses: Imports,
     /// `type Name = ..;`
-    aliases: HashMap<String, syn::Type>,
+    aliases: HashMap<Word, syn::Type>,
     /// Its structs, enums, unions and traits, and the aliases for one of their own type parameters
     /// (`type Same<T> = T;`): the target of those is no item.
-    declared: BTreeSet<String>,
+    declared: BTreeSet<Word>,
 }
 
 impl Scope {
@@ -245,7 +243,7 @@ impl Scope {
                 syn::Item::Type(item) if is_param_alias(item) => &item.ident,
                 syn::Item::Type(item) => {
                     let target = (*item.ty).clone();
-                    scope.aliases.insert(item.ident.to_string(), target);
+                    scope.aliases.insert(Word::of(&item.ident), target);
                     continue;
                 }
                 syn::Item::Struct(item) => &item.ident,
@@ -254,7 +252,7 @@ impl Scope {
                 syn::Item::Trait(item) => &item.ident,
                 _ => continue,
             };
-            scope.declared.insert(declared.to_string());
+            scope.declared.insert(Word::of(declared));
         }
         scope
     }
@@ -268,7 +266,7 @@ enum Resolution<'a> {
     Block,
     /// Not declared in the blocks: this path, to be resolved in the module; with the path of the
     /// `use ..::*` of a block that imports it, if one does.
-    Module(Option<&'a [String]>, Vec<String>),
+    Module(Option<&'a [Word]>, Vec<Word>),
 }
 
 /// The visitor that finds the `impl`s in a piece of code.
@@ -283,7 +281,7 @@ struct Impls<'a> {
     /// The scopes of the enclosing blocks, the innermost last.
     scopes: Vec<Scope>,
     /// The macro that all of the text was expanded from.
-    expanded_from: Option<&'a str>,
+    expanded_from: Option<&'a Word>,
     /// The parts of the text that macro calls among the members of a block expanded to.
     members_from: &'a [MemberExpansion],
     found: Vec<TraitImpl>,
@@ -324,7 +322,7 @@ impl Impls<'_> {
                 }
             }
             // Such a path starts at the module, whatever the blocks declare.
-            let first = names.first().map(String::as_str);
+            let first = names.first().map(Word::key);
             if matches!(first, Some("crate" | "self" | "super")) {
                 break;
             }
@@ -340,7 +338,7 @@ impl Impls<'_> {
     }
 
     /// Whether the path resolves to a known item through `use glob::*;`.
-    fn glob_provides(&self, glob: &[String], names: &[String]) -> bool {
+    fn glob_provides(&self, glob: &[Word], names: &[Word]) -> bool {
         self.symbols.is_own(names, &self.module, Some(glob)) || {
             let found = self.symbols.expand_glob(glob, names, &self.module);
             found.iter().any(|found| of_std(&found.path).is_some())
@@ -363,7 +361,7 @@ impl Impls<'_> {
         let by_path = found.iter().find_map(|found| of_std(&found.path));
         by_path.or_else(|| {
             found.iter().find_map(|found| match found.path.as_slice() {
-                [name] => StdTrait::by_name(name),
+                [name] => StdTrait::by_name(name.key()),
                 _ => None,
             })
         })
@@ -376,7 +374,7 @@ impl Impls<'_> {
         ty: &syn::Type,
         blocks: usize,
         steps: usize,
-    ) -> Option<(String, LinearMark)> {
+    ) -> Option<(Word, LinearMark)> {
         let path = match ty {
             syn::Type::Paren(inner) => return self.linear_struct(&inner.elem, blocks, steps),
             syn::Type::Path(path) if path.qself.is_none() => &path.path,
@@ -413,7 +411,8 @@ impl<'ast> Visit<'ast> for Impls<'_> {
         let Some((_, items)) = &item.content else {
             return;
         };
-        let inside = submodule(&self.module, &format!("{{{}}}", item.ident));
+        let name = Word::of(&item.ident);
+        let inside = submodule(&self.module, &format!("{{{}}}", name.key()));
         let module = std::mem::replace(&mut self.module, inside);
         let scopes = std::mem::replace(&mut self.scopes, vec![Scope::of(items)]);
         syn::visit::visit_item_mod(self, item);
@@ -435,7 +434,7 @@ impl<'ast> Visit<'ast> for Impls<'_> {
                 mark,
                 line: self.first + at.start().line - 1,
                 file: self.file.map(str::to_string),
-                expanded_from: self.expanded_from.or(of_member).map(str::to_string),
+                expanded_from: self.expanded_from.or(of_member).cloned(),
             });
         }
         syn::visit::visit_item_impl(self, block);

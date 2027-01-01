@@ -89,13 +89,14 @@ use crate::domain::symbols::{
     is_within, names_of, params_of, submodule,
 };
 use crate::domain::types::{self, BodyTypes, RANGE, member};
+use crate::domain::word::{Word, joined};
 
 /// A field of a struct, identified by the module that declares the struct.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct FieldKey {
     module: String,
-    type_name: String,
-    field: String,
+    type_name: Word,
+    field: Word,
 }
 
 /// The sealed fields, each with the module it is restricted to.
@@ -166,7 +167,7 @@ fn read_seals(
         else {
             continue;
         };
-        let owner = submodule(module, name);
+        let owner = submodule(module, name.key());
         for sealed in &contract.seal_fields {
             let fields = match sealed {
                 Ok(fields) => fields,
@@ -185,7 +186,8 @@ fn read_seals(
                         if *first != owner {
                             let message = format!(
                                 "modules `{first}` and `{owner}` both seal `{}::{}`: only one module can seal a field",
-                                key.type_name, key.field
+                                key.type_name.written(),
+                                key.field.written()
                             );
                             report(About::Code, message, span.line);
                             conflicting.insert(key);
@@ -194,8 +196,8 @@ fn read_seals(
                     Err(why) => {
                         let message = format!(
                             "module `{owner}` seals `{}::{}`, but {why}",
-                            sealed.of.join("::"),
-                            sealed.field
+                            joined(&sealed.of),
+                            sealed.field.written()
                         );
                         report(About::Name, message, span.line);
                     }
@@ -205,7 +207,7 @@ fn read_seals(
     }
     for item in &program.items {
         if let Item::ModInline { name, program, .. } = item {
-            let inner = submodule(module, name);
+            let inner = submodule(module, name.key());
             read_seals(program, &inner, symbols, seals, conflicting, diagnostics);
         }
     }
@@ -213,7 +215,7 @@ fn read_seals(
 
 /// Resolves the field that a `#[seal_fields(..)]` of `owner` names, or returns why it names none.
 fn key_of(sealed: &SealedField, owner: &str, symbols: &Symbols) -> Result<FieldKey, String> {
-    let shown = sealed.of.join("::");
+    let shown = joined(&sealed.of);
     let home = symbols.home_of(&sealed.of, owner, &Imports::default());
     let Home::Own { module, name } = home else {
         return Err(format!(
@@ -224,7 +226,8 @@ fn key_of(sealed: &SealedField, owner: &str, symbols: &Symbols) -> Result<FieldK
         return Err(format!("`{shown}` is not a struct"));
     };
     if !fields.contains(&sealed.field) {
-        return Err(format!("the struct has no field `{}`", sealed.field));
+        let field = sealed.field.written();
+        return Err(format!("the struct has no field `{field}`"));
     }
     Ok(FieldKey {
         module,
@@ -338,9 +341,9 @@ impl Check<'_, '_> {
             reading: types::infer_expanded(&code, placed, symbols, self.returns),
             text: Text::Head(&text),
             subject: if placed.nameless {
-                format!("the value of `{}`", func.name)
+                format!("the value of `{}`", func.name.written())
             } else {
-                format!("function `{}`", func.name)
+                format!("function `{}`", func.name.written())
             },
             unexpanded: &unexpanded,
             sources: OnceCell::new(),
@@ -379,7 +382,7 @@ impl Check<'_, '_> {
                     vec![decl.raw_struct.clone()]
                 }
                 Item::ModInline { name, program, .. } => {
-                    self.declarations(program, &submodule(module, name));
+                    self.declarations(program, &submodule(module, name.key()));
                     continue;
                 }
                 Item::ModDecl { .. } | Item::EffectAlias(_) => continue,
@@ -414,7 +417,7 @@ impl Check<'_, '_> {
                         };
                         let Some(name) = &item.ident else { continue };
                         let rules = &item.mac.tokens;
-                        let definitions = symbols.definitions_at(module, &name.to_string(), rules);
+                        let definitions = symbols.definitions_at(module, &Word::of(name), rules);
                         let mut scan = Scan {
                             seals,
                             symbols,
@@ -423,7 +426,7 @@ impl Check<'_, '_> {
                             scopes: Scopes::new(symbols, module, CodeText::without_calls()),
                             reading: BodyTypes::default(),
                             text: Text::Rules(span.line),
-                            subject: format!("macro `{name}`"),
+                            subject: format!("macro `{}`", Word::of(name).written()),
                             unexpanded: &self.judged.unexpanded,
                             sources: OnceCell::new(),
                             judged: self.judged.in_rules(&definitions),
@@ -434,7 +437,7 @@ impl Check<'_, '_> {
                     }
                 }
                 Item::ModInline { name, program, .. } => {
-                    let inner = submodule(module, name);
+                    let inner = submodule(module, name.key());
                     self.macros(program, &inner);
                 }
                 _ => {}
@@ -539,7 +542,7 @@ enum Unsure {
 
 /// A field that a pattern, or a destructuring assignee, uses.
 struct Used {
-    field: String,
+    field: Word,
     /// Where a diagnostic about it points.
     at: ProcSpan,
     /// The token that selects the field, whose module is the one that uses it: the name of the
@@ -666,6 +669,7 @@ impl<'a> Scan<'a> {
             Some(one) => {
                 let (name, module) = (one.name(), shown_module(self.module_of(by)));
                 let subject = &self.subject;
+                let name = name.written();
                 let message = format!("macro `{name}` in {module}, called in {subject}, {problem}");
                 (message, None)
             }
@@ -687,17 +691,18 @@ impl<'a> Scan<'a> {
     fn report_sealed(&mut self, key: &FieldKey, owner: &str, at: ProcSpan, by: ProcSpan) {
         let problem = format!(
             "uses the field `{}::{}`, which `#[seal_fields(..)]` restricts to module `{owner}`",
-            key.type_name, key.field
+            key.type_name.written(),
+            key.field.written()
         );
         self.report(true, &problem, at, by);
     }
 
     /// Records a warning for a field that has the name of a sealed one, of a struct that is
     /// unknown.
-    fn unsure(&mut self, field: &str, why: Unsure, at: ProcSpan, by: ProcSpan) {
+    fn unsure(&mut self, field: &Word, why: Unsure, at: ProcSpan, by: ProcSpan) {
         let all: Vec<_> = self
             .inaccessible(self.module_of(by))
-            .filter(|(key, _)| key.field == field)
+            .filter(|(key, _)| key.field == *field)
             .collect();
         for (key, owner) in all {
             let hint = match why {
@@ -712,27 +717,28 @@ impl<'a> Scan<'a> {
                 }
             };
             let problem = format!(
-                "may use the field `{}::{field}`, which `#[seal_fields(..)]` restricts to module `{owner}`: {hint}",
-                key.type_name
+                "may use the field `{}::{}`, which `#[seal_fields(..)]` restricts to module `{owner}`: {hint}",
+                key.type_name.written(),
+                field.written()
             );
             self.report(false, &problem, at, by);
         }
     }
 
     /// The same for a field among tokens that are not parsed as code.
-    fn unsure_in_tokens(&mut self, field: &str, span: ProcSpan) {
+    fn unsure_in_tokens(&mut self, field: &Word, span: ProcSpan) {
         if !self.judged.contains(&span.byte_range().start) {
             self.unsure(field, Unsure::Macro, span, span);
         }
     }
 
     /// Whether `field` of the type that is declared at `home` is sealed against the module `from`.
-    fn sealing_in(&self, home: &Home, field: &str, from: &str) -> Sealing<'a> {
+    fn sealing_in(&self, home: &Home, field: &Word, from: &str) -> Sealing<'a> {
         match home {
             Home::Own { module, name } => {
                 let mut inaccessible = self.inaccessible(from);
                 if let Some((key, owner)) = inaccessible.find(|(key, _)| {
-                    key.module == *module && key.type_name == *name && key.field == field
+                    key.module == *module && key.type_name == *name && key.field == *field
                 }) {
                     return Sealing::Sealed(key, owner);
                 }
@@ -742,16 +748,14 @@ impl<'a> Scan<'a> {
             Home::Unknown | Home::Written(_) | Home::Bound(_) => return Sealing::Unknown,
         }
         match self.scopes.declaration(home) {
-            Some(Declaration::Struct(fields)) if fields.names.iter().any(|one| one == field) => {
-                Sealing::Other
-            }
+            Some(Declaration::Struct(fields)) if fields.names.contains(field) => Sealing::Other,
             // The field is reached through a `Deref`, to an unknown type.
             _ => Sealing::Unknown,
         }
     }
 
     /// Whether `field` of a value of this type is sealed against the module `from`.
-    fn sealing_of(&self, ty: Option<&Ty>, field: &str, from: &str) -> Sealing<'a> {
+    fn sealing_of(&self, ty: Option<&Ty>, field: &Word, from: &str) -> Sealing<'a> {
         let Some(ty) = ty.map(Ty::pointee) else {
             return Sealing::Unknown;
         };
@@ -766,7 +770,7 @@ impl<'a> Scan<'a> {
         self.sealing_in(&ty.home, field, from)
     }
 
-    fn holds_sealed(&self, ty: &Ty, field: &str, from: &str) -> bool {
+    fn holds_sealed(&self, ty: &Ty, field: &Word, from: &str) -> bool {
         matches!(self.sealing_in(&ty.home, field, from), Sealing::Sealed(..))
             || ty
                 .args
@@ -800,14 +804,14 @@ impl<'a> Scan<'a> {
 
     /// Whether an unresolved path has the name of the struct of a field that is sealed against the
     /// module `from`.
-    fn may_be_sealed(&self, path: &syn::Path, field: &str, from: &str) -> bool {
+    fn may_be_sealed(&self, path: &syn::Path, field: &Word, from: &str) -> bool {
         let names = names_of(path);
         let Some(last) = names.last() else {
             return false;
         };
         let mut inaccessible = self.inaccessible(from);
         inaccessible
-            .any(|(key, _)| key.field == field && (*last == key.type_name || last == "Self"))
+            .any(|(key, _)| key.field == *field && (*last == key.type_name || last == "Self"))
     }
 
     /// Checks the fields that a pattern of a tuple struct uses, by position; a position after `..`
@@ -834,7 +838,7 @@ impl<'a> Scan<'a> {
         let used = used
             .filter(|(_, (kind, _))| *kind == Part::Used)
             .map(|(at, (_, span))| Used {
-                field: field_at(at, rest, parts.len(), count).to_string(),
+                field: Word::from_source(&field_at(at, rest, parts.len(), count).to_string()),
                 at: *span,
                 by: paren,
             })
@@ -922,12 +926,12 @@ impl<'a> Scan<'a> {
                         || matches!((tokens.get(at + 2), tokens.get(at + 3)), (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b))) if a.as_char() == ':' && b.as_char() == ':');
                     match next {
                         Some(TokenTree::Ident(field)) if !is_call => {
-                            self.unsure_in_tokens(&field.to_string(), field.span());
+                            self.unsure_in_tokens(&Word::of(field), field.span());
                         }
                         // The lexer reads the `0.1` of `x.0.1` as one literal.
                         Some(TokenTree::Literal(number)) => {
                             for field in number.to_string().split('.') {
-                                self.unsure_in_tokens(field, number.span());
+                                self.unsure_in_tokens(&Word::from_source(field), number.span());
                             }
                         }
                         _ => {}
@@ -940,11 +944,14 @@ impl<'a> Scan<'a> {
                     if group.delimiter() == Delimiter::Brace {
                         for token in group.stream() {
                             if let TokenTree::Ident(field) = token
-                                && self
-                                    .inaccessible(self.module_of(field.span()))
-                                    .any(|(key, _)| field == key.field && name == &key.type_name)
+                                && self.inaccessible(self.module_of(field.span())).any(
+                                    |(key, _)| {
+                                        Word::of(&field) == key.field
+                                            && Word::of(name) == key.type_name
+                                    },
+                                )
                             {
-                                self.unsure_in_tokens(&field.to_string(), field.span());
+                                self.unsure_in_tokens(&Word::of(&field), field.span());
                             }
                         }
                     }
@@ -1054,8 +1061,8 @@ impl<'ast> Visit<'ast> for Scan<'_> {
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
         let name = mac.path.segments.last();
-        let name = name.map(|last| last.ident.to_string()).unwrap_or_default();
-        if is_quote(&name) {
+        let name = name.map(|last| Word::of(&last.ident)).unwrap_or_default();
+        if is_quote(name.key()) {
             return;
         }
         if name == "matches"
@@ -1066,8 +1073,10 @@ impl<'ast> Visit<'ast> for Scan<'_> {
             guard.iter().for_each(|guard| self.visit_expr(guard));
             return;
         }
-        match macro_args(&name, mac) {
-            Some(args) if takes_values(&name) => args.iter().for_each(|arg| self.visit_expr(arg)),
+        match macro_args(name.key(), mac) {
+            Some(args) if takes_values(name.key()) => {
+                args.iter().for_each(|arg| self.visit_expr(arg))
+            }
             Some(args) => {
                 for arg in &args {
                     self.visit_expr(arg);

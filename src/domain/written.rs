@@ -115,12 +115,12 @@ impl<'ast> Visit<'ast> for WrittenBody {
     /// Reads the arguments.
     fn visit_macro(&mut self, call: &'ast syn::Macro) {
         let name = names_of(&call.path).pop().unwrap_or_default();
-        let args = match takes_pattern(&name) {
+        let args = match takes_pattern(name.key()) {
             true => matches_args(call).map(|args| {
                 let guard = args.guard.into_iter();
                 std::iter::once(args.value).chain(guard).collect()
             }),
-            false => macro_args(&name, call),
+            false => macro_args(name.key(), call),
         };
         let args: Option<Vec<syn::Expr>> = args;
         match &args {

@@ -133,7 +133,7 @@ pub enum Pred {
 impl Pred {
     /// The conjunction of all the `#[cfg(..)]`s among some attributes.
     pub fn of(attrs: &[syn::Attribute]) -> Self {
-        let cfgs = attrs.iter().filter(|attr| attr.path().is_ident("cfg"));
+        let cfgs = attrs.iter().filter(|attr| is_name(attr.path(), "cfg"));
         Self::All(cfgs.filter_map(|attr| attr.parse_args().ok()).collect())
     }
 
@@ -312,7 +312,7 @@ pub fn attrs_of(node: &impl ToTokens) -> Vec<syn::Attribute> {
 /// The `#[cfg(..)]`s among some attributes, as text to put before an item on the same line. Code
 /// generated for an item is then compiled exactly when the item is.
 pub fn text_of(attrs: &[syn::Attribute]) -> String {
-    let cfgs = attrs.iter().filter(|attr| attr.path().is_ident("cfg"));
+    let cfgs = attrs.iter().filter(|attr| is_name(attr.path(), "cfg"));
     cfgs.map(|attr| format!("{} ", attr.to_token_stream()))
         .collect()
 }
@@ -321,6 +321,7 @@ pub fn text_of(attrs: &[syn::Attribute]) -> String {
 pub fn text_in(attrs: &str) -> String {
     text_of(&outer(attrs))
 }
+use crate::domain::word::is_name;
 
 #[cfg(test)]
 mod tests {

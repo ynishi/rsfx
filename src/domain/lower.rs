@@ -17,6 +17,7 @@ use crate::domain::parser::blank_opt_outs;
 use crate::domain::symbols::{Open, Placed, Symbols, params_of, submodule};
 use crate::domain::types::{Copies, copies};
 use crate::domain::verus_lower::{names, where_at};
+use crate::domain::word::Word;
 
 /// Generated standard Rust source and its line mapping back to the `.rsfx` input.
 #[derive(Debug, Clone)]
@@ -100,18 +101,18 @@ pub fn checked_after(func: &FnDecl, covers: CoversIn) -> Vec<&Contract> {
 /// of a generic type).
 pub fn cover_id(placed: &Placed<'_>, index: usize) -> String {
     let (func, module) = (&*placed.func, &placed.module);
-    let owner = placed.owner.as_deref().unwrap_or_default();
-    let of_trait = placed.trait_name.as_deref().unwrap_or_default();
+    let owner = placed.owner.as_ref().map_or("", Word::written);
+    let of_trait = placed.trait_name.as_ref().map_or("", Word::written);
     let line = func.head_span.line;
     format!(
         "{module}::{owner}::{of_trait}::{}:{line}:{index}",
-        func.name
+        func.name.written()
     )
 }
 
 /// Returns the name of the function that checks the postconditions of `func`. A `const fn` cannot
 /// check them itself, so a separate non-`const` function does.
-pub fn checking_name(func: &FnDecl, covers: CoversIn) -> String {
+pub fn checking_name(func: &FnDecl, covers: CoversIn) -> Word {
     if func.qualifiers.is_const && !checked_after(func, covers).is_empty() {
         generated_name("checked", &func.name)
     } else {
@@ -193,7 +194,7 @@ fn lower_items(
                     *out_line += 1;
                 }
                 span_map.insert(*out_line, span.line);
-                out.push_str(&format!("{visibility}mod {name};\n\n"));
+                out.push_str(&format!("{visibility}mod {};\n\n", name.written()));
                 *out_line += 2;
             }
             Item::ModInline {
@@ -213,9 +214,9 @@ fn lower_items(
                     *out_line += 1;
                 }
                 span_map.insert(*out_line, span.line);
-                out.push_str(&format!("{visibility}mod {name} {{\n"));
+                out.push_str(&format!("{visibility}mod {} {{\n", name.written()));
                 *out_line += 1;
-                let inner = submodule(module, name);
+                let inner = submodule(module, name.key());
                 file_map.insert(*out_line, symbols.file_of(&inner).map(str::to_string));
                 lower_items(
                     sub, &inner, symbols, changes, above, covers, at_end, out, span_map, file_map,
@@ -470,7 +471,7 @@ fn lower_function(
     );
     if post.contracts.is_empty() {
         code.put(
-            &head(&func.visibility, qualifiers, &func.name, &params),
+            &head(&func.visibility, qualifiers, func.name.written(), &params),
             head_line,
         );
         code.docs(&func.inner_docs);
@@ -489,7 +490,7 @@ fn lower_function(
     let has_checker = is_const && !placed.of_trait;
     if has_checker {
         code.put(
-            &head(&func.visibility, qualifiers, &func.name, &params),
+            &head(&func.visibility, qualifiers, func.name.written(), &params),
             head_line,
         );
         code.docs(&func.inner_docs);
@@ -507,7 +508,10 @@ fn lower_function(
             true => (outer_qualifiers, &outer_name),
             false => (qualifiers, &func.name),
         };
-        code.put(&head(&func.visibility, words, name, &params), head_line);
+        code.put(
+            &head(&func.visibility, words, name.written(), &params),
+            head_line,
+        );
         if !has_checker {
             code.docs(&func.inner_docs);
         }
@@ -519,7 +523,7 @@ fn lower_function(
             .as_deref()
             .map(|ty| ty.split_at(where_at(ty).unwrap_or(ty.len())).0);
         let returns = returns
-            .filter(|ty| !names(ty, "impl"))
+            .filter(|ty| !names(ty, &Word::from_source("impl")))
             .map_or(String::new(), |ty| format!(" -> {ty}"));
         let (is_async, wait) = if qualifiers.is_async {
             ("async ", ".await")
@@ -543,7 +547,7 @@ fn lower_function(
         &head(
             &func.visibility,
             outer_qualifiers,
-            &outer_name,
+            outer_name.written(),
             &body_call.params,
         ),
         head_line,
@@ -570,7 +574,8 @@ fn lower_function(
         (false, None) => "",
     };
     let mut call = format!(
-        "{on}{body_name}{}({})",
+        "{on}{}{}({})",
+        body_name.written(),
         body_call.generics,
         body_call.args.join(", ")
     );
@@ -590,7 +595,10 @@ fn lower_function(
         code.put(&helper_attrs, head_line);
         // Only the checking function calls the body function.
         let inner = &Visibility::Private;
-        code.put(&head(inner, qualifiers, &body_name, &params), head_line);
+        code.put(
+            &head(inner, qualifiers, body_name.written(), &params),
+            head_line,
+        );
         if in_body {
             code.requires(func);
         }
@@ -616,7 +624,9 @@ pub fn body_in_closure(placed: &Placed<'_>, covers: CoversIn) -> bool {
 /// The name that a parameter binds, if its pattern is a plain identifier.
 fn binding_name(pat: &syn::Pat) -> Option<String> {
     match pat {
-        syn::Pat::Ident(name) if name.subpat.is_none() => Some(name.ident.to_string()),
+        syn::Pat::Ident(name) if name.subpat.is_none() => {
+            Some(Word::of(&name.ident).written().to_string())
+        }
         _ => None,
     }
 }
@@ -624,13 +634,13 @@ fn binding_name(pat: &syn::Pat) -> Option<String> {
 /// The name of a helper function generated for the function `name`. The leading underscores of
 /// `name` are counted in the prefix, because a name with `__` inside is not snake case, which a
 /// lint of the program may deny.
-fn generated_name(kind: &str, name: &str) -> String {
-    let name = name.trim_start_matches("r#");
+fn generated_name(kind: &str, name: &Word) -> Word {
+    let name = name.stem();
     let bare = name.trim_start_matches('_');
-    match name.len() - bare.len() {
+    Word::from_source(&match name.len() - bare.len() {
         0 => format!("__rsfx_{kind}_{name}"),
         more => format!("__rsfx_{kind}_{more}_{bare}"),
-    }
+    })
 }
 
 /// The attributes of a function that also apply to its helper function: `cfg`, which decides
@@ -682,7 +692,8 @@ fn filter_attr(attr: TokenStream, is_kept: &impl Fn(&str) -> bool) -> Option<Tok
     if matches!(tokens.get(1), Some(TokenTree::Punct(p)) if p.as_char() == ':') {
         return is_kept("").then(|| tokens.into_iter().collect());
     }
-    let name = name.to_string();
+    let name = Word::of(name);
+    let name = name.key();
     if name == "cfg_attr"
         && let [_, TokenTree::Group(group)] = tokens.as_slice()
     {
@@ -699,7 +710,7 @@ fn filter_attr(attr: TokenStream, is_kept: &impl Fn(&str) -> bool) -> Option<Tok
             .collect();
         return (!kept.is_empty()).then(|| quote!(cfg_attr(#when, #(#kept),*)));
     }
-    is_kept(&name).then(|| tokens.into_iter().collect())
+    is_kept(name).then(|| tokens.into_iter().collect())
 }
 
 /// Writes the generated Rust and records the source line of each line.
@@ -875,7 +886,7 @@ struct BodyCall {
     kept: Vec<SavedArg>,
     /// The `&mut` parameters that a contract mentions, each with whether the binding is `mut`.
     /// Empty when there is no `old(..)`.
-    mut_refs: Vec<(String, bool)>,
+    mut_refs: Vec<(Word, bool)>,
 }
 
 /// An argument that a contract mentions.
@@ -884,14 +895,15 @@ struct SavedArg {
     arg: String,
     /// Its pattern in the original signature.
     pat: String,
-    names: Vec<String>,
+    names: Vec<Word>,
     /// Whether the call moves it.
     is_taken: bool,
 }
 
 impl BodyCall {
     fn of(func: &FnDecl, params: &str, post: &[Postcondition<'_>]) -> Self {
-        let mentions = |name: &str| post.iter().any(|checked| names(&checked.expr, name));
+        let mentions = |name: &Word| post.iter().any(|checked| names(&checked.expr, name));
+        let this_name = Word::from_source("self");
         let inner = params
             .strip_prefix('(')
             .and_then(|s| s.strip_suffix(')'))
@@ -914,11 +926,11 @@ impl BodyCall {
             match syn::parse_str::<syn::FnArg>(text) {
                 Ok(syn::FnArg::Receiver(this)) => {
                     call.has_self = true;
-                    if this.reference.is_none() && mentions("self") {
+                    if this.reference.is_none() && mentions(&this_name) {
                         call.kept.push(SavedArg {
                             arg: "self".to_string(),
                             pat: "__rsfx_self".to_string(),
-                            names: vec!["self".to_string()],
+                            names: vec![this_name.clone()],
                             is_taken: true,
                         });
                     }
@@ -983,6 +995,7 @@ impl BodyCall {
     fn reborrow(&self, code: &mut Code<'_>, line: usize) {
         for (name, is_mut) in &self.mut_refs {
             let word = if *is_mut { "mut " } else { "" };
+            let name = name.written();
             code.put(&format!("    let {word}{name} = &mut *{name};\n"), line);
         }
     }
@@ -996,13 +1009,14 @@ impl BodyCall {
             .iter()
             .filter(|kept| kept.is_taken || kept.pat.contains("mut "))
         {
-            let is_mut_ref = |name: &&String| self.mut_refs.iter().any(|(it, _)| it == *name);
+            let is_mut_ref = |name: &&Word| self.mut_refs.iter().any(|(it, _)| it == *name);
             for name in kept.names.iter().filter(|name| !is_mut_ref(name)) {
                 if name == "self" {
-                    code.keep(&kept.pat, name, line);
+                    code.keep(&kept.pat, name.written(), line);
                 } else {
-                    code.keep(&format!("__rsfx_kept_{name}"), name, line);
-                    rebinds.push(format!("let {name} = __rsfx_kept_{name};"));
+                    let (to, name) = (format!("__rsfx_kept_{}", name.stem()), name.written());
+                    code.keep(&to, name, line);
+                    rebinds.push(format!("let {name} = {to};"));
                 }
             }
         }
@@ -1028,7 +1042,7 @@ impl BodyCall {
         let mut covered = 0;
         for Postcondition { contract, expr, .. } in &post.contracts {
             let expr = if takes_self {
-                renamed(expr, "self", "__rsfx_self")
+                renamed(expr, &Word::from_source("self"), "__rsfx_self")
             } else {
                 expr.clone()
             };
@@ -1046,14 +1060,14 @@ impl BodyCall {
 
 /// Collects the names that a pattern binds to a whole `&mut` reference, each with whether the
 /// binding is `mut`.
-fn mut_ref_names(pat: &syn::Pat, ty: &syn::Type, out: &mut Vec<(String, bool)>) {
+fn mut_ref_names(pat: &syn::Pat, ty: &syn::Type, out: &mut Vec<(Word, bool)>) {
     match (pat, ty) {
         (syn::Pat::Paren(pat), _) => mut_ref_names(&pat.pat, ty, out),
         (_, syn::Type::Paren(ty)) => mut_ref_names(pat, &ty.elem, out),
         (syn::Pat::Ident(name), syn::Type::Reference(ty))
             if ty.mutability.is_some() && name.by_ref.is_none() && name.subpat.is_none() =>
         {
-            out.push((name.ident.to_string(), name.mutability.is_some()));
+            out.push((Word::of(&name.ident), name.mutability.is_some()));
         }
         (syn::Pat::Tuple(pats), syn::Type::Tuple(types)) => {
             let is_rest = |pat: &syn::Pat| matches!(pat, syn::Pat::Rest(_));
@@ -1088,8 +1102,8 @@ fn generic_args(generics: &str) -> String {
         .params
         .iter()
         .filter_map(|param| match param {
-            syn::GenericParam::Type(param) => Some(param.ident.to_string()),
-            syn::GenericParam::Const(param) => Some(param.ident.to_string()),
+            syn::GenericParam::Type(param) => Some(Word::of(&param.ident).written().to_string()),
+            syn::GenericParam::Const(param) => Some(Word::of(&param.ident).written().to_string()),
             syn::GenericParam::Lifetime(_) => None,
         });
     let args: Vec<String> = args.collect();
@@ -1101,23 +1115,25 @@ fn generic_args(generics: &str) -> String {
 }
 
 /// Collects the identifiers in a token stream.
-fn idents(tokens: TokenStream, out: &mut Vec<String>) {
+fn idents(tokens: TokenStream, out: &mut Vec<Word>) {
     for token in tokens {
         match token {
             TokenTree::Group(group) => idents(group.stream(), out),
-            TokenTree::Ident(name) => out.push(name.to_string()),
+            TokenTree::Ident(name) => out.push(Word::of(&name)),
             _ => {}
         }
     }
 }
 
 /// Returns `expr` with the identifier `from` replaced with `to`.
-pub fn renamed(expr: &str, from: &str, to: &str) -> String {
-    fn places(tokens: TokenStream, name: &str, out: &mut Vec<Range<usize>>) {
+pub fn renamed(expr: &str, from: &Word, to: &str) -> String {
+    fn places(tokens: TokenStream, name: &Word, out: &mut Vec<Range<usize>>) {
         for token in tokens {
             match token {
                 TokenTree::Group(group) => places(group.stream(), name, out),
-                TokenTree::Ident(word) if word == name => out.push(word.span().byte_range()),
+                TokenTree::Ident(word) if Word::of(&word) == *name => {
+                    out.push(word.span().byte_range())
+                }
                 _ => {}
             }
         }

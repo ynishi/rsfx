@@ -144,7 +144,7 @@ impl Collector<'_> {
                     program: original, ..
                 } = original
                 {
-                    self.program(original, program, &submodule(module, name));
+                    self.program(original, program, &submodule(module, name.key()));
                 }
             }
             Item::Function(func) => self.function(Part::Whole, Placed::function(func, module)),
@@ -222,19 +222,19 @@ fn pieces(program: &Program) -> Vec<Piece<'_>> {
                 Item::ModInline { program, .. } => walk(program, file, above, out),
                 Item::Function(func) => {
                     let text = Cow::Borrowed(func.body.as_str());
-                    put(Part::Whole, func.name.as_str(), func.span.line, text);
+                    put(Part::Whole, func.name.written(), func.span.line, text);
                 }
                 Item::RawRust { text, span, .. } => {
                     put(Part::Whole, "", span.line, Cow::Borrowed(text.as_str()));
                 }
                 Item::EffectTrait(decl) => {
                     let text = Cow::Borrowed(decl.raw_trait.as_str());
-                    put(Part::Whole, &decl.name, decl.span.line, text);
+                    put(Part::Whole, decl.name.written(), decl.span.line, text);
                     for method in &decl.methods {
                         if let (true, Some(range)) = (method.declares, &method.body_range) {
                             let part = Part::Default(method.params_end);
                             let text = Cow::Borrowed(&decl.raw_trait[range.clone()]);
-                            put(part, &method.name, method.span.line, text);
+                            put(part, method.name.written(), method.span.line, text);
                         }
                     }
                 }
@@ -245,7 +245,12 @@ fn pieces(program: &Program) -> Vec<Piece<'_>> {
                     }
                     for (nth, method) in block.methods.iter().enumerate() {
                         let text = Cow::Borrowed(method.body.as_str());
-                        put(Part::Method(nth), &method.name, method.span.line, text);
+                        put(
+                            Part::Method(nth),
+                            method.name.written(),
+                            method.span.line,
+                            text,
+                        );
                     }
                 }
                 _ => {}

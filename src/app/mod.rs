@@ -34,6 +34,7 @@ use crate::domain::pbt_lower::{
 use crate::domain::symbols::{Lines, Symbols, lines_of_functions};
 use crate::domain::test_code::{has_testable_test_code, without_tests};
 use crate::domain::verus_lower::{LoweredVerus, Refused, Uncovered, lower_to_verus};
+use crate::domain::word::is_name;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CheckReport {
@@ -112,13 +113,13 @@ fn read_modules(
                 span,
             } => (docs, attrs, visibility, name, contract, missing, span),
             Item::ModInline { name, program, .. } => {
-                let below = below.join(unraw(name));
+                let below = below.join(name.stem());
                 read_modules(store, program, &below, &below, stack)?;
                 continue;
             }
             _ => continue,
         };
-        let (path, inner) = match module_file(attrs, unraw(name), below, beside) {
+        let (path, inner) = match module_file(attrs, name.stem(), below, beside) {
             Ok(found) => found,
             Err(why) => {
                 *missing = Some(why);
@@ -186,7 +187,7 @@ fn path_attr(attrs: &str) -> Option<String> {
     let attr = item
         .attrs
         .into_iter()
-        .find(|attr| attr.path().is_ident("path"))?;
+        .find(|attr| is_name(attr.path(), "path"))?;
     match attr.meta {
         syn::Meta::NameValue(syn::MetaNameValue {
             value:
@@ -202,11 +203,6 @@ fn path_attr(attrs: &str) -> Option<String> {
 
 fn dir_of(file: &Path) -> &Path {
     file.parent().unwrap_or_else(|| Path::new("."))
-}
-
-/// The name without the `r#` prefix, as in a file path.
-fn unraw(name: &str) -> &str {
-    name.strip_prefix("r#").unwrap_or(name)
 }
 
 /// Runs `work` on each item in parallel and returns the results in the order of the items.
