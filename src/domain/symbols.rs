@@ -28,10 +28,9 @@ use crate::domain::macros::{
 };
 use crate::domain::opt_out::is_opt_out;
 use crate::domain::parser::parses_function;
-use crate::domain::scopes::{Namespace, Presence, TextId, Value};
+use crate::domain::scopes::{Namespace, Presence, TextId};
 use crate::domain::std_effects::{
-    is_cell, is_prelude, outside_effect, static_effect, std_effect, std_method_effect,
-    std_namespace,
+    is_cell, is_prelude, outside_effect, std_effect, std_method_effect, std_namespace,
 };
 use crate::domain::trait_impls::{StdTrait, may_derive_clone};
 use crate::domain::types::{COLLECTED, ITERATOR, ReturnTypes, is_container, is_primitive};
@@ -879,15 +878,6 @@ impl fmt::Display for Variant {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}::{}", self.of, self.name)
     }
-}
-
-/// The effects found in the tokens of a macro.
-#[derive(Default)]
-pub struct Hidden {
-    /// The effects of the standard library and of its macros.
-    pub effects: BTreeSet<Effect>,
-    /// The first name that needs a capability: a capability cannot be passed inside a macro.
-    pub needs_capability: Option<String>,
 }
 
 /// A piece of code of the program, with its location.
@@ -3392,11 +3382,10 @@ impl Symbols {
         &self,
         code: &Rc<ExpandedBody>,
         bang: usize,
-        args: &TokenStream,
         most: usize,
         module: &str,
     ) -> Option<Rc<ExpandedBody>> {
-        let text = code.of_call(bang, args, most, &self.macros, module);
+        let text = code.of_call(bang, most, &self.macros, module);
         text.map(Rc::new)
     }
 
@@ -3440,74 +3429,6 @@ impl Symbols {
         unexpanded: Option<usize>,
     ) -> BodyCalls {
         self.macros.calls_of_body(tokens, module, unexpanded)
-    }
-
-    /// Adds the effects that a path in the code or in the arguments of a macro may have, which is
-    /// resolved to `value`.
-    pub fn hide_path(&self, path: &[String], value: &Value<'_>, hidden: &mut Hidden) {
-        let names_effect = value.found.iter().any(|found| {
-            found
-                .path
-                .iter()
-                .any(|name| self.effects.contains_key(name))
-        });
-        if value.is_state() {
-            hidden.effects.insert(static_effect());
-        }
-        let needs = match value.callee(None) {
-            Callee::Std(effect) => {
-                hidden.effects.insert(effect);
-                false
-            }
-            Callee::Known(sig) => self.hide_function(sig, hidden),
-            Callee::Ambiguous => true,
-            Callee::Unknown => false,
-        };
-        if (needs || names_effect) && hidden.needs_capability.is_none() {
-            hidden.needs_capability = Some(path.join("::"));
-        }
-    }
-
-    /// Adds the effects of a function that need no capability. Returns whether others do.
-    fn hide_function(&self, sig: &FnSig, hidden: &mut Hidden) -> bool {
-        let own = |effect: &&Effect| self.effects.values().any(|known| known == *effect);
-        let effects = sig.effects.iter().filter(|effect| !own(effect));
-        hidden.effects.extend(effects.cloned());
-        !self.capabilities(&sig.effects, &sig.open).is_empty()
-    }
-
-    /// The same as [`Self::hide_path`] for a method call on a value of type `ty`.
-    pub fn hide_method(&self, name: &str, ty: Option<&Ty>, hidden: &mut Hidden) {
-        let Some(ty) = ty.filter(|ty| ty.is_known()) else {
-            hidden.effects.extend(std_method_effect(None, name));
-            return;
-        };
-        let callee = self.method(Some(ty), name);
-        if matches!(callee, Callee::Unknown) {
-            let ty = ty.pointee();
-            // It may dereference to another type.
-            if !ty.is_local() && !self.types.contains(&ty.name) {
-                hidden.effects.extend(std_method_effect(None, name));
-            }
-        }
-        self.hide_callee(name, &callee, hidden);
-    }
-
-    /// The same for a call of the method `name` that is known to be `callee`.
-    pub fn hide_callee(&self, name: &str, callee: &Callee<'_>, hidden: &mut Hidden) {
-        let needs = match callee {
-            Callee::Std(effect) => {
-                hidden.effects.insert(effect.clone());
-                false
-            }
-            // The value is a port, which its owner may use.
-            Callee::Known(sig) if sig.handler => false,
-            Callee::Known(sig) => self.hide_function(sig, hidden),
-            Callee::Ambiguous | Callee::Unknown => false,
-        };
-        if needs && hidden.needs_capability.is_none() {
-            hidden.needs_capability = Some(format!(".{name}()"));
-        }
     }
 
     /// Whether a value of `ty` must be consumed: a linear type, or a type that may contain one.

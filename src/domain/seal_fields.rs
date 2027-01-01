@@ -1010,7 +1010,7 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         syn::visit::visit_expr_field(self, expr);
         let field = member(&expr.member);
         let span = expr.member.span();
-        let ty = self.reading.expr(expr.base.span());
+        let ty = self.reading.expr(&expr.base);
         match self.sealing_of(ty, &field, self.module_of(span)) {
             Sealing::Sealed(key, owner) => self.report_sealed(key, owner, span, span),
             Sealing::Unknown => self.unsure(&field, Unsure::Value, span, span),

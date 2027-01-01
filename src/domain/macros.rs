@@ -21,11 +21,9 @@
 //! ([`Macros::code_of_call`]). The rules read that code in the place of the call
 //! ([`expanded_body`](crate::domain::expanded_body)), or as a text of its own if it does not fit
 //! there ([`call_code`](crate::domain::call_code)). If the call cannot be expanded, all the rules of
-//! its macro are read as tokens ([`name_tokens`](crate::domain::name_tokens)). The check of effects
-//! and linear values reads the code that does not fit with
-//! [`macro_code`](crate::domain::macro_code). The items in the code are in scope around the call
-//! ([`generated_items`](crate::domain::generated_items)). [`Macros::cfgs_in_call`] finds the
-//! predicates in it.
+//! its macro are read as tokens ([`name_tokens`](crate::domain::name_tokens)). The items in the code
+//! are in scope around the call ([`generated_items`](crate::domain::generated_items)).
+//! [`Macros::cfgs_in_call`] finds the predicates in it.
 //!
 //! ## `#[cfg(..)]`
 //!
@@ -109,11 +107,11 @@
 //!   local in the rule. In the expansion of a call in a body, the two are told apart by their
 //!   [`Origin`].
 //! * The variables that a call in a body binds with names from its arguments, in a `let`
-//!   (`d!(n); n`) or as a pattern (`p!(n) => n`), are in scope only in its expansion for a check
-//!   that reads each expansion as a text of its own: after it, or in the arm of the `match`, such a
-//!   name counts as a function or a `static` of the same name, if there is one, and a correct
-//!   program may be rejected for it. Use another name. In an
-//!   [`ExpandedBody`](crate::domain::expanded_body::ExpandedBody), they are in scope as in rustc.
+//!   (`d!(n); n`) or as a pattern (`p!(n) => n`), are for `#[owns]` and `#[no_alloc]` in scope only in
+//!   its code if that has a text of its own ([`call_code`](crate::domain::call_code)): after the call,
+//!   or in the arm of the `match`, such a name counts as a function or a `static` of the same name, if
+//!   there is one, and a correct program may be rejected for it. Use another name. The check of effects
+//!   keeps the variables of a `let`.
 
 use std::borrow::Cow;
 use std::cell::{LazyCell, OnceCell, RefCell};
@@ -131,7 +129,7 @@ use syn::visit::{self, Visit};
 use crate::domain::ast::{
     EffectTraitDecl, Item, MemberExpansion, ModuleContract, Program, RawMember, Span, Visibility,
 };
-use crate::domain::body::{parse_body, take_blocks};
+use crate::domain::body::{as_rust, parse_body, take_blocks};
 use crate::domain::cfg::{KnownCfg, Pred, attrs_of, text_of};
 use crate::domain::cfg_args::strip_expanded;
 use crate::domain::cfg_strip::{
@@ -1692,7 +1690,7 @@ impl Piece {
     pub fn blocks(&self) -> &[syn::Block] {
         self.blocks.get_or_init(|| {
             let mut blocks = Vec::new();
-            take_blocks(self.code.clone(), &mut blocks);
+            take_blocks(as_rust(self.code.clone()).tokens, &mut blocks);
             blocks
         })
     }
@@ -1705,18 +1703,18 @@ impl Piece {
         (block.brace_token.span.open().byte_range().start == start).then_some(block)
     }
 
+    /// The code as Rust ([`as_rust`]), without the braces around it.
+    pub fn rust(&self) -> Option<TokenStream> {
+        match as_rust(self.code.clone()).tokens.into_iter().next()? {
+            TokenTree::Group(code) if code.delimiter() == Delimiter::Brace => Some(code.stream()),
+            _ => None,
+        }
+    }
+
     /// What the call whose `!` is at this position leads to (`None`: neither the body nor the
     /// program defines its macro, and its arguments may be code).
     pub fn called(&self, bang: usize) -> Option<&Called> {
         self.calls.get(&bang)
-    }
-
-    /// The numbers of the pieces that the calls in the code lead to.
-    pub fn pieces_called(&self) -> impl Iterator<Item = usize> {
-        self.calls.values().filter_map(|called| match called {
-            Called::Piece { number, .. } => Some(*number),
-            Called::Rules { .. } | Called::NotCode => None,
-        })
     }
 
     /// The macro that is defined with its name at this position.

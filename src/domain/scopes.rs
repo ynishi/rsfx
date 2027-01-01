@@ -741,7 +741,9 @@ pub struct ScopesAround {
 }
 
 impl ScopesAround {
-    /// [`Scopes::marks`]. They tell the scopes apart as long as these are kept.
+    /// What resolves the names there: the scopes that declare or import anything, by their address,
+    /// each once, where it is the innermost. Equal lists resolve every path alike, as long as these
+    /// scopes are kept.
     pub fn marks(&self) -> Vec<usize> {
         marks_among(&self.frames, |_| true)
     }
@@ -879,24 +881,10 @@ impl<'a> Scopes<'a> {
         });
     }
 
-    /// What resolves the names here: the scopes that declare or import anything, by their address,
-    /// each once, where it is the innermost. Equal lists resolve every path alike.
-    pub fn marks(&self) -> Vec<usize> {
-        self.marks_among(|_| true)
-    }
-
-    /// The same, as if there were only the scopes that `counts` accepts. It is given the number of
-    /// scopes around each.
+    /// [`ScopesAround::marks`], as if there were only the scopes that `counts` accepts. It is given the
+    /// number of scopes around each.
     pub fn marks_among(&self, counts: impl Fn(usize) -> bool) -> Vec<usize> {
         marks_among(&self.frames, counts)
-    }
-
-    /// The scopes around the current place, the innermost last.
-    pub fn items(&self) -> Vec<BlockItems> {
-        let frames = self.frames.iter();
-        frames
-            .map(|frame| BlockItems(Rc::clone(&frame.scope)))
-            .collect()
     }
 
     /// Leaves the innermost scope.
@@ -931,41 +919,6 @@ impl<'a> Scopes<'a> {
         match walked.end {
             End::Local(decl, within) => Resolved::Local(self.local(decl, &within)),
             _ => Resolved::Outside(self.candidates(&walked)),
-        }
-    }
-
-    /// Whether a path resolves to the same here as if there were only the scopes that `counts`
-    /// accepts, as for [`Self::marks_among`].
-    pub fn resolves_alike(
-        &self,
-        path: &[String],
-        namespace: Namespace,
-        counts: impl Fn(usize) -> bool,
-    ) -> bool {
-        let all = self.chain();
-        let some = all.iter().enumerate().filter(|(at, _)| counts(*at));
-        let some: Chain = some.map(|(_, scope)| Rc::clone(scope)).collect();
-        if some.len() == all.len() {
-            return true;
-        }
-        let end_in = |chain: &Chain| {
-            self.walk(chain, path, namespace, &mut Lookup::default())
-                .end
-        };
-        let is_same_scope = |one: &Chain, other: &Chain| match (one.last(), other.last()) {
-            (Some(one), Some(other)) => Rc::ptr_eq(one, other),
-            _ => false,
-        };
-        match (end_in(&all), end_in(&some)) {
-            (End::Local(_, one), End::Local(_, other)) => is_same_scope(&one, &other),
-            (End::Local(..), _) | (_, End::Local(..)) => false,
-            (one, other) => {
-                let places = |end: &End| -> Vec<(String, Vec<String>)> {
-                    let found = self.expand(end).into_iter();
-                    found.map(|one| (one.module, one.path)).collect()
-                };
-                places(&one) == places(&other)
-            }
         }
     }
 

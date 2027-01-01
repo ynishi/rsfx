@@ -1,16 +1,24 @@
 //! How a macro call affects the control flow around it. A macro of the standard library or of another
 //! crate is judged by its name alone, and one of the program whose code is not in the text of the
-//! body ([`Staying`](crate::domain::expanded_body::Staying)) by the code that it may generate.
+//! body ([`Staying`](crate::domain::expanded_body::Staying)) by the code that it may generate:
+//!
+//! ```text
+//! its code is known      --> code_may_leave:  the syntax trees of the pieces, if it is not walked
+//! it cannot be expanded  --> rules_may_leave: the tokens of all the rules
+//! arguments that cannot be parsed --> args_may_leave: their tokens
+//! ```
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use proc_macro2::{TokenStream, TokenTree};
+use syn::Expr;
+use syn::visit::{self, Visit};
 
-use crate::domain::macro_args::{std_macro, takes_no_code};
-use crate::domain::macros::{
-    Called, Definition, Expansion, Piece, TokenFrom, call_before, is_certainly_of,
-};
+use crate::domain::generated_items::bang_of;
+use crate::domain::macro_args::{macro_args, std_macro, takes_no_code};
+use crate::domain::macros::{Called, Definition, Expansion, Piece, call_before, is_certainly_of};
 use crate::domain::symbols::names_of;
 
 /// How a macro affects the control flow around it.
@@ -90,7 +98,7 @@ pub fn rules_may_leave(definitions: &[Rc<Definition>]) -> bool {
             _ => None,
         });
         codes.any(|code| {
-            leaves(code, &|_| true, &|path, _| match path.last() {
+            leaves(code, &|path, _| match path.last() {
                 Some(name) if own.contains(name.as_str()) => Call::Continues,
                 _ => call_by_name(path),
             })
@@ -100,32 +108,97 @@ pub fn rules_may_leave(definitions: &[Rc<Definition>]) -> bool {
 
 /// The same for the arguments of a call that cannot be read.
 pub fn args_may_leave(call: &syn::Macro) -> bool {
-    leaves(call.tokens.clone(), &|_| true, &|path, _| {
-        call_by_name(path)
-    })
+    leaves(call.tokens.clone(), &|path, _| call_by_name(path))
 }
 
-/// The same for the code that the rules add in the expansion of a call.
-pub fn expansion_may_leave(expansion: &Expansion) -> bool {
-    let mut followed = BTreeSet::from([expansion.outermost().0]);
-    let mut left = vec![expansion.outermost().0];
+/// The same for the code in the expansion of a call whose piece has this number. What leaves a
+/// closure, an `async` block or a function in the code does not leave what is around the call.
+pub fn code_may_leave(expansion: &Expansion, number: usize) -> bool {
+    let mut followed = BTreeSet::from([number]);
+    let mut left = vec![number];
     while let Some(piece) = left.pop().map(|number| expansion.piece(number)) {
-        let is_of_rules = |at: usize| {
-            let from = piece.tokens.get(&at).map(|token| token.from);
-            matches!(from, Some(TokenFrom::Rules(_)))
+        let mut exits = Exits {
+            piece,
+            may_leave: false,
+            called: Vec::new(),
         };
-        if leaves(piece.code.clone(), &is_of_rules, &|path, bang| {
-            call_in(piece, path, bang)
-        }) {
+        match piece.block() {
+            Some(block) => exits.visit_block(block),
+            None => exits.tokens(piece.code.clone()),
+        }
+        if exits.may_leave {
             return true;
         }
-        for number in piece.pieces_called() {
-            if followed.insert(number) {
-                left.push(number);
-            }
-        }
+        let called = exits.called.into_iter();
+        left.extend(called.filter(|number| followed.insert(*number)));
     }
     false
+}
+
+/// Searches a piece for what may leave it.
+struct Exits<'p> {
+    piece: &'p Piece,
+    may_leave: bool,
+    /// The pieces of the calls in it.
+    called: Vec<usize>,
+}
+
+impl Exits<'_> {
+    /// Reads code without a syntax tree.
+    fn tokens(&mut self, tokens: TokenStream) {
+        let called = RefCell::new(Vec::new());
+        let may_leave = leaves(tokens, &|path, bang| {
+            let (call, number) = self.call(path, bang);
+            called.borrow_mut().extend(number);
+            call
+        });
+        self.may_leave |= may_leave;
+        self.called.extend(called.into_inner());
+    }
+
+    /// What the call whose `!` is at this position does, and the number of the piece to follow.
+    fn call(&self, path: &[String], bang: usize) -> (Call, Option<usize>) {
+        match self.piece.called(bang) {
+            Some(Called::Piece {
+                number,
+                is_known,
+                is_certain,
+                ..
+            }) if is_certainly_of(*is_known, *is_certain) => (Call::Continues, Some(*number)),
+            Some(Called::Piece { .. } | Called::Rules { .. }) => (Call::MayLeave, None),
+            Some(Called::NotCode) => (Call::NotCode, None),
+            None => (call_by_name(path), None),
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for Exits<'_> {
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        match expr {
+            Expr::Return(_) | Expr::Try(_) | Expr::Break(_) | Expr::Continue(_) => {
+                self.may_leave = true;
+            }
+            Expr::Closure(_) | Expr::Async(_) => {}
+            _ => visit::visit_expr(self, expr),
+        }
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        let path = names_of(&mac.path);
+        let (call, number) = self.call(&path, bang_of(mac));
+        match call {
+            // The code of the call has the arguments.
+            _ if number.is_some() => self.called.extend(number),
+            Call::NotCode => {}
+            Call::MayLeave => self.may_leave = true,
+            Call::Continues => match macro_args(path.last().map_or("", String::as_str), mac) {
+                Some(args) => args.iter().for_each(|arg| self.visit_expr(arg)),
+                None => self.tokens(mac.tokens.clone()),
+            },
+        }
+    }
+
+    fn visit_item(&mut self, _: &'ast syn::Item) {}
 }
 
 /// What a macro call in some code does.
@@ -146,42 +219,23 @@ fn call_by_name(path: &[String]) -> Call {
     }
 }
 
-fn call_in(piece: &Piece, path: &[String], bang: usize) -> Call {
-    match piece.called(bang) {
-        Some(Called::Piece {
-            is_known,
-            is_certain,
-            ..
-        }) if is_certainly_of(*is_known, *is_certain) => Call::Continues,
-        Some(Called::Piece { .. } | Called::Rules { .. }) => Call::MayLeave,
-        Some(Called::NotCode) => Call::NotCode,
-        None => call_by_name(path),
-    }
-}
-
-/// Whether some code may leave what is around it. `counts` tells whether the token at a position
-/// does, and `call` what the macro call with this path and the `!` at this position does.
-fn leaves(
-    code: TokenStream,
-    counts: &dyn Fn(usize) -> bool,
-    call: &dyn Fn(&[String], usize) -> Call,
-) -> bool {
+/// Whether some code may leave what is around it. `call` tells what the macro call with this path and
+/// the `!` at this position does.
+fn leaves(code: TokenStream, call: &dyn Fn(&[String], usize) -> Call) -> bool {
     let tokens: Vec<TokenTree> = code.into_iter().collect();
     let mut no_code = None;
     tokens.iter().enumerate().any(|(at, token)| {
         let start = token.span().byte_range().start;
         match token {
-            TokenTree::Group(group) => no_code != Some(at) && leaves(group.stream(), counts, call),
-            TokenTree::Ident(word) => {
-                (word == "return" || word == "break" || word == "continue") && counts(start)
-            }
+            TokenTree::Group(group) => no_code != Some(at) && leaves(group.stream(), call),
+            TokenTree::Ident(word) => word == "return" || word == "break" || word == "continue",
             TokenTree::Punct(mark) if mark.as_char() == '?' => {
                 // `$( .. )?`
                 let is_optional = matches!(
                     &tokens[..at],
                     [.., TokenTree::Punct(dollar), TokenTree::Group(_)] if dollar.as_char() == '$'
                 );
-                !is_optional && counts(start)
+                !is_optional
             }
             TokenTree::Punct(mark) if mark.as_char() == '!' => match call_before(&tokens, at) {
                 Some((path, _)) => match call(&path, start) {
@@ -190,7 +244,7 @@ fn leaves(
                         no_code = Some(at + 1);
                         false
                     }
-                    Call::MayLeave => counts(start),
+                    Call::MayLeave => true,
                 },
                 None => false,
             },

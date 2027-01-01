@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::rc::Rc;
 
 use proc_macro2::{TokenStream, TokenTree};
 use syn::spanned::Spanned;
@@ -30,7 +31,7 @@ use crate::domain::symbols::names_of;
 
 /// The body as written.
 #[derive(Default)]
-struct WrittenBody {
+pub struct WrittenBody {
     /// The end of each token, by its start. A `(..)` is a token as well as those in it. The tokens
     /// in the rules of a `macro_rules!` are not among them.
     tokens: BTreeMap<usize, usize>,
@@ -51,7 +52,7 @@ struct Statement {
 }
 
 impl WrittenBody {
-    fn of(body: &Body, tokens: TokenStream) -> Self {
+    pub fn of(body: &Body, tokens: TokenStream) -> Self {
         let mut written = Self::default();
         written.read(tokens);
         written.visit_block(&body.block);
@@ -160,7 +161,7 @@ pub struct StatementPlace<'m> {
 /// The code of the text that the body has as well.
 #[derive(Default)]
 pub struct Places {
-    body: WrittenBody,
+    body: Rc<WrittenBody>,
     /// By their position in the text.
     arguments: BTreeMap<usize, Argument>,
     /// The start of each of them, by its end.
@@ -182,11 +183,15 @@ struct Followed {
 }
 
 impl Places {
-    pub fn new(body: &Body, tokens: TokenStream) -> Self {
+    pub fn new(body: Rc<WrittenBody>) -> Self {
         Self {
-            body: WrittenBody::of(body, tokens),
+            body,
             ..Self::default()
         }
+    }
+
+    pub fn body(&self) -> &Rc<WrittenBody> {
+        &self.body
     }
 
     /// Adds a token of the text that is at `written` in the body, also in the rules of a macro.
@@ -351,11 +356,9 @@ impl Places {
         Some(self.body.next(block.start + 1).min(block.end - 1))
     }
 
-    /// The positions of the same token of the body in the code of the text. Those in the rules of a
-    /// macro, and in arguments that are not code, are none.
-    pub fn copies(&self, at: usize) -> &[usize] {
-        let written = self.arguments.get(&at).map(|one| one.written);
-        let copies = written.and_then(|written| self.copies.get(&written));
-        copies.map_or(&[], Vec::as_slice)
+    /// The positions in the code of the text of the token at this position of the body. Those in the
+    /// rules of a macro, and in arguments that are not code, are none.
+    pub fn copies_of(&self, written: usize) -> &[usize] {
+        self.copies.get(&written).map_or(&[], Vec::as_slice)
     }
 }

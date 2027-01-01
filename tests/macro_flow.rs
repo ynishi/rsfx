@@ -11,12 +11,20 @@ const LINEAR: &str = "#[linear]\nstruct T { id: u32 }\n\
 /// A function that needs a capability.
 const STORE: &str = "#[effect]\ntrait Store { fn save(&self, n: u32) -> u32; }\n\
                      fn put(n: u32) -> u32 with { Store } { Store::save(n) }\n";
+/// A handler of its effect.
+const MEM: &str = "struct Mem; impl Store for Mem { fn save(&self, n: u32) -> u32 { n } }\n";
 const ID: &str = "macro_rules! id { ($e:expr) => { $e }; }\n";
 /// Its loop has a label that an argument may name as well.
 const RUN: &str = "macro_rules! run { ($e:expr) => { 'a: loop { $e; #[allow(unreachable_code)] { break 'a; } } }; }\n";
 /// Two types with a method of one name.
 const GO: &str = "struct A; impl A { fn go(&self) -> u32 with {} { 1 } }\n\
                   struct B; impl B { fn go(&self) -> u32 with { Clock } { now() } }\n";
+
+/// Code behind which the code of a macro is too deep for the text of a body.
+const LONG: &str = " + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 \
+                    + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 \
+                    + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 \
+                    + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1";
 
 /// The name of a program, the codes of the errors and warnings that it has, and its parts.
 type Program<'p> = (&'p str, &'p str, &'p [&'p str]);
@@ -50,21 +58,44 @@ fn found(output: &str) -> Vec<&str> {
     lines.collect()
 }
 
+/// The codes of the errors and warnings in the output of `rsfx check`.
+fn codes(output: &str) -> String {
+    let found = found(output).into_iter();
+    let mut codes: Vec<&str> = found.filter_map(|line| line.split(']').next()).collect();
+    codes.sort();
+    codes.dedup();
+    codes.join(" ")
+}
+
+/// A program in which the code of a macro is too deep for the text of a body also has the codes and
+/// the generated Rust that it has with the same code if it fits.
 fn assert_codes(programs: &[Program<'_>]) {
     let mut wrong = Vec::new();
     for (name, expected, parts) in programs {
         let output = run(name, parts, "check");
-        let codes = found(&output).into_iter();
-        let mut codes: Vec<&str> = codes.filter_map(|line| line.split(']').next()).collect();
-        codes.sort();
-        codes.dedup();
+        let found = codes(&output);
         let is_ok = output.lines().any(|line| line.starts_with("OK"));
-        let codes = codes.join(" ");
-        if codes != *expected || is_ok != expected.is_empty() {
-            let src = parts.concat();
+        let src = parts.concat();
+        if found != *expected || is_ok != expected.is_empty() {
             wrong.push(format!(
-                "{name}: `{codes}` instead of `{expected}`\n{src}\n{output}"
+                "{name}: `{found}` instead of `{expected}`\n{src}\n{output}"
             ));
+        }
+        if src.contains(LONG) {
+            let (fits, short) = (format!("{name}_fits"), src.replace(LONG, ""));
+            let of_short = run(&fits, &[&short], "check");
+            if codes(&of_short) != found {
+                wrong.push(format!("{name}, if it fits:\n{short}\n{of_short}"));
+            }
+            let emitted = |name: &str, parts: &[&str]| {
+                let rust = run(name, parts, "emit-rust");
+                let rust: String = rust.split_whitespace().collect();
+                rust.replace(&LONG.replace(' ', ""), "")
+            };
+            let (rust, of_short) = (emitted(name, parts), emitted(&fits, &[&short]));
+            if rust != of_short {
+                wrong.push(format!("{name}, if it fits:\n{rust}\n{of_short}"));
+            }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -545,13 +576,9 @@ fn a_capability_is_written_into_an_argument_only() {
     }
 }
 
-/// A call whose code is too deep for the text. Of its arguments, those that the code has count.
+/// A call whose code is too deep for the text. Its arguments count where the code has them.
 #[test]
-fn a_call_that_is_too_large_is_searched_for_effects() {
-    let long = " + 1".repeat(70);
-    let deep = |args: &str, body: &str| {
-        format!("macro_rules! deep {{ ({args}) => {{{{ {body}{long} }}}}; }}\n")
-    };
+fn a_call_that_is_too_large_is_walked_in_its_code() {
     let pure = "fn f() -> u32 with {} ";
     let (method, other, dropped) = (
         deep("", "let b = B; b.go()"),
@@ -592,10 +619,9 @@ fn a_call_that_is_too_large_is_searched_for_effects() {
             "E0201",
             &[LINEAR, &dropped, "fn f(t: T) -> u32 { deep!(t.close()) }"],
         ),
-        // It may leave, so its path does not count.
         (
             "deep_leaves",
-            "",
+            "E0201",
             &[
                 LINEAR,
                 &leaves,
@@ -621,10 +647,6 @@ fn a_call_that_is_too_large_is_searched_for_effects() {
 fn a_name_in_a_call_that_stays_has_the_meaning_that_its_code_gives_it() {
     const KEEP: &str = "macro_rules! keep { ($e:expr_2021) => { $e }; }\n";
     const BIND: &str = "macro_rules! bind { ($n:ident, $e:expr) => {{ let $n = 1u32; $e }}; }\n";
-    let long = " + 1".repeat(70);
-    let deep = |args: &str, body: &str| {
-        format!("macro_rules! deep {{ ({args}) => {{{{ {body}{long} }}}}; }}\n")
-    };
     let pure = "fn f() -> u32 with {} ";
     let own =
         |function: &str| format!("macro_rules! own {{ ($e:expr) => {{{{ {function} $e }}}}; }}\n");
@@ -866,6 +888,967 @@ fn a_call_of_which_the_macro_is_not_certain_panics_by_its_name() {
             "mod a { macro_rules! panic { () => { 1u32 }; } }\n",
             "fn f(t: T, c: bool) -> u32 { if c { t.close() } else { std::panic!(\"x\") } }",
         ],
+    )]);
+}
+
+/// The rule of a macro `deep!` whose code is too deep for the text of a body.
+fn deep(args: &str, body: &str) -> String {
+    format!("macro_rules! deep {{ ({args}) => {{{{ {body}{LONG} }}}}; }}\n")
+}
+
+/// The same for code that consists of statements.
+fn deep_statements(args: &str, body: &str) -> String {
+    format!("macro_rules! deep {{ ({args}) => {{ {body} let _n = 0u32{LONG}; }}; }}\n")
+}
+
+/// The arguments are walked in the code, where they have a syntax tree, also if they cannot be parsed
+/// where they are written.
+#[test]
+fn an_argument_of_a_call_that_is_too_large_is_walked_in_its_code() {
+    let linear = "fn f(t: T) -> u32 ";
+    let arrow = deep("a => $e:expr", "$e");
+    let tokens = deep("$($t:tt)*", "let a = { $($t)* }; a");
+    let twice = deep("$c:expr, $e:expr", "let a = if $c { $e } else { $e }; a");
+    let once = deep("$c:expr, $e:expr", "let a = if $c { $e } else { 0 }; a");
+    let (statement, method) = (
+        deep("$s:stmt, $e:expr", "$s; let z = 1u32; $e"),
+        deep("$x:ident . $m:ident", "$x.$m()"),
+    );
+    let brackets = deep("[$($s:stmt;)*] $e:expr", "$($s; let z = 1u32;)* $e");
+    let inner = deep("$s:stmt, $e:expr", "{ $s; let _ = 1; } $e");
+    let arms = deep("$n:expr, $($t:tt)*", "let a = match $n { $($t)* }; a");
+    let store = "fn f() -> u32 with { Store } ";
+    assert_codes(&[
+        (
+            "arrow_linear",
+            "",
+            &[LINEAR, &arrow, linear, "{ deep!(a => t.close()) }"],
+        ),
+        (
+            "arrow_linear_lost",
+            "E0201",
+            &[LINEAR, &arrow, linear, "{ deep!(a => t.peek()) }"],
+        ),
+        (
+            "arrow_capability",
+            "",
+            &[STORE, &arrow, store, "{ deep!(a => put(1)) }"],
+        ),
+        (
+            "tokens_linear",
+            "",
+            &[LINEAR, &tokens, linear, "{ deep!(let u = t; u.close()) }"],
+        ),
+        (
+            "tokens_linear_lost",
+            "E0201",
+            &[LINEAR, &tokens, linear, "{ deep!(let u = t; u.peek()) }"],
+        ),
+        (
+            "both_branches",
+            "",
+            &[
+                LINEAR,
+                &twice,
+                "fn f(t: T, c: bool) -> u32 { deep!(c, t.close()) }",
+            ],
+        ),
+        (
+            "one_branch",
+            "E0201",
+            &[
+                LINEAR,
+                &once,
+                "fn f(t: T, c: bool) -> u32 { deep!(c, t.close()) }",
+            ],
+        ),
+        (
+            "statement_first",
+            "",
+            &[
+                LINEAR,
+                &statement,
+                linear,
+                "{ deep!(let u = t, u.close()) }",
+            ],
+        ),
+        (
+            "statement_first_lost",
+            "E0201",
+            &[LINEAR, &statement, linear, "{ deep!(let u = t, 1u32) }"],
+        ),
+        (
+            "statements_in_brackets",
+            "",
+            &[
+                LINEAR,
+                &brackets,
+                linear,
+                "{ deep!([let u = t; let v = u;] v.close()) }",
+            ],
+        ),
+        (
+            "statements_in_brackets_lost",
+            "E0201",
+            &[
+                LINEAR,
+                &brackets,
+                linear,
+                "{ deep!([let u = t; let v = u;] v.peek()) }",
+            ],
+        ),
+        // The `t` of the statement is not in scope in the other argument.
+        (
+            "statement_in_a_block",
+            "",
+            &[LINEAR, &inner, linear, "{ deep!(let t = 1u32, t.close()) }"],
+        ),
+        (
+            "receiver",
+            "",
+            &[LINEAR, &method, linear, "{ deep!(t.close) }"],
+        ),
+        (
+            "arms",
+            "",
+            &[
+                LINEAR,
+                &arms,
+                "fn f(t: T, n: u32) -> u32 { deep!(n, 0 => t.close(), _ => t.close() + 1) }",
+            ],
+        ),
+        (
+            "arms_lost",
+            "E0201",
+            &[
+                LINEAR,
+                &arms,
+                "fn f(t: T, n: u32) -> u32 { deep!(n, 0 => t.close(), _ => 1) }",
+            ],
+        ),
+    ]);
+}
+
+/// The macro may bind the name of an argument for one of its uses. Each copy is walked where it is.
+#[test]
+fn another_copy_of_an_argument_may_mean_something_else() {
+    const CLOSE: &str =
+        "trait C { fn close(self) -> u32; } impl C for u32 { fn close(self) -> u32 { self } }\n";
+    let copies = deep("$n:ident, $e:expr", "let a = { let $n = 1u32; $e }; a + $e");
+    let functions = deep("$e:expr", "let a = { fn now() -> u32 { 1 } $e }; a + $e");
+    let each = deep(
+        "$a:ident, $b:ident, $e:expr",
+        "let x = { let $a = 1u32; $e }; let y = { let $b = 1u32; $e }; x + y",
+    );
+    let twice = deep("$e:expr", "$e + $e");
+    let linear = "fn f(t: T) -> u32 ";
+    assert_codes(&[
+        (
+            "outer_copy",
+            "",
+            &[LINEAR, CLOSE, &copies, linear, "{ deep!(t, t.close()) }"],
+        ),
+        (
+            "outer_copy_loses",
+            "E0201",
+            &[LINEAR, &copies, linear, "{ deep!(t, { let x = t; 1u32 }) }"],
+        ),
+        (
+            "function_of_one_copy",
+            "E0101",
+            &[NOW, &functions, "fn f() -> u32 with {} { deep!(now()) }"],
+        ),
+        // Each copy consumes one of the two.
+        (
+            "each_copy_names_another",
+            "",
+            &[
+                LINEAR,
+                CLOSE,
+                &each,
+                "fn f(a: T, b: T) -> u32 { deep!(a, b, a.close() + b.close()) }",
+            ],
+        ),
+        (
+            "both_copies_peek",
+            "E0201",
+            &[LINEAR, &twice, linear, "{ deep!(t.peek()) }"],
+        ),
+        (
+            "both_copies_pass",
+            "",
+            &[
+                STORE,
+                &twice,
+                "fn f() -> u32 with { Store } { deep!(put(1)) }",
+            ],
+        ),
+        (
+            "both_copies_tick",
+            "E0301",
+            &[
+                &twice,
+                "fn f() -> u32 with { Clock[1] } { deep!(({ let _ = std::time::Instant::now(); 1u32 })) }",
+            ],
+        ),
+    ]);
+}
+
+/// A move is written where the code of the call has it once. One that the code has twice is left as it
+/// is, and the other use is an error.
+#[test]
+fn a_destructuring_in_a_call_that_is_too_large_is_moved() {
+    let (once, both) = (
+        deep("$e:expr", "let a = $e; a"),
+        deep("$e:expr", "let a = $e; let b = $e; a + b"),
+    );
+    let call = "fn f(o: Option<T>) -> u32 { deep!(match o { Some(T { id }) => id, None => 0 }) }";
+    let moved = [LINEAR, &once, call];
+    let rust = emitted("emit_once_in_deep", &moved);
+    assert!(rust.contains("let __rsfx_held"), "{rust}");
+    assert_codes(&[
+        ("emit_once_in_deep", "", &moved),
+        ("emit_twice_in_deep", "E0206", &[LINEAR, &both, call]),
+    ]);
+}
+
+/// A variable that a statement of a macro binds is in scope behind the call.
+#[test]
+fn a_statement_of_an_argument_binds_for_the_code_behind_the_call() {
+    let statement = deep_statements("$s:stmt", "$s;");
+    let through = format!(
+        "macro_rules! bind {{ ($s:stmt) => {{ $s; }}; }}\n{}",
+        deep_statements("$s:stmt", "bind!($s);")
+    );
+    let closure = deep_statements("$n:ident", "let $n = || 1u32;");
+    let linear = "fn f(t: T) -> u32 ";
+    assert_codes(&[
+        (
+            "open",
+            "",
+            &[
+                LINEAR,
+                &statement,
+                linear,
+                "{ deep!(let u = t); u.close() }",
+            ],
+        ),
+        (
+            "open_through",
+            "",
+            &[LINEAR, &through, linear, "{ deep!(let u = t); u.close() }"],
+        ),
+        (
+            "open_name_of_a_function",
+            "",
+            &[NOW, &closure, "fn f() -> u32 with {} { deep!(now); now() }"],
+        ),
+        (
+            "open_lost",
+            "E0201",
+            &[LINEAR, &statement, linear, "{ deep!(let u = t); u.peek() }"],
+        ),
+    ]);
+}
+
+/// The rules of a macro that the code defines have names from the arguments. The macro is called
+/// behind the call that defines it.
+#[test]
+fn an_argument_in_the_rules_of_a_generated_macro_counts() {
+    let defines = deep_statements("$n:ident, $e:expr", "macro_rules! $n { () => { $e }; }");
+    let defines_deep = deep_statements(
+        "$n:ident, $e:expr",
+        &format!("macro_rules! $n {{ () => {{{{ $e{LONG} }}}}; }}"),
+    );
+    let value = deep("$e:expr", "let a = $e; a").replace("deep", "value");
+    assert_codes(&[
+        (
+            "defined_linear",
+            "",
+            &[
+                LINEAR,
+                &defines,
+                "fn f(t: T) -> u32 { deep!(g, t.close()); g!() }",
+            ],
+        ),
+        (
+            "defined_capability",
+            "",
+            &[
+                STORE,
+                &defines,
+                "fn f() -> u32 with { Store } { deep!(g, put(1)); g!() }",
+            ],
+        ),
+        // `g!` stays as well. Its `now` is the variable that is in scope where `g!` is defined.
+        (
+            "defined_variable",
+            "",
+            &[
+                NOW,
+                &defines_deep,
+                "fn f() -> u32 with {} { let now = 1u32; deep!(g, now + 1); g!() }",
+            ],
+        ),
+        (
+            "defined_variable_in_nested_calls",
+            "",
+            &[
+                NOW,
+                &defines_deep,
+                &value,
+                "fn f() -> u32 with {} { let now = 1u32; deep!(g, now + 1); ",
+                &"value!(".repeat(30),
+                "g!()",
+                &")".repeat(30),
+                " }",
+            ],
+        ),
+        (
+            "defined_function",
+            "E0101",
+            &[
+                NOW,
+                &defines_deep,
+                "fn f() -> u32 with {} { deep!(g, now() + 1); g!() }",
+            ],
+        ),
+    ]);
+}
+
+/// The rules of a macro of the body see what is in scope where it is defined, also if it is called in
+/// an argument.
+#[test]
+fn an_argument_may_call_a_macro_of_the_body() {
+    let value = deep("$e:expr", "let a = $e; a");
+    assert_codes(&[
+        (
+            "macro_of_the_body",
+            "",
+            &[
+                LINEAR,
+                &value,
+                "fn f(t: T) -> u32 { macro_rules! m { () => { t.close() }; } let t = 1u32; deep!(m!()) + t }",
+            ],
+        ),
+        (
+            "macro_of_the_body_leaves",
+            "",
+            &[
+                LINEAR,
+                &value,
+                "fn f(t: T, c: bool) -> u32 { 'a: loop { macro_rules! m { () => { if c { break 'a; } }; } deep!({ m!(); 1 }); } t.close() }",
+            ],
+        ),
+        (
+            "macro_of_the_body_leaves_lost",
+            "E0201",
+            &[
+                LINEAR,
+                &value,
+                "fn f(t: T, c: bool) -> u32 { 'a: loop { macro_rules! m { () => { if c { break 'a; } }; } deep!({ m!(); 1 }); } t.peek() }",
+            ],
+        ),
+    ]);
+}
+
+/// The code of a macro that is called in an argument counts like in the body.
+#[test]
+fn the_code_of_a_macro_in_an_argument_is_counted() {
+    let value = deep("$e:expr", "let a = $e; a");
+    let tick = |name: &str| {
+        format!(
+            "macro_rules! {name} {{ () => {{{{ let _ = std::time::Instant::now(); 1u32 }}}}; }}\n"
+        )
+    };
+    let (tick, tock) = (tick("tick"), tick("tock"));
+    let once = "fn f() -> u32 with { Clock[1] } ";
+    let twice = [
+        &tick,
+        &tock,
+        &value,
+        once,
+        "{ deep!({ tick!() + tock!() }) }",
+    ];
+    assert_codes(&[
+        (
+            "tick_once",
+            "",
+            &[&tick, &value, once, "{ deep!({ tick!() }) }"],
+        ),
+        ("tick_twice", "E0301", &twice),
+    ]);
+    let output = run("tick_twice", &twice, "check");
+    assert!(output.contains("but invokes `Clock` 2 time(s)"), "{output}");
+}
+
+/// What leaves a closure or a function of the rules does not leave the call, and what leaves the
+/// function drops what is held.
+#[test]
+fn code_that_leaves_a_call_that_is_too_large_is_seen() {
+    let body = "fn f(t: T, c: bool) -> u32 { if c { t.close() } else { deep!() } }";
+    let nested = format!(
+        "macro_rules! stop {{ () => {{ return 1 }}; }}\n{}",
+        deep("", "let g = || -> u32 { stop!() }; g()")
+    );
+    for (name, rules, expected) in [
+        (
+            "leaves_closure",
+            deep("", "let g = || -> u32 { return 1; }; g()"),
+            "E0201",
+        ),
+        (
+            "leaves_function",
+            deep("", "fn g() -> u32 { return 1; } g()"),
+            "E0201",
+        ),
+        ("leaves_closure_in_a_call", nested, "E0201"),
+        (
+            "leaves_the_call",
+            deep("", "if true { return 1; } 1"),
+            "E0201",
+        ),
+    ] {
+        assert_codes(&[(name, expected, &[LINEAR, &rules, body])]);
+    }
+}
+
+/// `with |..|` and `using` are no Rust. In the code of a macro they are read as in a written body.
+#[test]
+fn the_syntax_of_rsfx_may_be_in_an_argument() {
+    const EACH: &str = "fn each(mut go: impl FnMut(u32) -> u32) -> u32 with { Store } { go(1) }\n\
+        struct Mem; impl Store for Mem { fn save(&self, n: u32) -> u32 { n } }\n";
+    let fits = "macro_rules! deep { ($($t:tt)*) => { $($t)* }; }\n".to_string();
+    let store = "fn f() -> u32 with { Store } ";
+    for (kind, rules) in [
+        ("fits", fits),
+        ("expr", deep("$e:expr", "let a = $e; a")),
+        ("tokens", deep("$($t:tt)*", "let a = $($t)*; a")),
+    ] {
+        let name = |what: &str| format!("rsfx_{what}_{kind}");
+        let [closure, typed, using] = ["closure", "typed", "using"].map(name);
+        assert_codes(&[
+            (
+                &closure,
+                "",
+                &[
+                    STORE,
+                    EACH,
+                    &rules,
+                    store,
+                    "{ deep!(each(with |n| put(n))) }",
+                ],
+            ),
+            (
+                &typed,
+                "",
+                &[
+                    STORE,
+                    EACH,
+                    &rules,
+                    store,
+                    "{ deep!(each(with |n: u32| put(n))) }",
+                ],
+            ),
+            (
+                &using,
+                "",
+                &[
+                    STORE,
+                    EACH,
+                    &rules,
+                    "fn f() -> u32 { deep!({ using Store = Mem; put(1) }) }",
+                ],
+            ),
+        ]);
+    }
+    // The items beside it are known as well.
+    let declares = "macro_rules! declare { ($($t:tt)*) => { fn now() -> u32 { 1 } $($t)* }; }\n";
+    assert_codes(&[(
+        "rsfx_using_beside_an_item",
+        "",
+        &[
+            STORE,
+            MEM,
+            NOW,
+            declares,
+            "fn f() -> u32 { declare!(using Store = Mem;); now() + put(1) }",
+        ],
+    )]);
+    // `with` and `using` are also names.
+    const NAMES: &str = "fn with(n: u32) -> u32 { n }\nfn using(n: u32) -> u32 { n }\n";
+    let value = deep("$e:expr", "let a = $e; a");
+    for (name, body) in [
+        ("rsfx_functions", "with(1) + using(1)"),
+        (
+            "rsfx_variables",
+            "{ let with = 1u32; let mut using = with + 1; using = using + with; using }",
+        ),
+    ] {
+        for (kind, body) in [
+            ("written", body.to_string()),
+            ("id", format!("id!({body})")),
+            ("deep", format!("deep!({body})")),
+        ] {
+            let name = format!("{name}_{kind}");
+            let f = format!("fn f() -> u32 {{ {body} }}");
+            assert_codes(&[(&name, "", &[NAMES, ID, &value, &f])]);
+        }
+    }
+}
+
+/// What becomes of an argument is not known if the code passes it to an unknown macro in a form that
+/// is no expression.
+#[test]
+fn an_argument_that_no_code_reads_is_reported() {
+    let passes = deep("$($t:tt)*", "other::go!($($t)*); 1");
+    let two = deep("$a:expr, $b:expr", "other::go!($a $b); 1");
+    for (name, rules, function, codes, used) in [
+        (
+            "unknown_linear",
+            &passes,
+            "fn f(t: T) -> u32 { deep!(a => t.close()) }",
+            "E0107 E0201",
+            "`t`",
+        ),
+        (
+            "unknown_capability",
+            &passes,
+            "fn f() -> u32 with { Store } { deep!(a => put(1)) }",
+            "E0107",
+            "`put`",
+        ),
+        (
+            "unknown_two",
+            &two,
+            "fn f(t: T) -> u32 { deep!(t.close(), 1) }",
+            "E0107 E0201",
+            "`t`",
+        ),
+    ] {
+        let parts = [LINEAR, STORE, rules, function];
+        assert_codes(&[(name, codes, &parts)]);
+        let output = run(name, &parts, "check");
+        let message = format!("uses {used} inside `go!`, which rsfx cannot analyze");
+        assert!(output.contains(&message), "{name}: {output}");
+    }
+}
+
+/// Each of these was wrong as long as only the arguments of such a call were walked, one by one.
+#[test]
+fn the_code_of_a_call_that_is_too_large_is_walked_along_its_control_flow() {
+    const TICK: &str =
+        "fn tick() -> u32 with { Clock[1] } { let _ = std::time::Instant::now(); 1 }\n";
+    const CONN: &str = "#[effect]\ntrait Conn { #[transition(Off -> On)] fn on(&self); \
+                        #[transition(On -> Off)] fn off(&self); }\n";
+    let linear = "fn f(t: T) -> u32 ";
+    let (store, clock) = (
+        "fn f(n: u32) -> u32 with { Store } ",
+        "fn f(c: bool) -> u32 with { Clock[1] } ",
+    );
+    let (open, value) = (
+        deep_statements("$s:stmt", "$s;"),
+        deep("$e:expr", "let a = $e; a").replace("deep", "value"),
+    );
+    let blocks = deep(
+        "if $c:ident $a:block else $b:block",
+        "let x = if $c $a else $b; x",
+    );
+    let branches = deep(
+        "$c:expr, $a:expr, $b:expr, $d:expr",
+        "if $c { $a; $b; } else { $b; $d; } 1u32",
+    );
+    let statement = deep("$s:stmt, $e:expr", "{ $s; } let a = $e; a");
+    let closure = deep(
+        "|$n:ident| $b:expr, $e:expr",
+        "let g = |$n: u32| $b; let a = g(1); a + $e",
+    );
+    let block = deep(
+        "$n:ident, $e:expr",
+        "let a = { let $n = 1u32; $n + 1 }; a + $e",
+    );
+    let (twice, both) = (
+        deep("$e:expr", "$e; $e; 1u32"),
+        deep("$e:expr", "let _a = $e; let _b = $e; 1u32"),
+    );
+    let reversed = deep("$a:expr, $b:expr", "$b; $a; 1u32");
+    let pops = deep(
+        "while ($($c:tt)*) $e:block",
+        "let mut a = 0u32; while $($c)* { a += $e; } a",
+    );
+    let repeats = deep("loop $b:block", "let mut a = 0u32; a += 1; loop $b; a");
+    let using = deep("$e:expr", "let x = { using Store = Mem; $e }; x");
+    let awaits = deep("$e:expr", "let a = $e.await; a");
+    let mixed = deep(
+        "$n:ident, $e:expr",
+        "let y = $e; let x = { let $n = |n: u32| n; $e }; x + y",
+    );
+    assert_codes(&[
+        // What a call binds as a statement is another variable than that of the next call.
+        (
+            "flow_open_twice",
+            "",
+            &[
+                LINEAR,
+                &open,
+                linear,
+                "{ deep!(let u = t); deep!(let u = u.close()); u }",
+            ],
+        ),
+        (
+            "flow_open_in_a_call",
+            "",
+            &[
+                LINEAR,
+                &open,
+                &value,
+                linear,
+                "{ value!({ deep!(let u = t); value!(u.close()) }) }",
+            ],
+        ),
+        (
+            "flow_open_twice_in_a_call",
+            "",
+            &[
+                LINEAR,
+                &open,
+                &value,
+                linear,
+                "{ value!({ deep!(let u = t); deep!(let v = u); v.close() }) }",
+            ],
+        ),
+        // A name that the macro binds somewhere else.
+        (
+            "flow_variable_of_a_block",
+            "E0101",
+            &[
+                NOW,
+                &statement,
+                "fn f() -> u32 with {} { deep!(let now = || 1u32, now()) }",
+            ],
+        ),
+        (
+            "flow_function_of_the_body",
+            "",
+            &[
+                NOW,
+                &value,
+                "fn f() -> u32 with {} { fn now() -> u32 { 1 } value!(now()) }",
+            ],
+        ),
+        (
+            "flow_closure_param",
+            "",
+            &[STORE, &closure, store, "{ deep!(|put| put + 1, put(n)) }"],
+        ),
+        (
+            "flow_ident_in_a_block",
+            "",
+            &[STORE, &block, store, "{ deep!(put, put(n)) }"],
+        ),
+        // Arguments on different paths.
+        (
+            "flow_branches",
+            "",
+            &[
+                STORE,
+                &branches,
+                store,
+                "{ deep!(n > 1, put(1), put(2), put(3)) }",
+            ],
+        ),
+        (
+            "flow_one_branch_returns",
+            "E0201",
+            &[
+                LINEAR,
+                &branches,
+                "fn f(n: u32, t: T) -> u32 { let k = deep!(n > 1, n + 1, n + 2, { return 1 }); k + t.close() }",
+            ],
+        ),
+        (
+            "flow_branches_tick",
+            "",
+            &[
+                TICK,
+                &blocks,
+                clock,
+                "{ deep!(if c { tick() } else { tick() }) }",
+            ],
+        ),
+        (
+            "flow_one_branch_consumes",
+            "E0201",
+            &[
+                LINEAR,
+                &blocks,
+                "fn f(c: bool, t: T) -> u32 { deep!(if c { t.close() } else { 1 }) }",
+            ],
+        ),
+        (
+            "flow_pops_all",
+            "",
+            &[
+                LINEAR,
+                &pops,
+                "fn f(mut v: Vec<T>) -> u32 { deep!(while (let Some(u) = v.pop()) { u.close() }) }",
+            ],
+        ),
+        (
+            "flow_break_of_the_rules",
+            "",
+            &[
+                LINEAR,
+                &repeats,
+                "fn f(t: T) -> u32 { let mut k = 0u32; while k < 3 { k += deep!(loop { break; }); } k + t.close() }",
+            ],
+        ),
+        // As often as the code runs, and in its order.
+        (
+            "flow_twice",
+            "E0301",
+            &[TICK, &twice, clock, "{ deep!(tick()) }"],
+        ),
+        (
+            "flow_twice_bound",
+            "E0301",
+            &[TICK, &both, clock, "{ deep!(tick()) }"],
+        ),
+        (
+            "flow_state_twice",
+            "E0302",
+            &[
+                CONN,
+                &twice,
+                "fn f() -> u32 with { Conn(Off -> Off) } { deep!(Conn::on()); Conn::off(); 1 }",
+            ],
+        ),
+        (
+            "flow_state_in_the_order_of_the_code",
+            "",
+            &[
+                CONN,
+                &reversed,
+                "fn f() -> u32 with { Conn(Off -> Off) } { deep!(Conn::off(), Conn::on()) }",
+            ],
+        ),
+        (
+            "flow_await",
+            "E0203",
+            &[
+                LINEAR,
+                "async fn wait() -> u32 { 1 }\n",
+                &awaits,
+                "async fn f(t: T) -> u32 with { Async } { let n = deep!(wait()); t.close() + n }",
+            ],
+        ),
+        // The capability is missing for the code of the macro, or for one copy of the argument only.
+        (
+            "flow_using_of_the_rules",
+            "E0107",
+            &[STORE, MEM, &using, "fn f() -> u32 { deep!(put(1)) }"],
+        ),
+        (
+            "flow_one_copy_passes",
+            "E0107",
+            &[STORE, &mixed, store, "{ deep!(put, put(n)) }"],
+        ),
+    ]);
+}
+
+/// The value of a call is where its code has it, and a macro may generate members.
+#[test]
+fn the_code_of_a_call_that_is_too_large_stands_in_the_place_of_the_call() {
+    let (open, close) = ("(".repeat(70), ")".repeat(70));
+    let place = format!("macro_rules! deep {{ ($e:expr) => {{ {open}$e{close} }}; }}\n");
+    let member =
+        format!("macro_rules! deep {{ ($e:expr) => {{ fn g(&self) -> u32 {{ $e{LONG} }} }}; }}\n");
+    let members = "{ struct S; impl S { deep!(now()); } S.g() }";
+    assert_codes(&[
+        (
+            "place_borrowed",
+            "",
+            &[
+                LINEAR,
+                &place,
+                "fn f(t: T) -> u32 { let n = deep!(t).peek(); n + t.close() }",
+            ],
+        ),
+        (
+            "place_borrowed_lost",
+            "E0201",
+            &[LINEAR, &place, "fn f(t: T) -> u32 { deep!(t).peek() }"],
+        ),
+        (
+            "member_missing",
+            "E0101",
+            &[NOW, &member, "fn f() -> u32 with {} ", members],
+        ),
+        (
+            "member",
+            "",
+            &[NOW, &member, "fn f() -> u32 with { Clock } ", members],
+        ),
+    ]);
+}
+
+/// The argument `innermost` in `levels` calls of a macro whose code is too deep for the text.
+fn nested(levels: usize, innermost: &str) -> String {
+    let (open, close) = ("deep!(".repeat(levels), ")".repeat(levels));
+    format!("{{ {open}{innermost}{close} }}")
+}
+
+/// Calls inside one another are walked up to a depth. Beyond it, the arguments pass their
+/// capabilities and count as they are written, and a linear value that they name counts as used.
+#[test]
+fn calls_that_are_nested_too_deeply_count_as_they_are_written() {
+    const TICK: &str =
+        "fn tick() -> u32 with { Clock[1] } { let _ = std::time::Instant::now(); 1 }\n";
+    const CONN: &str = "#[effect]\ntrait Conn { #[transition(Off -> On)] fn on(&self) -> u32; }\n";
+    let value = deep("$e:expr", "let a = $e; a");
+    let branch = "fn f(t: T, c: bool) -> u32 { if c { t.close() } else ";
+    let last = "macro_rules! last { ($e:expr) => {{ put(1) + $e }}; }\n";
+    let linear = "fn f(t: T) -> u32 ";
+    let store = "fn f() -> u32 with { Store } ";
+    for (name, expected, parts) in [
+        (
+            "nested_capability",
+            "",
+            [STORE, store, &nested(30, "put(1)")],
+        ),
+        (
+            "nested_capability_missing",
+            "E0101",
+            [STORE, "fn f() -> u32 with {} ", &nested(30, "put(1)")],
+        ),
+        (
+            "nested_grade",
+            "",
+            [
+                TICK,
+                "fn f() -> u32 with { Clock[1] } ",
+                &nested(30, "tick()"),
+            ],
+        ),
+        (
+            "nested_state",
+            "",
+            [
+                CONN,
+                "fn f() -> u32 with { Conn(Off -> On) } ",
+                &nested(30, "Conn::on()"),
+            ],
+        ),
+        (
+            "nested_linear",
+            "",
+            [LINEAR, linear, &nested(30, "t.close()")],
+        ),
+        // Known up to the depth only: the value is lost.
+        (
+            "nested_linear_lost",
+            "E0201",
+            [LINEAR, linear, &nested(2, "t.peek()")],
+        ),
+        (
+            "nested_linear_unknown",
+            "",
+            [LINEAR, linear, &nested(30, "t.peek()")],
+        ),
+        (
+            "nested_linear_not_named",
+            "E0201",
+            [LINEAR, linear, &nested(30, "1")],
+        ),
+        (
+            "nested_linear_lost_inside",
+            "",
+            [
+                &[LINEAR, TICK].concat(),
+                "fn f() -> u32 with { Clock[1] } ",
+                &nested(30, "{ let u = T { id: 1 }; u.peek() + tick() }"),
+            ],
+        ),
+        // The code may leave the function, or it does not.
+        (
+            "nested_return",
+            "",
+            [
+                LINEAR,
+                branch,
+                &format!("{} }}", nested(30, "{ if c { return 2; } 1 }")),
+            ],
+        ),
+        (
+            "nested_without_return",
+            "E0201",
+            [
+                LINEAR,
+                branch,
+                &format!(
+                    "{} }}",
+                    nested(30, "{ let g = || -> u32 { return 2; }; g() }")
+                ),
+            ],
+        ),
+        (
+            "nested_function_returns",
+            "E0201",
+            [
+                LINEAR,
+                branch,
+                &format!("{} }}", nested(30, "{ fn g() -> u32 { return 2; } g() }")),
+            ],
+        ),
+        (
+            "nested_using",
+            "",
+            [
+                &[STORE, MEM].concat(),
+                "fn f() -> u32 ",
+                &nested(30, "{ using Store = Mem; put(1) }"),
+            ],
+        ),
+        (
+            "nested_call_of_the_rules",
+            "E0107",
+            [&[STORE, last].concat(), store, &nested(30, "last!(1)")],
+        ),
+    ] {
+        let [declared, head, body] = parts;
+        let parts = [declared, &value, head, body];
+        let output = run(name, &parts, "check");
+        assert_eq!(codes(&output), expected, "{name}: {output}");
+    }
+}
+
+/// The code of each level has that of the next one twice. The walk of a call ends at a limit, and the
+/// next call in the body has one of its own.
+#[test]
+fn calls_that_double_their_code_are_walked_in_time() {
+    let twice = deep("$e:expr", "$e; $e; 1u32");
+    let body = nested(25, "put(1)");
+    let parts = [STORE, &twice, "fn f() -> u32 with { Store } ", &body];
+    let start = std::time::Instant::now();
+    let rust = emitted("doubled_code", &parts);
+    assert!(rust.contains("put(1, &*__eff_Store)"), "{rust}");
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+
+    let known = nested(11, "1");
+    let body = format!("{{ {known}; {known}; deep!(deep!(t.peek())) }}");
+    let parts = [LINEAR, &twice, "fn f(t: T) -> u32 ", &body];
+    let output = run("doubled_code_of_two_calls", &parts, "emit-rust");
+    assert!(output.contains("linear value `t: T`"), "{output}");
+}
+
+/// A name in a type is no use of a capability.
+#[test]
+fn a_type_in_a_call_that_is_too_large_needs_no_capability() {
+    let typed = deep("", "fn inner(s: &dyn Store) -> u32 { 1 } 1");
+    assert_codes(&[(
+        "effect_in_a_type",
+        "",
+        &[STORE, &typed, "fn f() -> u32 with {} { deep!() }"],
     )]);
 }
 

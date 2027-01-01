@@ -13,6 +13,9 @@
 //!                                                     the rules ----------> name_tokens
 //! ```
 //!
+//! [`read`] reads a whole text. The walk of effects ([`flow`](crate::domain::flow)) reads one call at
+//! a time, from the place that it has come to ([`Here`]).
+//!
 //! What a name refers to is looked up by its position in the types of the text
 //! ([`BodyTypes::names`]), and if it is no variable, in the scopes around it ([`Scopes::resolve`]).
 //!
@@ -32,7 +35,7 @@
 //! argument, an element of a tuple or an array, the value of a variable, or that of a block. One of
 //! several segments always may ([`Name::Path`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use proc_macro2::TokenStream;
@@ -43,15 +46,14 @@ use crate::domain::call_code::{CallCode, CodeOf, OwnText, code_of_call};
 use crate::domain::expanded_body::{CodeOfFn, Location, Root};
 use crate::domain::generated_items::bang_of;
 use crate::domain::macro_args::{Matches, macro_args, matches_args, std_macro, takes_pattern};
-use crate::domain::macro_code::{Brace, Environment, Members};
 use crate::domain::macros::{
     BodyCall, CodeOfCall, Definition, MacroId, MacroKind, is_certainly_of,
 };
+use crate::domain::members::{Brace, Environment, Members};
 use crate::domain::name_tokens::{read_rules, read_tokens};
 use crate::domain::scopes::{Construction, Namespace, Resolved, Scopes};
 use crate::domain::symbols::{Ty, names_of, thread_locals};
 use crate::domain::types::{Around, AroundMacro, AroundMacros, BodyTypes, Passed, macros_of_text};
-use crate::domain::used_args::start_of_path;
 
 /// A name that refers to no variable. The same one may be found again at the same
 /// [place](Location::place).
@@ -131,29 +133,33 @@ pub(crate) struct CallAt {
     pub(crate) how: Use,
 }
 
+impl CallAt {
+    fn of(mac: &syn::Macro, how: Use) -> Self {
+        let first = start_of_path(None, &mac.path);
+        Self {
+            path: names_of(&mac.path),
+            first,
+            last: end_of_path(&mac.path).unwrap_or(first),
+            bang: bang_of(mac),
+            args: mac.tokens.clone(),
+            how,
+        }
+    }
+}
+
 /// A call whose code is known, but is not in the text with the call.
 pub(crate) struct CallHere {
     /// The position of its `!`.
     pub(crate) bang: usize,
-    pub(crate) args: TokenStream,
     pub(crate) how: Use,
     /// What is around it, as far as it is known without the types.
     pub(crate) around: Around,
 }
 
-/// How the calls that stay in the text of a call, and the pieces in it, are used.
-#[derive(Default)]
-pub(crate) struct UsesInText {
-    /// In the order of the text.
-    pub(crate) calls: Vec<CallHere>,
-    /// By the number of the piece.
-    pub(crate) pieces: BTreeMap<usize, Use>,
-}
-
 /// What a [`Reader`] is used for.
 enum Sink<'r> {
     Names(&'r mut Found<'r>),
-    Uses(&'r mut UsesInText),
+    Calls(&'r mut Vec<CallHere>),
 }
 
 /// Reads a text, with the code of the calls that stay in it. `types` are those of the text, and
@@ -169,19 +175,84 @@ pub(crate) fn read(
     reader.root(Use::Value);
 }
 
-/// How the calls and the pieces in the text of a call are used, whose value is used as `how` tells.
-pub(crate) fn uses_of_calls(
+/// A place in a text, for the code of one call there that is read by itself.
+pub(crate) struct Here<'h, 'a> {
+    pub(crate) environment: Environment<'a>,
+    /// The text, and the one of the body around it, which may be the same.
+    pub(crate) text: &'h Rc<CodeOfFn>,
+    pub(crate) types: &'h Rc<BodyTypes>,
+    pub(crate) body: (&'h Rc<CodeOfFn>, &'h Rc<BodyTypes>),
+    pub(crate) scopes: &'h Scopes<'a>,
+    pub(crate) owner: Option<&'h Ty>,
+    pub(crate) bounds: &'h HashMap<String, Ty>,
+    /// What the text declares, and what its `{`s mean for names.
+    pub(crate) members: &'h Members,
+    pub(crate) braces: &'h Rc<HashMap<usize, Brace>>,
+    /// The macros that the texts of the calls before define.
+    pub(crate) defined: &'h AroundMacros,
+}
+
+impl<'a> Here<'_, 'a> {
+    fn reader<'r>(&self, found: &'r mut Found<'r>) -> Reader<'r, 'a> {
+        Reader {
+            environment: self.environment,
+            sink: Sink::Names(found),
+            text: Rc::clone(self.text),
+            types: Rc::clone(self.types),
+            given: Rc::clone(self.text),
+            root: (Rc::clone(self.body.0), Rc::clone(self.body.1)),
+            scopes: self.scopes.clone(),
+            owner: self.owner.cloned(),
+            bounds: self.bounds.clone(),
+            members: self.members.clone(),
+            braces: Rc::clone(self.braces),
+            is_use_known: true,
+            args_of: Vec::new(),
+            defined: self.defined.clone(),
+        }
+    }
+
+    /// Reads the code that a call leads to, without its arguments.
+    pub(crate) fn read_call<'r>(
+        &self,
+        mac: &syn::Macro,
+        code: &CallCode,
+        found: &'r mut Found<'r>,
+    ) {
+        self.reader(found).read_code(code, bang_of(mac));
+    }
+
+    /// Reads these texts of a call that stays.
+    pub(crate) fn read_texts<'r, 't>(
+        &self,
+        texts: impl Iterator<Item = &'t OwnText>,
+        found: &'r mut Found<'r>,
+    ) {
+        let mut reader = self.reader(found);
+        texts.for_each(|own| reader.code_text(own));
+    }
+
+    /// Reads the arguments of a call as they are written.
+    pub(crate) fn read_args<'r>(&self, mac: &syn::Macro, found: &'r mut Found<'r>) {
+        self.reader(found)
+            .args_as_written(mac, &CallAt::of(mac, Use::Value));
+    }
+}
+
+/// The calls that stay in the text of a call, whose value is used as `how` tells, in the order of the
+/// text.
+pub(crate) fn calls_that_stay(
     text: &Rc<CodeOfFn>,
     types: &Rc<BodyTypes>,
     around: &Around,
     how: Use,
     environment: Environment<'_>,
-) -> UsesInText {
-    let mut uses = UsesInText::default();
+) -> Vec<CallHere> {
+    let mut calls = Vec::new();
     let types = Rc::clone(types);
-    let sink = Sink::Uses(&mut uses);
+    let sink = Sink::Calls(&mut calls);
     Reader::new(text, types, around, environment, sink).root(how);
-    uses
+    calls
 }
 
 /// Walks the syntax tree of a text, and the texts of the calls that stay in it.
@@ -191,7 +262,9 @@ pub(crate) struct Reader<'r, 'a> {
     /// The text that is read, and its types.
     pub(crate) text: Rc<CodeOfFn>,
     types: Rc<BodyTypes>,
-    /// The body, the contract or the declaration that was given.
+    /// The text that was given.
+    given: Rc<CodeOfFn>,
+    /// The body, the contract or the declaration around it, or itself.
     root: (Rc<CodeOfFn>, Rc<BodyTypes>),
     /// What is around the current place.
     pub(crate) scopes: Scopes<'a>,
@@ -233,6 +306,7 @@ impl<'r, 'a> Reader<'r, 'a> {
             sink,
             text: Rc::clone(text),
             types: Rc::clone(&types),
+            given: Rc::clone(text),
             root: (Rc::clone(text), types),
             scopes,
             owner: around.owner.clone(),
@@ -391,6 +465,13 @@ impl<'r, 'a> Reader<'r, 'a> {
         }
     }
 
+    /// Reads a text of a call, whose macros are in scope behind it.
+    fn code_text(&mut self, own: &OwnText) {
+        self.defined
+            .extend(macros_of_text(own.code.code(), &own.types));
+        self.own_text(own);
+    }
+
     /// Reads a text of a call in the current one.
     fn own_text(&mut self, own: &OwnText) {
         let Environment {
@@ -463,15 +544,6 @@ impl<'r, 'a> Reader<'r, 'a> {
         }
     }
 
-    /// Records how the pieces whose code starts at this position are used.
-    fn start_pieces(&mut self, at: usize, how: Use) {
-        let how = self.here(how);
-        if let Sink::Uses(uses) = &mut self.sink {
-            let pieces = self.text.code().map.code_at(at).iter();
-            uses.pieces.extend(pieces.map(|piece| (piece.number, how)));
-        }
-    }
-
     /// Reads the code that a call leads to, without its arguments. Returns whether these count as
     /// they are written.
     pub(crate) fn code_of(&mut self, call: &CallAt) -> bool {
@@ -480,7 +552,6 @@ impl<'r, 'a> Reader<'r, 'a> {
         let own = code.calls().at(call.bang);
         let here = |this: &Self| CallHere {
             bang: call.bang,
-            args: call.args.clone(),
             how: this.here(call.how),
             around: Around {
                 variables: Passed::new(),
@@ -490,64 +561,63 @@ impl<'r, 'a> Reader<'r, 'a> {
                 params: Vec::new(),
             },
         };
-        // Its code is in one of the texts that `code_of_call` returned for the call in the body.
-        if code.is_of_call()
+        // Its code is in one of the texts that `code_of_call` returned for the call in the text that
+        // was given. If only the uses are read, that text is made later.
+        let is_elsewhere = match self.sink {
+            Sink::Names(_) => !Rc::ptr_eq(&text, &self.given),
+            Sink::Calls(_) => true,
+        };
+        if is_elsewhere
             && let Some(own) = own
             && let CodeOfCall::Expanded { .. } = own.code
         {
             let call = here(&*self);
-            if let Sink::Uses(uses) = &mut self.sink {
-                uses.calls.push(call);
+            if let Sink::Calls(calls) = &mut self.sink {
+                calls.push(call);
             }
             return !is_certainly_of(own.is_known, own.is_certain);
         }
         let here = here(&*self);
-        let call_code =
-            match code_of_call(&text, &self.types, here, &self.defined, self.environment) {
-                CodeOf::NotCode => return false,
-                CodeOf::NotDefined => {
-                    let location = self.location(call.first, call.last);
-                    self.report_macro(&call.path, location);
-                    return true;
-                }
-                CodeOf::Call(code) => code,
-            };
-        let (texts, rules, counts_args) = match &call_code {
-            CallCode::Texts(texts) => (texts.as_slice(), None, false),
-            CallCode::TextsAndArgs(texts) => (texts.as_slice(), None, true),
-            CallCode::RulesAndArgs(rules) => (<&[OwnText]>::default(), Some(rules), true),
-            CallCode::All(texts, rules) => (texts.as_slice(), Some(rules), true),
+        let call_code = match code_of_call(
+            &text,
+            &self.types,
+            &self.root.1,
+            here,
+            &self.defined,
+            self.environment,
+        ) {
+            CodeOf::NotCode => return false,
+            CodeOf::NotDefined => {
+                let location = self.location(call.first, call.last);
+                self.report_macro(&call.path, location);
+                return true;
+            }
+            CodeOf::Call(code) => code,
         };
-        for own in texts {
-            self.defined
-                .extend(macros_of_text(own.code.code(), &own.types));
-            self.own_text(own);
-        }
-        if let Some(rules) = rules
+        self.read_code(&call_code, call.bang);
+        call_code.counts_args()
+    }
+
+    fn read_code(&mut self, code: &CallCode, bang: usize) {
+        code.texts().iter().for_each(|own| self.code_text(own));
+        if let Some(rules) = code.rules()
             && let Sink::Names(_) = self.sink
         {
-            read_rules(self, rules, call.bang);
+            read_rules(self, rules, bang);
         }
-        counts_args
     }
 
     fn macro_call(&mut self, mac: &syn::Macro, how: Use) {
-        let first = start_of_path(None, &mac.path);
-        let bang = bang_of(mac);
-        let call = CallAt {
-            path: names_of(&mac.path),
-            first,
-            last: end_of_path(&mac.path).unwrap_or(first),
-            bang,
-            args: mac.tokens.clone(),
-            how,
-        };
-        if !self.code_of(&call) {
-            return;
+        let call = CallAt::of(mac, how);
+        if self.code_of(&call) {
+            self.args_as_written(mac, &call);
         }
+    }
+
+    fn args_as_written(&mut self, mac: &syn::Macro, call: &CallAt) {
         let is_use_known = self.is_use_known;
-        self.args_of.push(bang);
-        self.args(mac, &call);
+        self.args_of.push(call.bang);
+        self.args(mac, call);
         self.args_of.pop();
         self.is_use_known = is_use_known;
     }
@@ -642,8 +712,6 @@ impl<'r, 'a> Reader<'r, 'a> {
     fn operand(&mut self, expr: &Expr, may_call: bool) {
         match expr {
             Expr::Paren(inner) => {
-                let start = inner.paren_token.span.open().byte_range().start;
-                self.start_pieces(start, Use::Compared);
                 self.operand(&inner.expr, may_call);
             }
             Expr::Group(inner) => self.operand(&inner.expr, may_call),
@@ -680,10 +748,6 @@ impl<'r, 'a> Reader<'r, 'a> {
 
     fn statements(&mut self, stmts: &[Stmt]) {
         for stmt in stmts {
-            if let Sink::Uses(_) = self.sink {
-                let start = syn::spanned::Spanned::span(stmt).byte_range().start;
-                self.start_pieces(start, Use::Value);
-            }
             match stmt {
                 Stmt::Local(local) => {
                     self.visit_pat(&local.pat);
@@ -702,6 +766,13 @@ impl<'r, 'a> Reader<'r, 'a> {
             }
         }
     }
+}
+
+/// The position of the first token of a path in an expression: of the `<` in `<T>::new`.
+pub(crate) fn start_of_path(qself: Option<&syn::QSelf>, path: &syn::Path) -> usize {
+    let first = path.segments.first().map(|first| first.ident.span());
+    let start = qself.map(|of| of.lt_token.span).or(first);
+    start.map_or(0, |start| start.byte_range().start)
 }
 
 /// The position of the last token of a path.
@@ -822,8 +893,6 @@ impl<'ast> Visit<'ast> for Reader<'_, '_> {
     }
 
     fn visit_expr_paren(&mut self, expr: &'ast syn::ExprParen) {
-        let start = expr.paren_token.span.open().byte_range().start;
-        self.start_pieces(start, Use::Value);
         self.value(&expr.expr);
     }
 
