@@ -2243,6 +2243,15 @@ fn the_clone_of_a_reference_to_a_type_without_clone_is_a_reference() {
                 "x: &Option<Token>",
                 "match x.as_ref().map(|t| t.clone()) { Some(t) => t.id, None => 0 }",
             ),
+            (
+                "x: Option<&Token>",
+                "let again = x.clone(); again.map_or(0, |t| t.id)",
+            ),
+            ("x: Option<&Token>", "let again = x.clone(); 1"),
+            (
+                "x: Result<&Token, u32>",
+                "match x.clone() { Ok(t) => t.id, Err(e) => e }",
+            ),
         ],
     );
 }
