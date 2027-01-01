@@ -1699,3 +1699,591 @@ fn a_glob_in_a_function_does_not_call_through_a_private_use() {
         assert_eq!(output, "OK\n", "{program}");
     }
 }
+
+const PARTS_PRELUDE: &str = r#"#![allow(unused, clippy::all)]
+#[linear]
+struct Token {
+    id: u32,
+}
+
+struct Fixed(Token);
+struct Wrap<T> {
+    inner: T,
+}
+struct Pair {
+    a: Token,
+    b: Token,
+}
+struct Holder {
+    slot: Option<Token>,
+    n: u32,
+}
+struct Bag {
+    items: Vec<Token>,
+}
+#[linear]
+struct Sealed {
+    t: Token,
+}
+struct Closed {
+    t: Token,
+}
+impl Drop for Closed {
+    fn drop(&mut self) {}
+}
+type Alias = Token;
+struct Aliased {
+    a: Token,
+    b: Alias,
+}
+
+fn make() -> Token with {} {
+    Token { id: 1 }
+}
+fn maybe() -> Option<Token> with {} {
+    Some(Token { id: 1 })
+}
+fn read() -> Result<Token, u32> with {} {
+    Ok(Token { id: 1 })
+}
+fn both() -> Result<Token, Token> with {} {
+    Ok(Token { id: 1 })
+}
+fn spend(token: Token) -> u32 with {} {
+    let Token { id } = token;
+    id
+}
+fn spend_opt(o: Option<Token>) -> u32 with {} {
+    match o {
+        Some(t) => spend(t),
+        None => 0,
+    }
+}
+fn fill(o: &mut Option<Token>) with {} {
+    *o = maybe();
+}
+impl Token {
+    fn bump(&mut self) with {} {
+        self.id += 1;
+    }
+}
+impl Holder {
+    fn reset(&mut self) with {} {
+        self.slot = maybe();
+    }
+}
+fn holder() -> Holder with {} {
+    Holder { slot: maybe(), n: 1 }
+}
+fn pair() -> Pair with {} {
+    Pair { a: make(), b: make() }
+}
+"#;
+
+/// Checks one program with a function `f{n} -> u32` for each `(parameters, body)`, and returns
+/// the output and the numbers of the functions that it rejects.
+fn check_functions(name: &str, functions: &[(&str, &str)]) -> (String, Vec<usize>) {
+    let mut program = PARTS_PRELUDE.to_string();
+    for (at, (params, body)) in functions.iter().enumerate() {
+        program += &format!("fn f{at}({params}) -> u32 with {{}} {{\n    {body}\n}}\n");
+    }
+    program += "fn main() {}\n";
+    let output = run_rsfx("check", name, &program);
+    let rejected = (0..functions.len())
+        .filter(|at| output.contains(&format!("in function `f{at}`")))
+        .collect();
+    (output, rejected)
+}
+
+fn all_accepted(name: &str, functions: &[(&str, &str)]) {
+    let (output, _) = check_functions(name, functions);
+    assert_eq!(output, "OK\n");
+}
+
+fn all_dropped(name: &str, functions: &[(&str, &str)]) {
+    let (output, rejected) = check_functions(name, functions);
+    assert_eq!(
+        rejected,
+        (0..functions.len()).collect::<Vec<_>>(),
+        "{output}"
+    );
+    let errors = output.lines().filter(|line| line.starts_with("error["));
+    for line in errors {
+        assert!(line.starts_with("error[E0201]"), "{output}");
+    }
+}
+
+#[test]
+fn a_linear_value_moved_out_of_a_field_is_consumed() {
+    all_accepted(
+        "moved-out",
+        &[
+            ("", "let held = Fixed(make()); spend(held.0)"),
+            ("", "let held = Wrap { inner: make() }; spend(held.inner)"),
+            ("", "let held = (make(), 1); spend(held.0)"),
+            (
+                "",
+                "let held = Wrap { inner: make() }; let t = held.inner; spend(t)",
+            ),
+            ("", "let held = pair(); spend(held.a) + spend(held.b)"),
+            (
+                "",
+                "let held = (pair(), true); spend(held.0.a) + spend(held.0.b)",
+            ),
+            (
+                "c: bool",
+                "let held = Fixed(make()); if c { spend(held.0) } else { let t = held.0; spend(t) }",
+            ),
+            ("w: Box<Fixed>", "spend(w.0)"),
+            (
+                "",
+                "let held = holder(); let n = held.n; n + spend_opt(held.slot)",
+            ),
+            ("", "let mut h = holder(); spend_opt(h.slot.take())"),
+            (
+                "",
+                "let mut h = holder(); spend_opt(std::mem::take(&mut h.slot))",
+            ),
+            (
+                "",
+                "let b = Bag { items: vec![make()] }; b.items.into_iter().map(spend).sum()",
+            ),
+            (
+                "",
+                "let held = pair(); let again = Pair { a: make(), ..held }; \
+                 spend(held.a) + spend(again.a) + spend(again.b)",
+            ),
+            (
+                "",
+                "let held = Wrap { inner: Fixed(make()) }; spend(held.inner.0)",
+            ),
+            (
+                "",
+                "let mut held = Fixed(make()); let n = spend(held.0); held.0 = make(); n + spend(held.0)",
+            ),
+            (
+                "",
+                "let mut h = holder(); let n = spend_opt(h.slot); h.slot = None; n",
+            ),
+            (
+                "c: bool",
+                "let mut held = Fixed(make()); while c { spend(held.0); held.0 = make(); } spend(held.0)",
+            ),
+            (
+                "",
+                "let held = Fixed(make()); let c = move || spend(held.0); c()",
+            ),
+            (
+                "",
+                "let mut h = holder(); while let Some(t) = h.slot.take() { spend(t); } 0",
+            ),
+            // A `&mut` borrow may change the value, but is taken not to replace it.
+            (
+                "",
+                "let mut held = Fixed(make()); held.0.bump(); spend(held.0)",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_linear_value_left_in_a_field_is_dropped() {
+    all_dropped(
+        "left-in-a-field",
+        &[
+            (
+                "c: bool",
+                "let held = Fixed(make()); if c { spend(held.0); } 0",
+            ),
+            ("", "let held = pair(); spend(held.a)"),
+            ("", "let held = (make(), make()); spend(held.1)"),
+            (
+                "c: bool",
+                "let held = pair(); if c { spend(held.a) } else { spend(held.b) }",
+            ),
+            ("", "let held = Fixed(make()); let r = &held.0; r.id"),
+            ("", "let held = holder(); held.n"),
+            (
+                "",
+                "let held = Fixed(make()); match held.0 { ref t => t.id }",
+            ),
+            (
+                "",
+                "let held = (Fixed(make()), 1); match held.0 { Fixed(ref t) => t.id }",
+            ),
+            (
+                "",
+                "let mut held = Fixed(make()); let n = spend(held.0); held.0 = make(); n",
+            ),
+            (
+                "",
+                "let mut held = Fixed(make()); held.0 = make(); spend(held.0)",
+            ),
+            (
+                "c: bool",
+                "let mut held = Fixed(make()); if c { held.0 = make(); } spend(held.0)",
+            ),
+            (
+                "c: bool",
+                "let mut held = Fixed(make()); if c { spend(held.0); } held.0 = make(); spend(held.0)",
+            ),
+            (
+                "c: bool",
+                "let mut held = Fixed(make()); while c { held.0 = make(); } spend(held.0)",
+            ),
+            ("", "let held = Sealed { t: make() }; spend(held.t)"),
+            ("", "let held = Closed { t: make() }; let r = &held.t; r.id"),
+            (
+                "",
+                "let held = Aliased { a: make(), b: make() }; spend(held.a)",
+            ),
+            (
+                "",
+                "let held = pair(); let again = Pair { a: make(), ..held }; spend(again.a) + spend(again.b)",
+            ),
+            (
+                "c: bool",
+                "let held = Fixed(make()); match held.0 { t if c => spend(t), _ => 0 }",
+            ),
+            (
+                "c: bool",
+                "let h = holder(); loop { if c { break; } spend_opt(h.slot); break; } 0",
+            ),
+            (
+                "c: bool",
+                "let mut h = holder(); loop { if c { break; } spend_opt(h.slot.take()); } 0",
+            ),
+            (
+                "c: bool",
+                "let mut h = holder(); while c { spend_opt(h.slot.take()); h.slot = maybe(); } 0",
+            ),
+            // A place that was only emptied can get a new value.
+            (
+                "",
+                "let mut h = holder(); let n = spend_opt(h.slot.take()); h.slot.insert(make()); n",
+            ),
+            (
+                "",
+                "let mut h = holder(); let n = spend_opt(h.slot.take()); fill(&mut h.slot); n",
+            ),
+            (
+                "",
+                "let mut h = holder(); let n = spend_opt(h.slot.take()); h.reset(); n",
+            ),
+            (
+                "",
+                "let mut h = holder(); let n = spend_opt(h.slot.take()); \
+                 let ref mut r = h.slot; *r = maybe(); n",
+            ),
+            // Methods that drop the value, or leave it where it is.
+            (
+                "",
+                "let mut h = holder(); spend_opt(h.slot.replace(make()))",
+            ),
+            ("", "let h = holder(); spend_opt(h.slot.filter(|_| false))"),
+            ("", "let h = holder(); h.slot.map(drop); 0"),
+            ("", "let h = holder(); h.slot.map(std::mem::forget); 0"),
+            ("", "let h = holder(); h.slot.unwrap().id"),
+            (
+                "",
+                "let mut b = Bag { items: vec![make()] }; b.items.clear(); 0",
+            ),
+            (
+                "",
+                "let mut b = Bag { items: vec![make()] }; b.items.drain(..); 0",
+            ),
+            (
+                "",
+                "let b = Bag { items: vec![make()] }; b.items.into_boxed_slice(); 0",
+            ),
+            (
+                "",
+                "let held = (Fixed(make()), 1); match held.0 { Fixed(_) => 0 }",
+            ),
+            (
+                "",
+                "let h = holder(); let g = || match h.slot { None => {} Some(_) => panic!() }; 0",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn the_field_that_is_left_is_named() {
+    let (output, _) = check_functions("left-named", &[("", "let held = pair(); spend(held.a)")]);
+    assert!(
+        output.contains("is dropped without being consumed: `held.b` is not moved out of it"),
+        "{output}"
+    );
+}
+
+#[test]
+fn a_linear_value_moved_out_of_a_field_of_a_temporary_is_consumed() {
+    all_accepted(
+        "temporary-field",
+        &[
+            ("o: Option<Fixed>", "spend(o.unwrap().0)"),
+            ("", "spend(Fixed(make()).0)"),
+            ("", "spend(Wrap { inner: make() }.inner)"),
+            ("", "let t = Wrap { inner: make() }.inner; spend(t)"),
+            ("o: Option<Wrap<Fixed>>", "spend(o.unwrap().inner.0)"),
+        ],
+    );
+    all_dropped(
+        "temporary-field-left",
+        &[
+            ("", "spend(pair().a)"),
+            ("o: Option<Fixed>", "let r = &o.unwrap().0; r.id"),
+            ("o: Option<Fixed>", "o.unwrap().0.id"),
+            ("o: Option<Fixed>", "let _ = o.unwrap().0; 0"),
+            ("o: Option<Fixed>", "o.unwrap().0; 0"),
+            ("o: Option<Fixed>", "o.unwrap().0.bump(); 0"),
+            ("o: Option<Fixed>", "o.unwrap().0 = make(); 0"),
+            ("", "holder().n"),
+            (
+                "",
+                "spend_opt(holder().slot) + spend(Sealed { t: make() }.t)",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_place_that_a_test_shows_to_be_empty_needs_no_consumption() {
+    all_accepted(
+        "shown-empty",
+        &[
+            (
+                "",
+                "let held = maybe(); if held.is_none() { return 0; } spend(held.unwrap())",
+            ),
+            (
+                "",
+                "let held = maybe(); if held.is_some() { spend(held.unwrap()) } else { 0 }",
+            ),
+            (
+                "",
+                "let held = read(); if held.is_err() { return 0; } \
+                 match held { Ok(t) => spend(t), Err(_) => 0 }",
+            ),
+            (
+                "",
+                "let held = maybe(); if !held.is_some() { return 0; } spend(held.unwrap())",
+            ),
+            (
+                "c: bool",
+                "let held = maybe(); if c && held.is_some() { spend_opt(held) } else { spend_opt(held) }",
+            ),
+            (
+                "",
+                "let held = maybe(); if held.as_ref().is_none() { return 0; } spend(held.unwrap())",
+            ),
+            (
+                "",
+                "let held = maybe(); match &held { Some(_) => {} None => return 0 } spend(held.unwrap())",
+            ),
+            (
+                "",
+                "let held = maybe(); let Some(_) = &held else { return 0; }; spend(held.unwrap())",
+            ),
+            (
+                "",
+                "let held = maybe(); if let None = held.as_ref() { return 0; } spend(held.unwrap())",
+            ),
+            (
+                "",
+                "let held = maybe(); if matches!(held, None) { return 0; } spend(held.unwrap())",
+            ),
+            (
+                "v: Vec<Option<Token>>",
+                "let mut n = 0; for o in v { if o.is_none() { continue; } n += spend(o.unwrap()); } n",
+            ),
+            (
+                "",
+                "let mut o = maybe(); let mut n = 0; while o.is_some() { n += spend(o.take().unwrap()); } n",
+            ),
+            (
+                "",
+                "let mut o = maybe(); if o.is_none() { return 0; } spend_opt(o.take())",
+            ),
+            (
+                "",
+                "let mut o = maybe(); if o.is_none() { o = maybe(); } spend_opt(o)",
+            ),
+            (
+                "",
+                "let h = holder(); if h.slot.is_none() { return 0; } spend(h.slot.unwrap())",
+            ),
+            (
+                "",
+                "let held = maybe(); let g = move || { if held.is_none() { return 0; } spend(held.unwrap()) }; g()",
+            ),
+            // The arm that has moved the value out needs no mark of its own for a later borrow.
+            (
+                "",
+                "let mut o = maybe(); match o { Some(t) => spend(t), None => { let r = &mut o; 0 } }",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_test_that_does_not_show_emptiness_changes_nothing() {
+    all_dropped(
+        "not-shown-empty",
+        &[
+            (
+                "",
+                "let held = maybe(); if held.is_some() { return 0; } spend_opt(held)",
+            ),
+            ("", "let held = maybe(); if held.is_none() { return 0; } 1"),
+            (
+                "",
+                "let held = read(); if held.is_ok() { return 0; } match held { Ok(t) => spend(t), Err(e) => e }",
+            ),
+            (
+                "",
+                "let held = both(); if held.is_err() { return 0; } \
+                 match held { Ok(t) => spend(t), Err(t) => spend(t) }",
+            ),
+            (
+                "c: bool",
+                "let held = maybe(); if held.is_none() || c { return 0; } spend_opt(held)",
+            ),
+            (
+                "c: bool",
+                "let held = maybe(); if !(held.is_some() && c) { return 0; } spend_opt(held)",
+            ),
+            (
+                "",
+                "let held = maybe(); if held.is_none() == false { return 0; } spend_opt(held)",
+            ),
+            (
+                "",
+                "let mut held = maybe(); if held.is_none() { held = maybe(); return 0; } spend_opt(held)",
+            ),
+            (
+                "",
+                "let mut held = maybe(); if held.is_none() { fill(&mut held); return 0; } spend_opt(held)",
+            ),
+            (
+                "",
+                "let mut h = holder(); if h.slot.is_none() { fill(&mut h.slot); } 0",
+            ),
+            (
+                "",
+                "let mut held = maybe(); if held.is_none() { let mut g = || held = maybe(); g(); return 0; } spend_opt(held)",
+            ),
+            (
+                "",
+                "let held = maybe(); match &held { Some(_) => return 0, None => {} } spend_opt(held)",
+            ),
+            (
+                "c: bool",
+                "let held = maybe(); match &held { None => {} Some(_) if c => {} Some(_) => return 0 } spend_opt(held)",
+            ),
+            (
+                "c: bool",
+                "let held = maybe(); match &held { None if c => return 0, _ => {} } 1",
+            ),
+            (
+                "",
+                "let held = maybe(); match &held { Some(held) => return held.id, None => {} } spend_opt(held)",
+            ),
+            (
+                "",
+                "let held = maybe(); if let Some(_) = &held { return 0; } spend_opt(held)",
+            ),
+            (
+                "",
+                "let held = maybe(); let None = &held else { return 0; }; spend_opt(held)",
+            ),
+            (
+                "",
+                "let held = maybe(); if matches!(held, Some(_)) { return 0; } spend_opt(held)",
+            ),
+            (
+                "",
+                "let held = maybe(); let g = || { if held.is_some() { return; } }; g(); 0",
+            ),
+            (
+                "",
+                "let h = holder(); let g = || { let Some(_) = h.slot else { return; }; }; 0",
+            ),
+            (
+                "v: Vec<Option<Token>>",
+                "for o in v { if o.is_some() { continue; } } 0",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_method_of_another_type_shows_no_emptiness() {
+    let program = "#[linear]\nstruct T;\nstruct W(Option<T>);\nimpl W { fn is_none(&self) -> bool with {} { true } }\nfn f(w: W) with {} { if w.is_none() { return; } let W(o) = w; match o { Some(T) => {} None => {} } }\nfn main() {}\n";
+    let output = run_rsfx("check", "own-is-none", program);
+    assert!(output.starts_with("error[E0201]"), "{output}");
+}
+
+#[test]
+fn the_clone_of_a_reference_to_a_type_without_clone_is_a_reference() {
+    all_accepted(
+        "clone-of-reference",
+        &[
+            ("x: &Token", "let again = x.clone(); again.id"),
+            ("x: &Token", "let again = x.to_owned(); again.id"),
+            ("x: &Token", "let again = Clone::clone(&x); again.id"),
+            ("x: &Fixed", "let again = x.clone(); again.0.id"),
+            ("x: &Box<Token>", "let again = x.clone(); again.id"),
+            (
+                "x: &Option<Token>",
+                "match x.clone() { Some(t) => t.id, None => 0 }",
+            ),
+            (
+                "x: &Option<Token>",
+                "match x.as_ref().map(|t| t.clone()) { Some(t) => t.id, None => 0 }",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_clone_that_makes_a_value_is_still_one() {
+    // `Copy` is linear for what it holds and has a `clone`; a method `clone` of a trait makes a
+    // value too.
+    for (name, item) in [
+        (
+            "clone-impl",
+            "struct Copy { t: T }\nimpl Clone for Copy { fn clone(&self) -> Self { Copy { t: T } } }",
+        ),
+        (
+            "clone-of-a-trait",
+            "struct Copy { t: T }\ntrait Again { fn clone(&self) -> Copy; }\nimpl Again for Copy { fn clone(&self) -> Copy { Copy { t: T } } }",
+        ),
+    ] {
+        let program = format!(
+            "#[linear]\nstruct T;\n{item}\nfn f(x: &Copy) with {{}} {{ let again = x.clone(); }}\nfn main() {{}}\n"
+        );
+        let output = run_rsfx("check", name, &program);
+        assert!(output.starts_with("error[E0201]"), "{output}");
+    }
+}
+
+/// A pattern that destructures a field with no move in Rust leaves it in place, where moving it out
+/// would use its value again.
+#[test]
+fn moving_out_a_field_destructured_in_place_consumes_nothing() {
+    all_dropped(
+        "field-destructured-in-place",
+        &[
+            (
+                "",
+                "let held = Fixed(make()); let n; Token { id: n } = held.0; n + spend(held.0)",
+            ),
+            (
+                "",
+                "let held = Fixed(make()); let mut n; Token { id: n } = held.0; Token { id: n } = held.0; n",
+            ),
+        ],
+    );
+}

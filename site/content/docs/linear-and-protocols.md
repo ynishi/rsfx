@@ -11,6 +11,12 @@ This also applies to a refutable or nested pattern, such as in a `match` with a 
 
 A closure that destructures a captured linear struct can be called only once (`FnOnce`).
 
+A linear value in a field is consumed when it is moved out: `spend(held.0)`, `let t = held.inner;`, `h.slot.take()` or `Pair { a, ..held }`. A variable is consumed when each linear value in it was moved out, and the message names the fields that are left. This holds for tuples and for structs that have no `#[linear]` attribute and no `impl Drop` of their own; a `#[linear]` struct is consumed by destructuring it. Writing over a field that still holds its value (`held.0 = new;`) drops that value (`E0201`).
+
+A place does not have to be consumed where it is known to hold no linear value: where `is_none()`, `is_some()`, `is_ok()` or `is_err()` of a variable or a field show it, or a pattern of a `match`, an `if let`, a `let else` or `matches!`. `!`, `&&` and `||` are followed, but not a condition that is kept in a `bool` variable first. For a `Result<T, E>`, an `Err` is empty only if `E` holds no linear value.
+
+The `.clone()` of a reference to a type that is not `Clone` is the reference, as in `rustc`, and no second linear value.
+
 An argument of a `macro_rules!` of the program counts as the macro uses it, because `rsfx` checks the code that the macro generates as if it were written at the call. `m!(token)` consumes `token` only if the macro consumes its argument on every control-flow path. A macro that drops the argument, passes it to `stringify!`, only borrows it (`&$e`, `$n.id`), discards it (`let _ = $e;`, `$e;`), or uses it on some of the paths (`if c { $e }`) leaves the value to be consumed elsewhere (`E0201`). So does one that declares a variable of its own with the same name (`m!(token, token + 1)` with `let $n = 3; $e`). A value that a macro makes, a `return` or a `?` in its rules, and an `.await` in them count as well. The page [Effects & Capabilities](../effects/#macro-expansion) lists the calls whose code `rsfx` does not check in this way: there, an argument counts as it is written at the call.
 
 `rsfx` leaves such a nested pattern unchanged in the generated Rust when it cannot tell that Rust would allow the move and that nothing would be dropped earlier: for example in the condition of a `while let`, behind a `ref mut`, in an assignment (`Token { id: n } = token;`), or where the pattern, or the `let` or the `match` with it, is in the rules of a macro. There `rsfx check` rejects a second use itself (`E0206`), such as in the next iteration of the loop. Binding another part of the value, or `let _ = token;`, is not a use of the destructured struct, and a new value assigned to the variable may be used.
@@ -20,7 +26,8 @@ Some patterns only inspect a value: patterns in `matches!(..)`, patterns on an i
 `rsfx` does not reject a second use in these cases:
 
 - a place whose type `rsfx` cannot infer, or a path through such a type, because it may be a reference: `rsfx` does not track such a value at all;
-- a variable of which a pattern destructures a field (`w.t`) without moving it: `rsfx` tracks the variable as a whole;
+- a variable of which a pattern destructures a field (`w.t`) without moving it, when the variable is then used as a whole;
+- a new value written through `&mut` over one that is still there (`*(&mut held.0) = new;`, or a function that gets `&mut held.0` and assigns to it): a `&mut` borrow is taken to change a value, not to replace it;
 - a second call of a closure, when the struct has an `impl Drop` or a field that is not known to be `Copy`, or the pattern has a `ref` (a use of the variable itself after the closure is rejected);
 - a parameter of a nested function (one declared inside another function), when its pattern does not move the value;
 - a name in arguments that `rsfx` cannot parse, of a macro of another crate or of a call that it cannot expand, because the name may refer to something else there.
