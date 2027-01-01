@@ -22,6 +22,7 @@ use crate::domain::ast::{
 use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
 use crate::domain::effect_names::declared_as;
+use crate::domain::expanded_body::ExpandedBody;
 use crate::domain::macros::{
     BodyCall, BodyCalls, Configured, Definition, MacroKind, Macros, visibility_of,
 };
@@ -700,6 +701,8 @@ pub struct Symbols {
     reach_cache: RefCell<HashMap<(String, Vec<String>, usize, String, Last), Reach>>,
     /// The cache of [`Symbols::calls_of_code`], which each check asks for the same code.
     calls_cache: RefCell<HashMap<BodyText, Rc<BodyCalls>>>,
+    /// The cache of [`Symbols::expanded_body`], keyed alike.
+    expanded_cache: RefCell<HashMap<BodyText, Option<Rc<ExpandedBody>>>>,
     /// The items that each module declares and a path can name, by module and name, with where each
     /// is visible.
     items: HashMap<(String, String), SeenIn>,
@@ -3334,6 +3337,11 @@ impl Symbols {
         self.macros.kind_of(call, &BTreeSet::new())
     }
 
+    /// Calls [`Macros::is_of_std`].
+    pub fn is_macro_of_std(&self, path: &[String], module: &str) -> bool {
+        self.macros.is_of_std(path, module)
+    }
+
     /// The macro calls in the body of a function, in the value of a `const` or a `static`, or in a
     /// contract.
     pub fn calls_of_code(&self, placed: &Placed<'_>) -> Rc<BodyCalls> {
@@ -3347,6 +3355,21 @@ impl Symbols {
         let calls = Rc::new(self.calls_of_body(tokens, &placed.module, placed.unexpanded));
         self.calls_cache.borrow_mut().insert(key, Rc::clone(&calls));
         calls
+    }
+
+    /// The same code with that of its macro calls in their place (`None`: it cannot be parsed, which
+    /// is reported elsewhere). Functions of one text share it: it has no line of the file.
+    pub fn expanded_body(&self, placed: &Placed<'_>) -> Option<Rc<ExpandedBody>> {
+        let body = &placed.func.body;
+        let key = (body.clone(), placed.module.clone(), placed.unexpanded);
+        if let Some(known) = self.expanded_cache.borrow().get(&key) {
+            return known.clone();
+        }
+        let expanded = ExpandedBody::of(placed, &self.macros, &self.calls_of_code(placed));
+        let expanded = expanded.map(Rc::new);
+        let mut cache = self.expanded_cache.borrow_mut();
+        cache.insert(key, expanded.clone());
+        expanded
     }
 
     /// Calls [`Macros::calls_of_body`].

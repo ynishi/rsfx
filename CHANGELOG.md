@@ -12,6 +12,10 @@ and this project adheres to
 
 - `rsfx fmt <file>..` formats `.rsfx` files in place, with the module files that they include. `rustfmt`, which must be in your `PATH`, lays out the Rust, with the `rustfmt.toml` that applies to the file, and `rsfx` lays out its own syntax: clauses, effect rows, `using`, and its attributes. `--check` changes nothing, prints the name of each file that is not formatted, and exits non-zero if there is one (#113).
 
+### Changed
+
+- `#[no_swallow]` and `#[no_wildcard_match]` now check the code that a call of a `macro_rules!` of the program generates in a function body, and its arguments, as if the code were written there. A program that was accepted may now be rejected (`E0408`, `E0410`) if a macro discards an error or has a catch-all arm, or if it makes the `Result` that the function discards. An `Err` arm that calls a macro which panics is accepted now, and so is one that ends with a macro of which `rsfx` does not know what it does, such as one of another crate. The message has the line of the call and names the macro; for code in an argument, it has the line of that code. The page "Effects & Capabilities" of the documentation lists the calls that are not checked (#105, #120).
+
 ### Fixed
 
 - `#[allow_swallow]` and `#[allow_wildcard_match]` now work on a method in the `impl` of a trait, on a default method of a trait, and on an `extern "C"` function. They had no effect there, and `rustc` rejected them. On a function without a body they are not needed, so they are `W0403` and `W0404`. In code that a `#[cfg(..)]` removes for `rustc`, such as that of `#[cfg(test)]`, they are checked as well: one without a reason is an error now (#109).

@@ -661,3 +661,317 @@ fn main() {
     assert!(emitted.contains("fn floor_at_zero"), "{emitted}");
     assert!(!emitted.contains("_swallow"), "{emitted}");
 }
+
+/// Checks a program and asserts that it has exactly the marked errors: `// HIT <function>`, with
+/// ` by <macro>` if the message names one.
+fn assert_marked(name: &str, src: &str) {
+    let src = format!("fn save() -> Result<u32, String> {{ Ok(1) }}\n{src}\nfn main() {{}}\n");
+    let dir = write(name, &src);
+    let (_, stdout, _) = rsfx(&dir, &["check", "main.rsfx"]);
+    let found: Vec<(usize, &str, Option<&str>)> = stdout
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("error[E0408] main.rsfx:")?;
+            let (at, message) = rest.split_once(": function `")?;
+            let (function, message) = message.split_once('`')?;
+            let by = message.split_once(" (in the expansion of `");
+            let by = by.map(|(_, by)| by.trim_end_matches("!`)"));
+            Some((at.parse().unwrap(), function, by))
+        })
+        .collect();
+    let marked = marked_lines(&src);
+    let marked: Vec<(usize, &str, Option<&str>)> = marked
+        .iter()
+        .map(|(mark, line)| match mark.split_once(" by ") {
+            Some((function, by)) => (*line, function, Some(by)),
+            None => (*line, mark.as_str(), None),
+        })
+        .collect();
+    assert_eq!(found, marked, "{src}\n{stdout}");
+    assert_eq!(stdout.matches("E0408").count(), marked.len(), "{stdout}");
+    assert!(!stdout.contains("W0403"), "{stdout}");
+}
+
+#[test]
+fn the_code_of_a_macro_call_is_checked_where_it_is_called() {
+    assert_marked(
+        "macro_calls",
+        r#"
+macro_rules! try_save { () => { let _ = save(); }; }
+macro_rules! through { () => { try_save!(); }; }
+macro_rules! no_error { () => { save().ok() }; }
+macro_rules! saved { () => { save() }; }
+macro_rules! fail { () => { panic!("not saved") }; }
+
+#[no_swallow]
+fn store() {
+    try_save!(); // HIT store by try_save
+}
+
+#[no_swallow]
+fn nested() {
+    through!(); // HIT nested by through
+}
+
+#[no_swallow]
+fn method_of_result() -> Option<u32> {
+    no_error!() // HIT method_of_result by no_error
+}
+
+#[no_swallow]
+fn value() -> u32 {
+    let result = saved!();
+    result.unwrap_or(0) // HIT value
+}
+
+#[no_swallow]
+fn or_panic() -> u32 {
+    match save() {
+        Ok(n) => n,
+        Err(_) => fail!(),
+    }
+}
+
+struct Store;
+impl Store {
+    #[no_swallow]
+    fn method(&self) {
+        try_save!(); // HIT method by try_save
+    }
+}
+
+#[no_swallow]
+mod strict {
+    use super::save;
+
+    pub trait Saves {
+        fn provided(&self) {
+            through!(); // HIT provided by through
+        }
+    }
+}
+
+#[no_swallow]
+#[allow_swallow = "saved again later"]
+fn allowed() {
+    try_save!();
+}
+"#,
+    );
+}
+
+/// It is reported once, on its own line, also if the macro uses it twice.
+#[test]
+fn an_argument_is_checked_as_the_macro_uses_it() {
+    assert_marked(
+        "macro_arguments",
+        r#"
+macro_rules! twice { ($e:expr) => { ($e, $e) }; }
+macro_rules! first { ($a:expr, $b:expr) => { $a }; }
+macro_rules! or_zero { ($e:expr, $p:pat) => { match $e { Ok(n) => n, $p => 0 } }; }
+macro_rules! no_error { ($e:expr) => { $e.ok() }; }
+
+#[no_swallow]
+fn used_twice() -> (Option<u32>, Option<u32>) {
+    twice!(save().ok()) // HIT used_twice
+}
+
+#[no_swallow]
+fn value() -> u32 {
+    first!(
+        save()
+            .unwrap_or(0), // HIT value
+        save().unwrap_or(1)
+    )
+}
+
+#[no_swallow]
+fn pattern() -> u32 {
+    or_zero!(
+        save(),
+        Err(_) // HIT pattern
+    )
+}
+
+#[no_swallow]
+fn inner_call() -> (Option<u32>, Option<u32>) {
+    twice!(
+        no_error!(save()) // HIT inner_call by no_error
+    )
+}
+"#,
+    );
+}
+
+/// Two functions of the same text are reported on their own lines.
+#[test]
+fn functions_with_the_same_body_have_their_own_lines() {
+    assert_marked(
+        "macro_same_text",
+        "macro_rules! try_save { () => { let _ = save(); }; }\n\
+         #[no_swallow]\nfn one() { try_save!(); } // HIT one by try_save\n\
+         #[no_swallow]\nfn two() { try_save!(); } // HIT two by try_save",
+    );
+}
+
+/// `saved()` returns a `Result` only as the function of the module: a call of the variable is none.
+#[test]
+fn a_name_in_a_macro_is_the_variable_that_rustc_resolves_it_to() {
+    assert_marked(
+        "macro_variables",
+        r#"
+fn saved() -> Result<u32, String> { save() }
+macro_rules! two { (def) => { let saved = || Some(1u32); }; (get) => { saved() }; }
+macro_rules! bind { ($n:ident) => { let $n = || Some(1u32); }; }
+
+// Neither call sees a variable of the other.
+#[no_swallow]
+fn sibling() -> u32 {
+    two!(def);
+    two!(get).unwrap_or(0) // HIT sibling
+}
+
+// The macro sees the variable that is in scope where it is defined.
+#[no_swallow]
+fn outer() -> u32 {
+    let saved = || Some(1u32);
+    macro_rules! get { () => { saved() }; }
+    let saved = 2u32;
+    get!().unwrap_or(saved)
+}
+
+// A variable after the definition is none for it.
+#[no_swallow]
+fn later() -> u32 {
+    macro_rules! get { () => { saved() }; }
+    let saved = 2u32;
+    get!().unwrap_or(saved) // HIT later
+}
+
+// A variable that is named by an argument is in scope after the call.
+#[no_swallow]
+fn bound() -> u32 {
+    bind!(saved);
+    saved().unwrap_or(0)
+}
+"#,
+    );
+}
+
+/// The first rule of `inner!` does not match the fragment that `outer!` passes on.
+#[test]
+fn a_fragment_that_is_passed_on_is_matched_as_in_rustc() {
+    assert_marked(
+        "macro_fragment",
+        r#"
+macro_rules! inner { (1) => { save().ok() }; ($e:expr) => { Some($e) }; }
+macro_rules! outer { ($e:expr) => { inner!($e) }; }
+
+#[no_swallow]
+fn fragment() -> Option<u32> {
+    outer!(1)
+}
+
+#[no_swallow]
+fn token() -> Option<u32> {
+    inner!(1) // HIT token by inner
+}
+"#,
+    );
+}
+
+/// What the call generates is not known, or not for certain. The code around such a call in the code
+/// of another macro is checked.
+#[test]
+fn a_call_that_is_not_expanded_for_certain_is_no_error() {
+    assert_marked(
+        "macro_uncertain",
+        r#"
+mod other {
+    macro_rules! elsewhere { ($e:expr) => { let _ = $e; }; }
+}
+macro_rules! no_rule { (a) => { let _ = save(); }; }
+macro_rules! calls_elsewhere { ($e:expr) => { let _ = $e; elsewhere!($e); }; }
+
+#[no_swallow]
+fn does_not_match() {
+    no_rule!(b);
+}
+
+#[no_swallow]
+fn by_name_only() {
+    elsewhere!(save());
+}
+
+#[no_swallow]
+fn in_a_macro() {
+    calls_elsewhere!(save()); // HIT in_a_macro by calls_elsewhere
+}
+"#,
+    );
+}
+
+/// `std::vec!` counts as a call that may be one of the `vec!` of the program.
+#[test]
+fn the_code_around_a_call_that_is_not_certain_is_checked() {
+    assert_marked(
+        "macro_around_uncertain",
+        r#"
+macro_rules! vec { ($e:expr) => { [$e] }; }
+macro_rules! m { () => { { let _ = save(); std::vec![1u32] } }; }
+
+#[no_swallow]
+fn f() -> Vec<u32> {
+    m!() // HIT f by m
+}
+"#,
+    );
+}
+
+/// Each macro leaves the function, but its call stays in the body, so that this is not known.
+#[test]
+fn an_err_arm_with_a_call_that_stays_is_not_reported() {
+    let call = |rules: &str, call: &str| {
+        format!(
+            "{rules}\n#[no_swallow]\nfn f() -> u32 {{\n    match save() {{\n        Ok(n) => n,\n        Err(_) => {call},\n    }}\n}}"
+        )
+    };
+    let nested = "macro_rules! deep { () => { panic!(\"no\") }; (a $($t:tt)*) => { Some(deep!($($t)*)).unwrap_or(0) }; }";
+    let renamed = "macro_rules! exit { () => { std::process::exit(1) }; }\nuse exit as leave;";
+    // It is not known which names such a `use` imports.
+    let uncertain = "macro_rules! imp { ($p:path) => { use $p; }; }\n\
+                     macro_rules! fail { () => { panic!(\"no\") }; }\n\
+                     mod n { #[allow(unused)] pub(crate) fn z() {} }\n\
+                     imp!(crate::n::z);";
+    let deep = format!("deep!({})", "a ".repeat(40));
+    assert_marked("macro_exit_nested", &call(nested, &deep));
+    assert_marked("macro_exit_renamed", &call(renamed, "leave!()"));
+    assert_marked("macro_exit_uncertain", &call(uncertain, "fail!()"));
+    assert_marked("macro_exit_block", &call(uncertain, "{ fail!(); }"));
+    // The opt-out may be necessary.
+    let allowed = call(renamed, "leave!()");
+    let allowed = allowed.replace(
+        "#[no_swallow]",
+        "#[no_swallow]\n#[allow_swallow = \"it exits\"]",
+    );
+    assert_marked("macro_exit_allowed", &allowed);
+}
+
+/// A macro of the standard library goes on, also where a `use` may import any name.
+#[test]
+fn an_err_arm_that_only_prints_is_reported() {
+    let print = "\
+#[no_swallow]
+fn f() {
+    match save() {
+        Ok(_) => {}
+        Err(_) => println!(\"not saved\"), // HIT f
+    }
+}
+";
+    assert_marked("macro_print", print);
+    let import = "macro_rules! imp { ($p:path) => { use $p; }; }\n\
+                  mod n { #[allow(unused)] pub(crate) fn z() {} }\n\
+                  imp!(crate::n::z);\n";
+    assert_marked("macro_print_use", &format!("{import}{print}"));
+}

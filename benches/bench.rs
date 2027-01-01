@@ -69,15 +69,15 @@ fn examples(c: &mut Criterion) {
     group.finish();
 }
 
-/// A function that calls macros of the program `calls` times. `rules` defines `m`.
-fn calling(rules: &str, calls: usize) -> String {
-    repeating(rules, calls, |at| format!("m!(n, {at})"))
+/// A function with the attribute `rule` that calls macros of the program `calls` times. `rules`
+/// defines `m`.
+fn calling(rule: &str, rules: &str, calls: usize) -> String {
+    repeating(rule, rules, calls, |at| format!("m!(n, {at})"))
 }
 
 /// A function that adds up `calls` calls. `call` returns the one of this number.
-fn repeating(rules: &str, calls: usize, call: impl Fn(usize) -> String) -> String {
-    let mut source =
-        format!("{rules}\n#[no_alloc]\nfn total(n: u64) -> u64 {{\n    let mut t = n;\n");
+fn repeating(rule: &str, rules: &str, calls: usize, call: impl Fn(usize) -> String) -> String {
+    let mut source = format!("{rules}\n{rule}\nfn total(n: u64) -> u64 {{\n    let mut t = n;\n");
     for at in 0..calls {
         writeln!(source, "    t += {};", call(at)).expect("a String takes any text");
     }
@@ -85,17 +85,34 @@ fn repeating(rules: &str, calls: usize, call: impl Fn(usize) -> String) -> Strin
     source
 }
 
+const NO_ALLOC: &str = "#[no_alloc]";
+
+const FLAT: &str = "macro_rules! m { ($a:expr, $b:expr) => {{ let x = $a; x + $b }}; }";
+const NESTED: &str = "macro_rules! low { ($a:expr) => {{ let y = $a; y * 2 }}; }\n\
+                      macro_rules! m { ($a:expr, $b:expr) => { low!($a) + low!($b) }; }";
+
 /// Many calls in one body.
 fn macro_calls(c: &mut Criterion) {
     let mut group = c.benchmark_group("macro_calls");
-    let flat = "macro_rules! m { ($a:expr, $b:expr) => {{ let x = $a; x + $b }}; }";
-    let nested = "macro_rules! low { ($a:expr) => {{ let y = $a; y * 2 }}; }\n\
-                  macro_rules! m { ($a:expr, $b:expr) => { low!($a) + low!($b) }; }";
     let with_cfg = "macro_rules! m { ($a:expr, $b:expr) => {{ \
                     #[cfg(unix)] let x = $a; #[cfg(not(unix))] let x = $b; x + $b }}; }";
-    for (name, rules) in [("flat", flat), ("nested", nested), ("with_cfg", with_cfg)] {
+    for (name, rules) in [("flat", FLAT), ("nested", NESTED), ("with_cfg", with_cfg)] {
         for calls in [20, 200] {
-            let source = calling(rules, calls);
+            let source = calling(NO_ALLOC, rules, calls);
+            let id = BenchmarkId::new(name, calls);
+            group.bench_with_input(id, &source, |b, source| b.iter(|| check(black_box(source))));
+        }
+    }
+    group.finish();
+}
+
+/// The same calls under the two rules that read the body with the code of the macros in it.
+fn expanded_body(c: &mut Criterion) {
+    let mut group = c.benchmark_group("expanded_body");
+    let rule = "#[no_swallow]\n#[no_wildcard_match]";
+    for (name, rules) in [("flat", FLAT), ("nested", NESTED)] {
+        for calls in [20, 200] {
+            let source = calling(rule, rules, calls);
             let id = BenchmarkId::new(name, calls);
             group.bench_with_input(id, &source, |b, source| b.iter(|| check(black_box(source))));
         }
@@ -113,7 +130,8 @@ fn macro_arguments(c: &mut Criterion) {
         ("own", "m!(", ")"),
     ] {
         for calls in [20, 200] {
-            let source = repeating(rules, calls, |at| format!("{before}{arg}{at} }}{behind}"));
+            let call = |at: usize| format!("{before}{arg}{at} }}{behind}");
+            let source = repeating(NO_ALLOC, rules, calls, call);
             let id = BenchmarkId::new(name, calls);
             group.bench_with_input(id, &source, |b, source| b.iter(|| check(black_box(source))));
         }
@@ -156,6 +174,7 @@ criterion_group!(
     benches,
     examples,
     macro_calls,
+    expanded_body,
     macro_arguments,
     recursive_macro,
     endless_macro

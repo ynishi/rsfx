@@ -13,6 +13,18 @@
 //! `#[no_swallow]`, and take the [opt-out](crate::domain::opt_out). `#[no_swallow]` on such a
 //! function itself is not read, and `rustc` rejects it.
 //!
+//! ## Macro calls
+//!
+//! The check reads the body with the code of its macro calls in their place
+//! ([`ExpandedBody`]). It reports each kind of pattern
+//! once for each place in the source. The code of a call that
+//! [stays](crate::domain::expanded_body) in the body is not read.
+//!
+//! Such a call, and one of a macro of another crate, may leave the function. An `Err` arm that ends
+//! with one is not reported, and an `#[allow_swallow]` for it is not called unnecessary. If a
+//! statement follows the call, it counts as one that continues: otherwise that statement would be
+//! unreachable. So do the macros of `log` and `tracing`.
+//!
 //! ## Diagnostics
 //!
 //! - [`E0408`](crate::domain::code::RsfxCode::E0408): the forms are `.ok()`,
@@ -28,22 +40,22 @@
 //!   error-swallowing pattern. Fix by removing the redundant attribute.
 
 use std::cell::LazyCell;
+use std::rc::Rc;
 
 use proc_macro2::Span as ProcSpan;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 
 use crate::domain::ast::{Attr, Diagnostic, Program};
-use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
-use crate::domain::generated_items::CodeText;
-use crate::domain::leaving::{MacroExit, macro_exit};
+use crate::domain::expanded_body::{CodeOfFn, ExpandedBody, Location, warn_unread};
+use crate::domain::leaving::{MacroExit, is_continuing_in_std, is_logging, macro_exit};
 use crate::domain::macro_code::{Members, Method};
 use crate::domain::no_alloc::ProgramReturns;
 use crate::domain::opt_out::{self, ALLOW_SWALLOW, OptOut};
 use crate::domain::rule_scope::RuleScope;
 use crate::domain::scopes::Scopes;
-use crate::domain::symbols::{Home, Placed, Symbols, Ty};
+use crate::domain::symbols::{Home, Placed, Symbols, Ty, names_of};
 use crate::domain::types::{self, BodyTypes, ReturnTypes};
 
 /// Category of silent `Result` error-swallowing pattern detected under `#[no_swallow]`.
@@ -76,10 +88,10 @@ impl SwallowKind {
 }
 
 /// A single error-swallowing site found inside a function or method body.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwallowHit {
     pub kind: SwallowKind,
-    pub line: usize,
+    pub location: Location,
 }
 
 /// Enforce `#[no_swallow]` ([`E0408`](crate::domain::code::RsfxCode::E0408)) and validate
@@ -103,29 +115,41 @@ pub fn check_no_swallow(program: &Program, symbols: &Symbols, diagnostics: &mut 
     opt_out::check_declarations(program, symbols, &ALLOW_SWALLOW, unneeded, diagnostics);
 }
 
+/// What a scan of a body finds.
+#[derive(Debug, Default)]
+pub struct Swallows {
+    pub hits: Vec<SwallowHit>,
+    /// Whether an `Err` arm may discard the error, depending on a macro that is not known.
+    pub may_be_more: bool,
+}
+
 /// Scans a single function or method body for silent `Result` error-swallowing patterns.
 pub fn scan_swallows(
     placed: &Placed<'_>,
     symbols: &Symbols,
     returns: &dyn ReturnTypes,
-) -> Vec<SwallowHit> {
-    let func = &*placed.func;
-    let Ok(body) = parse_body(&func.body, func.body_span.line) else {
-        return Vec::new();
+) -> Swallows {
+    // A body that cannot be parsed is reported elsewhere.
+    let Some(code) = symbols.expanded_body(placed) else {
+        return Swallows::default();
     };
-    let reading = types::infer_types(placed, symbols, returns);
+    let block = &code.body.block;
     let mut scanner = SwallowScanner {
-        first_line: func.body_span.line,
-        reading,
+        code: CodeOfFn::new(placed, Rc::clone(&code)),
+        reading: types::infer_expanded(&code, placed, symbols, returns),
         symbols,
         members: LazyCell::new(|| {
-            let text = CodeText::of(placed, symbols);
-            Members::of_body(&body.block, Scopes::new(symbols, &placed.module, text))
+            Members::of_body(block, Scopes::new(symbols, &placed.module, code.text()))
         }),
-        hits: Vec::new(),
+        macros: MacroFlows {
+            code: &code,
+            module: &placed.module,
+            symbols,
+        },
+        found: Swallows::default(),
     };
-    scanner.visit_block(&body.block);
-    scanner.hits
+    scanner.visit_block(block);
+    scanner.found
 }
 
 fn check_fn(
@@ -139,10 +163,12 @@ fn check_fn(
     let file = symbols.file_of(&placed.module);
 
     // `None` out of scope, where the body is not read.
-    let hits = in_scope.then(|| scan_swallows(placed, symbols, returns));
-    let unneeded = match &hits {
+    let found = in_scope.then(|| scan_swallows(placed, symbols, returns));
+    let unneeded = match &found {
         None => Some("not in a `#[no_swallow]` scope"),
-        Some(hits) if hits.is_empty() => Some("body contains no error-swallowing pattern"),
+        Some(found) if found.hits.is_empty() && !found.may_be_more => {
+            Some("body contains no error-swallowing pattern")
+        }
         Some(_) => None,
     };
     let (name, attrs) = (&func.name, &func.attrs);
@@ -151,30 +177,43 @@ fn check_fn(
         return;
     }
 
-    for hit in hits.into_iter().flatten() {
+    let Some(found) = found else {
+        return;
+    };
+    warn_unread(placed, symbols, diagnostics);
+    for hit in found.hits {
         let message = format!(
             "function `{}` is in a `#[no_swallow]` scope and {}",
             func.name,
             hit.kind.description()
         );
-        let mut diagnostic = Diagnostic::new(RsfxCode::E0408, message, hit.line).in_file(file);
-        diagnostic.name_macro(placed.expanded_from.as_deref());
+        let Location {
+            line, macro_name, ..
+        } = hit.location;
+        let mut diagnostic = Diagnostic::new(RsfxCode::E0408, message, line).in_file(file);
+        diagnostic.name_macro(macro_name.as_deref());
         diagnostics.push(diagnostic);
     }
 }
 
 struct SwallowScanner<'a, F> {
-    first_line: usize,
+    code: CodeOfFn<'a>,
     reading: BodyTypes,
     symbols: &'a Symbols,
     /// The functions of the types that the body declares.
     members: LazyCell<Members, F>,
-    hits: Vec<SwallowHit>,
+    macros: MacroFlows<'a>,
+    found: Swallows,
 }
 
 impl<F: FnOnce() -> Members> SwallowScanner<'_, F> {
-    fn line(&self, span: ProcSpan) -> usize {
-        self.first_line + span.start().line.saturating_sub(1)
+    /// Adds a hit, unless the same place has one of this kind.
+    fn hit(&mut self, kind: SwallowKind, span: ProcSpan) {
+        let location = self.code.location(span.byte_range().start);
+        let is_same = |hit: &SwallowHit| hit.kind == kind && hit.location.place == location.place;
+        if !self.found.hits.iter().any(is_same) {
+            self.found.hits.push(SwallowHit { kind, location });
+        }
     }
 
     /// The type whose method is called: that of the receiver, or for a type of the body that does
@@ -219,10 +258,7 @@ impl<'ast, F: FnOnce() -> Members> Visit<'ast> for SwallowScanner<'_, F> {
         let recv_ty = recv_ty.as_ref();
         match name.as_str() {
             "ok" if call.args.is_empty() && (recv_ty.is_none() || is_result(recv_ty)) => {
-                self.hits.push(SwallowHit {
-                    kind: SwallowKind::OkMethod,
-                    line: self.line(call.method.span()),
-                });
+                self.hit(SwallowKind::OkMethod, call.method.span());
             }
             "unwrap_or_else" if call.args.len() == 1 => {
                 let is_swallow = if is_result(recv_ty) {
@@ -238,23 +274,14 @@ impl<'ast, F: FnOnce() -> Members> Visit<'ast> for SwallowScanner<'_, F> {
                     false
                 };
                 if is_swallow {
-                    self.hits.push(SwallowHit {
-                        kind: SwallowKind::UnwrapOrElse,
-                        line: self.line(call.method.span()),
-                    });
+                    self.hit(SwallowKind::UnwrapOrElse, call.method.span());
                 }
             }
             "unwrap_or" if call.args.len() == 1 && is_result(recv_ty) => {
-                self.hits.push(SwallowHit {
-                    kind: SwallowKind::UnwrapOr,
-                    line: self.line(call.method.span()),
-                });
+                self.hit(SwallowKind::UnwrapOr, call.method.span());
             }
             "unwrap_or_default" if call.args.is_empty() && is_result(recv_ty) => {
-                self.hits.push(SwallowHit {
-                    kind: SwallowKind::UnwrapOr,
-                    line: self.line(call.method.span()),
-                });
+                self.hit(SwallowKind::UnwrapOr, call.method.span());
             }
             _ => {}
         }
@@ -274,10 +301,7 @@ impl<'ast, F: FnOnce() -> Members> Visit<'ast> for SwallowScanner<'_, F> {
             None
         };
         if let Some(kind) = kind {
-            self.hits.push(SwallowHit {
-                kind,
-                line: self.line(call.func.span()),
-            });
+            self.hit(kind, call.func.span());
         }
         syn::visit::visit_expr_call(self, call);
     }
@@ -289,10 +313,7 @@ impl<'ast, F: FnOnce() -> Members> Visit<'ast> for SwallowScanner<'_, F> {
             && (is_result(self.reading.expr(init.expr.span()))
                 || is_result(self.reading.pat(inner_pat_span(&local.pat))))
         {
-            self.hits.push(SwallowHit {
-                kind: SwallowKind::LetDiscard,
-                line: self.line(local.pat.span()),
-            });
+            self.hit(SwallowKind::LetDiscard, local.pat.span());
         }
         syn::visit::visit_local(self, local);
     }
@@ -310,15 +331,14 @@ impl<'ast, F: FnOnce() -> Members> Visit<'ast> for SwallowScanner<'_, F> {
 
         if is_result(scrutinee_ty) || (scrutinee_ty.is_none() && (has_ok_arm || has_err_arm)) {
             for arm in &expr_match.arms {
-                if arm.guard.is_none()
-                    && pat_discards_err(&arm.pat, has_ok_arm)
-                    && !expr_flow(&arm.body, true).never_falls_back()
-                {
-                    self.hits.push(SwallowHit {
-                        kind: SwallowKind::MatchIgnoreErr,
-                        line: self.line(arm.pat.span()),
-                    });
+                if arm.guard.is_some() || !pat_discards_err(&arm.pat, has_ok_arm) {
+                    continue;
                 }
+                let flow = expr_flow(&arm.body, true, &self.macros);
+                if !flow.never_falls_back() {
+                    self.hit(SwallowKind::MatchIgnoreErr, arm.pat.span());
+                }
+                self.found.may_be_more |= flow.is_unknown;
             }
         }
         syn::visit::visit_expr_match(self, expr_match);
@@ -326,10 +346,7 @@ impl<'ast, F: FnOnce() -> Members> Visit<'ast> for SwallowScanner<'_, F> {
 
     fn visit_expr_if(&mut self, expr_if: &'ast syn::ExprIf) {
         if !if_has_terminal_else(expr_if) && self.cond_has_let_ok_on_result(&expr_if.cond) {
-            self.hits.push(SwallowHit {
-                kind: SwallowKind::MatchIgnoreErr,
-                line: self.line(expr_if.if_token.span),
-            });
+            self.hit(SwallowKind::MatchIgnoreErr, expr_if.if_token.span);
         }
         syn::visit::visit_expr_if(self, expr_if);
     }
@@ -501,6 +518,9 @@ struct ArmFlow {
     returns_non_err: bool,
     /// Labels of the `break`s whose target is not resolved yet (`None`: the innermost loop).
     breaks: Vec<Option<String>>,
+    /// A path ends with a macro that may leave the function or continue. It does not count as one
+    /// that falls through, so that no arm is reported for it.
+    is_unknown: bool,
 }
 
 impl ArmFlow {
@@ -513,6 +533,20 @@ impl ArmFlow {
 
     fn diverges() -> Self {
         Self::default()
+    }
+
+    fn unknown() -> Self {
+        Self {
+            is_unknown: true,
+            ..Self::default()
+        }
+    }
+
+    /// The same before another statement, which would be unreachable if the macro did not continue.
+    fn before_a_statement(mut self) -> Self {
+        self.falls_through |= self.is_unknown;
+        self.is_unknown = false;
+        self
     }
 
     /// `self` followed by `next`, which is unreachable unless `self` falls through.
@@ -528,6 +562,7 @@ impl ArmFlow {
     fn or(mut self, other: Self) -> Self {
         self.falls_through |= other.falls_through;
         self.returns_non_err |= other.returns_non_err;
+        self.is_unknown |= other.is_unknown;
         self.breaks.extend(other.breaks);
         self
     }
@@ -551,19 +586,44 @@ fn label_name(label: Option<&syn::Label>) -> Option<String> {
     label.map(|l| l.name.ident.to_string())
 }
 
-/// An arm that returns an error has not discarded it, so a macro that returns an error counts the
-/// same as one that panics.
-fn macro_flow(mac: &syn::Macro) -> ArmFlow {
-    match macro_exit(mac) {
-        MacroExit::Panics | MacroExit::ReturnsError => ArmFlow::diverges(),
-        MacroExit::MayReturnError | MacroExit::Continues => ArmFlow::next(),
+/// Tells the control flow of the macro calls that are in the text of a body.
+struct MacroFlows<'a> {
+    code: &'a ExpandedBody,
+    module: &'a str,
+    symbols: &'a Symbols,
+}
+
+impl MacroFlows<'_> {
+    /// An arm that returns an error has not discarded it, so a macro that returns an error counts
+    /// the same as one that panics.
+    fn flow_of(&self, mac: &syn::Macro) -> ArmFlow {
+        // The body or the program defines a macro of that name, which may do anything.
+        if self.code.has_call(mac) {
+            return ArmFlow::unknown();
+        }
+        match macro_exit(mac) {
+            MacroExit::Panics | MacroExit::ReturnsError => ArmFlow::diverges(),
+            MacroExit::MayReturnError => ArmFlow::next(),
+            MacroExit::Continues => {
+                let path = names_of(&mac.path);
+                let is_of_std = self.symbols.is_macro_of_std(&path, self.module);
+                match is_logging(mac) || is_of_std && is_continuing_in_std(mac) {
+                    true => ArmFlow::next(),
+                    false => ArmFlow::unknown(),
+                }
+            }
+        }
     }
 }
 
 /// The control flow of a loop body, with the `break`s that exit this loop resolved.
-fn loop_body_flow(body: &syn::Block, label: Option<&syn::Label>) -> ArmFlow {
+fn loop_body_flow(
+    body: &syn::Block,
+    label: Option<&syn::Label>,
+    macros: &MacroFlows<'_>,
+) -> ArmFlow {
     let own = label_name(label);
-    let mut flow = block_flow(body, false);
+    let mut flow = block_flow(body, false, macros);
     // The end of the body jumps back to the start of the loop, not past it.
     flow.falls_through = false;
     flow.resolve_breaks(|target| target.is_none() || target == own.as_deref())
@@ -571,12 +631,12 @@ fn loop_body_flow(body: &syn::Block, label: Option<&syn::Label>) -> ArmFlow {
 
 /// `allow_tail_err`: `expr` is in a position whose value is the value of the arm, where a plain
 /// `Err(...)` propagates the error.
-fn expr_flow(expr: &syn::Expr, allow_tail_err: bool) -> ArmFlow {
+fn expr_flow(expr: &syn::Expr, allow_tail_err: bool, macros: &MacroFlows<'_>) -> ArmFlow {
     if allow_tail_err && expr_is_err_value(expr) {
         return ArmFlow::diverges();
     }
     match unwrap_parens(expr) {
-        syn::Expr::Macro(em) => macro_flow(&em.mac),
+        syn::Expr::Macro(em) => macros.flow_of(&em.mac),
         syn::Expr::Continue(_) => ArmFlow::diverges(),
         syn::Expr::Break(eb) => ArmFlow {
             breaks: vec![eb.label.as_ref().map(|l| l.ident.to_string())],
@@ -589,45 +649,52 @@ fn expr_flow(expr: &syn::Expr, allow_tail_err: bool) -> ArmFlow {
         syn::Expr::Call(call) if is_diverging_call(call) => ArmFlow::diverges(),
         syn::Expr::Block(eb) => {
             let own = label_name(eb.label.as_ref());
-            block_flow(&eb.block, allow_tail_err)
+            block_flow(&eb.block, allow_tail_err, macros)
                 .resolve_breaks(|target| target.is_some() && target == own.as_deref())
         }
         syn::Expr::If(ei) => {
             let else_flow = ei
                 .else_branch
                 .as_ref()
-                .map_or_else(ArmFlow::next, |(_, eb)| expr_flow(eb, allow_tail_err));
-            block_flow(&ei.then_branch, allow_tail_err).or(else_flow)
+                .map_or_else(ArmFlow::next, |(_, eb)| {
+                    expr_flow(eb, allow_tail_err, macros)
+                });
+            block_flow(&ei.then_branch, allow_tail_err, macros).or(else_flow)
         }
         syn::Expr::Match(em) => em
             .arms
             .iter()
-            .map(|a| expr_flow(&a.body, allow_tail_err))
+            .map(|a| expr_flow(&a.body, allow_tail_err, macros))
             .reduce(ArmFlow::or)
             .unwrap_or_else(ArmFlow::next),
-        syn::Expr::Loop(el) => loop_body_flow(&el.body, el.label.as_ref()),
+        syn::Expr::Loop(el) => loop_body_flow(&el.body, el.label.as_ref(), macros),
         // These two may run zero times, so the code after them is always reachable.
-        syn::Expr::While(ew) => loop_body_flow(&ew.body, ew.label.as_ref()).or(ArmFlow::next()),
-        syn::Expr::ForLoop(ef) => loop_body_flow(&ef.body, ef.label.as_ref()).or(ArmFlow::next()),
+        syn::Expr::While(ew) => {
+            loop_body_flow(&ew.body, ew.label.as_ref(), macros).or(ArmFlow::next())
+        }
+        syn::Expr::ForLoop(ef) => {
+            loop_body_flow(&ef.body, ef.label.as_ref(), macros).or(ArmFlow::next())
+        }
         _ => ArmFlow::next(),
     }
 }
 
-fn block_flow(block: &syn::Block, allow_tail_err: bool) -> ArmFlow {
+fn block_flow(block: &syn::Block, allow_tail_err: bool, macros: &MacroFlows<'_>) -> ArmFlow {
     let last = block.stmts.len().saturating_sub(1);
     block
         .stmts
         .iter()
         .enumerate()
         .fold(ArmFlow::next(), |flow, (idx, stmt)| {
-            flow.then(|| match stmt {
-                syn::Stmt::Macro(sm) => macro_flow(&sm.mac),
+            flow.before_a_statement().then(|| match stmt {
+                syn::Stmt::Macro(sm) => macros.flow_of(&sm.mac),
                 syn::Stmt::Expr(e, semi) => {
-                    expr_flow(e, allow_tail_err && idx == last && semi.is_none())
+                    let is_tail = idx == last && semi.is_none();
+                    expr_flow(e, allow_tail_err && is_tail, macros)
                 }
                 syn::Stmt::Local(local) => local.init.as_ref().map_or_else(ArmFlow::next, |init| {
-                    expr_flow(&init.expr, false).then(|| match &init.diverge {
-                        Some((_, diverge)) => ArmFlow::next().or(expr_flow(diverge, false)),
+                    expr_flow(&init.expr, false, macros).then(|| match &init.diverge {
+                        Some((_, diverge)) => ArmFlow::next().or(expr_flow(diverge, false, macros)),
                         None => ArmFlow::next(),
                     })
                 }),
@@ -775,6 +842,82 @@ mod strict {
         assert!(e0408[0].message.contains("bad_ensure"), "{e0408:?}");
     }
 
+    /// A macro of another crate may leave the function if nothing follows it, one of the standard
+    /// library or one that logs does not.
+    #[test]
+    fn an_err_arm_with_a_macro_that_is_not_known_is_not_reported() {
+        let src = r#"
+fn may_fail() -> Result<i32, String> { Ok(1) }
+
+#[no_swallow]
+mod strict {
+    use super::may_fail;
+    use other::concat;
+
+    pub fn ok_alone() -> i32 {
+        match may_fail() { Ok(v) => v, Err(_) => give_up!("failed") }
+    }
+    pub fn ok_at_the_end() {
+        match may_fail() { Ok(_) => {} Err(_) => { println!("failed"); other::give_up!("failed"); } }
+    }
+    pub fn ok_before_an_error() -> Result<i32, String> {
+        match may_fail() { Ok(v) => Ok(v), Err(_) => { note!("failed"); Err(String::new()) } }
+    }
+    pub fn ok_other_warn() {
+        match may_fail() { Ok(_) => {} Err(_) => other::warn!("failed") }
+    }
+    pub fn ok_imported() -> &'static str {
+        match may_fail() { Ok(_) => "saved", Err(_) => concat!("not", "saved") }
+    }
+    #[allow_swallow = "the macro only logs the error"]
+    pub fn ok_allowed() -> i32 {
+        match may_fail() { Ok(v) => v, Err(_) => { other::warn!("failed"); 0 } }
+    }
+
+    pub fn bad_print() {
+        match may_fail() { Ok(_) => {} Err(_) => println!("failed") }
+    }
+    pub fn bad_print_by_path() {
+        match may_fail() { Ok(_) => {} Err(_) => { std::eprintln!("failed"); } }
+    }
+    pub fn bad_before_a_value() -> i32 {
+        match may_fail() { Ok(v) => v, Err(_) => { note!("failed"); 0 } }
+    }
+    pub fn bad_log() {
+        match may_fail() { Ok(_) => {} Err(_) => warn!("failed") }
+    }
+    pub fn bad_log_by_path() {
+        match may_fail() { Ok(_) => {} Err(_) => { tracing::error!("failed"); } }
+    }
+    pub fn bad_line() -> u32 {
+        match may_fail() { Ok(_) => 0, Err(_) => line!() }
+    }
+    pub fn bad_other_path(k: bool) -> i32 {
+        match may_fail() { Ok(v) => v, Err(_) => if k { give_up!("failed") } else { 0 } }
+    }
+}
+"#;
+        let program = parse_program(src).unwrap();
+        let diags = check_effects(&program);
+        let hits: Vec<&Diagnostic> = diags.iter().filter(|d| d.code == RsfxCode::E0408).collect();
+        assert_eq!(hits.len(), 7, "{diags:?}");
+        for name in [
+            "`bad_before_a_value`",
+            "`bad_log`",
+            "`bad_log_by_path`",
+            "`bad_print`",
+            "`bad_print_by_path`",
+            "`bad_line`",
+            "`bad_other_path`",
+        ] {
+            assert!(
+                hits.iter().any(|d| d.message.contains(name)),
+                "{name}: {diags:?}"
+            );
+        }
+        assert!(diags.iter().all(|d| d.code != RsfxCode::W0403), "{diags:?}");
+    }
+
     #[test]
     fn no_double_report_on_let_discard_of_ok_method() {
         let src = r#"
@@ -790,5 +933,55 @@ fn f() {
         assert_eq!(diags.len(), 1, "{diags:?}");
         assert_eq!(diags[0].code, RsfxCode::E0408);
         assert!(diags[0].message.contains(".ok()"), "{diags:?}");
+    }
+
+    /// On the default stack of a thread, with the form of code that overflows it first. The code of
+    /// the macro is checked only if the whole is not nested too deeply.
+    #[test]
+    fn a_macro_that_is_nested_deeply_does_not_overflow_the_stack() {
+        for (levels, around, expected) in [(10, 0, 2), (18, 0, 2), (18, 30, 1), (60, 30, 1)] {
+            let step = "Some(deep!($($t)*)).unwrap_or(0)";
+            let found = errors_of_deep(step, levels, around);
+            assert_eq!(found, expected, "{levels} levels in {around} parentheses");
+        }
+    }
+
+    /// The same for code that is deep without a bracket: `a + 1 + 1` is a sum in a sum.
+    #[test]
+    fn a_macro_with_a_long_chain_does_not_overflow_the_stack() {
+        for link in [".max(1)", " + 1"] {
+            for (levels, links, expected) in [(2, 10, 2), (5, 10, 2), (6, 10, 1), (35, 10, 1)] {
+                let step = format!("deep!($($t)*){}", link.repeat(links));
+                let found = errors_of_deep(&step, levels, 0);
+                assert_eq!(found, expected, "{levels} levels of {links} times `{link}`");
+            }
+        }
+    }
+
+    /// The number of errors in a function that discards one error itself, and another one in the code
+    /// of a macro that calls itself `levels` times, each time in the code `step`.
+    fn errors_of_deep(step: &str, levels: usize, around: usize) -> usize {
+        let src = format!(
+            "fn may_fail() -> Result<u32, String> {{ Ok(1) }}\n\
+             macro_rules! deep {{\n\
+                 () => {{ may_fail().unwrap_or(0) }};\n\
+                 (a $($t:tt)*) => {{ {step} }};\n\
+             }}\n\
+             #[no_swallow]\n\
+             fn f() -> u32 {{\n\
+                 let _ = may_fail();\n\
+                 {}deep!({}){}\n\
+             }}\n",
+            "(".repeat(around),
+            "a ".repeat(levels),
+            ")".repeat(around)
+        );
+        let check = move || {
+            let program = parse_program(&src).unwrap();
+            let found = check_effects(&program).into_iter();
+            found.filter(|one| one.code == RsfxCode::E0408).count()
+        };
+        let thread = std::thread::Builder::new().stack_size(2 << 20);
+        thread.spawn(check).unwrap().join().unwrap()
     }
 }
