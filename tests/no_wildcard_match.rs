@@ -880,7 +880,7 @@ mod strict {
         }
     }
 
-    // Two structs are named `Holder`, so only the name of the type of a field is known.
+    // Two structs are named `Holder`: the type of a field is that of the one in `a`.
     pub fn of_a_name_shown_by_a_pattern(h: a::Holder) -> u32 {
         match h.e {
             a::E::A => 1,
@@ -915,8 +915,8 @@ mod strict {
         ("by_an_enclosing_use", "`E::X`"),
         ("by_a_name_of_the_type", "`E::A`"),
         ("of_a_name_shown_by_a_pattern", "`E::B`"),
-        ("of_a_name_alone", "variants of `E`"),
-        ("of_a_name_with_a_const", "variants of `E`"),
+        ("of_a_name_alone", "`E::A`, `E::B`"),
+        ("of_a_name_with_a_const", "`E::A`, `E::B`"),
     ];
     check("by_declaration", src, &hits);
 }

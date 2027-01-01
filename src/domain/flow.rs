@@ -45,7 +45,6 @@
 //! is certain ([`State::doubts`]): without knowing what the call does, the walk does not report a
 //! linear value that it might consume.
 
-use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
@@ -94,8 +93,8 @@ use crate::domain::std_effects::{
     io_function, outside, outside_effect, static_effect, std_method_effect,
 };
 use crate::domain::symbols::{
-    self, ARRAY, Callee, FieldsOf, FnSig, Found, Open, Placed, Receiver, Shadowing, Symbols, Ty,
-    any_of, names_of, names_of_expr, params_of,
+    self, ARRAY, Callee, FieldsOf, FnSig, Found, Meant, Open, Placed, Receiver, Shadowing, Symbols,
+    Ty, TypeRef, any_of, names_of, names_of_expr, params_of,
 };
 use crate::domain::types::{
     self, Around, AroundMacros, Binding, BodyTypes, Copies, Passed, copies, innermost_variable,
@@ -155,7 +154,6 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
         placed,
         func,
         module: &placed.module,
-        owner: placed.owner.as_ref(),
         owner_type: placed.owner_type(),
         symbols,
         body_types: Rc::clone(&body.types),
@@ -503,7 +501,6 @@ struct Walk<'a> {
     placed: &'a Placed<'a>,
     func: &'a FnDecl,
     module: &'a str,
-    owner: Option<&'a Word>,
     /// The same type, with its home.
     owner_type: Option<Ty>,
     symbols: &'a Symbols,
@@ -586,7 +583,7 @@ struct Walk<'a> {
     /// The enclosing functions defined in the body, the innermost last.
     inner_fns: Vec<InnerFn>,
     /// The name of the type that the innermost enclosing `impl` in the body is for.
-    owner_of_item: Option<Word>,
+    owner_of_item: Option<Ty>,
 }
 
 /// The text that is walked, with what depends on the positions in it.
@@ -721,8 +718,11 @@ impl Needs {
                 if value.is_state() {
                     needs.effects.insert(static_effect());
                 }
-                let mut names = value.found.iter().flat_map(|found| &found.path);
-                if names.any(|name| symbols.effects.contains_key(name)) {
+                let is_effect = |found: &Found| {
+                    let mut names = found.path.iter();
+                    names.any(|name| symbols.effect_at(&found.module, name).is_some())
+                };
+                if value.found.iter().any(is_effect) {
                     needs.capability = Some(shown);
                 }
                 needs
@@ -768,7 +768,7 @@ impl Needs {
         let pointee = target.pointee();
         if matches!(callee, Callee::Unknown)
             && !pointee.is_local()
-            && !symbols.types.contains(&pointee.name)
+            && !symbols.is_program_type(pointee)
         {
             needs.effects.extend(std_method_effect(None, name.key()));
         }
@@ -853,7 +853,7 @@ impl NeedsInCode {
 /// type: any method of this name, because it is not known which type that is.
 fn method_behind<'s>(symbols: &'s Symbols, ty: Option<&Ty>, name: &Word) -> Callee<'s> {
     match symbols.method(ty, name) {
-        Callee::Unknown if !ty.is_some_and(|ty| types::is_std(ty.pointee().name.key())) => {
+        Callee::Unknown if !ty.is_some_and(|ty| types::is_std(ty.pointee().std_key())) => {
             symbols.method(None, name)
         }
         callee => callee,
@@ -878,8 +878,8 @@ struct Inside<'i> {
     blocks: Vec<(&'i syn::Signature, &'i syn::Block)>,
     values: Vec<&'i Expr>,
     calls: Vec<&'i syn::Macro>,
-    /// The name of the type that it is an `impl` for.
-    owner: Option<Word>,
+    /// The type that it is an `impl` for.
+    owner: Option<Ty>,
 }
 
 impl<'i> Inside<'i> {
@@ -1005,8 +1005,8 @@ struct Site<'p> {
     pat: &'p Pat,
     /// The path of the struct, as written.
     path: String,
-    /// The name of the struct the path resolves to.
-    of: Word,
+    /// The struct the path resolves to.
+    of: TypeRef,
     /// The type of the value it is matched against.
     ty: Ty,
     /// The steps to it from the value the whole pattern is matched against.
@@ -1081,7 +1081,7 @@ impl<'a> Walk<'a> {
         let receiver = params.receiver;
         self.bounds.extend(params.bounds);
         if receiver != Receiver::None {
-            let owner = self.owner.map(|owner| Ty::named(owner.written()));
+            let owner = self.owner_type.clone();
             let ty = owner.map(|ty| match receiver {
                 Receiver::Ref => ty.referenced(),
                 _ => ty,
@@ -1373,7 +1373,7 @@ impl<'a> Walk<'a> {
         let ty = ty.filter(Ty::is_known);
         let ty = ty.or_else(|| pats.iter().find_map(|pat| self.struct_of(pat)));
         let is_struct = ty.is_some_and(|ty| {
-            self.symbols.is_linear(&ty) && !ty.by_ref && self.symbols.is_struct(&ty.name)
+            self.symbols.is_moved_whole(&ty) && !ty.by_ref && self.symbols.is_struct(&ty.type_ref())
         });
         if !is_struct
             || self.can_move_from(expr) == Moves::Refused
@@ -1507,7 +1507,7 @@ impl<'a> Walk<'a> {
             };
             is_linear.then_some(of)
         };
-        let site = |path: &syn::Path, of: Word| match ty.filter(|ty| ty.name == of) {
+        let site = |path: &syn::Path, of: TypeRef| match ty.filter(|ty| ty.name == of.name) {
             Some(ty) => vec![Outer {
                 sites: vec![Site {
                     pat,
@@ -1681,7 +1681,7 @@ impl<'a> Walk<'a> {
         let mut ty = if base.is_tuple() {
             base.args.get(member.key().parse::<usize>().ok()?)?.clone()
         } else {
-            let of = FieldsOf::of_struct(&base.name);
+            let of = FieldsOf::of_struct(&base.type_ref());
             self.symbols.field(&of, member, Some(base))?
         };
         ty.by_ref |= base.by_ref;
@@ -1696,7 +1696,7 @@ impl<'a> Walk<'a> {
     }
 
     /// The struct that a path in a pattern names (`None`: it names no struct, or a variant).
-    fn struct_named(&self, path: &syn::Path, whole: Option<&Ty>) -> Option<Word> {
+    fn struct_named(&self, path: &syn::Path, whole: Option<&Ty>) -> Option<TypeRef> {
         let owner = self.owner_of(path, whole);
         if owner.variant.is_some() {
             return None;
@@ -1706,18 +1706,18 @@ impl<'a> Walk<'a> {
         }
         // Through an alias (`use m::Q as R`).
         let named = self.type_named(&self.expand(&names_of(path), Namespace::Type))?;
-        Some(named.name).filter(|name| self.symbols.is_struct(name))
+        Some(named.type_ref()).filter(|of| self.symbols.is_struct(of))
     }
 
     /// Whether the struct `name` is linear, in a value of `ty`.
-    fn is_linear_struct(&self, name: &Word, ty: Option<&Ty>) -> bool {
-        let named = Ty::named(name.written());
-        let whole = ty.filter(|ty| ty.name == *name).unwrap_or(&named);
-        self.symbols.is_linear(whole)
+    fn is_linear_struct(&self, of: &TypeRef, ty: Option<&Ty>) -> bool {
+        let named = Ty::from_ref(of);
+        let whole = ty.filter(|ty| ty.name == of.name).unwrap_or(&named);
+        self.symbols.is_moved_whole(whole)
     }
 
     /// Whether a struct, or the enum of a variant (`Enum::Variant`), has an `impl Drop`.
-    fn is_of_drop(&self, owner: &Word) -> bool {
+    fn is_of_drop(&self, owner: &TypeRef) -> bool {
         self.symbols.has_drop(owner)
     }
 
@@ -1939,7 +1939,7 @@ impl<'a> Walk<'a> {
     /// The variant a path of a pattern names, by its own name alone.
     fn variant_name(&self, path: &syn::Path, ty: Option<&Ty>) -> Word {
         let owner = self.owner_of(path, ty);
-        owner.variant.unwrap_or(owner.of)
+        owner.variant.unwrap_or(owner.of.name)
     }
 
     /// The variants of the enum a path of a pattern names one of, each with whether a value of `ty`
@@ -1962,7 +1962,7 @@ impl<'a> Walk<'a> {
         let mut variants = match &owner.variant {
             Some(_) => {
                 let of = &owner.of;
-                let whole = whole.as_ref().filter(|ty| ty.name == *of);
+                let whole = whole.as_ref().filter(|ty| ty.name == of.name);
                 let is_inhabited = |variant: &Word| {
                     let has = self.symbols.variant_is_inhabited(of, variant, whole);
                     (variant.clone(), has)
@@ -1970,7 +1970,7 @@ impl<'a> Walk<'a> {
                 let all = self.symbols.variants_of(of)?;
                 all.iter().map(is_inhabited).collect::<Vec<_>>()
             }
-            None => match owner.of.key() {
+            None => match owner.of.name.key() {
                 "Some" => vec![
                     (Word::from_source("Some"), argument(0)),
                     (Word::from_source("None"), Some(true)),
@@ -2205,8 +2205,8 @@ impl<'a> Walk<'a> {
             }
             Expr::Unary(inner) if matches!(inner.op, syn::UnOp::Deref(_)) => {
                 let step = match self.type_in_place(&inner.expr) {
-                    Some(ty) if ty.name == "Box" && !ty.by_ref => Moves::Taken,
-                    Some(ty) if self.is_concrete_type(&ty) || is_pointer(ty.name.key()) => {
+                    Some(ty) if ty.std_key() == "Box" && !ty.by_ref => Moves::Taken,
+                    Some(ty) if self.is_concrete_type(&ty) || is_pointer(ty.std_key()) => {
                         Moves::Refused
                     }
                     _ => Moves::Unknown,
@@ -2225,16 +2225,16 @@ impl<'a> Walk<'a> {
         if of.is_tuple() {
             return Moves::Taken;
         }
-        match of.name.key() {
+        match of.std_key() {
             "Box" => match of.args.first() {
                 Some(inner) => self.can_move_field(inner, field),
                 None => Moves::Unknown,
             },
-            _ if self.symbols.is_struct(&of.name) => {
-                let name = FieldsOf::of_struct(&of.name);
+            _ if self.symbols.is_struct(&of.type_ref()) => {
+                let name = FieldsOf::of_struct(&of.type_ref());
                 // A struct without the field is a pointer to one that has it.
                 let has_field = self.symbols.fields_of(&name).iter().any(|one| one == field);
-                if has_field && !self.symbols.has_drop(&of.name) {
+                if has_field && !self.symbols.has_drop(&of.type_ref()) {
                     Moves::Taken
                 } else {
                     Moves::Refused
@@ -2251,8 +2251,8 @@ impl<'a> Walk<'a> {
         ty.by_ref
             || ty.is_tuple()
             || ty.is_wrapper()
-            || matches!(ty.name.key(), "Box" | ARRAY)
-            || self.symbols.types.contains(&ty.name)
+            || matches!(ty.std_key(), "Box" | ARRAY)
+            || self.symbols.is_program_type(ty)
     }
 
     /// What a name refers to at the current position (`None`: no variable or parameter).
@@ -2493,7 +2493,7 @@ impl<'a> Walk<'a> {
                     Root::Param(_, ty) => ty.cloned(),
                 }),
             Expr::Field(field) => self.type_in_place(&field.base).and_then(|mut base| {
-                while base.name == "Box"
+                while base.std_key() == "Box"
                     && let Some(inner) = base.args.first()
                 {
                     let mut inner = inner.clone();
@@ -2504,14 +2504,14 @@ impl<'a> Walk<'a> {
             }),
             Expr::Unary(inner) if matches!(inner.op, syn::UnOp::Deref(_)) => self
                 .type_in_place(&inner.expr)
-                .filter(|ty| ty.name == "Box")
+                .filter(|ty| ty.std_key() == "Box")
                 .and_then(|ty| ty.args.first().cloned()),
             _ => None,
         };
         let told = told
             .filter(Ty::is_known)
             .or_else(|| self.text.types.expr(expr).cloned());
-        told.map(|ty| match self.owner {
+        told.map(|ty| match &self.owner_type {
             Some(owner) => ty.replace_self(owner),
             None => ty,
         })
@@ -2756,7 +2756,14 @@ impl<'a> Walk<'a> {
     }
 
     fn ty(&self, ty: &syn::Type) -> Ty {
-        let resolved = |ty: Ty| self.bounded(self.text.scopes.resolve_type(ty, None));
+        let mut params = self.placed.type_params.clone();
+        params.extend(self.func.type_params());
+        let resolved = |ty: Ty| {
+            let owner = self.owner_type.as_ref();
+            let ty = self.symbols.place_associated(ty, owner, self.module);
+            let ty = ty.mark_params(&params);
+            self.bounded(self.text.scopes.resolve_type(ty, None))
+        };
         let full = resolved(Ty::full(ty));
         if self.symbols.is_linear(&full) {
             full
@@ -2767,9 +2774,10 @@ impl<'a> Walk<'a> {
 
     /// For a type parameter, only its bound is known.
     fn bounded(&self, mut ty: Ty) -> Ty {
-        if let Some(bound) = self.bounds.get(&ty.name) {
+        let name = ty.param_name().map(Word::from_source);
+        if let Some(bound) = self.bounds.get(name.as_ref().unwrap_or(&ty.name)) {
             let bound = self.symbols.resolve_type(bound.clone(), self.module);
-            (ty.name, ty.also) = (bound.name, bound.also);
+            (ty.name, ty.also, ty.home) = (bound.name, bound.also, bound.home);
         }
         ty.args = ty.args.into_iter().map(|arg| self.bounded(arg)).collect();
         ty
@@ -2777,15 +2785,30 @@ impl<'a> Walk<'a> {
 
     /// The type of the program that a path names.
     fn type_named(&self, found: &[Found]) -> Option<Ty> {
-        found
-            .iter()
-            .filter_map(|found| found.path.last())
-            .map(|name| match self.owner {
-                Some(owner) if name == "Self" => owner,
-                _ => name,
-            })
-            .find(|name| self.symbols.types.contains(*name))
-            .map(|name| Ty::named(name.written()))
+        found.iter().find_map(|found| {
+            let mut name = found.path.last()?;
+            if name == "Self"
+                && let Some(owner) = &self.owner_type
+            {
+                if self.symbols.is_program_type(owner) {
+                    let mut owner = owner.clone();
+                    owner.args.clear();
+                    return Some(owner);
+                }
+                name = &owner.name;
+            }
+            if let [_] = found.path.as_slice() {
+                let home = symbols::Home::Own {
+                    module: found.module.clone(),
+                    name: name.clone(),
+                };
+                if let Meant::One(key) = self.symbols.meant(name, &home) {
+                    return Some(Ty::declared(key, Vec::new()));
+                }
+            }
+            let is_type = self.symbols.declares_type(name);
+            is_type.then(|| Ty::named(name.written()))
+        })
     }
 
     // ---- linear values ----
@@ -3092,10 +3115,10 @@ impl<'a> Walk<'a> {
 
     /// The effect that a name refers to: a type parameter of the function, or an effect of the
     /// program.
-    fn effect_named(&self, name: &Word) -> Option<&Effect> {
+    fn effect_named(&self, module: &str, name: &Word) -> Option<&Effect> {
         let mut open = self.open.keys();
         open.find(|effect| Word::from_source(&effect.to_string()) == *name)
-            .or_else(|| self.symbols.effects.get(name))
+            .or_else(|| self.symbols.effect_at(module, name))
     }
 
     /// The callee's signature as instantiated at this call: each of its type parameters is replaced
@@ -3209,7 +3232,7 @@ impl<'a> Walk<'a> {
         let at = loan.and_token.span().byte_range().start..path.span().byte_range().end;
         let text = format!("{borrow}*{}", self.capability(&effect));
         self.edit(Spot::tokens(at), text, &effect, None);
-        Some(Ty::named(name.written()).referenced())
+        Some(self.symbols.type_of_effect(&effect, &name).referenced())
     }
 
     /// `*Struct`: a copy of the value that is the capability for an `#[effect] struct`.
@@ -3231,7 +3254,7 @@ impl<'a> Walk<'a> {
         self.use_effect(&effect, Count { min: 0, max: None });
         let text = format!("*{}", self.capability(&effect));
         self.edit(Spot::tokens(unary.span().byte_range()), text, &effect, None);
-        Some(Ty::named(name.written()))
+        Some(self.symbols.type_of_effect(&effect, &name))
     }
 
     /// The effect that a path in value position names.
@@ -3249,8 +3272,9 @@ impl<'a> Walk<'a> {
             .iter()
             .find_map(|found| {
                 let name = found.path.last()?;
-                let effect = self.effect_named(name)?;
-                let is_type = self.symbols.types.contains(name);
+                let effect = self.effect_named(&found.module, name)?;
+                let is_type = !self.symbols.declares_at(&found.module, name)
+                    && self.symbols.declares_type(name);
                 (!is_type || self.symbols.is_port_struct(effect))
                     .then(|| (name.clone(), effect.clone()))
             })
@@ -3457,7 +3481,7 @@ impl<'a> Walk<'a> {
     ) {
         let ty = ty.filter(|ty| ty.is_known()).cloned();
         let ty = ty.or_else(|| self.text.types.expr(value).cloned());
-        let ty = ty.filter(|ty| !self.symbols.types.contains(&ty.pointee().name));
+        let ty = ty.filter(|ty| !self.symbols.is_program_type(ty.pointee()));
         if let Some(effect) = ty.and_then(|ty| outside_effect(&ty, method)) {
             self.call_std(&effect, callee, line);
         }
@@ -3478,7 +3502,7 @@ impl<'a> Walk<'a> {
                 .filter(|ty| ty.is_known())
                 .cloned()
                 .or_else(|| self.text.types.expr(arg).cloned());
-            let ty = ty.filter(|ty| !self.symbols.types.contains(&ty.pointee().name));
+            let ty = ty.filter(|ty| !self.symbols.is_program_type(ty.pointee()));
             if let Some(effect) = ty.as_ref().and_then(outside) {
                 self.call_std(&effect, callee, line);
             }
@@ -3707,11 +3731,13 @@ impl<'a> Walk<'a> {
                     let traits = self.expand(&names_of(path), Namespace::Type);
                     traits.iter().any(|found| {
                         let name = found.path.last();
-                        name.is_some_and(|name| self.symbols.effects.contains_key(name))
+                        name.is_some_and(|name| {
+                            self.symbols.effect_at(&found.module, name).is_some()
+                        })
                     })
                 });
                 inside.add_impl(&item.items);
-                inside.owner = Some(self.ty(&item.self_ty).name);
+                inside.owner = Some(self.ty(&item.self_ty));
             }
             syn::Item::Trait(item) => inside.add_trait(&item.items),
             syn::Item::Mod(item) => {
@@ -3923,7 +3949,8 @@ impl<'a> Walk<'a> {
             Pat::Ident(ident) if Word::of(&ident.ident) == "None" => self.take_unmoved(place),
             Pat::Ident(ident)
                 if ty.is_some_and(|ty| {
-                    self.symbols.has_variant(&ty.name, &Word::of(&ident.ident))
+                    self.symbols
+                        .has_variant(&ty.type_ref(), &Word::of(&ident.ident))
                 }) =>
             {
                 self.take_unmoved(place);
@@ -4092,20 +4119,31 @@ impl<'a> Walk<'a> {
     fn owner_of(&self, path: &syn::Path, whole: Option<&Ty>) -> FieldsOf {
         let names = names_of(path);
         let last = names.last().cloned().unwrap_or_default();
-        if let Some(whole) = whole.filter(|whole| self.symbols.has_variant(&whole.name, &last)) {
-            return FieldsOf::of_variant(&whole.name, &last);
+        let of_whole = whole.map(Ty::type_ref);
+        if let Some(of) = of_whole.filter(|of| self.symbols.has_variant(of, &last)) {
+            return FieldsOf::of_variant(&of, &last);
         }
         if let Some(variant) = self.variant_named(&self.expand(&names, Namespace::Value)) {
             return variant;
         }
-        match self.owner {
-            Some(owner) if last == "Self" => FieldsOf::of_struct(owner),
-            _ => FieldsOf::of_struct(&last),
+        match &self.owner_type {
+            Some(owner) if last == "Self" => FieldsOf::of_struct(&owner.type_ref()),
+            _ => {
+                let named = self.type_named(&self.expand(&names, Namespace::Type));
+                let of = named.map_or_else(
+                    || TypeRef {
+                        name: last,
+                        home: symbols::Home::Unknown,
+                    },
+                    |ty| ty.type_ref(),
+                );
+                FieldsOf::of_struct(&of)
+            }
         }
     }
 
     fn variant_named(&self, found: &[Found]) -> Option<FieldsOf> {
-        let variant = self.symbols.variant_among(found, self.owner);
+        let variant = self.symbols.variant_among(found, self.owner_type.as_ref());
         variant.map(|variant| FieldsOf::of_variant(&variant.of, &variant.name))
     }
 
@@ -4332,7 +4370,7 @@ impl<'a> Walk<'a> {
         let Expr::Path(path) = expr else { return None };
         let idx = self.var_at(path.path.get_ident()?)?;
         let ty = self.state.vars[idx].ty.as_ref()?;
-        (is_container(ty.name.key()) && self.symbols.is_linear(ty)).then_some(idx)
+        (is_container(ty.std_key()) && self.symbols.is_linear(ty)).then_some(idx)
     }
 
     /// If `pat` matches every `Some` and it did not match, the container that `expr` (`v.pop()`)
@@ -4351,7 +4389,7 @@ impl<'a> Walk<'a> {
         };
         let name = Word::of(&call.method);
         let ty = self.state.vars[idx].ty.as_ref();
-        let signals_empty = match ty.is_some_and(|ty| is_iterator(ty.name.key())) {
+        let signals_empty = match ty.is_some_and(|ty| is_iterator(ty.std_key())) {
             true => matches!(name.key(), "next" | "next_back" | "peek"),
             false => matches!(
                 name.key(),
@@ -4690,7 +4728,7 @@ impl<'a> Walk<'a> {
         if matches!(unary.op, syn::UnOp::Deref(_))
             && let Some(boxed) = ty
                 .as_ref()
-                .filter(|ty| ty.name == "Box" && self.symbols.is_linear(ty))
+                .filter(|ty| ty.std_key() == "Box" && self.symbols.is_linear(ty))
         {
             return (boxed.args.first().cloned(), place);
         }
@@ -4839,7 +4877,7 @@ impl<'a> Walk<'a> {
     fn struct_literal(&mut self, literal: &syn::ExprStruct) -> Option<Ty> {
         let owner = self.owner_of(&literal.path, None);
         let ty = if owner.variant.is_some() {
-            Some(Ty::named(owner.of.written()))
+            Some(Ty::from_ref(&owner.of))
         } else {
             self.type_named(&self.expand(&names_of(&literal.path), Namespace::Type))
         };
@@ -4937,7 +4975,7 @@ impl<'a> Walk<'a> {
             return (None, Place::Temp);
         }
         // A function passed as a value is called by the receiver: this function needs its effects.
-        match value.callee(self.owner) {
+        match value.callee(self.owner_type.as_ref()) {
             Callee::Known(sig) => {
                 for spec in sig.effects.specs() {
                     self.require(&spec.effect, spec.is_mut, "function", &callee, line);
@@ -5156,8 +5194,8 @@ impl<'a> Walk<'a> {
         let effect = found
             .iter()
             .filter(|_| names.len() >= 2)
-            .filter_map(|found| found.path.iter().rev().nth(1))
-            .find_map(|name| self.effect_named(name))
+            .filter_map(|found| Some((&found.module, found.path.iter().rev().nth(1)?)))
+            .find_map(|(module, name)| self.effect_named(module, name))
             .cloned();
         let mut on_struct = None;
         let effect = effect.filter(|effect| {
@@ -5176,18 +5214,18 @@ impl<'a> Walk<'a> {
         if matches!(last, "Ok" | "Some") && call.args.len() == 1 {
             let inner = self.values(&call.args).remove(0)?;
             let wrapper = if last == "Ok" { "Result" } else { "Option" };
-            return Some(Ty::with(wrapper, vec![inner]));
+            return Some(Ty::std(wrapper, vec![inner]));
         }
 
-        match value.callee(self.owner) {
+        match value.callee(self.owner_type.as_ref()) {
             Callee::Std(effect) => {
                 self.args(&call.args, None);
                 self.call_std(&effect, &callee, line);
                 None
             }
             Callee::Known(sig) => {
-                self.args(&call.args, Some(sig));
-                self.call_known(sig, &callee, line, call.paren_token, args);
+                self.args(&call.args, Some(&sig));
+                self.call_known(&sig, &callee, line, call.paren_token, args);
                 sig.ret.clone()
             }
             Callee::Ambiguous => {
@@ -5217,6 +5255,7 @@ impl<'a> Walk<'a> {
         let sig = op.as_ref().map(|op| FnSig {
             module: String::new(),
             owner: None,
+            owner_ty: None,
             name: last.clone(),
             receiver: Receiver::Ref,
             effects: op.given.clone(),
@@ -5225,8 +5264,7 @@ impl<'a> Walk<'a> {
             given: op.given.clone(),
             open: Open::new(),
             handler: true,
-            trait_name: None,
-            trait_home: symbols::Home::Unknown,
+            trait_ref: None,
             is_provided: false,
         });
         self.args(&call.args, sig.as_ref());
@@ -5327,9 +5365,10 @@ impl<'a> Walk<'a> {
         // linear value, as in [`types`].
         let holds_linear = given.iter().any(|(_, ty)| self.is_linear(ty.as_ref()));
         tuple_ty.map(|ty| {
-            let ty = match !holds_linear && self.symbols.is_struct(&ty.name) {
+            let of = ty.type_ref();
+            let ty = match !holds_linear && self.symbols.is_struct(&of) {
                 true => {
-                    let owner = FieldsOf::of_struct(&ty.name);
+                    let owner = FieldsOf::of_struct(&of);
                     self.symbols.constructed_type(&owner, &given)
                 }
                 false => ty,
@@ -5380,7 +5419,7 @@ impl<'a> Walk<'a> {
 
     /// The type of a value constructed here, marked if it is a port struct.
     fn constructed(&self, mut ty: Ty) -> Ty {
-        let effect = self.symbols.effects.get(&ty.name);
+        let effect = self.symbols.effect_of(&ty.type_ref());
         ty.is_constructed = effect.is_some_and(|effect| self.symbols.is_port_struct(effect));
         ty
     }
@@ -5405,7 +5444,7 @@ impl<'a> Walk<'a> {
         };
         let container = on
             .as_ref()
-            .filter(|on| is_container(on.name.key()) && !symbols.types.contains(&on.name));
+            .filter(|on| is_container(on.std_key()) && !symbols.is_program_type(on));
         if let Some(on) = container
             && (symbols.is_linear(&on.clone().owned()) || is_inserting(name.key()))
             && matches!(symbols.method(Some(on), &name), Callee::Unknown)
@@ -5426,9 +5465,9 @@ impl<'a> Walk<'a> {
                 if sig.receiver == Receiver::Value {
                     self.take(place);
                 }
-                let mut sig = Cow::Borrowed(sig);
+                let mut sig = sig;
                 if let Some(ty) = ty.as_ref().filter(|ty| ty.pointee().is_constructed)
-                    && let Some(own) = symbols.effects.get(&ty.pointee().name)
+                    && let Some(own) = symbols.effect_of(&ty.pointee().type_ref())
                 {
                     sig.to_mut().effects.remove(own);
                 }
@@ -5455,7 +5494,7 @@ impl<'a> Walk<'a> {
                 let given = self.args(&call.args, None);
                 let is_known_std_receiver = on
                     .as_ref()
-                    .is_some_and(|on| types::is_std(on.pointee().name.key()));
+                    .is_some_and(|on| types::is_std(on.pointee().std_key()));
                 if !is_known_std_receiver {
                     self.check_external_io_args(&call.args, &given, name.written(), line);
                 }
@@ -5485,12 +5524,10 @@ impl<'a> Walk<'a> {
     /// methods.
     fn determines_methods(&self, ty: &Ty) -> bool {
         let ty = ty.pointee();
-        let is_own = |name: &Word| {
-            self.symbols.types.contains(name) || self.symbols.effects.contains_key(name)
-        };
-        std::iter::once(&ty.name).chain(&ty.also).any(is_own)
+        self.symbols.is_program_type(ty)
+            || ty.refs().any(|of| self.symbols.effect_of(&of).is_some())
             || ty.is_local()
-            || types::is_std(ty.name.key())
+            || types::is_std(ty.std_key())
             || ty.is_tuple()
             || outside(ty).is_some()
     }
@@ -5518,7 +5555,7 @@ impl<'a> Walk<'a> {
     ) -> Option<Ty> {
         let given = self.args(&call.args, None);
         let by_ref = on.by_ref;
-        let is_iterator = is_iterator(on.name.key());
+        let is_iterator = is_iterator(on.std_key());
         // `into_iter().map(drop)`
         let drops = call.args.iter().any(|arg| names_function(arg, "drop"));
         if is_inserting(name) && !is_iterator {
@@ -5709,7 +5746,7 @@ impl<'a> Walk<'a> {
         if borrows {
             self.discard_temporary(Some(wrapped), place, line);
         }
-        let again = |wrapper: &str, inner: Option<Ty>| Some(Ty::with(wrapper, vec![inner?]));
+        let again = |wrapper: &str, inner: Option<Ty>| Some(Ty::std(wrapper, vec![inner?]));
         match name {
             "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "unwrap_or_default" => payload,
             "map_err" | "or_else" | "or" | "inspect" | "take" | "filter" => Some(wrapped.clone()),
@@ -6686,7 +6723,7 @@ impl Walk<'_> {
             && let Some((var, path)) = self.linear_part(left)
             && let Some(ty) = self.type_in_place(left)
             && (may_be_empty(&ty))
-            && (ty.name != "Option"
+            && (ty.std_key() != "Option"
                 || matches!(value, Expr::Path(path) if is_name(&path.path, "None")))
         {
             self.lose(var, path);
@@ -6733,7 +6770,7 @@ impl Walk<'_> {
             "take" | "unwrap_or" | "unwrap_or_else" | "unwrap_or_default" | "map" | "and_then"
             | "map_or" | "map_or_else" | "ok" | "ok_or" | "ok_or_else" | "map_err" | "or_else"
             | "into_iter" => {
-                wrapped.name != "Result" || none_holds_linear(self.symbols, wrapped, &["Err"])
+                wrapped.std_key() != "Result" || none_holds_linear(self.symbols, wrapped, &["Err"])
             }
             _ => false,
         }
@@ -6793,7 +6830,7 @@ impl Walk<'_> {
             _ => {
                 let (var, path) = self.place_path(expr)?;
                 let ty = self.type_in_place(expr)?;
-                let is_std = ty.is_wrapper() && !self.symbols.types.contains(&ty.name);
+                let is_std = ty.is_wrapper() && !self.symbols.is_program_type(&ty);
                 (is_std && !ty.by_ref && self.can_move_from(expr) == Moves::Taken)
                     .then(|| Box::new(Shown { var, path, ty }))
             }
@@ -6859,7 +6896,7 @@ impl Walk<'_> {
                     "is_err" => ("Result", "Err", "Ok"),
                     _ => return None,
                 };
-                (shown.ty.name == of).then(|| (shown, vec![when_true], vec![when_false]))
+                (shown.ty.std_key() == of).then(|| (shown, vec![when_true], vec![when_false]))
             }
             Expr::Macro(call) if is_name(&call.mac.path, "matches") => {
                 let names = names_of(&call.mac.path);
@@ -6947,21 +6984,22 @@ fn literal_type(expr: &Expr) -> Option<Ty> {
         Expr::Lit(lit) => &lit.lit,
         _ => return None,
     };
+    let std = |name: &str| Ty::std(name, Vec::new());
     let number =
-        |suffix: &str, default: &str| Ty::named(if suffix.is_empty() { default } else { suffix });
+        |suffix: &str, default: &str| std(if suffix.is_empty() { default } else { suffix });
     match lit {
         syn::Lit::Int(int) => Some(number(int.suffix(), "i32")),
         syn::Lit::Float(float) => Some(number(float.suffix(), "f64")),
-        syn::Lit::Bool(_) => Some(Ty::named("bool")),
-        syn::Lit::Char(_) => Some(Ty::named("char")),
-        syn::Lit::Str(_) => Some(Ty::named("str").referenced()),
+        syn::Lit::Bool(_) => Some(std("bool")),
+        syn::Lit::Char(_) => Some(std("char")),
+        syn::Lit::Str(_) => Some(std("str").referenced()),
         _ => None,
     }
 }
 
 /// Whether a method of this name on a value of `ty` certainly changes nothing in it.
 fn only_reads(ty: Option<&Ty>, name: &str) -> bool {
-    ty.is_some_and(|ty| ty.is_wrapper() || is_container(ty.name.key()))
+    ty.is_some_and(|ty| ty.is_wrapper() || is_container(ty.std_key()))
         && matches!(
             name,
             "is_none" | "is_some" | "is_ok" | "is_err" | "as_ref" | "as_deref" | "len" | "is_empty"
@@ -7012,7 +7050,7 @@ fn makes_empty(expr: &Expr) -> bool {
 }
 
 fn may_be_empty(ty: &Ty) -> bool {
-    !ty.by_ref && (ty.name == "Option" || (is_container(ty.name.key()) && ty.name != ARRAY))
+    !ty.by_ref && (ty.std_key() == "Option" || (is_container(ty.std_key()) && ty.name != ARRAY))
 }
 
 /// `__eff_Store: &mut dyn Store`

@@ -360,7 +360,7 @@ impl<'ast, F: FnOnce() -> Members> Visit<'ast> for SwallowScanner<'_, F> {
 }
 
 fn is_result(ty: Option<&Ty>) -> bool {
-    ty.is_some_and(|t| t.pointee().name == "Result")
+    ty.is_some_and(|t| t.pointee().std_key() == "Result")
 }
 
 fn unwrap_parens(mut expr: &syn::Expr) -> &syn::Expr {
@@ -379,7 +379,7 @@ fn is_result_ufcs(func: &syn::Expr, method_name: &str) -> bool {
     };
     let segs = names_of(&ep.path);
     if let Some(qself) = &ep.qself {
-        let is_res_ty = Ty::of(&qself.ty).pointee().name == "Result";
+        let is_res_ty = Ty::of(&qself.ty).pointee().std_key() == "Result";
         return is_res_ty && segs.last().is_some_and(|m| m == method_name);
     }
     let refs: Vec<&str> = segs.iter().map(Word::key).collect();

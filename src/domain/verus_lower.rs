@@ -611,7 +611,7 @@ impl Scope<'_> {
                         | "as_ref"
                         | "into"
                 );
-                if self.symbols.types.contains(&on.name) && !derived {
+                if self.symbols.is_program_type(on) && !derived {
                     return Err(format!(
                         "it calls `{}` on `{}`, a method that comes from a trait",
                         called.written(),
@@ -719,7 +719,11 @@ impl Scope<'_> {
                 let Some(name) = found.get(1) else {
                     return Ok(());
                 };
-                if self.symbols.has_variant(&found[0], name) {
+                let of_found = crate::domain::symbols::TypeRef {
+                    name: found[0].clone(),
+                    home: crate::domain::symbols::Home::Unknown,
+                };
+                if self.symbols.has_variant(&of_found, name) {
                     return Ok(());
                 }
                 let mut of_type = self.functions.iter();
