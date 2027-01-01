@@ -54,7 +54,7 @@ use crate::domain::symbols::{
 use crate::domain::word::{Word, joined};
 
 /// The text in which a type of a body is declared: positions in two texts are not comparable.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TextId {
     /// The body or the contract that is read.
     #[default]
@@ -189,9 +189,9 @@ impl Value<'_> {
     }
 
     /// The function it is. `owner` is the type that `Self` refers to there.
-    pub fn callee(&self, owner: Option<&Word>) -> Callee<'_> {
+    pub fn callee(&self, owner: Option<&Ty>) -> Callee<'_> {
         match &self.foreign {
-            Some(sig) => Callee::Known(sig),
+            Some(sig) => Callee::Known(Box::new(std::borrow::Cow::Borrowed(sig))),
             None => self.symbols.function(&self.found, owner),
         }
     }
@@ -725,6 +725,8 @@ enum TypeHead {
     Local(Decl, Chain),
     /// Resolved from the module.
     Outside(Ty),
+    /// To resolve in this module of the program, once its type arguments are in it.
+    Module(Ty, String),
 }
 
 /// The items and `use`s of a block, or of a `mod` in a body, for a caller that enters it with
@@ -1565,6 +1567,10 @@ impl<'a> Scopes<'a> {
             }
             TypeHead::Local(..) => false,
             TypeHead::Outside(ty) => self.symbols.holds_state(&ty),
+            TypeHead::Module(ty, module) => {
+                let ty = self.symbols.resolve_applied(ty, &module);
+                self.symbols.holds_state(&ty)
+            }
         }
     }
 
@@ -1601,6 +1607,11 @@ impl<'a> Scopes<'a> {
                 return if by_ref { local.referenced() } else { local };
             }
             TypeHead::Outside(ty) => ty,
+            // A `type` of a module puts the arguments where its parameters are.
+            TypeHead::Module(mut ty, module) => {
+                ty.args = args;
+                return self.symbols.resolve_applied(ty, &module);
+            }
         };
         // An alias may have type arguments of its own (`type Bytes = Vec<u8>;`).
         if resolved.args.is_empty() || resolved.args.len() == args.len() {
@@ -1619,10 +1630,15 @@ impl<'a> Scopes<'a> {
         lookup: &mut Lookup,
     ) -> (TypeHead, Option<AliasArgs>) {
         let outside = |ty: Ty| (TypeHead::Outside(ty), None);
+        let here = |ty: Ty| (TypeHead::Module(ty, self.module.to_string()), None);
+        // `<H as Trait>::Name`: its arguments say what it is.
+        if ty.param_name().is_some() {
+            return here(ty);
+        }
         let (path, is_bound) = match &ty.home {
             Home::Written(path) if ty.is_known() => (path.clone(), false),
             Home::Bound(path) if ty.is_known() => (path.clone(), true),
-            _ => return outside(self.symbols.resolve_type(ty, self.module)),
+            _ => return here(ty),
         };
         if path.as_slice() == ["Self"] {
             return outside(match owner {
@@ -1631,7 +1647,7 @@ impl<'a> Scopes<'a> {
                     of.by_ref |= ty.by_ref;
                     of
                 }
-                None => self.symbols.resolve_type(ty, self.module),
+                None => return here(ty),
             });
         }
         let walked = self.walk(chain, &path, Namespace::Type, lookup);
@@ -1648,22 +1664,26 @@ impl<'a> Scopes<'a> {
                 (first.path.last().cloned(), first.module.as_str())
             }
         };
-        let is_outside = name.is_some() && found.first().is_some_and(|one| one.path.len() > 1);
-        ty.home = match self.symbols.home_among(found.clone()) {
-            // A trait of another crate does not tell which crate the type of the value is from.
-            Home::Outside if is_bound => Home::Unknown,
-            home => home,
-        };
-        if let Some(name) = name {
-            ty.name = name;
-        }
         // The name of a type of another crate means nothing in a module of the program.
-        let head = TypeHead::Outside(if is_outside {
-            ty
-        } else {
-            self.symbols.resolve_type(ty, module)
-        });
-        (head, args)
+        if name.is_some() && found.first().is_some_and(|one| one.path.len() > 1) {
+            ty.home = match self.symbols.home_among(found.clone()) {
+                // A trait of another crate does not tell which crate the type of the value is from.
+                Home::Outside if is_bound => Home::Unknown,
+                home => home,
+            };
+            if let Some(name) = name {
+                ty.name = name;
+            }
+            return (TypeHead::Outside(ty), args);
+        }
+        if let Some(name) = name {
+            ty.name = name.clone();
+            ty.home = match is_bound {
+                true => Home::Bound(vec![name]),
+                false => Home::Written(vec![name]),
+            };
+        }
+        (TypeHead::Module(ty, module.to_string()), args)
     }
 }
 
@@ -1852,11 +1872,13 @@ mod tests {
             _ => None,
         };
         let own = "{ mod c { pub struct File; pub fn open() -> File { File } } }";
-        assert_eq!(ret(&[own], "c::open"), Some(Ty::local(Vec::new())));
+        // Where the type is declared is not what is compared here.
+        let is = |ret: Option<Ty>, ty: Ty| ret.is_some_and(|ret| ret.same_shape(&ty));
+        assert!(is(ret(&[own], "c::open"), Ty::local(Vec::new())));
         let renamed = "{ mod c { use std::fs::File as F; pub fn open() -> F { todo!() } } }";
-        assert_eq!(ret(&[renamed], "c::open"), Some(Ty::named("File")));
+        assert!(is(ret(&[renamed], "c::open"), Ty::named("File")));
         let shadowed = ["{ fn open() -> File { todo!() } }", "{ struct File; }"];
-        assert_eq!(ret(&shadowed, "open"), Some(Ty::named("File")));
+        assert!(is(ret(&shadowed, "open"), Ty::named("File")));
     }
 
     #[test]
@@ -1989,7 +2011,7 @@ mod tests {
             type_named(&scopes, "W<String>")
         };
         let written = ty_in(CodeText::without_calls());
-        assert_eq!(written.args, [Ty::named("String")]);
+        assert_eq!(written.args, [Ty::std("String", Vec::new())]);
         assert_eq!(written.home, ty_in(CodeText::without_calls()).home);
         let symbols = symbols_of("macro_rules! m { () => {}; }");
         let calls = symbols.calls_of_body("m!()".parse().unwrap(), "", None);
@@ -2017,11 +2039,8 @@ mod tests {
             module: module.to_string(),
             name: Word::from_source("E"),
         };
-        assert_eq!(
-            symbols.enums_named(&Word::from_source("E")),
-            [of("a"), of("b")]
-        );
-        assert!(symbols.enums_named(&Word::from_source("F")).is_empty());
+        assert_eq!(symbols.enums_of(&Ty::named("E")), [of("a"), of("b")]);
+        assert!(symbols.enums_of(&Ty::named("F")).is_empty());
         let scopes = scopes_of(&symbols);
         let shape = scopes.shape(&names("b::E::B"), Namespace::Value, None);
         let expected = Shape::Variant {

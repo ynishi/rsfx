@@ -49,7 +49,7 @@ use crate::domain::names::{self, Context, Name};
 use crate::domain::rule_scope::RuleScope;
 use crate::domain::scopes::{LocalItem, Resolved};
 use crate::domain::symbols::{
-    ARRAY, FieldsOf, Found, Home, Imports, Placed, Receiver, SLICE, Symbols, Ty,
+    ARRAY, FieldsOf, Found, Home, Imports, Placed, Receiver, SLICE, Symbols, Ty, TypeRef,
     contracts_with_args, params_of,
 };
 use crate::domain::types::{Around, ReturnTypes, infer_expanded};
@@ -123,23 +123,23 @@ impl<'a> ProgramReturns<'a> {
     pub(crate) fn functions(
         &self,
         found: &[Found],
-        owner: Option<&Word>,
+        owner: Option<&Ty>,
         bounds: &HashMap<Word, Ty>,
     ) -> Vec<usize> {
         for place in found {
             let Some((name, qualifiers)) = place.path.split_last() else {
                 continue;
             };
-            let owners: Option<Vec<Word>> = qualifiers.last().map(|qualifier| {
+            let owners: Option<Vec<TypeRef>> = qualifiers.last().map(|qualifier| {
                 let ty = match (qualifier.key(), owner) {
-                    ("Self", Some(owner)) => Ty::named(owner.written()),
+                    ("Self", Some(owner)) => owner.clone(),
                     _ => bounds
                         .get(qualifier)
                         .cloned()
-                        .unwrap_or_else(|| Ty::named(qualifier.written())),
+                        .unwrap_or_else(|| Ty::written(qualifiers.to_vec())),
                 };
                 let ty = self.symbols.resolve_type(ty, &place.module);
-                std::iter::once(ty.name).chain(ty.also).collect()
+                ty.refs().collect()
             });
             let all = self.named(name.key(), |entry| match &owners {
                 None => entry.placed.owner.is_none() && entry.placed.module == place.module,
@@ -157,17 +157,15 @@ impl<'a> ProgramReturns<'a> {
         self.named(name, |entry| {
             entry.is_method
                 && match ty {
-                    Some(ty) => std::iter::once(&ty.name)
-                        .chain(&ty.also)
-                        .any(|owner| of_placed(&entry.placed, owner)),
+                    Some(ty) => ty.refs().any(|owner| of_placed(&entry.placed, &owner)),
                     None => entry.placed.handles.is_none(),
                 }
         })
     }
 
-    pub(crate) fn own_methods(&self, name: &str, owner: &Word) -> Vec<usize> {
+    pub(crate) fn own_methods(&self, name: &str, owner: &TypeRef) -> Vec<usize> {
         self.named(name, |entry| {
-            entry.is_method && entry.placed.owner.as_ref() == Some(owner)
+            entry.is_method && is_of_type(&entry.placed, owner)
         })
     }
 
@@ -218,8 +216,10 @@ impl<'a> ProgramReturns<'a> {
             .iter()
             .map(|at| self.symbols.full_return(&self.entries[*at].placed, on));
         let first = each.next()??;
-        each.all(|other| other.as_ref() == Some(&first))
-            .then_some(first)
+        each.try_fold(first, |all, other| {
+            let other = other.filter(|other| all.same_shape(other))?;
+            Some(all.common(&other))
+        })
     }
 }
 
@@ -227,7 +227,7 @@ impl ReturnTypes for ProgramReturns<'_> {
     fn of_path(
         &self,
         found: &[Found],
-        owner: Option<&Word>,
+        owner: Option<&Ty>,
         bounds: &HashMap<Word, Ty>,
     ) -> Option<Ty> {
         self.common_return_type(&self.functions(found, owner, bounds), None)
@@ -424,7 +424,7 @@ impl Bodies<'_> {
     fn functions(
         &self,
         found: &[Found],
-        owner: Option<&Word>,
+        owner: Option<&Ty>,
         bounds: &HashMap<Word, Ty>,
     ) -> Vec<usize> {
         self.returns.functions(found, owner, bounds)
@@ -449,8 +449,8 @@ impl Bodies<'_> {
         if ty.by_ref {
             return None;
         }
-        let name = ty.name.key();
-        if !ty.is_local() && !self.symbols.types.contains(&ty.name) {
+        let name = ty.std_key();
+        if !ty.is_local() && !self.symbols.is_program_type(ty) {
             return if ty.is_wrapper() || ty.is_tuple() || name == ARRAY {
                 ty.args
                     .iter()
@@ -489,7 +489,7 @@ impl Bodies<'_> {
             return Member::InBody;
         }
         if !ty.is_local() {
-            let own = self.returns.own_methods("clone", &ty.name);
+            let own = self.returns.own_methods("clone", &ty.type_ref());
             return match own.is_empty() {
                 true => Member::Unknown,
                 false => Member::Provided(own),
@@ -508,7 +508,7 @@ impl Bodies<'_> {
     /// The fields of a type of a module, of all variants for an `enum`: each as shown in a message,
     /// with its type in a value of the type `ty`.
     fn fields_of_module_type(&self, ty: &Ty) -> Vec<(String, Ty)> {
-        let name = &ty.name;
+        let name = &ty.type_ref();
         let variants = self.symbols.variants_with_linearity(ty);
         let variants = variants.into_iter().flatten();
         let variants = variants.map(|(variant, _)| FieldsOf::of_variant(name, &variant));
@@ -522,7 +522,7 @@ impl Bodies<'_> {
                         .iter()
                         .map(|one| format!("::{}", one.written()));
                     let variant: String = variant.collect();
-                    format!("{}{variant}.{}", owner.of.written(), field.written())
+                    format!("{}{variant}.{}", owner.of.name.written(), field.written())
                 };
                 all.extend(ty.map(|ty| (shown(), ty)));
             }
@@ -555,9 +555,9 @@ impl Bodies<'_> {
     /// `Deref` target.
     fn copies_reference(&self, ty: &Ty) -> bool {
         ty.by_ref
-            && self.symbols.types.contains(&ty.name)
-            && !self.symbols.may_be_clone(&ty.name)
-            && self.returns.own_methods("clone", &ty.name).is_empty()
+            && self.symbols.is_program_type(ty)
+            && !self.symbols.may_be_clone(ty)
+            && self.returns.own_methods("clone", &ty.type_ref()).is_empty()
             && self.returns.provided("clone").is_empty()
     }
 }
@@ -580,9 +580,19 @@ fn is_to_read(seen: &[Ty], ty: &Ty) -> bool {
 
 /// Whether it is a function of this type, or of an `impl` of this trait. The handlers of an effect
 /// are not included: which handler an effect uses is determined elsewhere.
-fn of_placed(placed: &Placed<'_>, owner: &Word) -> bool {
-    placed.owner.as_ref() == Some(owner)
-        || (placed.handles.is_none() && placed.trait_name.as_ref() == Some(owner))
+fn of_placed(placed: &Placed<'_>, of: &TypeRef) -> bool {
+    is_of_type(placed, of)
+        || (placed.handles.is_none()
+            && placed
+                .trait_name
+                .as_ref()
+                .is_some_and(|name| of.may_be(name, &placed.trait_home)))
+}
+
+/// Whether it is in an `impl` or a trait of this name.
+fn is_of_type(placed: &Placed<'_>, of: &TypeRef) -> bool {
+    let owner = placed.owner_type();
+    owner.is_some_and(|owner| of.may_be(&owner.name, &owner.home))
 }
 
 /// Whether it is in the declaration of this trait, which a body names.
@@ -654,7 +664,7 @@ impl Allocations<'_> {
         };
         let shown = joined(path);
         let (found, local) = resolved.parts();
-        let owner = context.owner.map(|owner| &owner.name);
+        let owner = context.owner;
         let is_of_self = matches!(path, [first, _, ..] if first == "Self");
         let is_local_self = is_of_self && context.owner.is_some_and(Ty::is_local);
         if local.is_some() || is_local_self {
@@ -734,7 +744,8 @@ impl Allocations<'_> {
                 Member::Unknown => ty = None,
             }
         }
-        let ty = ty.as_ref().map(Ty::pointee);
+        let ty = ty.as_ref();
+        let ty = ty.map(|ty| self.bodies.symbols.method_receiver(ty, name));
         let candidates = if provided.is_empty() {
             self.bodies.methods(ty, name.key())
         } else {
@@ -750,7 +761,7 @@ impl Allocations<'_> {
         if is_receiver_known && !call.candidates.is_empty() {
             self.record_call(call);
         } else if method_allocates(name.key())
-            || ty.is_some_and(|ty| method_of_std_allocates(ty.name.key(), name.key()))
+            || ty.is_some_and(|ty| method_of_std_allocates(ty.std_key(), name.key()))
         {
             self.record_allocation(call.shown, call.site);
         } else if !call.candidates.is_empty() && !is_std_method_name(name.key()) {

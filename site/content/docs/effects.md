@@ -87,6 +87,17 @@ Standard Rust `mod` declarations resolve `.rsfx` submodules (`ports.rsfx`, `usec
 
 An effect name must be unique in a program: a second `#[effect]` declaration with the same name is a duplicate definition, and the error names both locations (`E0114`). Declarations count as one only when they are identical and are in modules with the same path, as when `#[cfg(..)]` selects one of them.
 
+## Types of one name
+
+Two modules may declare a type of one name. A type is the place where it is declared and its name, so a rule uses the properties of the type that the value comes from: `#[linear]`, the effects and allocations of its methods, its fields and variants. A type or a trait with the name of an `#[effect]` of another module is not the effect, and a type of the program with the name of a type of the standard library, such as `File` or `Result`, is another type. An `impl` belongs to the type that its path names, also through a `use .. as` or a `type`.
+
+Where `rsfx` does not know the place of a type, every type of that name may be meant, and a rule uses only what holds for all of them. So `rsfx` does not report what may be an error in these cases:
+
+- Two functions that a call may lead to, such as `get` of `impl W<u8>` and of `impl W<u16>`, return types of one name from different modules, and only one of the types is linear, or otherwise differs in a property.
+- The place of the type of a value is not known, and the types of that name differ in the property that a rule asks for.
+- An associated type is not followed where an `impl` for any type (`impl<X> Make for X`) declares one of its name, or where the trait and the type arguments do not tell which `impl` is meant.
+- The arguments of a `type` with a `const` parameter are not followed.
+
 ## User-defined effects with a built-in name
 
 `rsfx` has built-in effects for side effects outside the program: `Console`, `FS` (or `Fs`), `Clock`, `Net`, `STM` (or `Stm`), `Async`, `Blocking`, `Alloc`, `Env`, `Process`, `Thread`, `Random`, `Static` and `Ffi`. An `#[effect]` trait or struct may use one of these names. It is then a different effect. The unqualified name refers to yours, and declaring it does not permit the standard library operations:

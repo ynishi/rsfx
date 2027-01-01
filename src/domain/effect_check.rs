@@ -306,13 +306,29 @@ enum EffectSignature<'a> {
     Struct(Result<PortFields, &'a str>),
 }
 
-#[derive(PartialEq)]
 struct OpSignature<'a> {
     takes_mut: bool,
     returns: Option<Result<Ty, &'a str>>,
     transition: Option<&'a StateTransition>,
     given: &'a EffectSet,
     unresolved: &'a [UnresolvedEffect],
+}
+
+/// Where a return type is declared is not compared: [`have_same_definitions`] does that, once it
+/// is resolved.
+impl PartialEq for OpSignature<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        let same_returns = match (&self.returns, &other.returns) {
+            (Some(Ok(one)), Some(Ok(other))) => one.same_shape(other),
+            (Some(Err(one)), Some(Err(other))) => one == other,
+            (one, other) => one.is_none() && other.is_none(),
+        };
+        same_returns
+            && self.takes_mut == other.takes_mut
+            && self.transition == other.transition
+            && self.given == other.given
+            && self.unresolved == other.unresolved
+    }
 }
 
 #[derive(PartialEq)]

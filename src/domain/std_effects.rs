@@ -4,6 +4,7 @@
 use crate::domain::ast::{Effect, ImplicitEffect};
 use crate::domain::scopes::Namespace;
 use crate::domain::symbols::{Ty, is_std};
+use crate::domain::types::is_primitive;
 use crate::domain::word::Word;
 
 /// The effect of a path to a function (or an associated function) of the standard library, with
@@ -16,7 +17,9 @@ pub fn std_effect(path: &[Word]) -> Option<Effect> {
     }
     match path {
         ["fs" | "os", _, ..] => Some(Effect::Fs),
-        ["path", "Path" | "PathBuf", method] => std_method_effect(Some(&Ty::named("Path")), method),
+        ["path", "Path" | "PathBuf", method] => {
+            std_method_effect(Some(&Ty::std("Path", Vec::new())), method)
+        }
         // They read the current directory, and `RUST_BACKTRACE`.
         ["path", "absolute"] | ["backtrace", "Backtrace", "capture" | "force_capture"] => {
             Some(ImplicitEffect::Env.into())
@@ -242,7 +245,7 @@ fn is_std_module(path: &[&str]) -> bool {
 /// The effect of a method of the standard library that performs I/O although its receiver is a
 /// plain value. `owner`: the receiver type, where it is known.
 pub fn std_method_effect(owner: Option<&Ty>, name: &str) -> Option<Effect> {
-    let on = |types: &[&str]| owner.is_none_or(|owner| types.contains(&owner.name.key()));
+    let on = |types: &[&str]| owner.is_none_or(|owner| types.contains(&owner.std_key()));
     match name {
         "exists" | "try_exists" | "metadata" | "symlink_metadata" | "read_dir" | "read_link"
         | "canonicalize" | "is_file" | "is_dir" | "is_symlink"
@@ -261,7 +264,7 @@ pub fn std_method_effect(owner: Option<&Ty>, name: &str) -> Option<Effect> {
 /// none here, because they may be in memory.
 pub fn outside(ty: &Ty) -> Option<Effect> {
     let ty = ty.pointee();
-    Some(match ty.name.key() {
+    Some(match ty.std_key() {
         "BufReader" | "BufWriter" | "LineWriter" | "Take" | "Chain" | "Lines" | "Split"
         | "Bytes" => {
             return ty.args.first().and_then(outside);
@@ -285,7 +288,7 @@ pub fn outside(ty: &Ty) -> Option<Effect> {
 /// The effect of a method called on such a value; not every method accesses the resource.
 pub fn outside_effect(ty: &Ty, name: &str) -> Option<Effect> {
     let ty = ty.pointee();
-    let reaches = match ty.name.key() {
+    let reaches = match ty.std_key() {
         "File" => {
             is_io(name)
                 || matches!(
@@ -426,6 +429,83 @@ pub fn is_cell(name: &str) -> bool {
 /// The effect of using such a `static`.
 pub fn static_effect() -> Effect {
     ImplicitEffect::Static.into()
+}
+
+/// Types that need no import: those of the prelude, and the primitive types.
+pub fn is_unimported_type(name: &str) -> bool {
+    matches!(name, "Option" | "Result" | "Vec" | "String" | "Box") || is_primitive(name)
+}
+
+/// The types of the standard library that rsfx knows by their name.
+pub fn is_std_type(name: &str) -> bool {
+    is_unimported_type(name)
+        || name.starts_with("Atomic")
+        || matches!(
+            name,
+            "VecDeque"
+                | "BinaryHeap"
+                | "LinkedList"
+                | "HashMap"
+                | "HashSet"
+                | "BTreeMap"
+                | "BTreeSet"
+                | "Rc"
+                | "Arc"
+                | "Cell"
+                | "RefCell"
+                | "Mutex"
+                | "RwLock"
+                | "OnceCell"
+                | "OnceLock"
+                | "LazyCell"
+                | "LazyLock"
+                | "Once"
+                | "PhantomData"
+                | "Path"
+                | "PathBuf"
+                | "OsString"
+                | "CString"
+                | "File"
+                | "DirEntry"
+                | "OpenOptions"
+                | "DirBuilder"
+                | "ReadDir"
+                | "Command"
+                | "Child"
+                | "ChildStdin"
+                | "ChildStdout"
+                | "ChildStderr"
+                | "Stdin"
+                | "StdinLock"
+                | "Stdout"
+                | "StdoutLock"
+                | "Stderr"
+                | "StderrLock"
+                | "TcpStream"
+                | "TcpListener"
+                | "UdpSocket"
+                | "UnixStream"
+                | "UnixListener"
+                | "UnixDatagram"
+                | "Incoming"
+                | "Sender"
+                | "SyncSender"
+                | "Receiver"
+                | "JoinHandle"
+                | "ScopedJoinHandle"
+                | "Condvar"
+                | "Barrier"
+                | "BufReader"
+                | "BufWriter"
+                | "LineWriter"
+                | "Take"
+                | "Chain"
+                | "Lines"
+                | "Split"
+                | "Bytes"
+                | "Instant"
+                | "SystemTime"
+        )
 }
 
 /// Whether the name is in scope in every module: a type, trait or variant of the prelude, or

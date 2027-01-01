@@ -224,7 +224,7 @@ impl MatchScanner<'_> {
             }
             Home::Outside => Vec::new(),
             Home::Unknown | Home::Written(_) | Home::Bound(_) => {
-                let named = self.symbols.enums_named(&ty.name);
+                let named = self.symbols.enums_of(ty);
                 if named.is_empty() {
                     return named;
                 }

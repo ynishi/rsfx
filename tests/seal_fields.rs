@@ -417,15 +417,15 @@ mod b {
 #[seal_fields(crate::a::Out::status)]
 mod reader {}
 mod user {
-    pub fn field(h: &crate::b::Holds) -> u8 { h.out.status } // UNSURE
-    pub fn method(h: &crate::b::Holds) -> u8 { h.get().status } // UNSURE
+    pub fn field(h: &crate::b::Holds) -> u8 { h.out.status }
+    pub fn method(h: &crate::b::Holds) -> u8 { h.get().status }
     pub fn pattern(h: &crate::b::Holds) -> u8 {
         let crate::b::Holds { out } = h;
-        out.status // UNSURE
+        out.status
     }
     pub fn tuple(w: crate::b::Wrap) -> u8 {
         let crate::b::Wrap(out) = w;
-        out.status // UNSURE
+        out.status
     }
     pub fn told(h: &crate::b::Holds) -> u8 {
         let out: &crate::b::Out = &h.out;

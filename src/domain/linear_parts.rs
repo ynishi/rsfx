@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 use syn::Pat;
 
 use crate::domain::pattern::is_irrefutable;
-use crate::domain::symbols::{Callee, FieldsOf, Home, Symbols, Ty};
+use crate::domain::symbols::{Callee, FieldsOf, Meant, Symbols, Ty};
 use crate::domain::types::is_container;
 use crate::domain::word::Word;
 
@@ -147,7 +147,7 @@ pub fn type_at(symbols: &Symbols, ty: &Ty, path: &[Word]) -> Option<Ty> {
 /// tuple, or a struct that is not `#[linear]` itself and has no `Drop`. `None` also if a type among
 /// them is not fully known.
 fn fields_of(symbols: &Symbols, ty: &Ty) -> Option<Vec<(Word, Ty)>> {
-    if ty.by_ref || ty.home == Home::Outside {
+    if ty.by_ref {
         return None;
     }
     if ty.is_tuple() {
@@ -155,24 +155,25 @@ fn fields_of(symbols: &Symbols, ty: &Ty) -> Option<Vec<(Word, Ty)>> {
         let parts = parts.map(|(at, ty)| (Word::from_source(&at.to_string()), ty.clone()));
         return Some(parts.collect()).filter(|_| ty.args.iter().all(is_fully_known));
     }
-    if ty.name == "Box" && !symbols.types.contains(&ty.name) {
+    let meant = symbols.declarations(ty);
+    if ty.std_key() == "Box" && meant == Meant::Outside {
         return fields_of(symbols, ty.args.first()?);
     }
-    let name = &ty.name;
-    let is_plain = symbols.is_struct(name)
-        && !symbols.is_marked(name)
-        && !symbols.has_drop(name)
-        && !symbols.is_shared_name(name)
-        && ty.args.len() == symbols.type_param_count(name)
+    let of = ty.type_ref();
+    let is_plain = matches!(meant, Meant::One(_))
+        && symbols.is_struct(&of)
+        && !symbols.is_marked(&of)
+        && !symbols.has_drop(&of)
+        && ty.args.len() == symbols.type_param_count(&of)
         && ty.args.iter().all(is_fully_known);
     if !is_plain {
         return None;
     }
-    let owner = FieldsOf::of_struct(name);
+    let owner = FieldsOf::of_struct(&of);
     let fields = symbols.fields_of(&owner).iter().map(|field| {
         let field_ty = symbols
             .full_field(&owner, field, Some(ty))?
-            .replace_self(name);
+            .replace_self(ty);
         is_fully_known(&field_ty).then(|| (field.clone(), field_ty))
     });
     fields.collect()
@@ -188,11 +189,11 @@ fn is_never_clone(symbols: &Symbols, ty: &Ty) -> bool {
     if ty.by_ref {
         return false;
     }
-    if symbols.types.contains(&ty.name) {
-        return symbols.is_linear(ty) && !symbols.may_be_clone(&ty.name);
+    if symbols.is_program_type(ty) {
+        return symbols.is_linear(ty) && !symbols.may_be_clone(ty);
     }
     let needs_its_parts =
-        ty.is_tuple() || ty.is_wrapper() || ty.name == "Box" || is_container(ty.name.key());
+        ty.is_tuple() || ty.is_wrapper() || ty.std_key() == "Box" || is_container(ty.std_key());
     needs_its_parts && ty.args.iter().any(|part| is_never_clone(symbols, part))
 }
 
@@ -209,7 +210,7 @@ pub fn clone_copies_reference(symbols: &Symbols, ty: &Ty) -> bool {
 
 /// The variants of `Option` and `Result`.
 pub fn variants_of(ty: &Ty) -> &'static [&'static str] {
-    match ty.name.key() {
+    match ty.std_key() {
         "Option" => &["Some", "None"],
         "Result" => &["Ok", "Err"],
         _ => &[],
