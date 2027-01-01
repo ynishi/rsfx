@@ -214,7 +214,7 @@ impl MatchScanner<'_> {
     /// The enum of the program that is the type of the scrutinee: none, or several if only the name
     /// of the type is known, and several enums have it.
     fn scrutinee_enums(&self, expr_match: &syn::ExprMatch) -> Vec<Home> {
-        let Some(ty) = self.reading.expr(expr_match.expr.span()) else {
+        let Some(ty) = self.reading.expr(&expr_match.expr) else {
             return Vec::new();
         };
         match &ty.home {

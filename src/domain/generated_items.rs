@@ -33,7 +33,7 @@
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use proc_macro2::{TokenStream, TokenTree};
+use proc_macro2::TokenStream;
 use syn::Stmt;
 use syn::visit::{self, Visit};
 
@@ -264,13 +264,8 @@ impl Reader {
 /// The items, or the members, and the macro calls in their place that a piece consists of
 /// (`None`: it cannot be parsed).
 pub fn items_of(piece: &Piece, position: CallPosition) -> Option<Vec<GeneratedItem>> {
-    let all = |to_item: fn(TokenStream) -> syn::Result<Vec<GeneratedItem>>| {
-        // The code is in a `{ .. }`.
-        match piece.code.clone().into_iter().next()? {
-            TokenTree::Group(code) => to_item(code.stream()).ok(),
-            _ => None,
-        }
-    };
+    let all =
+        |to_item: fn(TokenStream) -> syn::Result<Vec<GeneratedItem>>| to_item(piece.rust()?).ok();
     match position {
         CallPosition::Statement => {
             let stmts = piece.block()?.stmts.iter();

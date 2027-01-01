@@ -17,9 +17,9 @@
 //! as far as it fits. Each call that stays there has the next text, and so on:
 //!
 //! ```text
-//! call --> text --> infer_call --> what is around the calls and the pieces in it
+//! call --> text --> infer_call --> what is around the calls in it
 //!   ^                                |
-//!   +--- a call that stays in it <---+--> the same as a piece that was read: not read again
+//!   +--- a call that stays in it <---+--> equal to one that has a text: the same text
 //! ```
 //!
 //! The calls wait in a queue, so the depth of a macro that calls itself is not that of the stack. A
@@ -29,7 +29,7 @@
 //! ## The same code again
 //!
 //! A macro may lead to equal calls. Their code is the same piece, but it may mean something else at
-//! the second place, and is read again unless all of this is equal ([`Known`]):
+//! the second place, and has another text unless all of this is equal ([`Known`]):
 //!
 //! - the syntax that the call stands for, and whether its value is only compared,
 //! - the call in the body that leads to it, which has the line of a diagnostic,
@@ -55,9 +55,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use crate::domain::expanded_body::{CodeOfFn, ExpandedBody, Place};
-use crate::domain::macro_code::{Environment, is_same_type};
-use crate::domain::macros::{CodeOfCall, Definition, MacroId, is_certainly_of, positions_of_args};
-use crate::domain::names::{CallHere, Use, UsesInText, uses_of_calls};
+use crate::domain::macros::{CodeOfCall, Definition, MacroId, is_certainly_of};
+use crate::domain::members::{Environment, is_same_type};
+use crate::domain::names::{CallHere, Use, calls_that_stay};
 use crate::domain::scopes::{Scopes, ScopesAround};
 use crate::domain::symbols::Ty;
 use crate::domain::types::{
@@ -73,11 +73,16 @@ const MAX_TYPED: usize = 256;
 
 /// A text with code of a call.
 pub(crate) struct OwnText {
+    /// The call that it is the code of: the number of the text with the call (`None`: the one that
+    /// was given), and the position of its `!` there.
+    pub(crate) call: (Option<usize>, usize),
     pub(crate) code: Rc<CodeOfFn>,
     pub(crate) types: Rc<BodyTypes>,
     pub(crate) around: Around,
     /// How the value of the code is used.
     pub(crate) how: Use,
+    /// The number of the text of each call that stays in it, by the position of the `!`.
+    pub(crate) calls: BTreeMap<usize, usize>,
 }
 
 /// The macro of a call all of whose rules are read, with the macros in scope at the call that are
@@ -99,6 +104,39 @@ pub(crate) enum CallCode {
     All(Vec<OwnText>, RulesOfCall),
 }
 
+impl CallCode {
+    pub(crate) fn texts(&self) -> &[OwnText] {
+        match self {
+            Self::Texts(texts) | Self::TextsAndArgs(texts) | Self::All(texts, _) => texts,
+            Self::RulesAndArgs(_) => &[],
+        }
+    }
+
+    pub(crate) fn rules(&self) -> Option<&RulesOfCall> {
+        match self {
+            Self::RulesAndArgs(rules) | Self::All(_, rules) => Some(rules),
+            Self::Texts(_) | Self::TextsAndArgs(_) => None,
+        }
+    }
+
+    /// The text of this number, and those of the calls that it leads to, in the order of the code.
+    pub(crate) fn texts_behind(&self, first: usize) -> impl Iterator<Item = &OwnText> {
+        let texts = self.texts();
+        let mut behind = BTreeSet::from([first]);
+        for (number, own) in texts.iter().enumerate().skip(first) {
+            if behind.contains(&number) {
+                behind.extend(own.calls.values());
+            }
+        }
+        behind.into_iter().map(|number| &texts[number])
+    }
+
+    /// Whether the arguments count as they are written.
+    pub(crate) fn counts_args(&self) -> bool {
+        !matches!(self, Self::Texts(_))
+    }
+}
+
 /// What a macro call is.
 pub(crate) enum CodeOf {
     /// Neither the body nor the program defines its macro.
@@ -108,11 +146,13 @@ pub(crate) enum CodeOf {
     Call(CallCode),
 }
 
-/// The code of a call that stays in `text`, a body or a contract with these types. `defined` are the
-/// macros that the texts of the calls before it define.
+/// The code of a call that stays in `text`, which has these types: a body or a contract, or the text
+/// of another call. `of_body` are the types of the body, whose macros any text may call. `defined`
+/// are the macros that the texts of the calls before this one define.
 pub(crate) fn code_of_call(
     text: &Rc<CodeOfFn>,
     types: &Rc<BodyTypes>,
+    of_body: &BodyTypes,
     call: CallHere,
     defined: &AroundMacros,
     environment: Environment<'_>,
@@ -135,6 +175,7 @@ pub(crate) fn code_of_call(
         environment,
         text,
         types,
+        of_body,
         defined,
         texts: Vec::new(),
         known: BTreeMap::new(),
@@ -162,8 +203,6 @@ struct Reading {
     value: Option<Ty>,
     /// The types of the calls that stay in it, as they were inferred last.
     values: BTreeMap<usize, Ty>,
-    /// The call that it is the code of: the number of its text (`None`: the body), and its `!`.
-    call: (Option<usize>, usize),
     /// The variables that its tokens name which are from the rules of a macro that is defined outside
     /// of it, by their position.
     in_rules: Passed,
@@ -173,17 +212,6 @@ struct Reading {
     inferred: usize,
     /// The pieces around the call.
     open: BTreeSet<usize>,
-    /// What has the code of each call that stays in it, by the position of the `!`.
-    calls: BTreeMap<usize, ReadAt>,
-}
-
-/// Where a piece was read.
-#[derive(Clone, Copy)]
-enum ReadAt {
-    /// It is the one of this text.
-    Text(usize),
-    /// It is in this text, in the place of a call.
-    Piece { text: usize, number: usize },
 }
 
 /// A piece that was read, with what its code may mean something else for.
@@ -254,18 +282,19 @@ fn are_same_types(one: &BTreeMap<usize, Ty>, other: &BTreeMap<usize, Ty>) -> boo
             .all(|(one, other)| is_same_type(one, other))
 }
 
-/// The texts of one call in a body.
+/// The texts of one call.
 struct TextsOfCall<'c, 'a> {
     environment: Environment<'a>,
-    /// The body with the call.
+    /// The text with the call.
     text: &'c Rc<CodeOfFn>,
     types: &'c Rc<BodyTypes>,
+    of_body: &'c BodyTypes,
     /// The macros that the texts of the calls before define.
     defined: &'c AroundMacros,
     /// In the order of the code. The text with a call is before that of the call.
     texts: Vec<Reading>,
-    /// The pieces that were read, by their number in the expansion.
-    known: BTreeMap<usize, Vec<(Known, ReadAt)>>,
+    /// The pieces that have a text, by their number in the expansion, with the number of the text.
+    known: BTreeMap<usize, Vec<(Known, usize)>>,
     /// The number of pieces in the texts.
     pieces: usize,
     /// Whether a piece was not read because of the limit.
@@ -280,12 +309,12 @@ impl TextsOfCall<'_, '_> {
             let bang = call.bang;
             let read = self.read_call(within, call, &mut waiting);
             if let (Some(within), Some(read)) = (within, read) {
-                self.texts[within].calls.insert(bang, read);
+                self.texts[within].own.calls.insert(bang, read);
             }
         }
     }
 
-    /// The text of this number (`None`: the body), with its types.
+    /// The text of this number (`None`: the one with the call), with its types.
     fn text(&self, number: Option<usize>) -> (&Rc<CodeOfFn>, &Rc<BodyTypes>) {
         match number {
             None => (self.text, self.types),
@@ -296,14 +325,15 @@ impl TextsOfCall<'_, '_> {
         }
     }
 
-    /// Makes the text of a call in the text `within`, unless its code was read. Returns what has the
-    /// code (`None`: it is not read). The calls that stay in the text are added to `waiting`.
+    /// Makes the text of a call in the text `within`, unless there is one with the same meaning.
+    /// Returns its number (`None`: the code is not read). The calls that stay in the text are added
+    /// to `waiting`.
     fn read_call(
         &mut self,
         within: Option<usize>,
         call: CallHere,
         waiting: &mut Vec<(Option<usize>, CallHere)>,
-    ) -> Option<ReadAt> {
+    ) -> Option<usize> {
         let (text, types) = self.text(within);
         let (text, types) = (Rc::clone(text), Rc::clone(types));
         let code = text.code();
@@ -317,8 +347,7 @@ impl TextsOfCall<'_, '_> {
         }
         // A call in a pattern or in a type is not read with the types.
         let around = types.calls.get(&bang).cloned().unwrap_or(call.around);
-        let args = positions_of_args(&call.args);
-        let used = code_names(code, bang, &args, &around);
+        let used = code_names(code, bang, &around);
         let known = Known::new(
             code.place_of(bang),
             call.how,
@@ -337,37 +366,35 @@ impl TextsOfCall<'_, '_> {
         let Environment {
             symbols, module, ..
         } = self.environment;
-        let own = symbols.text_of_call(code, bang, &call.args, most, module)?;
+        let own = symbols.text_of_call(code, bang, most, module)?;
         let at = self.texts.len();
-        let read = ReadAt::Text(at);
-        all.push((known, read));
+        all.push((known, at));
         let values = BTreeMap::new();
         let own = Rc::new(text.of_call(own));
         let in_rules = self.variables_in_rules(own.code(), within, at);
         let (types, value) = self.infer(&own, &around, &in_rules, &values);
         let types = Rc::new(types);
         let macros = macros_of_text(own.code(), &types);
-        let uses = uses_of_calls(&own, &types, &around, call.how, self.environment);
-        self.add_pieces(at, *number, &own, &types, &uses);
-        let calls = uses.calls.into_iter().rev();
-        waiting.extend(calls.map(|call| (Some(at), call)));
+        let calls = calls_that_stay(&own, &types, &around, call.how, self.environment);
+        waiting.extend(calls.into_iter().rev().map(|call| (Some(at), call)));
+        self.pieces += own.code().map.placed_pieces().count();
         self.texts.push(Reading {
             own: OwnText {
+                call: (within, bang),
                 code: own,
                 types,
                 around,
                 how: call.how,
+                calls: BTreeMap::new(),
             },
             value,
             values,
-            call: (within, bang),
             in_rules,
             macros,
             inferred: 0,
             open,
-            calls: BTreeMap::new(),
         });
-        Some(read)
+        Some(at)
     }
 
     /// The numbers of the pieces around the call in the text `within` whose `!` is at `bang`.
@@ -382,37 +409,10 @@ impl TextsOfCall<'_, '_> {
         open
     }
 
-    /// Adds the pieces in the text of the number `at` to those that were read. `own` is the piece of
-    /// its call, which is added already.
-    fn add_pieces(
-        &mut self,
-        at: usize,
-        own: usize,
-        code: &CodeOfFn,
-        types: &BodyTypes,
-        uses: &UsesInText,
-    ) {
-        for piece in code.code().map.placed_pieces() {
-            self.pieces += 1;
-            let number = piece.number;
-            // Of a piece in the place of a pattern, a type or a member, it is not known what is
-            // around it, so each of its calls is read.
-            if number != own
-                && let Some(around) = types.pieces.get(&number)
-                && let Some(how) = uses.pieces.get(&number)
-            {
-                let variables = around.variables.clone();
-                let known = Known::new(piece.place, *how, piece.call, variables, around);
-                let read = ReadAt::Piece { text: at, number };
-                self.known.entry(number).or_default().push((known, read));
-            }
-        }
-    }
-
     /// What is known around a macro that a text of a call defines, for the text of the number `at`,
     /// whose call is in the text `within`.
     fn around_macro(&self, id: &MacroId, within: Option<usize>, at: usize) -> Option<&AroundMacro> {
-        let around = std::iter::successors(within, |at| self.texts[*at].call.0);
+        let around = std::iter::successors(within, |at| self.texts[*at].own.call.0);
         let mut texts = around.chain((0..at).rev());
         let of_text = texts.find_map(|at| self.texts[at].macros.get(id));
         of_text.or_else(|| self.defined.get(id))
@@ -426,7 +426,7 @@ impl TextsOfCall<'_, '_> {
             let variable = match definition.id() {
                 MacroId::Program(_) => None,
                 MacroId::Body(_) => {
-                    let around = self.types.given.get(&definition.name_at?)?;
+                    let around = self.of_body.given.get(&definition.name_at?)?;
                     around.get(&definition.defined_at(there)?)
                 }
                 id @ MacroId::Generated(_) => {
@@ -471,7 +471,7 @@ impl TextsOfCall<'_, '_> {
                 }
             }
             for at in 0..self.texts.len() {
-                let (within, bang) = self.texts[at].call;
+                let (within, bang) = self.texts[at].own.call;
                 let held = &self.texts[at];
                 let (_, types) = self.text(within);
                 let around = types.calls.get(&bang);
@@ -492,12 +492,9 @@ impl TextsOfCall<'_, '_> {
 
     /// The types of the calls that stay in the text of this number, as far as they are known.
     fn values_in(&self, at: usize) -> BTreeMap<usize, Ty> {
-        let calls = self.texts[at].calls.iter();
-        let values = calls.filter_map(|(bang, read)| {
-            let value = match read {
-                ReadAt::Text(text) => self.texts[*text].value.as_ref(),
-                ReadAt::Piece { text, number } => self.texts[*text].own.types.values.get(number),
-            };
+        let calls = self.texts[at].own.calls.iter();
+        let values = calls.filter_map(|(bang, text)| {
+            let value = self.texts[*text].value.as_ref();
             Some((*bang, value.filter(|ty| ty.is_known())?.clone()))
         });
         values.collect()
@@ -520,9 +517,9 @@ impl TextsOfCall<'_, '_> {
     }
 }
 
-/// The variables around a call that its code names, by the number of the argument. `args` are the
-/// positions of the arguments in the text with the call.
-fn code_names(code: &ExpandedBody, bang: usize, args: &[usize], around: &Around) -> Passed {
+/// The variables around a call that its code names, by the number of the argument.
+fn code_names(code: &ExpandedBody, bang: usize, around: &Around) -> Passed {
+    let args = code.args_of(bang);
     let numbers = code.args_named_by(bang).into_iter();
     let named = numbers.filter_map(|number| {
         let variable = around.variables.get(args.get(number)?)?;

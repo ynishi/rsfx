@@ -30,10 +30,10 @@ use crate::domain::body::take_blocks;
 use crate::domain::call_code::{MAX_READ, RulesOfCall};
 use crate::domain::expanded_body::{Location, start_of};
 use crate::domain::generated_items::CodeText;
-use crate::domain::macro_code::{Brace, is_punct};
 use crate::domain::macros::{
     BodyCall, DEFINITION_LEN, Definition, MacroId, Source, ends_definitions, local_definition,
 };
+use crate::domain::members::{Brace, is_punct};
 use crate::domain::names::{CallAt, PathAt, Reader, Role, Use};
 use crate::domain::symbols::Ty;
 use crate::domain::types::AroundMacro;
@@ -48,18 +48,6 @@ pub(crate) enum Next<'t> {
     Name(NameInTokens),
     /// Nothing that is read, up to this index.
     Skipped(usize),
-}
-
-impl Next<'_> {
-    /// The index after it, if it is at the index `at`. The arguments of a macro call come after it.
-    pub(crate) fn end(&self, at: usize) -> usize {
-        match self {
-            Self::Definition(..) => at + DEFINITION_LEN,
-            Self::Group(_) => at + 1,
-            Self::Name(name) => name.end,
-            Self::Skipped(end) => *end,
-        }
-    }
 }
 
 /// A name or a path among some tokens.
@@ -373,7 +361,7 @@ impl RulesReader<'_, '_, '_> {
         let (mut in_rules, mut marks) = (Vec::new(), Vec::new());
         if self.read.len() < MAX_READ {
             // Of a scope that is entered more than once, only the innermost one matters, as in
-            // `Scopes::marks`.
+            // `ScopesAround::marks`.
             for scope in self.in_rules.iter().rev().flatten() {
                 if !in_rules.contains(scope) {
                     in_rules.push(scope.clone());

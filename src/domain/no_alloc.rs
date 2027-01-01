@@ -42,7 +42,7 @@ use proc_macro2::{TokenStream, TokenTree};
 use crate::domain::ast::{Attr, ContractKind, Diagnostic, Effect, Program};
 use crate::domain::code::RsfxCode;
 use crate::domain::expanded_body::{CodeOfFn, Location, SourcePlace, TextKind};
-use crate::domain::macro_code::{
+use crate::domain::members::{
     Environment, MAX_DEREFS, Member, Members, is_punct, is_same_type, written,
 };
 use crate::domain::names::{self, Context, Name};

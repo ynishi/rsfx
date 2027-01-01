@@ -37,8 +37,8 @@ pub struct Step {
 pub struct Destructured {
     /// Its location in the variable: the fields and variants the pattern went through.
     pub at: Vec<Step>,
-    /// The byte where the pattern starts.
-    pub pattern_at: usize,
+    /// The number of the text with the pattern, and the byte there where it starts.
+    pub pattern_at: (usize, usize),
     /// The line where the pattern starts.
     pub line: usize,
 }
@@ -205,7 +205,7 @@ mod tests {
         };
         Destructured {
             at: at.iter().map(step).collect(),
-            pattern_at: 0,
+            pattern_at: (0, 0),
             line: 1,
         }
     }

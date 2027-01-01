@@ -58,7 +58,7 @@ use crate::domain::ast::{Diagnostic, FnDecl, Item, Program};
 use crate::domain::changes::in_impl;
 use crate::domain::code::RsfxCode;
 use crate::domain::expanded_body::{Code, CodeOfFn, LinesInFile, Location, SourcePlace, TextKind};
-use crate::domain::macro_code::{Environment, Members};
+use crate::domain::members::{Environment, Members};
 use crate::domain::names::{self, Context, Name, Role};
 use crate::domain::no_alloc::ProgramReturns;
 use crate::domain::scopes::{Construction, Scopes};

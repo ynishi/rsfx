@@ -65,7 +65,7 @@
 //! ## Variables
 //!
 //! Each time that the code of a call is put into the text, the tokens from the rules of its macro
-//! get an [`Origin`] of their own. Tokens from the arguments keep
+//! get an [`Origin`](crate::domain::macros::Origin) of their own. Tokens from the arguments keep
 //! theirs. [`SourceMap::defined_at`] leads from such an origin to the place where the macro is
 //! defined, whose variables its rules see.
 
@@ -81,18 +81,18 @@ use syn::visit::{self, Visit};
 use syn::{Expr, Pat, Stmt};
 
 use crate::domain::ast::Diagnostic;
-use crate::domain::body::{Body, parse_body, take_blocks};
+use crate::domain::body::{Body, Using, as_rust, body_of, parse_body, take_blocks};
 use crate::domain::code::RsfxCode;
 use crate::domain::generated_items::{CodeText, bang_of};
 use crate::domain::macro_args::{macro_args, matches_args, takes_pattern};
 use crate::domain::macros::{
     BodyCalls, Called, CodeOfCall, DEFINITION_LEN, Definition, Expansion, FIRST_NUMBER, KnownCall,
-    MacroId, Macros, MissingCall, Origin, Piece, Source, StayingCalls, TokenFrom, Written,
-    call_before, ends_definitions, is_certainly_of, local_definition, parse_all, positions_of_args,
+    MacroId, Macros, MissingCall, Piece, Source, StayingCalls, TokenFrom, Written, call_before,
+    ends_definitions, is_certainly_of, local_definition, parse_all, positions_of_args,
 };
 use crate::domain::scopes::TextId;
 use crate::domain::symbols::{Placed, Symbols, names_of};
-use crate::domain::written::{Places, StatementPlace};
+use crate::domain::written::{Places, StatementPlace, WrittenBody};
 
 /// The maximum number of bytes that the code of macros may add to one body. A macro that calls
 /// another one twice doubles its code at each level.
@@ -173,6 +173,10 @@ pub struct ExpandedBody {
     own: Option<OwnText>,
     /// The places of the calls in the text.
     sites: OnceCell<Sites>,
+    /// [`Self::args_of`]
+    args: OnceCell<BTreeMap<usize, Vec<usize>>>,
+    /// [`Self::written_body`], if this is the body as written.
+    written: OnceCell<Rc<WrittenBody>>,
 }
 
 impl ExpandedBody {
@@ -193,6 +197,8 @@ impl ExpandedBody {
             is_unread: false,
             own: None,
             sites: OnceCell::new(),
+            args: OnceCell::new(),
+            written: OnceCell::new(),
         };
         if calls.is_empty() {
             return Some(as_written(body, lines));
@@ -202,7 +208,7 @@ impl ExpandedBody {
             return Some(as_written(body, lines));
         }
         let mut writer = Writer {
-            places: Places::new(&body, tokens.clone()),
+            places: Places::new(Rc::new(WrittenBody::of(&body, tokens.clone()))),
             ..Writer::default()
         };
         let mut from = Copied {
@@ -214,8 +220,9 @@ impl ExpandedBody {
         };
         writer.copy(&mut from, tokens.clone());
         writer.text.push_str(&written[from.at..]);
-        let text = parse_body(&writer.text, 1);
-        let (Ok(expanded), Ok(text)) = (text, writer.text.parse::<TokenStream>()) else {
+        let text = writer.text.parse::<TokenStream>().ok();
+        let expanded = text.clone().and_then(|text| body_of(text).ok());
+        let (Some(expanded), Some(text)) = (expanded, text) else {
             debug_assert!(false, "each part was parsed in its place: {}", writer.text);
             return Some(Self {
                 is_unread: true,
@@ -244,16 +251,17 @@ impl ExpandedBody {
             is_unread: false,
             own: None,
             sites: OnceCell::new(),
+            args: OnceCell::new(),
+            written: OnceCell::new(),
         })
     }
 
     /// The code of a call that stays in this text, as a text of its own (`None`: its code is not
-    /// known). The `!` of the call is at `bang`, and `args` are its arguments. Each piece is in it at
-    /// most once, and there are at most `most` of them. `module` is that of the body.
+    /// known). The `!` of the call is at `bang`. Each piece is in it at most once, and there are at most
+    /// `most` of them. `module` is that of the body.
     pub fn of_call(
         self: &Rc<Self>,
         bang: usize,
-        args: &TokenStream,
         most: usize,
         macros: &Macros,
         module: &str,
@@ -280,13 +288,13 @@ impl ExpandedBody {
                 inherited: generated.len(),
                 ..OwnMap::default()
             }),
+            places: Places::new(root.written_body()),
             root: Some(Rc::clone(&root)),
             generated,
             ..Writer::default()
         };
         let (before, behind) = place.map_or(("{", "}"), Place::container);
         writer.text.push_str(before);
-        let args = positions_of_args(args);
         let splice = Splice {
             range: 0..0,
             bang,
@@ -295,41 +303,41 @@ impl ExpandedBody {
         };
         let parent = Parent::Text {
             code: self,
-            args: &args,
+            args: self.args_of(bang),
         };
         writer.splice(&splice, parent);
         writer.text.push_str(behind);
         let text = writer.text.parse::<TokenStream>();
         debug_assert!(text.is_ok(), "tokens are written as text: {}", writer.text);
         let tokens = text.ok()?;
-        let block = place.and_then(|_| syn::parse2::<syn::Block>(tokens.clone()).ok());
+        let body = place.and_then(|_| body_of(tokens.clone()).ok());
         debug_assert!(
-            block.is_some() || place.is_none(),
+            body.is_some() || place.is_none(),
             "each part was parsed in its place: {}",
             writer.text
         );
         // Without a tree, the tokens are read.
-        let place = place.filter(|_| block.is_some());
+        let place = place.filter(|_| body.is_some());
         let calls = macros.calls_of_expanded_body(tokens.clone(), module, None, &writer.staying);
         debug_assert!(
             calls.positions().all(|at| writer.staying.contains(at)),
             "a call is neither replaced nor kept: {}",
             writer.text
         );
+        writer.places.read_text(tokens.clone(), &calls);
         let text = TextId::Own {
             around: Rc::new(self.calls.text().clone()),
             call: bang,
         };
-        let empty = || syn::Block {
-            brace_token: syn::token::Brace::default(),
-            stmts: Vec::new(),
+        let without_tree = || {
+            let empty = syn::Block {
+                brace_token: syn::token::Brace::default(),
+                stmts: Vec::new(),
+            };
+            as_rust(tokens.clone()).with_block(empty)
         };
         Some(Self {
-            body: Body {
-                block: block.unwrap_or_else(empty),
-                usings: BTreeMap::new(),
-                with_closures: BTreeMap::new(),
-            },
+            body: body.unwrap_or_else(without_tree),
             tokens,
             map: SourceMap {
                 lines: Rc::clone(&self.map.lines),
@@ -339,7 +347,18 @@ impl ExpandedBody {
             is_unread: false,
             own: Some(OwnText { root, place }),
             sites: OnceCell::new(),
+            args: OnceCell::new(),
+            written: OnceCell::new(),
         })
+    }
+
+    /// The body or the contract as it is written, of which no call has its own text.
+    fn written_body(&self) -> Rc<WrittenBody> {
+        let as_written = || Rc::new(WrittenBody::of(&self.body, self.tokens.clone()));
+        match self.map.places() {
+            Some(places) => Rc::clone(places.body()),
+            None => Rc::clone(self.written.get_or_init(as_written)),
+        }
     }
 
     /// What the text consists of.
@@ -367,14 +386,26 @@ impl ExpandedBody {
         }
     }
 
-    /// Whether it is the text of a call.
-    pub fn is_of_call(&self) -> bool {
-        self.own.is_some()
-    }
-
     /// The calls that stay.
     pub fn calls(&self) -> &BodyCalls {
         &self.calls
+    }
+
+    /// The positions of the tokens in the arguments of the call whose `!` is at this position, if its
+    /// code is known. They are all of them, also the `with` that the tree does not have.
+    pub(crate) fn args_of(&self, bang: usize) -> &[usize] {
+        let args = self.args.get_or_init(|| {
+            let mut args = BTreeMap::new();
+            visit_calls(self.tokens.clone(), &mut |call| {
+                let code = self.calls.at(call.bang).map(|own| &own.code);
+                if let Some(CodeOfCall::Expanded { .. }) = code {
+                    args.insert(call.bang, positions_of_args(&call.args));
+                }
+                Arguments::Read
+            });
+            args
+        });
+        args.get(&bang).map_or(&[], Vec::as_slice)
     }
 
     /// The numbers of the arguments that are names in the code of the call whose `!` is at this
@@ -392,7 +423,40 @@ impl ExpandedBody {
     /// The place of the call in the text whose `!` is at this position. In arguments that cannot be
     /// parsed, it is a guess.
     pub(crate) fn place_of(&self, bang: usize) -> Place {
-        let sites = self.sites.get_or_init(|| {
+        self.sites().of_call(bang).place
+    }
+
+    /// The `using`s in the code of the text. In the arguments of a call that stays although its code is
+    /// known, the macro may take the word for something else: that is seen in its code.
+    pub(crate) fn usings(&self) -> impl Iterator<Item = &Using> {
+        let calls = self.calls.positions().filter(|bang| self.is_certain(*bang));
+        let args: BTreeSet<usize> = calls
+            .flat_map(|bang| self.args_of(bang).iter().copied())
+            .collect();
+        let usings = self.body.usings.iter();
+        usings
+            .filter(move |(at, _)| !args.contains(at))
+            .map(|(_, using)| using)
+    }
+
+    /// The `using`s in the arguments of this call.
+    pub(crate) fn usings_in(&self, bang: usize) -> impl Iterator<Item = &Using> {
+        let args = self.args_of(bang).iter();
+        args.filter_map(|at| self.body.usings.get(at))
+    }
+
+    /// The depth of the syntax tree around this call in the text.
+    pub(crate) fn depth_of(&self, bang: usize) -> usize {
+        self.sites().of_call(bang).depth
+    }
+
+    /// The highest number of nodes of the syntax tree around one.
+    pub(crate) fn nesting(&self) -> usize {
+        self.sites().deepest
+    }
+
+    fn sites(&self) -> &Sites {
+        self.sites.get_or_init(|| {
             let mut sites = Sites::default();
             match self.root() {
                 Root::Tokens(_) => {}
@@ -400,8 +464,19 @@ impl ExpandedBody {
                 _ => sites.visit_block(&self.body.block),
             }
             sites
-        });
-        sites.of_call(bang).place
+        })
+    }
+
+    /// The number of tokens in the text of a call.
+    pub(crate) fn len(&self) -> usize {
+        let expanded = self.map.expanded.as_ref();
+        expanded.map_or(0, |one| one.tokens.len())
+    }
+
+    /// Whether it is certain which macro this call in the text is one of.
+    pub(crate) fn is_certain(&self, bang: usize) -> bool {
+        let call = self.calls.at(bang);
+        call.is_some_and(|call| is_certainly_of(call.is_known, call.is_certain))
     }
 
     /// For the [`Scopes`](crate::domain::scopes::Scopes) of code in this text.
@@ -417,7 +492,10 @@ impl ExpandedBody {
             return Some(Staying::Uncertain);
         }
         Some(match &call.code {
-            CodeOfCall::Expanded { expansion, .. } => Staying::Large(expansion),
+            CodeOfCall::Expanded { expansion, number } => Staying::Large {
+                expansion,
+                number: *number,
+            },
             CodeOfCall::Rules(_) | CodeOfCall::Left => Staying::Own,
         })
     }
@@ -496,7 +574,11 @@ pub enum Staying<'c> {
     /// It can be expanded, but its code does not fit: it exceeds [`MAX_ADDED`] or [`MAX_NESTING`],
     /// leads back to itself or cannot be parsed in its place. So are the calls among the arguments
     /// of another one that stays.
-    Large(&'c Expansion),
+    Large {
+        expansion: &'c Expansion,
+        /// That of the piece of the call.
+        number: usize,
+    },
 }
 
 /// The macros whose rules the code of the calls among some tokens of `module` may be from
@@ -557,21 +639,8 @@ enum Outside {
 pub struct PlacedPiece {
     /// Its number in the expansion.
     pub number: usize,
-    pub(crate) place: Place,
     /// Its code in the text.
     pub range: Range<usize>,
-    /// The position of the `!` in the body of the innermost call written there that leads to it.
-    pub call: usize,
-    /// The names in its code that are arguments.
-    pub names: Vec<PassedName>,
-}
-
-/// A name that a call passes to its macro.
-pub struct PassedName {
-    /// The number of the token among the arguments.
-    pub number: usize,
-    pub name: String,
-    pub origin: Origin,
 }
 
 /// A macro that the text of a call defines.
@@ -589,8 +658,7 @@ type Generated = Vec<(MacroId, Rc<GeneratedDefinition>)>;
 /// What only the source map of the text of a call has.
 #[derive(Default)]
 struct OwnMap {
-    /// The pieces, by the start of their code.
-    pieces: BTreeMap<usize, Vec<PlacedPiece>>,
+    pieces: Vec<PlacedPiece>,
     outside: BTreeMap<usize, Outside>,
     defined: Generated,
     /// The macros in scope at each call with code of its own, by the position of its `!`.
@@ -736,16 +804,10 @@ impl SourceMap {
         })
     }
 
-    /// The pieces in the text of a call whose code starts at this position.
-    pub fn code_at(&self, at: usize) -> &[PlacedPiece] {
-        let pieces = self.own().and_then(|own| own.pieces.get(&at));
-        pieces.map_or(&[], Vec::as_slice)
-    }
-
     /// The pieces in the text of a call.
     pub fn placed_pieces(&self) -> impl Iterator<Item = &PlacedPiece> {
         let own = self.own().into_iter();
-        own.flat_map(|own| own.pieces.values().flatten())
+        own.flat_map(|own| &own.pieces)
     }
 
     /// The macros that the text of a call defines.
@@ -769,12 +831,18 @@ impl SourceMap {
         }
     }
 
-    /// The line for a diagnostic about the token at this position, counted from 1 in the body: that
-    /// of the token, or for one from the rules of a macro, that of the call.
-    pub fn body_line(&self, at: usize) -> usize {
+    /// The position in the body that the token at this position counts as: its own, or for one from
+    /// the rules of a macro, that of the `!` of the innermost call that is not in such rules.
+    pub fn in_body(&self, at: usize) -> usize {
         let token = self.token(at);
         let call = token.calls.map(|calls| calls.at_call_site);
-        let at = call.unwrap_or(token.written.at);
+        call.unwrap_or(token.written.at)
+    }
+
+    /// The line for a diagnostic about the token at this position, counted from 1 in the body: that
+    /// of [`Self::in_body`].
+    pub fn body_line(&self, at: usize) -> usize {
+        let at = self.in_body(at);
         self.lines.partition_point(|start| *start <= at)
     }
 
@@ -922,12 +990,12 @@ impl SourceMap {
         }
     }
 
-    /// The positions in the code of the text of the same token of the body as written, if the token
-    /// at this position is one.
-    pub fn copies(&self, at: usize) -> Cow<'_, [usize]> {
+    /// The positions in the code of the text of the token that starts at this position in the body as
+    /// written.
+    pub fn copies_of(&self, written: usize) -> Cow<'_, [usize]> {
         match self.places() {
-            None => Cow::Owned(vec![at]),
-            Some(places) => Cow::Borrowed(places.copies(at)),
+            None => Cow::Owned(vec![written]),
+            Some(places) => Cow::Borrowed(places.copies_of(written)),
         }
     }
 }
@@ -1196,12 +1264,8 @@ impl End {
 
 impl Sites {
     /// Those of a piece in this place (`None`: its code is not the syntax that belongs there).
-    fn of_piece(
-        piece: &Piece,
-        code: TokenStream,
-        place: Place,
-        replaced: BTreeSet<usize>,
-    ) -> Option<(Self, End)> {
+    fn of_piece(piece: &Piece, place: Place, replaced: BTreeSet<usize>) -> Option<(Self, End)> {
+        let code = piece.rust()?;
         let mut sites = Self {
             replaced,
             ..Self::default()
@@ -1590,7 +1654,7 @@ impl<'a> Planner<'a> {
         let code = code_in(piece)?;
         let mut kept = BTreeSet::new();
         let mut called = Vec::new();
-        visit_calls(code.clone(), &mut |call| match piece.called(call.bang) {
+        visit_calls(code, &mut |call| match piece.called(call.bang) {
             Some(Called::Piece {
                 number,
                 is_known,
@@ -1613,7 +1677,7 @@ impl<'a> Planner<'a> {
         });
         let replaced: BTreeSet<usize> = called.iter().map(|(call, _)| call.bang).collect();
         let is_replaced = |bang: usize| replaced.contains(&bang);
-        let (sites, end) = Sites::of_piece(piece, code, place, replaced.clone())?;
+        let (sites, end) = Sites::of_piece(piece, place, replaced.clone())?;
         // The code of a call at the end has the same place, and so the `;` that it needs.
         let needs_semicolon =
             place == Place::Statement && end.is_open && !end.call.is_some_and(is_replaced);
@@ -1767,7 +1831,7 @@ impl OwnPlanner<'_> {
 /// The places of the calls in a piece in this place, and how the code ends. The arguments of every
 /// call count for the depth.
 fn sites_with_args(piece: &Piece, place: Place) -> Option<(Sites, End)> {
-    Sites::of_piece(piece, code_in(piece)?, place, BTreeSet::new())
+    Sites::of_piece(piece, place, BTreeSet::new())
 }
 
 /// The code of a piece, without the braces around it.
@@ -1872,21 +1936,7 @@ impl Frame<'_> {
         }
     }
 
-    /// The names in the piece that are arguments.
-    fn names_from_args(&self) -> Vec<PassedName> {
-        let passed = names_from_args(self.piece).into_iter();
-        let passed = passed.filter_map(|(number, name)| {
-            let at = name.span().byte_range().start;
-            Some(PassedName {
-                number,
-                name: name.to_string(),
-                origin: self.token(at)?.written.origin,
-            })
-        });
-        passed.collect()
-    }
-
-    /// The same for the delimiter that opens at this position, also for one that the rules of a
+    /// [`Self::token`] for the delimiter that opens at this position, also for one that the rules of a
     /// macro write.
     fn delimiter(&self, at: usize) -> Option<SourceToken> {
         match *self.piece.delimiters.get(&at)? {
@@ -2000,7 +2050,7 @@ struct Writer {
     /// The opening delimiters that no text has: they count as the next token.
     waiting: Vec<usize>,
     last: Option<SourceToken>,
-    /// [`Expanded::places`]. Those of the text of a call are not recorded.
+    /// [`Expanded::places`]
     places: Places,
     /// For the text of a call.
     own: Option<OwnMap>,
@@ -2077,9 +2127,7 @@ impl Writer {
             }
             // The code of a call in a group has another length than the call.
             let end = self.text.len() + (token.span().byte_range().end - from.at);
-            if self.own.is_none()
-                && let Some(Source::Body(written)) = from.source(token)
-            {
+            if let Some(Source::Body(written)) = from.source(token) {
                 self.places.add_token(new_start..end, written);
             }
             at += 1;
@@ -2291,16 +2339,12 @@ impl Writer {
         let first = code.len() - code.trim_start().len();
         let range = start + first..start + code.trim_end().len();
         if let Some(own) = &mut self.own {
-            let placed = PlacedPiece {
+            own.pieces.push(PlacedPiece {
                 number: plan.number,
-                place: plan.place,
-                range,
-                call: in_body,
-                names: frame.names_from_args(),
-            };
-            let there = own.pieces.entry(placed.range.start).or_default();
-            there.push(placed);
-        } else if let Some(Source::Body(bang)) = bang_source {
+                range: range.clone(),
+            });
+        }
+        if let Some(Source::Body(bang)) = bang_source {
             self.places.add_call(range, bang);
         }
     }
@@ -2416,6 +2460,17 @@ mod tests {
                 "() => { a(); };",
                 "{ vec![{ m!(); 1 }] }",
                 "{ vec![{ a(); 1 }] }",
+            ),
+            // the two forms of rsfx
+            (
+                "($($t:tt)*) => { $($t)* };",
+                "{ m!(using A = b; c) }",
+                "{ let A = b; c }",
+            ),
+            (
+                "($($t:tt)*) => { { using A = b; $($t)* } };",
+                "{ a(m!(go(with |n: u8| n))) }",
+                "{ a(({ let A = b; go(|n: u8| n) })) }",
             ),
             // arguments that cannot be parsed, and those that are no code
             (
@@ -2598,6 +2653,8 @@ mod tests {
             is_unread,
             own: None,
             sites: OnceCell::new(),
+            args: OnceCell::new(),
+            written: OnceCell::new(),
         };
         assert_eq!(body(false).unread_warning(placed), None);
         let warning = body(true).unread_warning(placed).unwrap();
@@ -2763,9 +2820,14 @@ macro_rules! text { ($e:expr) => { ($e, stringify!($e)).0 }; }\n";
             // A token, and its copies: the one in `stringify!` is another one, and is not code.
             assert_eq!(map.written_start(args[0]), Some(first));
             assert_eq!(map.written_start(args[1]), Some(first));
-            assert_eq!(*map.copies(args[0]), args[..2]);
-            assert_eq!(map.copies(args[2]).len(), 0);
-            assert_eq!(*map.copies(args[3]), args[3..4]);
+            let copies = |at| {
+                let written = map.written_start(at).into_iter();
+                let copies = written.flat_map(|written| map.copies_of(written).into_owned());
+                copies.collect::<Vec<_>>()
+            };
+            assert_eq!(copies(args[0]), args[..2]);
+            assert!(copies(args[2]).is_empty());
+            assert_eq!(copies(args[3]), args[3..4]);
             let (open, close) = (groups[1].start, groups[1].end - 1);
             let delimiters = map.written_delimiters(open, close);
             assert_eq!(delimiters, Some((first + 3, first + 5)));
@@ -2778,7 +2840,6 @@ macro_rules! text { ($e:expr) => { ($e, stringify!($e)).0 }; }\n";
                 (of_body, groups_behind(body, "of_body").pop().unwrap()),
             ] {
                 assert_eq!(map.written_start(at), None);
-                assert_eq!(map.copies(at).len(), 0);
                 assert_eq!(map.written_delimiters(group.start, group.end - 1), None);
             }
 
@@ -3005,13 +3066,13 @@ ensures result >= one!()
         " + 1".repeat(MAX_NESTING + 10)
     }
 
-    /// The position of the first call of this macro that stays in a text, and its arguments.
-    fn staying_call(code: &ExpandedBody, name: &str) -> (usize, TokenStream) {
+    /// The position of the first call of this macro that stays in a text.
+    fn staying_call(code: &ExpandedBody, name: &str) -> usize {
         let mut found = None;
         visit_calls(code.tokens.clone(), &mut |call| {
             let macro_of = code.calls.at(call.bang).map(|own| own.definition.name());
             if found.is_none() && macro_of == Some(name) {
-                found = Some((call.bang, call.args));
+                found = Some(call.bang);
             }
             Arguments::Read
         });
@@ -3020,8 +3081,8 @@ ensures result >= one!()
 
     /// The text of that call.
     fn text_of_call(symbols: &Symbols, code: &CodeOfFn, name: &str) -> CodeOfFn {
-        let (bang, args) = staying_call(code.code(), name);
-        let text = symbols.text_of_call(code.code(), bang, &args, 100, "");
+        let bang = staying_call(code.code(), name);
+        let text = symbols.text_of_call(code.code(), bang, 100, "");
         code.of_call(text.unwrap())
     }
 

@@ -50,7 +50,7 @@ use crate::domain::ast::{Attr, Diagnostic, Program};
 use crate::domain::code::RsfxCode;
 use crate::domain::expanded_body::{CodeOfFn, ExpandedBody, Location, TextKind, warn_unread};
 use crate::domain::leaving::{MacroExit, is_continuing_in_std, is_logging, macro_exit};
-use crate::domain::macro_code::{Members, Method};
+use crate::domain::members::{Members, Method};
 use crate::domain::no_alloc::ProgramReturns;
 use crate::domain::opt_out::{self, ALLOW_SWALLOW, OptOut};
 use crate::domain::rule_scope::RuleScope;
@@ -221,7 +221,7 @@ impl<F: FnOnce() -> Members> SwallowScanner<'_, F> {
     fn receiver_ty(&self, call: &syn::ExprMethodCall, name: &str) -> Option<Ty> {
         let receivers = &self.reading.receivers;
         let known = receivers.get(&call.method.span().byte_range().start);
-        let ty = known.or_else(|| self.reading.expr(call.receiver.span()))?;
+        let ty = known.or_else(|| self.reading.expr(&call.receiver))?;
         let on = ty.pointee();
         if !matches!(on.home, Home::Body { .. }) {
             return Some(ty.clone());
@@ -235,8 +235,7 @@ impl<F: FnOnce() -> Members> SwallowScanner<'_, F> {
     fn cond_has_let_ok_on_result(&self, expr: &syn::Expr) -> bool {
         match unwrap_parens(expr) {
             syn::Expr::Let(el) => {
-                pat_has_result_variant(&el.pat, "Ok")
-                    && is_result(self.reading.expr(el.expr.span()))
+                pat_has_result_variant(&el.pat, "Ok") && is_result(self.reading.expr(&el.expr))
             }
             syn::Expr::Binary(eb) if matches!(eb.op, syn::BinOp::And(_)) => {
                 self.cond_has_let_ok_on_result(&eb.left)
@@ -310,7 +309,7 @@ impl<'ast, F: FnOnce() -> Members> Visit<'ast> for SwallowScanner<'_, F> {
         if let Some(init) = &local.init
             && init.diverge.is_none()
             && is_discard_pat(&local.pat)
-            && (is_result(self.reading.expr(init.expr.span()))
+            && (is_result(self.reading.expr(&init.expr))
                 || is_result(self.reading.pat(inner_pat_span(&local.pat))))
         {
             self.hit(SwallowKind::LetDiscard, local.pat.span());
@@ -319,7 +318,7 @@ impl<'ast, F: FnOnce() -> Members> Visit<'ast> for SwallowScanner<'_, F> {
     }
 
     fn visit_expr_match(&mut self, expr_match: &'ast syn::ExprMatch) {
-        let scrutinee_ty = self.reading.expr(expr_match.expr.span());
+        let scrutinee_ty = self.reading.expr(&expr_match.expr);
         let has_ok_arm = expr_match
             .arms
             .iter()
