@@ -1138,7 +1138,7 @@ mod tests {
         one(
             "#[effect]\ntrait Console { fn go(&self); }\nmacro_rules! shout { () => { println!(\"x\") } }\nfn f() with { Console } { shout!(); }\n",
             "E0101 4: ",
-            "calls macro `shout` requiring effect `std::Console`",
+            "calls macro `println` requiring effect `std::Console`, which is not declared in `with { ... }`; `Console` is an `#[effect]` of the program, not this effect (in the expansion of `shout!`)",
         );
     }
 

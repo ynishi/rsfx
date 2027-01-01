@@ -824,7 +824,7 @@ fn a_dropped_argument_takes_no_capability() {
         ),
         (
             "cap_keep_not_expr",
-            "E0107",
+            "",
             &[
                 STORE,
                 "macro_rules! m { (x => $e:expr) => { $e }; }\n",
@@ -933,7 +933,7 @@ fn a_dropped_argument_consumes_no_linear_value() {
         ),
         (
             "linear_keep_not_expr",
-            "E0107 E0201",
+            "",
             &[
                 LINEAR,
                 "macro_rules! m { (a => $e:expr) => { $e }; }\n",
@@ -1563,7 +1563,7 @@ fn limits() {
         // The macro only borrows `t`, which is not consumed.
         (
             "limit_linear_borrow",
-            "",
+            "E0201",
             &[
                 LINEAR,
                 "macro_rules! peek { ($n:ident) => { $n.id }; }\n",
@@ -1572,7 +1572,7 @@ fn limits() {
         ),
         (
             "limit_linear_reference",
-            "",
+            "E0201",
             &[
                 LINEAR,
                 "macro_rules! m { ($e:expr) => { (&$e).id }; }\n",
@@ -1582,7 +1582,7 @@ fn limits() {
         // The macro discards `t`, or uses it on one of the paths only.
         (
             "limit_linear_wildcard",
-            "",
+            "E0201",
             &[
                 LINEAR,
                 "macro_rules! m { ($e:expr) => {{ let _ = $e; 1u32 }}; }\n",
@@ -1591,7 +1591,7 @@ fn limits() {
         ),
         (
             "limit_linear_statement",
-            "",
+            "E0201",
             &[
                 LINEAR,
                 "macro_rules! m { ($e:expr) => {{ $e; 1u32 }}; }\n",
@@ -1600,17 +1600,17 @@ fn limits() {
         ),
         (
             "limit_linear_branch",
-            "",
+            "E0201",
             &[
                 LINEAR,
                 "macro_rules! m { ($c:expr, $e:expr) => { if $c { $e } else { 1u32 } }; }\n",
                 "fn f(t: T, c: bool) -> u32 { m!(c, t.close()) }",
             ],
         ),
-        // The capability that is added to the call does not match the rules any more.
+        // The parentheses of the call are in the rules, so the capability cannot be written.
         (
             "limit_arm",
-            "RUSTC",
+            "E0107",
             &[
                 STORE,
                 "macro_rules! m { ($f:ident ( $a:literal )) => { $f($a) }; }\n",

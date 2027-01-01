@@ -38,7 +38,7 @@ See [Effects & Capabilities](../effects/).
 | `E0104` | An effect is needed as `mut`, but is declared without `mut`. | Write `mut` in the `with { .. }`. |
 | `E0105` | `rsfx` cannot resolve which function is called, or no single generated Rust is valid for every `#[cfg(..)]` configuration. | Qualify the call with the module, or write the function once for each configuration. |
 | `E0106` | A `using` names no `#[effect]` trait or struct. | Name a declared one. |
-| `E0107` | Code that `rsfx` has to check is inside a macro call or an `include!`, where `rsfx` cannot check it. | Bind the value with `let` first, or make the file a `mod`. |
+| `E0107` | A call needs a capability that `rsfx` cannot pass to it, because the code is in the rules of a macro or the macro uses an argument in different ways; or code that `rsfx` has to check is inside an `include!` or a macro call that it cannot check. | Write the call outside of the macro, bind the value with `let` first, or make the file a `mod`. |
 | `E0108` | A `with \|..\|` closure is not passed directly to a function with effects. | Write the closure at the call. |
 | `E0109` | The `with` clause of a method does not match its trait. | Make the trait an `#[effect]`, or declare the same effects in both. |
 | `E0110` | One capability would be borrowed twice at once, one of the borrows mutable. | Make the two uses one after the other. |

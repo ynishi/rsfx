@@ -13,6 +13,7 @@ use crate::domain::cfg::KnownCfg;
 use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::{ContractSubstance, VacuousReason, classify_contract};
 use crate::domain::deps::check_deps;
+use crate::domain::expanded_body::warn_unread;
 use crate::domain::flow::analyze;
 use crate::domain::generated_items::{CodeText, unexpanded_in};
 use crate::domain::generators::{Generators, has_generator};
@@ -168,6 +169,7 @@ pub fn check_with(configured: &Configured<'_>, symbols: &Symbols) -> Vec<Diagnos
                 );
             }
         }
+        warn_unread(&placed, symbols, &mut diagnostics);
     }
 
     diagnostics.extend(configured.unexpanded.iter().map(not_expanded));

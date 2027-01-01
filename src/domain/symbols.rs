@@ -968,7 +968,12 @@ pub struct Lines {
 
 impl Lines {
     pub fn has(&self, diagnostic: &Diagnostic) -> bool {
-        self.file == diagnostic.file && self.lines.contains(&diagnostic.line)
+        self.has_line(diagnostic.file.as_deref(), diagnostic.line)
+    }
+
+    /// Whether this line of this file is one of them.
+    pub fn has_line(&self, file: Option<&str>, line: usize) -> bool {
+        self.file.as_deref() == file && self.lines.contains(&line)
     }
 }
 
@@ -3375,6 +3380,16 @@ impl Symbols {
     /// Calls [`ExpandedBody::macros_of_calls`].
     pub fn macros_of_calls(&self, code: &ExpandedBody, module: &str) -> Vec<Rc<Definition>> {
         code.macros_of_calls(&self.macros, module)
+    }
+
+    /// Calls [`ExpandedBody::macros_of_call`].
+    pub fn macros_of_call(
+        &self,
+        code: &ExpandedBody,
+        call: &syn::Macro,
+        module: &str,
+    ) -> Vec<Rc<Definition>> {
+        code.macros_of_call(call, &self.macros, module)
     }
 
     /// The same for tokens that are no body and no contract, such as an expression in a type

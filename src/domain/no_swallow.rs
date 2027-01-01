@@ -598,7 +598,7 @@ impl MacroFlows<'_> {
     /// the same as one that panics.
     fn flow_of(&self, mac: &syn::Macro) -> ArmFlow {
         // The body or the program defines a macro of that name, which may do anything.
-        if self.code.has_call(mac) {
+        if self.code.staying(mac).is_some() {
             return ArmFlow::unknown();
         }
         match macro_exit(mac) {

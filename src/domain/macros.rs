@@ -1687,6 +1687,14 @@ impl Piece {
         self.calls.get(&bang)
     }
 
+    /// The numbers of the pieces that the calls in the code lead to.
+    pub fn pieces_called(&self) -> impl Iterator<Item = usize> {
+        self.calls.values().filter_map(|called| match called {
+            Called::Piece { number, .. } => Some(*number),
+            Called::Rules { .. } | Called::NotCode => None,
+        })
+    }
+
     /// The macro that is defined with its name at this position.
     pub fn defined(&self, name: usize) -> Option<&Rc<Definition>> {
         self.definitions.get(&name)

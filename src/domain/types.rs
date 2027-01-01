@@ -86,7 +86,9 @@ impl NameUse {
 /// What binds a variable. It tells apart two variables of one name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Binding {
-    /// A token of the body or of the rules of a macro.
+    /// A token of the body or of the rules of a macro. The body is the text whose types are inferred:
+    /// in an [`ExpandedBody`], every token counts as one of its own, as it does in the code of the
+    /// calls that stay there.
     Token(Written),
     /// The head of the function, which has only one variable of a name.
     Param(String),
@@ -170,23 +172,14 @@ pub fn uses_in(func: &FnDecl) -> Imports {
 
 /// Infers the types in a piece of code of the program.
 pub fn infer_types(placed: &Placed<'_>, symbols: &Symbols, returns: &dyn ReturnTypes) -> BodyTypes {
-    infer_with(placed, symbols, returns, &OtherNames::default())
-}
-
-/// The same, where these names among the arguments of macro calls refer to something else.
-pub(crate) fn infer_with(
-    placed: &Placed<'_>,
-    symbols: &Symbols,
-    returns: &dyn ReturnTypes,
-    others: &OtherNames,
-) -> BodyTypes {
     let func = &*placed.func;
     // A body that cannot be parsed is reported elsewhere.
     let Ok(body) = parse_body(&func.body, func.body_span.line) else {
         return BodyTypes::default();
     };
     let text = CodeText::of(placed, symbols);
-    infer_in(&body, (text, None), placed, symbols, returns, others)
+    let others = OtherNames::default();
+    infer_in(&body, (text, None), placed, symbols, returns, &others)
 }
 
 /// Infers the types in a piece of code of the program, with those in the code that its macro calls
@@ -199,9 +192,20 @@ pub fn infer_expanded(
     symbols: &Symbols,
     returns: &dyn ReturnTypes,
 ) -> BodyTypes {
+    infer_expanded_with(code, placed, symbols, returns, &OtherNames::default())
+}
+
+/// The same, where these names among the arguments of the macro calls that stay refer to something
+/// else.
+pub(crate) fn infer_expanded_with(
+    code: &ExpandedBody,
+    placed: &Placed<'_>,
+    symbols: &Symbols,
+    returns: &dyn ReturnTypes,
+    others: &OtherNames,
+) -> BodyTypes {
     let text = (code.text(), Some(&code.map));
-    let others = OtherNames::default();
-    infer_in(&code.body, text, placed, symbols, returns, &others)
+    infer_in(&code.body, text, placed, symbols, returns, others)
 }
 
 /// `text` is that of the body, with its source map if it is an [`ExpandedBody`].
@@ -569,6 +573,35 @@ fn join(one: Option<Ty>, other: Option<Ty>) -> Option<Ty> {
     }
 }
 
+/// The innermost of `count` variables in scope that a name of this origin refers to. `is_it` tells
+/// whether the variable of a number has the name and an origin. Without one, a name in the rules of a
+/// macro of the body refers to the variable that it refers to where the macro is defined:
+///
+/// ```text
+/// let n = 1; macro_rules! g { () => { n } } let n = 2; g!()     the first `n`
+/// ```
+///
+/// `around_macro` returns how many of the variables are in scope there, for the number of an
+/// [expansion](Origin::expansion) of the macro (`None` for a macro of a module, whose rules see no
+/// variable but their own). Labels are looked up in the same way, as in rustc.
+pub(crate) fn innermost_variable(
+    count: usize,
+    origin: &Origin,
+    is_it: impl Fn(usize, &Origin) -> bool,
+    around_macro: impl Fn(usize) -> Option<usize>,
+) -> Option<usize> {
+    let mut origin = origin;
+    let mut in_scope = count;
+    loop {
+        if let Some(at) = (0..in_scope).rev().find(|at| is_it(*at, origin)) {
+            return Some(at);
+        }
+        let (number, outer) = origin.expansion()?;
+        in_scope = around_macro(number).filter(|around| *around <= count)?;
+        origin = outer;
+    }
+}
+
 impl Inferrer<'_> {
     // ---- names ----
 
@@ -588,6 +621,16 @@ impl Inferrer<'_> {
         }
     }
 
+    /// What binds a variable that this token declares.
+    fn binding_of(&self, name: &Ident) -> Option<Binding> {
+        let at = name.span().byte_range().start;
+        let written = match self.within {
+            Some(within) => within.written(at),
+            None => Some(Written::at_call_site(at)),
+        };
+        written.map(Binding::Token)
+    }
+
     fn origin_of(&self, name: &Ident) -> Origin {
         let written = self.written(name);
         written.map(|written| written.origin).unwrap_or_default()
@@ -604,27 +647,14 @@ impl Inferrer<'_> {
         (!self.scopes.hides_variable(name, at)).then_some(at)
     }
 
-    /// The innermost variable of that name and origin. Without one, a name in the rules of a macro
-    /// of the body refers to the variable that it refers to where the macro is defined:
-    ///
-    /// ```text
-    /// let n = 1; macro_rules! g { () => { n } } let n = 2; g!()     the first `n`
-    /// ```
-    ///
-    /// The rules of a macro of a module see no variable but their own.
+    /// Calls [`innermost_variable`].
     fn last_var(&self, name: &str, origin: &Origin) -> Option<usize> {
-        let mut origin = origin;
-        let mut in_scope = self.vars.len();
-        loop {
-            let vars = self.vars.get(..in_scope)?;
-            let is = |var: &Var| var.name == name && var.origin == *origin;
-            if let Some(at) = vars.iter().rposition(is) {
-                return Some(at);
-            }
-            let (number, outer) = origin.expansion()?;
-            in_scope = *self.macros.get(&self.map?.defined_at(number)?)?;
-            origin = outer;
-        }
+        let is_it = |at: usize, origin: &Origin| {
+            let var = &self.vars[at];
+            var.name == name && var.origin == *origin
+        };
+        let around = |number| self.macros.get(&self.map?.defined_at(number)?).copied();
+        innermost_variable(self.vars.len(), origin, is_it, around)
     }
 
     /// Records a name that refers to no item.
@@ -659,7 +689,7 @@ impl Inferrer<'_> {
         self.vars.push(Var {
             name: name.to_string(),
             origin: self.origin_of(name),
-            binding: self.written(name).map(Binding::Token),
+            binding: self.binding_of(name),
             ty,
             certainty: Certainty::Certain,
         });
@@ -671,12 +701,12 @@ impl Inferrer<'_> {
         let ty = self.owner.clone();
         let ty = ty.map(|ty| if by_ref { ty.referenced() } else { ty });
         let receiver = receiver.map(|word| Ident::new("self", word.span));
-        let written = receiver.and_then(|name| self.written(&name));
-        let origin = written.as_ref().map(|written| written.origin.clone());
+        let origin = receiver.as_ref().map(|name| self.origin_of(name));
+        let binding = receiver.and_then(|name| self.binding_of(&name));
         self.vars.push(Var {
             name: "self".to_string(),
             origin: origin.unwrap_or_default(),
-            binding: written.map(Binding::Token),
+            binding,
             ty,
             certainty: Certainty::Certain,
         });
