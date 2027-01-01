@@ -1935,6 +1935,17 @@ impl Symbols {
         self.marked.keys().any(|(_, marked)| marked == name)
     }
 
+    /// Whether several modules declare an item of this name, so that what is recorded by name may
+    /// be that of another one.
+    pub fn is_shared_name(&self, name: &Word) -> bool {
+        self.shared_names.contains(name)
+    }
+
+    /// The number of type parameters of the type `name`.
+    pub fn type_param_count(&self, name: &Word) -> usize {
+        self.params.get(name).map_or(0, Vec::len)
+    }
+
     /// Whether a name resolves to a `struct Name;` of the program: as a pattern it binds nothing,
     /// and it is the pattern that destructures that struct. (`struct Name {}` is not a value, and
     /// the pattern `Name` binds a new variable.)

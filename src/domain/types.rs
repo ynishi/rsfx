@@ -21,6 +21,7 @@ use crate::domain::ast::FnDecl;
 use crate::domain::body::{Body, parse_body, take_blocks};
 use crate::domain::expanded_body::{ExpandedBody, Root, SourceMap, ident_tokens};
 use crate::domain::generated_items::CodeText;
+use crate::domain::linear_parts::clone_copies_reference;
 use crate::domain::macro_args::{Matches, macro_args, matches_args};
 use crate::domain::macros::{CodeOfCall, MacroId, Origin, Written};
 use crate::domain::no_alloc::uses_and_names;
@@ -1713,7 +1714,13 @@ impl Inferrer<'_> {
             ["Ok"] => Some(Ty::with("Result", vec![or_unknown(first), Ty::unknown()])),
             ["Err"] => Some(Ty::with("Result", vec![Ty::unknown(), or_unknown(first)])),
             [.., of @ ("Box" | "Rc" | "Arc"), "new"] => Some(Ty::with(of, vec![or_unknown(first)])),
-            [.., "Rc" | "Arc" | "Clone", "clone"] => first.map(Ty::owned),
+            [.., "Rc" | "Arc" | "Clone", "clone"] => first.map(|ty| {
+                // `Clone::clone(&x)` of a reference `x`.
+                match clone_copies_reference(self.symbols, &ty) {
+                    true => ty,
+                    false => ty.owned(),
+                }
+            }),
             [.., "mem", "take" | "replace"] => first.map(Ty::owned),
             [.., "iter", "once"] => iterator_of(first),
             [.., "from" | "from_iter"] if names.len() > 1 => {
@@ -1803,6 +1810,9 @@ impl Inferrer<'_> {
         self.reading
             .receivers
             .insert(call.method.span().byte_range().start, ty.clone());
+        if self.is_clone_of_reference(&name, &ty) {
+            return self.same_reference(call, &ty);
+        }
         // `clone` on an `Rc` clones the `Rc`, not its pointee.
         let on = if name == "clone" { &ty } else { ty.pointee() };
         if self.symbols.types.contains(&on.name) || !is_std(on.name.key()) {
@@ -1824,6 +1834,17 @@ impl Inferrer<'_> {
             self.all(&call.args);
             self.by_method_name(&name, Some(&on))
         })
+    }
+
+    /// Whether the call only copies a reference. It and [`Self::same_reference`] are apart from
+    /// [`Self::method_call`], which is recursive, to keep its frame small.
+    fn is_clone_of_reference(&self, name: &Word, ty: &Ty) -> bool {
+        matches!(name.key(), "clone" | "to_owned") && clone_copies_reference(self.symbols, ty)
+    }
+
+    fn same_reference(&mut self, call: &syn::ExprMethodCall, ty: &Ty) -> Option<Ty> {
+        self.all(&call.args);
+        Some(ty.clone())
     }
 
     /// Infers the type arguments of a container constructed without them (`Vec::new()`) from the
@@ -2501,8 +2522,9 @@ impl Inferrer<'_> {
             Shape::Variant { of, name } if of == ty.home => FieldsOf::of_variant(&ty.name, &name),
             _ => return ty,
         };
-        // The check of linear values follows a variable as a whole: it would take a use of one
-        // field of it for no use. So an argument that holds a linear value stays unknown.
+        // An argument that holds a linear value stays unknown: with it, the false positives that
+        // the check of linear values has, such as for a value that is taken out of a container or
+        // passes through an `enum`, would reach such a struct as well.
         let given = given.iter().map(|(field, ty)| {
             let ty = ty.clone().filter(|ty| !self.symbols.is_linear(ty));
             (field.clone(), ty)

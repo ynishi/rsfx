@@ -23,6 +23,7 @@ pub mod ghost;
 pub mod judged;
 pub mod layout;
 pub mod leaving;
+pub mod linear_parts;
 pub mod lower;
 pub mod macro_args;
 pub mod macros;
