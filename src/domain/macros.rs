@@ -18,13 +18,14 @@
 //!
 //! A call in a function body or in a contract stays in the program. [`Macros::calls_of_body`] tells
 //! which macro each of them is a call of, and the code that it generates
-//! ([`Macros::code_of_call`]). That code is read for effects, allocations and constructions
-//! ([`macro_code`](crate::domain::macro_code)), or all the rules of the macro if the call cannot be
-//! expanded, and the items in it are in scope around the call
-//! ([`generated_items`](crate::domain::generated_items)). For `#[no_swallow]`,
-//! `#[no_wildcard_match]`, `#[seal_fields(..)]`, `#[owns(..)]` and `#[no_alloc]`, it is put in the
-//! place of the call ([`expanded_body`](crate::domain::expanded_body)). [`Macros::cfgs_in_call`]
-//! finds the predicates in that code.
+//! ([`Macros::code_of_call`]). The rules read that code in the place of the call
+//! ([`expanded_body`](crate::domain::expanded_body)), or as a text of its own if it does not fit
+//! there ([`call_code`](crate::domain::call_code)). If the call cannot be expanded, all the rules of
+//! its macro are read as tokens ([`name_tokens`](crate::domain::name_tokens)). The check of effects
+//! and linear values reads the code that does not fit with
+//! [`macro_code`](crate::domain::macro_code). The items in the code are in scope around the call
+//! ([`generated_items`](crate::domain::generated_items)). [`Macros::cfgs_in_call`] finds the
+//! predicates in it.
 //!
 //! ## `#[cfg(..)]`
 //!
@@ -139,6 +140,7 @@ use crate::domain::cfg_strip::{
 use crate::domain::changes::in_impl;
 use crate::domain::macro_args::{std_macro, takes_no_code};
 use crate::domain::parser::KEYWORDS;
+use crate::domain::scopes::TextId;
 use crate::domain::symbols::{Imports, bare, idents_of, is_std, module_at, names_of, submodule};
 
 /// The maximum depth of nested macro expansion.
@@ -616,6 +618,11 @@ impl Definition {
         let written = args.written.iter().flatten();
         let levels = written.filter_map(|token| token.origin.level_of(&self.id));
         levels.max().map_or(0, |highest| highest + 1)
+    }
+
+    /// Where the token at this position of the rules is written, as seen where the macro is defined.
+    pub fn written_at_definition(&self, at: usize) -> Option<&Written> {
+        self.tokens.get(&at).map(|token| &token.written)
     }
 
     /// The position of this token of the rules in the text in which the macro is defined.
@@ -1177,6 +1184,7 @@ impl CallsOfBody<'_> {
             if let Some((name, rules)) = local_definition(&tokens[at..]) {
                 let definition = Rc::new(Definition::in_body(name, &rules));
                 let name = name.span().byte_range().start;
+                self.calls.defined.insert(definition.id.clone());
                 self.defined.insert(name, Rc::clone(&definition));
                 self.local.push(definition);
                 at += DEFINITION_LEN;
@@ -1205,6 +1213,21 @@ impl CallsOfBody<'_> {
     }
 
     fn call(&mut self, path: &[String], args: &TokenStream, bang: usize) {
+        if let Some(known) = self.staying.expanded.get(&bang) {
+            let definition = &known.expansion.piece(known.number).definition;
+            let call = CallInBody {
+                definition: Rc::clone(definition),
+                local: self.local.clone(),
+                is_certain: known.is_certain,
+                is_known: known.is_known,
+                code: CodeOfCall::Expanded {
+                    expansion: Rc::clone(&known.expansion),
+                    number: known.number,
+                },
+            };
+            self.calls.own.insert(bang, call);
+            return;
+        }
         if let Some(known) = self.staying.missing.get(&bang) {
             // As this text defines it: elsewhere, its tokens have other positions.
             let here = |one: &Rc<Definition>| {
@@ -1254,7 +1277,8 @@ impl CallsOfBody<'_> {
             match expanded {
                 Ok(expansion) => {
                     self.local.extend(expansion.defines().iter().cloned());
-                    CodeOfCall::Expanded(expansion)
+                    let (number, _) = expansion.outermost();
+                    CodeOfCall::Expanded { expansion, number }
                 }
                 Err(why) => CodeOfCall::Rules(Missing {
                     why,
@@ -1756,12 +1780,24 @@ pub struct MissingCall {
     pub defined_at: BTreeMap<MacroId, usize>,
 }
 
+/// A call in the code of a macro whose code is known, as [`Called::Piece`] has it.
+pub struct KnownCall {
+    pub expansion: Rc<Expansion>,
+    /// The number of its piece.
+    pub number: usize,
+    pub is_known: bool,
+    pub is_certain: bool,
+}
+
 /// The calls in generated code that stay where that code is put in the place of a call. They are not
 /// expanded from the text: a rule could match a token inside a fragment that is no unit there.
 #[derive(Default)]
 pub struct StayingCalls {
     /// Those that cannot be expanded, by the position of their `!`.
     pub missing: BTreeMap<usize, MissingCall>,
+    /// Those with code that is not in the text, in the text of a call
+    /// ([`ExpandedBody::of_call`](crate::domain::expanded_body::ExpandedBody::of_call)).
+    pub expanded: BTreeMap<usize, KnownCall>,
     /// The `!`s of the others: of those that are not [certain](is_certainly_of), and those in the
     /// arguments that stay as they are.
     pub others: BTreeSet<usize>,
@@ -1769,7 +1805,9 @@ pub struct StayingCalls {
 
 impl StayingCalls {
     pub fn contains(&self, bang: usize) -> bool {
-        self.missing.contains_key(&bang) || self.others.contains(&bang)
+        self.missing.contains_key(&bang)
+            || self.expanded.contains_key(&bang)
+            || self.others.contains(&bang)
     }
 }
 
@@ -1787,9 +1825,27 @@ pub struct BodyCalls {
     own: BTreeMap<usize, CallInBody>,
     /// The calls whose arguments are not code ([`MacroKind::NotCode`]).
     not_code: BTreeSet<usize>,
+    /// The macros that the tokens define.
+    defined: BTreeSet<MacroId>,
+    /// The text of the tokens.
+    text: TextId,
 }
 
 impl BodyCalls {
+    /// The same calls, where the tokens are this text.
+    pub fn in_text(self, text: TextId) -> Self {
+        Self { text, ..self }
+    }
+
+    pub fn text(&self) -> &TextId {
+        &self.text
+    }
+
+    /// Whether the tokens define this macro. The positions in it are those of the tokens then.
+    pub fn defines(&self, id: &MacroId) -> bool {
+        self.defined.contains(id)
+    }
+
     /// The call whose `!` is at this position (`None`: neither the body nor the program defines its
     /// macro).
     pub fn at(&self, bang: usize) -> Option<&CallInBody> {
@@ -1827,7 +1883,12 @@ pub struct CallInBody {
 
 /// The code that a call in a body generates.
 pub enum CodeOfCall {
-    Expanded(Rc<Expansion>),
+    /// The piece `number`, with those that it leads to. It is the first one, except for a call that
+    /// stays in the text of another call ([`StayingCalls::expanded`]).
+    Expanded {
+        expansion: Rc<Expansion>,
+        number: usize,
+    },
     /// It cannot be expanded: all the rules of its macro are to be read.
     Rules(Missing),
     /// The same for a call in the place of an item, which the expansion of the program left as it
@@ -2241,6 +2302,15 @@ fn token_spans(tokens: &TokenStream, spans: &mut Vec<proc_macro2::Span>) {
             token_spans(&group.stream(), spans);
         }
     }
+}
+
+/// The positions of the tokens in the arguments of a call, in the order in which
+/// [`TokenFrom::Args`] numbers them.
+pub fn positions_of_args(args: &TokenStream) -> Vec<usize> {
+    let mut spans = Vec::new();
+    token_spans(args, &mut spans);
+    let positions = spans.iter().map(|span| span.byte_range().start);
+    positions.collect()
 }
 
 /// The tokens as a text of its own, with the units of [`opaque`]. Tokens of the rules or of the

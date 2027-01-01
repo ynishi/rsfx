@@ -49,7 +49,8 @@ use crate::domain::symbols::{Placed, Symbols, names_of};
 #[derive(Clone)]
 pub enum CodeText {
     /// A function body or a contract, as written or as an
-    /// [`ExpandedBody`](crate::domain::expanded_body::ExpandedBody).
+    /// [`ExpandedBody`](crate::domain::expanded_body::ExpandedBody), or the text of a call that
+    /// stays there ([`ExpandedBody::of_call`](crate::domain::expanded_body::ExpandedBody::of_call)).
     Body(Rc<BodyCalls>),
     /// The piece `number` of the expansion of the call whose `!` is at `call` in the body.
     Piece {
@@ -67,11 +68,6 @@ impl CodeText {
         Self::Body(symbols.calls_of_code(placed))
     }
 
-    /// Code of `module` that is no body, such as the length of an array in a signature.
-    pub fn of_tokens(tokens: TokenStream, module: &str, symbols: &Symbols) -> Self {
-        Self::Body(Rc::new(symbols.calls_of_body(tokens, module, None)))
-    }
-
     /// Code of which no macro call is expanded.
     pub fn without_calls() -> Self {
         Self::Body(Rc::default())
@@ -80,7 +76,7 @@ impl CodeText {
     /// Tells it from the other texts that are read with the same body.
     pub fn id(&self) -> TextId {
         match self {
-            Self::Body(_) => TextId::Written,
+            Self::Body(calls) => calls.text().clone(),
             Self::Piece { call, number, .. } => TextId::Piece {
                 call: *call,
                 number: *number,
@@ -192,8 +188,8 @@ impl Reader {
                 };
                 self.is_certain = called.is_certain;
                 match &called.code {
-                    CodeOfCall::Expanded(expansion) => {
-                        self.piece(bang, expansion, expansion.outermost().0);
+                    CodeOfCall::Expanded { expansion, number } => {
+                        self.piece(bang, expansion, *number);
                     }
                     CodeOfCall::Rules(missing) => {
                         self.unexpanded(&called.definition, None, missing.clone());
@@ -379,12 +375,10 @@ impl UnexpandedCalls {
         let piece = match &self.text {
             CodeText::Body(calls) => match calls.at(bang) {
                 Some(CallInBody {
-                    code: CodeOfCall::Expanded(expansion),
+                    code: CodeOfCall::Expanded { expansion, number },
                     is_certain: true,
                     ..
-                }) if !expansion.is_complete() => {
-                    Some((bang, Rc::clone(expansion), expansion.outermost().0))
-                }
+                }) if !expansion.is_complete() => Some((bang, Rc::clone(expansion), *number)),
                 _ => None,
             },
             CodeText::Piece {

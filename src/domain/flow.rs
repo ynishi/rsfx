@@ -66,9 +66,7 @@ use crate::domain::leaving::{
     MacroExit, args_may_leave, expansion_may_leave, macro_exit, rules_may_leave,
 };
 use crate::domain::macro_args::{MacroArgs, macro_args, matches_args, std_macro};
-use crate::domain::macro_code::{
-    CodeReader, Context, Environment, Members, Method, NameVisitor, Role, Site as NameSite,
-};
+use crate::domain::macro_code::{CodeReader, Environment, Members, Method, NameVisitor};
 use crate::domain::macros::Origin;
 use crate::domain::pattern::{field_at, is_irrefutable, is_plain, is_rest};
 use crate::domain::scopes::{LocalItem, Namespace, Resolved, Scopes};
@@ -559,20 +557,12 @@ struct HiddenEffects<'a> {
 }
 
 impl NameVisitor for HiddenEffects<'_> {
-    fn path(
-        &mut self,
-        path: &[String],
-        _role: Role,
-        resolved: Resolved,
-        _may_call: bool,
-        context: &Context<'_, '_>,
-        _site: NameSite,
-    ) {
-        let value = context.scopes.value_of(path, resolved);
+    fn path(&mut self, path: &[String], resolved: Resolved, scopes: &Scopes<'_>) {
+        let value = scopes.value_of(path, resolved);
         self.symbols.hide_path(path, &value, &mut self.hidden);
     }
 
-    fn method(&mut self, name: &str, ty: Option<Ty>, members: &Members, _site: NameSite) {
+    fn method(&mut self, name: &str, ty: Option<Ty>, members: &Members) {
         let symbols = self.symbols;
         let local = ty.as_ref().map(Ty::pointee).filter(|ty| ty.is_local());
         let Some(local) = local else {
@@ -586,7 +576,7 @@ impl NameVisitor for HiddenEffects<'_> {
         }
     }
 
-    fn unknown_macro(&mut self, path: &[String], _site: NameSite) {
+    fn unknown_macro(&mut self, path: &[String]) {
         if path.last().is_some_and(|name| is_console_macro(name)) {
             self.hidden.effects.insert(Effect::Console);
         }
@@ -5201,9 +5191,8 @@ impl Walk<'_> {
     ) -> Option<Ty> {
         let types = Rc::clone(&self.reading);
         let counted = self.counted.clone();
-        // What is found has no line of its own here.
         let (mut args, hidden) =
-            self.read_code(|reader| reader.call(mac, counted, position, types, 0));
+            self.read_code(|reader| reader.call(mac, counted, position, types));
         if let CallArgs::Expanded(used) = &mut args {
             self.read_again(used.take_others());
         }
@@ -5386,8 +5375,7 @@ impl Walk<'_> {
         take_blocks(mac.tokens.clone(), &mut blocks);
         let types = Rc::clone(&self.reading);
         let counted = self.counted.clone();
-        let ((), mut hidden) =
-            self.read_code(|reader| reader.args(mac, counted, &blocks, types, 0));
+        let ((), mut hidden) = self.read_code(|reader| reader.args(mac, counted, &blocks, types));
         let mut names = Vec::new();
         idents(mac.tokens.clone(), &mut names);
         let counts = |name: &&Ident| self.counted.variable(name.span().byte_range().start);

@@ -1,5 +1,6 @@
 pub mod ast;
 pub mod body;
+pub(crate) mod call_code;
 pub mod cfg;
 pub mod cfg_args;
 pub mod cfg_doubt;
@@ -28,6 +29,8 @@ pub mod macro_code;
 pub mod macros;
 pub mod module_contract;
 pub mod mutants;
+pub(crate) mod name_tokens;
+pub(crate) mod names;
 pub mod no_alloc;
 pub mod no_swallow;
 pub mod no_wildcard_match;

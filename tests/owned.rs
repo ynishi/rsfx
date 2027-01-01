@@ -458,6 +458,22 @@ fn code_in_types_and_discriminants_is_checked() {
             "fn f() { let a: [u8; { let _ = order::Line(1); 1 }] = [0]; }",
         ),
         (
+            "type-impl-trait-in-body",
+            "fn f() { trait T<const N: u32> {} struct P; impl T<{ order::Line(1).0 }> for P {} }",
+        ),
+        (
+            "type-supertrait-in-body",
+            "fn f() { trait T<const N: u32> {} trait U: T<{ order::Line(1).0 }> {} }",
+        ),
+        (
+            "type-argument-of-call",
+            "fn c<const N: u32>() {} fn f() { c::<{ order::Line(1).0 }>(); }",
+        ),
+        (
+            "type-argument-of-method",
+            "struct P; impl P { fn c<const N: u32>(&self) {} } fn f(p: P) { p.c::<{ order::Line(1).0 }>(); }",
+        ),
+        (
             "type-macro-length",
             "macro_rules! n { () => { { let _ = order::Line(1); 1 } }; } struct P { a: [u8; n!()] }",
         ),
