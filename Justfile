@@ -13,17 +13,22 @@ default:
 check: fmt gates
 
 # Everything that does not depend on the branch's history; writes nothing.
-gates: rust-fmt-check rust-clippy rust-test rust-doc deny
+gates: rust-fmt-check rsfx-fmt-check rust-clippy rust-test rust-doc deny
 
 # What CI runs.
 ci: gates
 
-# Format all the code in place.
+# Format all the code in place, the examples with `rsfx fmt`.
 fmt:
     cargo fmt --all
+    cargo run --quiet -- fmt examples/*.rsfx examples/*/main.rsfx
 
 rust-fmt-check:
     cargo fmt --all -- --check
+
+# The other files of an example are the modules of its `main.rsfx`.
+rsfx-fmt-check:
+    cargo run --quiet -- fmt --check examples/*.rsfx examples/*/main.rsfx
 
 rust-clippy:
     cargo clippy --workspace --all-targets -- -D warnings

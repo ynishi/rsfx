@@ -8,6 +8,10 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- `rsfx fmt <file>..` formats `.rsfx` files in place, with the module files that they include. `rustfmt`, which must be in your `PATH`, lays out the Rust, with the `rustfmt.toml` that applies to the file, and `rsfx` lays out its own syntax: clauses, effect rows, `using`, and its attributes. `--check` changes nothing, prints the name of each file that is not formatted, and exits non-zero if there is one (#113).
+
 ### Fixed
 
 - `#[allow_swallow]` and `#[allow_wildcard_match]` now work on a method in the `impl` of a trait, on a default method of a trait, and on an `extern "C"` function. They had no effect there, and `rustc` rejected them. On a function without a body they are not needed, so they are `W0403` and `W0404`. In code that a `#[cfg(..)]` removes for `rustc`, such as that of `#[cfg(test)]`, they are checked as well: one without a reason is an error now (#109).

@@ -94,6 +94,9 @@ rsfx test examples/pbt_chemistry.rsfx
 # Find weak contracts: change the code in one place at a time, and report what no test detects
 rsfx mutate examples/custom_generator.rsfx
 
+# Format a file and the module files that it includes
+rsfx fmt examples/hello.rsfx
+
 # Inspect lowered Rust or selective Verus proof obligations
 rsfx emit-rust examples/clock.rsfx
 rsfx emit-verus examples/verified_math.rsfx

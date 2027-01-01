@@ -41,6 +41,14 @@ mod settings {
 }
 
 fn main() with { Console } {
-    println!("{:?} {:?}", settings::workers("0"), settings::workers("many").is_err());
-    println!("{} {}", settings::retries(&Load::High), settings::width("wide"));
+    println!(
+        "{:?} {:?}",
+        settings::workers("0"),
+        settings::workers("many").is_err()
+    );
+    println!(
+        "{} {}",
+        settings::retries(&Load::High),
+        settings::width("wide")
+    );
 }

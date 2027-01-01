@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
+use crate::adapter::EDITION;
 use crate::adapter::rustc::execute;
 use crate::app::port::{ExecOutput, VerusVerifier};
 
@@ -14,7 +15,8 @@ impl VerusVerifier for SystemVerus {
     fn verify(&self, verus_file: &Path, proves: bool) -> Result<ExecOutput> {
         let mut command = Command::new("verus");
         command
-            .args(["--edition=2024", "--error-format=json"])
+            .arg(format!("--edition={EDITION}"))
+            .arg("--error-format=json")
             .arg(verus_file);
         if !proves {
             command.arg("--no-verify");

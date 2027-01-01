@@ -50,9 +50,7 @@ impl Conn for MockConn {
     }
 }
 
-fn run_session() -> u64
-    with { Conn(Disconnected -> Authenticated), Tx, Audit[1] }
-{
+fn run_session() -> u64 with { Conn(Disconnected -> Authenticated), Tx, Audit[1] } {
     Conn::connect();
     Conn::auth();
     let tok = Tx::begin();

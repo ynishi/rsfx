@@ -49,15 +49,16 @@ from the main checkout, and remove the worktree once the branch is merged.
 
 ## Verification
 
-The code is always formatted with `cargo fmt --all`, as Go code is with `gofmt`.
-`just check` formats first every time; `just fmt` formats alone. CI does not
-format and fails on unformatted code.
+The code is always formatted with `cargo fmt --all`, as Go code is with `gofmt`,
+and the examples with `rsfx fmt`. `just check` formats first every time;
+`just fmt` formats alone. CI does not format and fails on unformatted code.
 
 What each recipe runs:
 
 - `just check` — formats, then runs `gates`.
-- `just gates` — writes nothing: `cargo fmt --check`, `clippy` with warnings
-  denied, `cargo test`, `cargo doc` with warnings denied, and `cargo deny`.
+- `just gates` — writes nothing: `cargo fmt --check`, `rsfx fmt --check` for
+  `examples/`, `clippy` with warnings denied, `cargo test`, `cargo doc` with
+  warnings denied, and `cargo deny`.
 - `just ci` — runs `gates` (this is what CI runs).
 - `just pre-push` — runs `branch-check`, `commit-msg-check`, then `ci`.
 

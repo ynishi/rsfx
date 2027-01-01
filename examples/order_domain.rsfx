@@ -92,5 +92,8 @@ fn main() with { Console } {
         _state: PhantomData,
     };
     let confirmed = place_order(draft);
-    println!("order #{} confirmed (amount={})", confirmed.id.0, confirmed.amount);
+    println!(
+        "order #{} confirmed (amount={})",
+        confirmed.id.0, confirmed.amount
+    );
 }

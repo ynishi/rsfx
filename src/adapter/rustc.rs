@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 
+use crate::adapter::EDITION;
 use crate::app::port::{ExecOutput, RustCompiler};
 use crate::domain::cfg::CfgSet;
 use crate::domain::cfg_ways::Package;
@@ -30,7 +31,7 @@ impl RustCompiler for SystemRustc {
     fn check(&self, rust_file: &Path, work_dir: &Path, is_lib: bool) -> Result<ExecOutput> {
         fs::create_dir_all(work_dir)?;
         let mut cmd = Command::new("rustc");
-        cmd.arg("--edition=2024")
+        cmd.arg(format!("--edition={EDITION}"))
             .arg("--emit=metadata")
             .arg("--error-format=json")
             .arg("--out-dir")
@@ -77,7 +78,7 @@ fn build_with(flags: &[&str], rust_file: &Path, output_bin: &Path) -> Result<Exe
         fs::create_dir_all(parent)?;
     }
     let mut cmd = Command::new("rustc");
-    cmd.arg("--edition=2024")
+    cmd.arg(format!("--edition={EDITION}"))
         .arg("--error-format=json")
         .args(flags)
         .arg("-o")
