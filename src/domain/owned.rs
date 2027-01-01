@@ -5,7 +5,7 @@
 //! #[owns(..)] --> check_ownership_graphs --> Owners: the declaration of each owned type, with the
 //!                   |                        modules that own it
 //!                   +--> E0406
-//! all the code of the program --> CodeReader --> Constructions: each path in an expression
+//! all the code of the program --> names::read --> Constructions: each path in an expression
 //!                                   --> Scopes::constructed: the declaration of the type of the
 //!                                       value that it makes, in Owners --> E0405
 //! ```
@@ -29,10 +29,10 @@
 //! Checked is all the code of the program: the bodies of functions and methods, with or without an
 //! ABI, in an `impl` of a trait and in a trait, the values of a `const` and a `static`, also in
 //! `thread_local!`, the contracts, and the expressions in types and in the discriminants of an
-//! `enum`. The code that a macro of the program generates counts as written at the call: a body and a
-//! contract are read with it in the place of the call
-//! ([`ExpandedBody`](crate::domain::expanded_body::ExpandedBody)). The message names the macro for
-//! code in its rules.
+//! `enum`. The code that a macro of the program generates counts as written at the call: all of this
+//! is read with it in the place of the call
+//! ([`ExpandedBody`](crate::domain::expanded_body::ExpandedBody)), or as a text of its own
+//! ([`call_code`](crate::domain::call_code)). The message names the macro for code in its rules.
 //!
 //! ## Diagnostics
 //!
@@ -46,7 +46,7 @@
 //! Not checked are the arguments of a macro of another crate, which may use them as a pattern, and
 //! the code of a macro of the program that `rsfx` cannot expand.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use proc_macro2::Span;
@@ -57,18 +57,16 @@ use syn::visit::{self, Visit};
 use crate::domain::ast::{Diagnostic, FnDecl, Item, Program};
 use crate::domain::changes::in_impl;
 use crate::domain::code::RsfxCode;
-use crate::domain::expanded_body::{CodeOfFn, TextKind};
-use crate::domain::generated_items::CodeText;
-use crate::domain::macro_code::{
-    CodeReader, Context, Environment, Lines, Members, NameVisitor, Place, Role, Site,
-};
+use crate::domain::expanded_body::{Code, CodeOfFn, LinesInFile, Location, SourcePlace, TextKind};
+use crate::domain::macro_code::{Environment, Members};
+use crate::domain::names::{self, Context, Name, Role};
 use crate::domain::no_alloc::ProgramReturns;
-use crate::domain::scopes::{Construction, Resolved, Scopes};
+use crate::domain::scopes::{Construction, Scopes};
 use crate::domain::symbols::{
     Home, Imports, Placed, Symbols, Ty, contracts_with_args, head_of, is_within, macro_at,
     names_of, params_of, submodule,
 };
-use crate::domain::types::infer_expanded;
+use crate::domain::types::{Around, BodyTypes, Passed, infer_call, infer_expanded};
 
 /// The declaration of a type: its module and its name.
 type Key = (String, String);
@@ -358,15 +356,18 @@ fn check_code(
         returns,
         members: &members,
     };
-    let constructions = Constructions::new(owners, &placed.module);
-    let scopes = Scopes::new(symbols, &placed.module, CodeText::without_calls());
-    let owner = placed.owner_type();
-    let mut reader = CodeReader::new(environment, owner, bounds, scopes, constructions);
+    let around = Around {
+        owner: placed.owner_type(),
+        bounds,
+        ..Around::default()
+    };
+    let mut constructions = Constructions::new(owners, &placed.module);
     let mut read = |placed: &Placed<'_>, kind: TextKind| {
         // A text that cannot be parsed is reported elsewhere.
         if let Some(code) = symbols.expanded_body(placed) {
             let types = Rc::new(infer_expanded(&code, placed, symbols, returns));
-            reader.read_expanded(&Rc::new(CodeOfFn::new(placed, code, kind)), types);
+            let code = Rc::new(CodeOfFn::new(placed, code, kind));
+            constructions.read(&code, types, &around, environment);
         }
     };
     read(placed, TextKind::Body);
@@ -378,18 +379,14 @@ fn check_code(
     } else {
         format!("function `{}`", func.name)
     };
-    let found = reader.finish().found;
     let file = symbols.file_of(&placed.module);
-    report(found, &subject, file, None, diagnostics);
+    report(constructions.found, &subject, file, diagnostics);
 }
 
-/// `expanded_from` is the macro that the whole code is expanded from, as far as the reader of the code
-/// does not know it.
 fn report(
     found: Vec<Construct<'_>>,
     subject: &str,
     file: Option<&str>,
-    expanded_from: Option<&str>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for Construct { name, by, site } in found {
@@ -400,7 +397,7 @@ fn report(
             by.join(", ")
         );
         let mut diagnostic = Diagnostic::new(RsfxCode::E0405, message, site.line).in_file(file);
-        diagnostic.name_macro(expanded_from.or(site.macro_name.as_deref()));
+        diagnostic.name_macro(site.macro_name.as_deref());
         diagnostics.push(diagnostic);
     }
 }
@@ -417,38 +414,49 @@ fn check_declarations(
     returns: &ProgramReturns<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    let members = Members::default();
+    let environment = Environment {
+        symbols,
+        module,
+        returns,
+        members: &members,
+    };
     let mut check = |all: Declarations<'_>,
-                     lines: Lines<'_>,
+                     lines: LinesInFile,
                      expanded_from: &dyn Fn(Span) -> Option<String>| {
-        for Declared {
-            subject,
-            owner,
-            expr,
-        } in all.found
-        {
-            let members = Members::default();
-            let environment = Environment {
-                symbols,
+        for declared in all.found {
+            let Declared {
+                subject,
+                owner,
+                text,
+                span,
+            } = declared;
+            let code = Code {
+                text: &text,
                 module,
-                returns,
-                members: &members,
+                unexpanded: None,
             };
-            let constructions = Constructions::new(owners, module);
-            let expanded_from = expanded_from(expr.span());
-            let tokens = expr.to_token_stream();
-            let text = CodeText::of_tokens(tokens.clone(), module, symbols);
-            let scopes = Scopes::new(symbols, module, text.clone());
-            let bounds = HashMap::new();
-            let mut reader = CodeReader::new(environment, owner, bounds, scopes, constructions);
-            let block = syn::Block {
-                brace_token: syn::token::Brace::default(),
-                stmts: vec![syn::Stmt::Expr(expr, None)],
+            // It was parsed with the declaration.
+            let Some(code) = symbols.expanded_code(&code) else {
+                continue;
+            };
+            let lines = match lines {
+                LinesInFile::From(first) => LinesInFile::From(first + span.start().line - 1),
+                LinesInFile::At(line) => LinesInFile::At(line),
             };
             // No variable is in scope there.
-            reader.read(text, tokens, &[block], Rc::default(), lines);
-            let found = reader.finish().found;
+            let around = Around {
+                owner,
+                ..Around::default()
+            };
+            let scopes = Scopes::within(symbols, module, code.text(), &around.scopes);
+            let (in_rules, values) = (Passed::new(), BTreeMap::new());
+            let (types, _) = infer_call(&code, &around, &in_rules, scopes, returns, &values);
+            let code = Rc::new(CodeOfFn::of_declaration(code, lines, expanded_from(span)));
+            let mut constructions = Constructions::new(owners, module);
+            constructions.read(&code, Rc::new(types), &around, environment);
             let file = symbols.file_of(module);
-            report(found, &subject, file, expanded_from.as_deref(), diagnostics);
+            report(constructions.found, &subject, file, diagnostics);
         }
     };
     for item in &program.items {
@@ -456,29 +464,29 @@ fn check_declarations(
         match item {
             Item::Function(func) => {
                 all.function(func);
-                check(all, Lines::At(func.span.line), &|_| None);
+                check(all, LinesInFile::At(func.span.line), &|_| None);
             }
             Item::ImplBlock(block) => {
                 all.text(&format!("{} {{}}", block.header));
                 let header = syn::parse_str::<syn::ItemImpl>(&format!("{} {{}}", block.header));
                 let owner = header.ok().map(|header| all.type_of(&header.self_ty));
-                check(all, Lines::From(block.span.line), &|_| None);
+                check(all, LinesInFile::From(block.span.line), &|_| None);
                 for func in &block.methods {
                     let mut all = Declarations::new(symbols, module);
                     all.owner.clone_from(&owner);
                     all.function(func);
-                    check(all, Lines::At(func.span.line), &|_| None);
+                    check(all, LinesInFile::At(func.span.line), &|_| None);
                 }
                 for member in &block.raw_items {
                     let mut all = Declarations::new(symbols, module);
                     all.owner.clone_from(&owner);
-                    let text = in_impl(&member.text);
+                    all.source = in_impl(&member.text);
                     // Text that cannot be parsed is reported elsewhere, here and below.
-                    if let Ok(read) = syn::parse_str::<syn::ItemImpl>(&text) {
+                    if let Ok(read) = syn::parse_str::<syn::ItemImpl>(&all.source) {
                         read.items.iter().for_each(|item| all.visit_impl_item(item));
                     }
                     let from = |_| member.expanded_from.clone();
-                    check(all, Lines::From(member.span.line), &from);
+                    check(all, LinesInFile::From(member.span.line), &from);
                 }
             }
             Item::RawRust {
@@ -495,16 +503,16 @@ fn check_declarations(
                         .or_else(|| macro_at(members_from, at))
                         .map(str::to_string)
                 };
-                check(all, Lines::From(span.line), &from);
+                check(all, LinesInFile::From(span.line), &from);
             }
             Item::EffectTrait(decl) => {
                 all.text(&decl.raw_trait);
                 let from = |at| macro_at(&decl.members_from, at).map(str::to_string);
-                check(all, Lines::From(decl.span.line), &from);
+                check(all, LinesInFile::From(decl.span.line), &from);
             }
             Item::LinearStruct(decl, _) | Item::EffectStruct(decl) => {
                 all.text(&decl.raw_struct);
-                check(all, Lines::From(decl.span.line), &|_| None);
+                check(all, LinesInFile::From(decl.span.line), &|_| None);
             }
             Item::ModInline { .. } | Item::ModDecl { .. } | Item::EffectAlias(_) => {}
         }
@@ -523,7 +531,10 @@ struct Declared {
     subject: String,
     /// The type that `Self` refers to.
     owner: Option<Ty>,
-    expr: syn::Expr,
+    /// The expression as written, as the value of a block.
+    text: String,
+    /// Where it is in [`Declarations::source`].
+    span: Span,
 }
 
 /// Collects the outermost expressions of declarations, except the bodies and the values that
@@ -531,6 +542,8 @@ struct Declared {
 struct Declarations<'a> {
     symbols: &'a Symbols,
     module: &'a str,
+    /// The text that is read.
+    source: String,
     subject: String,
     owner: Option<Ty>,
     found: Vec<Declared>,
@@ -541,6 +554,7 @@ impl<'a> Declarations<'a> {
         Self {
             symbols,
             module,
+            source: String::new(),
             subject: String::new(),
             owner: None,
             found: Vec::new(),
@@ -553,12 +567,14 @@ impl<'a> Declarations<'a> {
 
     fn text(&mut self, text: &str) {
         if let Ok(file) = syn::parse_str::<syn::File>(text) {
+            self.source = text.to_string();
             self.visit_file(&file);
         }
     }
 
     fn function(&mut self, func: &FnDecl) {
-        if let Ok(head) = syn::parse_str::<syn::ItemFn>(&head_of(func)) {
+        self.source = head_of(func);
+        if let Ok(head) = syn::parse_str::<syn::ItemFn>(&self.source) {
             self.subject = format!("function `{}`", func.name);
             visit::visit_signature(self, &head.sig);
         }
@@ -571,10 +587,15 @@ impl<'a> Declarations<'a> {
 
 impl<'ast> Visit<'ast> for Declarations<'_> {
     fn visit_expr(&mut self, expr: &'ast syn::Expr) {
+        let span = expr.span();
+        let written = self.source.get(span.byte_range()).map(str::to_string);
+        let written = written.unwrap_or_else(|| expr.to_token_stream().to_string());
         self.found.push(Declared {
             subject: self.subject.clone(),
             owner: self.owner.clone(),
-            expr: expr.clone(),
+            // In parentheses, it is an expression also where it would start a statement.
+            text: format!("{{({written})}}"),
+            span,
         });
     }
 
@@ -646,15 +667,15 @@ struct Construct<'a> {
     /// The name of the type.
     name: &'a str,
     by: &'a BTreeSet<String>,
-    site: Site,
+    site: Location,
 }
 
 /// Gathers the constructions of owned types from the names in some code of `module`.
 struct Constructions<'a> {
     owners: &'a Owners,
     module: &'a str,
-    /// Those of `found`: the code of a macro may be read more than once.
-    places: BTreeSet<Place>,
+    /// Those of `found` ([`Location::place`]): the code of a macro may be read more than once.
+    places: BTreeSet<(TextKind, SourcePlace)>,
     found: Vec<Construct<'a>>,
 }
 
@@ -667,36 +688,30 @@ impl<'a> Constructions<'a> {
             found: Vec::new(),
         }
     }
-}
 
-/// The type of the value that an expression makes with a path in this role.
-fn made(path: &[String], role: Role, context: &Context<'_, '_>) -> Option<Ty> {
-    let by = |by| {
-        let owner = context.expanded_owner;
-        context.scopes.constructed(path, by, owner)
-    };
-    match role {
-        // A constructor passed on as a function: what calls it makes the value.
-        Role::Makes(Construction::Value) => {
-            by(Construction::Value).or_else(|| by(Construction::Call))
-        }
-        Role::Makes(how @ (Construction::Literal | Construction::Call)) => by(how),
-        Role::Compared | Role::Unknown => None,
-    }
-}
-
-impl NameVisitor for Constructions<'_> {
-    const READS_ROLES: bool = true;
-
-    fn path(
+    /// Adds those in some code with these types.
+    fn read(
         &mut self,
-        path: &[String],
-        role: Role,
-        _resolved: Resolved,
-        _may_call: bool,
-        context: &Context<'_, '_>,
-        site: Site,
+        code: &Rc<CodeOfFn>,
+        types: Rc<BodyTypes>,
+        around: &Around,
+        environment: Environment<'_>,
     ) {
+        names::read(
+            code,
+            types,
+            around,
+            environment,
+            &mut |name, context, site| {
+                // A function of the type is not a constructor.
+                if let Name::Path { path, role, .. } = name {
+                    self.add(path, role, context, site);
+                }
+            },
+        );
+    }
+
+    fn add(&mut self, path: &[String], role: Role, context: &Context<'_, '_>, site: Location) {
         let Some(Home::Own { module, name }) = made(path, role, context).map(|ty| ty.home) else {
             return;
         };
@@ -710,11 +725,19 @@ impl NameVisitor for Constructions<'_> {
             self.found.push(Construct { name, by, site });
         }
     }
+}
 
-    /// A function of the type is not a constructor.
-    fn method(&mut self, _: &str, _: Option<Ty>, _: &Members, _: Site) {}
-
-    fn unknown_macro(&mut self, _: &[String], _: Site) {}
+/// The type of the value that an expression makes with a path in this role.
+fn made(path: &[String], role: Role, context: &Context<'_, '_>) -> Option<Ty> {
+    let by = |by| context.scopes.constructed(path, by, context.owner);
+    match role {
+        // A constructor passed on as a function: what calls it makes the value.
+        Role::Makes(Construction::Value) => {
+            by(Construction::Value).or_else(|| by(Construction::Call))
+        }
+        Role::Makes(how @ (Construction::Literal | Construction::Call)) => by(how),
+        Role::Compared | Role::Unknown => None,
+    }
 }
 
 #[cfg(test)]

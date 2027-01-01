@@ -22,7 +22,7 @@ use crate::domain::ast::{
 use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
 use crate::domain::effect_names::declared_as;
-use crate::domain::expanded_body::{ExpandedBody, macros_behind_calls};
+use crate::domain::expanded_body::{Code, ExpandedBody, macros_behind_calls};
 use crate::domain::macros::{
     BodyCall, BodyCalls, Configured, Definition, MacroKind, Macros, visibility_of,
 };
@@ -3370,11 +3370,34 @@ impl Symbols {
         if let Some(known) = self.expanded_cache.borrow().get(&key) {
             return known.clone();
         }
-        let expanded = ExpandedBody::of(placed, &self.macros, &self.calls_of_code(placed));
+        let calls = self.calls_of_code(placed);
+        let expanded = ExpandedBody::of(&Code::of(placed), &self.macros, &calls);
         let expanded = expanded.map(Rc::new);
         let mut cache = self.expanded_cache.borrow_mut();
         cache.insert(key, expanded.clone());
         expanded
+    }
+
+    /// The same for code that is no body and no contract, such as the length of an array in a
+    /// signature.
+    pub fn expanded_code(&self, code: &Code<'_>) -> Option<Rc<ExpandedBody>> {
+        // `None` as below.
+        let tokens = code.text.parse().ok()?;
+        let calls = Rc::new(self.calls_of_body(tokens, code.module, code.unexpanded));
+        ExpandedBody::of(code, &self.macros, &calls).map(Rc::new)
+    }
+
+    /// Calls [`ExpandedBody::of_call`].
+    pub fn text_of_call(
+        &self,
+        code: &Rc<ExpandedBody>,
+        bang: usize,
+        args: &TokenStream,
+        most: usize,
+        module: &str,
+    ) -> Option<Rc<ExpandedBody>> {
+        let text = code.of_call(bang, args, most, &self.macros, module);
+        text.map(Rc::new)
     }
 
     /// Calls [`ExpandedBody::macros_of_calls`].

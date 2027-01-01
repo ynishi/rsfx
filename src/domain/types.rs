@@ -6,9 +6,11 @@
 //! inside containers and asks this module where linear values may be. This module only infers
 //! types, and `None` (unknown) is a valid result.
 //!
-//! It also tells which names of a body refer to a variable ([`BodyTypes::names`]), for a check that
-//! reads the body as tokens. The code that a macro call generates is read by [`infer_generated`], as
-//! a text of its own, or by [`infer_expanded`], in the place of the call.
+//! It also tells which names of a body refer to a variable ([`BodyTypes::names`]). The code that a
+//! macro call generates is read in the place of the call by [`infer_expanded`]. A call whose code
+//! does not fit there has a text of its own, which [`infer_call`] reads from what is around the
+//! call ([`Around`]). The check of effects and linear values reads each piece of that code with
+//! [`infer_generated`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
@@ -19,13 +21,15 @@ use syn::{Expr, Pat, Stmt};
 
 use crate::domain::ast::FnDecl;
 use crate::domain::body::{Body, parse_body, take_blocks};
-use crate::domain::expanded_body::{ExpandedBody, SourceMap};
+use crate::domain::expanded_body::{ExpandedBody, Place, Root, SourceMap, ident_tokens};
 use crate::domain::generated_items::CodeText;
 use crate::domain::macro_args::{Matches, macro_args, matches_args};
-use crate::domain::macros::{Origin, Written};
+use crate::domain::macros::{CodeOfCall, MacroId, Origin, Written};
 use crate::domain::no_alloc::uses_and_names;
 use crate::domain::pattern::is_plain;
-use crate::domain::scopes::{Construction, LocalItem, Namespace, Resolved, Scopes};
+use crate::domain::scopes::{
+    Construction, LocalItem, Namespace, Resolved, Scopes, ScopesAround, TextId,
+};
 use crate::domain::symbols::{
     ARRAY, Found, Home, Imports, Placed, Receiver, SLICE, Shape, Symbols, Ty, bounds_of, names_of,
     names_of_expr, params_of, type_params,
@@ -88,8 +92,8 @@ impl NameUse {
 pub enum Binding {
     /// A token of the body or of the rules of a macro. The body is the text whose types are inferred:
     /// in an [`ExpandedBody`], every token counts as one of its own, as it does in the code of the
-    /// calls that stay there.
-    Token(Written),
+    /// calls that stay there. A position is one of a text, so the text is there as well.
+    Token(TextId, Written),
     /// The head of the function, which has only one variable of a name.
     Param(String),
 }
@@ -109,6 +113,55 @@ pub struct Variable {
 /// The names among some tokens that refer to a variable in scope around them, by their position.
 pub type Passed = BTreeMap<usize, Variable>;
 
+/// What is known around a macro call, or around a piece in the text of a call.
+#[derive(Clone, Default)]
+pub(crate) struct Around {
+    /// The variables that the arguments name: by their position in the text with the call, and for a
+    /// piece by the number of the argument.
+    pub(crate) variables: Passed,
+    pub(crate) scopes: ScopesAround,
+    /// The type that `Self` refers to.
+    pub(crate) owner: Option<Ty>,
+    pub(crate) bounds: HashMap<String, Ty>,
+    /// [`Inferrer::params`]
+    pub(crate) params: Vec<(String, usize)>,
+}
+
+/// What the rules of a macro name that is known where it is defined, by their position in the rules.
+#[derive(Clone, Default)]
+pub(crate) struct AroundMacro {
+    /// The variables around it.
+    pub(crate) variables: Passed,
+    /// [`BodyTypes::names`]
+    pub(crate) names: BTreeMap<usize, NameUse>,
+    /// [`BodyTypes::receivers`]
+    pub(crate) receivers: BTreeMap<usize, Ty>,
+}
+
+/// The same for the macros that the texts of calls define. They are also in scope after such a call,
+/// and so for the code of the calls that follow it.
+pub(crate) type AroundMacros = BTreeMap<MacroId, AroundMacro>;
+
+/// The macros that this text of a call defines.
+pub(crate) fn macros_of_text(code: &ExpandedBody, types: &BodyTypes) -> AroundMacros {
+    let defined = code.map.defined().map(|one| {
+        let around = types.given.get(&one.name_at);
+        let mut known = AroundMacro::default();
+        for (at, there) in one.rules {
+            let variable = around.and_then(|around| around.get(there));
+            known
+                .variables
+                .extend(variable.map(|one| (*at, one.clone())));
+            let name = types.names.get(there);
+            known.names.extend(name.map(|name| (*at, *name)));
+            let receiver = types.receivers.get(there);
+            known.receivers.extend(receiver.map(|ty| (*at, ty.clone())));
+        }
+        (one.id.clone(), known)
+    });
+    defined.collect()
+}
+
 /// The inferred types of a body, and which of its names refer to variables.
 #[derive(Default)]
 pub struct BodyTypes {
@@ -122,6 +175,14 @@ pub struct BodyTypes {
     /// The variables in scope at each macro call that its arguments name, keyed by the position of
     /// its `!`, and those at each `macro_rules!` that its rules name, by the position of its name.
     pub given: BTreeMap<usize, Passed>,
+    /// What is around each call that stays although its code is known, by the position of its `!`. A
+    /// call in a pattern or in a type is not here.
+    pub(crate) calls: BTreeMap<usize, Around>,
+    /// The same for the pieces in the text of a call, by their number. One in the place of a
+    /// pattern, a type or a member is not here.
+    pub(crate) pieces: BTreeMap<usize, Around>,
+    /// The types of the values of these pieces.
+    pub(crate) values: BTreeMap<usize, Ty>,
     exprs: HashMap<(usize, usize), Ty>,
     pats: HashMap<(usize, usize), Ty>,
 }
@@ -149,6 +210,9 @@ impl BodyTypes {
             names: self.names.clone(),
             bindings: self.bindings.clone(),
             given: self.given.clone(),
+            calls: self.calls.clone(),
+            pieces: self.pieces.clone(),
+            values: self.values.clone(),
             exprs: other.exprs,
             pats: other.pats,
         }
@@ -233,6 +297,7 @@ fn infer_in(
         within: None,
         map: None,
         others: Some(others),
+        values: None,
         vars: Vec::new(),
         macros: BTreeMap::new(),
         reading: BodyTypes::default(),
@@ -252,6 +317,69 @@ fn infer_in(
     inferrer.map = map;
     inferrer.block(&body.block);
     inferrer.reading
+}
+
+/// Infers the types in the text of a call, and that of its value, from what is around the call.
+/// `in_rules` are the variables that its tokens from the rules of macros name which are defined
+/// outside of the text, by their position, and `values` the types of the calls that stay in it, by
+/// the position of their `!`. The code of a declaration, which no variable is around, is read in the
+/// same way.
+pub(crate) fn infer_call(
+    code: &ExpandedBody,
+    around: &Around,
+    in_rules: &Passed,
+    scopes: Scopes<'_>,
+    returns: &dyn ReturnTypes,
+    values: &BTreeMap<usize, Ty>,
+) -> (BodyTypes, Option<Ty>) {
+    let mut scopes = scopes;
+    scopes.detach();
+    let mut inferrer = Inferrer {
+        module: scopes.module(),
+        owner: around.owner.clone(),
+        params: around.params.clone(),
+        bounds: around.bounds.clone(),
+        symbols: scopes.symbols(),
+        scopes,
+        returns,
+        within: None,
+        map: Some(&code.map),
+        others: None,
+        values: Some(values),
+        vars: variables_outside(code, around, in_rules),
+        macros: BTreeMap::new(),
+        reading: BodyTypes::default(),
+    };
+    let ty = inferrer.root(code.root());
+    (inferrer.reading, ty)
+}
+
+/// The variables that the names in the text of a call refer to outside of it. Each has the origin of
+/// the name, which no token in the text binds before it.
+fn variables_outside(code: &ExpandedBody, around: &Around, in_rules: &Passed) -> Vec<Var> {
+    let mut names = Vec::new();
+    ident_tokens(code.tokens.clone(), &mut names);
+    let mut all: BTreeMap<(String, Origin), Var> = BTreeMap::new();
+    for name in names {
+        let at = name.span().byte_range().start;
+        let argument = code.map.around(at);
+        let argument = argument.and_then(|at| around.variables.get(&at));
+        let variable = argument.or_else(|| in_rules.get(&at));
+        if let Some(variable) = variable
+            && let Some(written) = code.map.written(at)
+        {
+            let origin = written.origin;
+            let key = (variable.name.clone(), origin.clone());
+            all.entry(key).or_insert_with(|| Var {
+                name: variable.name.clone(),
+                origin,
+                binding: variable.binding.clone(),
+                ty: variable.ty.clone(),
+                certainty: variable.certainty,
+            });
+        }
+    }
+    all.into_values().collect()
 }
 
 /// The code that a macro call generates, with what is known around the call.
@@ -305,6 +433,7 @@ pub fn infer_generated<'a>(
         within: Some(code.within),
         map: None,
         others: None,
+        values: None,
         vars: vars.collect(),
         macros: BTreeMap::new(),
         reading: BodyTypes::default(),
@@ -374,17 +503,6 @@ struct Var {
     certainty: Certainty,
 }
 
-/// Collects the identifiers among some tokens, in order.
-fn ident_tokens(tokens: TokenStream, idents: &mut Vec<Ident>) {
-    for token in tokens {
-        match token {
-            TokenTree::Group(group) => ident_tokens(group.stream(), idents),
-            TokenTree::Ident(ident) => idents.push(ident),
-            _ => {}
-        }
-    }
-}
-
 struct Inferrer<'a> {
     module: &'a str,
     /// The type that `Self` refers to.
@@ -404,6 +522,9 @@ struct Inferrer<'a> {
     map: Option<&'a SourceMap>,
     /// What refers to something else in the code of macros (`None`: it is such code).
     others: Option<&'a OtherNames>,
+    /// The types of the calls that stay in the text of a call, as far as they are known (`None`: it
+    /// is no such text).
+    values: Option<&'a BTreeMap<usize, Ty>>,
     vars: Vec<Var>,
     /// The number of variables in scope at each `macro_rules!` read so far, by the position of its
     /// name. As long as the macro is in scope, they are the first ones of `vars`.
@@ -624,11 +745,17 @@ impl Inferrer<'_> {
     /// What binds a variable that this token declares.
     fn binding_of(&self, name: &Ident) -> Option<Binding> {
         let at = name.span().byte_range().start;
-        let written = match self.within {
-            Some(within) => within.written(at),
-            None => Some(Written::at_call_site(at)),
-        };
-        written.map(Binding::Token)
+        match self.within {
+            // An argument is written in the body, and binds the same variable there.
+            Some(within) => {
+                let written = within.written(at)?;
+                Some(Binding::Token(TextId::Written, written))
+            }
+            None => {
+                let text = self.scopes.text().id();
+                Some(Binding::Token(text, Written::at_call_site(at)))
+            }
+        }
     }
 
     fn origin_of(&self, name: &Ident) -> Origin {
@@ -937,13 +1064,103 @@ impl Inferrer<'_> {
         }
     }
 
+    // ---- the text of a call ----
+
+    /// Reads a whole text, and returns the type of its value.
+    fn root(&mut self, root: Root<'_>) -> Option<Ty> {
+        match root {
+            Root::Block(block) => self.block(block),
+            Root::Statements(stmts) => self.statements(stmts),
+            Root::Value(value) => self.expr(value),
+            Root::Pattern(pat) => {
+                self.bind(pat, None);
+                None
+            }
+            Root::Impl(items) => {
+                items.iter().for_each(|item| self.impl_item(item));
+                None
+            }
+            Root::Trait(items) => {
+                items.iter().for_each(|item| self.trait_item(item));
+                None
+            }
+            Root::Tokens(tokens) => {
+                self.unparsed(tokens);
+                None
+            }
+            Root::Type(_) | Root::Extern(_) => None,
+        }
+    }
+
+    /// What is around the current place, with these variables.
+    fn around(&self, variables: Passed) -> Around {
+        Around {
+            variables,
+            scopes: self.scopes.around(),
+            owner: self.owner.clone(),
+            bounds: self.bounds.clone(),
+            params: self.params.clone(),
+        }
+    }
+
+    /// The variable of this number, as the code of a macro gets it.
+    fn passed(&self, var: usize) -> Variable {
+        let var = &self.vars[var];
+        Variable {
+            name: var.name.clone(),
+            origin: var.origin.clone(),
+            binding: var.binding.clone(),
+            certainty: var.certainty,
+            ty: var.ty.clone(),
+        }
+    }
+
+    /// Records what is around the pieces whose code starts at this position ([`BodyTypes::pieces`]).
+    fn start_pieces(&mut self, at: usize) {
+        for piece in self.map.into_iter().flat_map(|map| map.code_at(at)) {
+            let variables = piece.names.iter().filter_map(|one| {
+                let var = self.var_from(&one.name, &one.origin)?;
+                Some((one.number, self.passed(var)))
+            });
+            let around = self.around(variables.collect());
+            self.reading.pieces.insert(piece.number, around);
+        }
+    }
+
+    /// Records the type of the pieces in this place whose code starts at this position.
+    fn record_value(&mut self, at: usize, place: Place, ty: Option<&Ty>) {
+        let Some(ty) = ty.filter(|ty| ty.is_known()) else {
+            return;
+        };
+        for piece in self.map.into_iter().flat_map(|map| map.code_at(at)) {
+            if piece.place == place {
+                self.reading.values.insert(piece.number, ty.clone());
+            }
+        }
+    }
+
     // ---- statements ----
 
     fn block(&mut self, block: &syn::Block) -> Option<Ty> {
         let base = self.vars.len();
         self.scopes.enter_block(block, base);
+        let ty = self.statements(&block.stmts);
+        self.scopes.leave();
+        self.vars.truncate(base);
+        ty
+    }
+
+    /// Reads statements in the current scope, and returns the type of the last one.
+    fn statements(&mut self, stmts: &[Stmt]) -> Option<Ty> {
         let mut last = None;
-        for stmt in &block.stmts {
+        // Only the text of a call has pieces that count.
+        let mut starts = Vec::new();
+        for stmt in stmts {
+            if self.values.is_some() {
+                let start = stmt.span().byte_range().start;
+                self.start_pieces(start);
+                starts.push(start);
+            }
             last = None;
             match stmt {
                 Stmt::Local(local) => {
@@ -976,9 +1193,38 @@ impl Inferrer<'_> {
                 Stmt::Item(item) => self.item(item),
             }
         }
-        self.scopes.leave();
-        self.vars.truncate(base);
+        for start in starts {
+            self.record_value(start, Place::Tail, last.as_ref());
+        }
         last
+    }
+
+    /// Reads a member of an `impl` in a body.
+    fn impl_item(&mut self, item: &syn::ImplItem) {
+        match item {
+            syn::ImplItem::Fn(item) => self.function(&item.sig, &item.block),
+            syn::ImplItem::Const(item) => self.value(&item.expr),
+            syn::ImplItem::Macro(item) => self.member_call(&item.mac),
+            _ => {}
+        }
+    }
+
+    /// Reads a member of a trait in a body.
+    fn trait_item(&mut self, item: &syn::TraitItem) {
+        match item {
+            syn::TraitItem::Fn(item) => {
+                if let Some(block) = &item.default {
+                    self.function(&item.sig, block);
+                }
+            }
+            syn::TraitItem::Const(item) => {
+                if let Some((_, value)) = &item.default {
+                    self.value(value);
+                }
+            }
+            syn::TraitItem::Macro(item) => self.member_call(&item.mac),
+            _ => {}
+        }
     }
 
     /// Reads the code of an item declared in a body.
@@ -991,35 +1237,13 @@ impl Inferrer<'_> {
                 let owner = this.scopes.owner_in_impl(item, this.owner.as_ref());
                 let owner = Some(this.bounded(owner)).filter(Ty::is_known);
                 let outer = std::mem::replace(&mut this.owner, owner);
-                for item in &item.items {
-                    match item {
-                        syn::ImplItem::Fn(item) => this.function(&item.sig, &item.block),
-                        syn::ImplItem::Const(item) => this.value(&item.expr),
-                        syn::ImplItem::Macro(item) => this.member_call(&item.mac),
-                        _ => {}
-                    }
-                }
+                item.items.iter().for_each(|item| this.impl_item(item));
                 this.owner = outer;
             }),
             syn::Item::Trait(item) => self.generic(&item.generics, |this| {
                 let of = this.scopes.owner_in_trait(item);
                 let outer = this.owner.replace(of);
-                for item in &item.items {
-                    match item {
-                        syn::TraitItem::Fn(item) => {
-                            if let Some(block) = &item.default {
-                                this.function(&item.sig, block);
-                            }
-                        }
-                        syn::TraitItem::Const(item) => {
-                            if let Some((_, value)) = &item.default {
-                                this.value(value);
-                            }
-                        }
-                        syn::TraitItem::Macro(item) => this.member_call(&item.mac),
-                        _ => {}
-                    }
-                }
+                item.items.iter().for_each(|item| this.trait_item(item));
                 this.owner = outer;
             }),
             syn::Item::Macro(item) => match &item.ident {
@@ -1118,18 +1342,26 @@ impl Inferrer<'_> {
         let mut names = Vec::new();
         ident_tokens(tokens.clone(), &mut names);
         let variables = names.into_iter().filter_map(|name| {
-            let var = &self.vars[self.var_named(&name)?];
-            let variable = Variable {
-                name: var.name.clone(),
-                origin: var.origin.clone(),
-                binding: var.binding.clone(),
-                certainty: var.certainty,
-                ty: var.ty.clone(),
-            };
+            let variable = self.passed(self.var_named(&name)?);
             Some((name.span().byte_range().start, variable))
         });
-        let variables = variables.collect();
-        self.reading.given.insert(at.byte_range().start, variables);
+        let variables: Passed = variables.collect();
+        let at = at.byte_range().start;
+        if self.has_own_text(at) {
+            let around = self.around(variables.clone());
+            self.reading.calls.insert(at, around);
+        }
+        self.reading.given.insert(at, variables);
+    }
+
+    /// Whether a call in an [`ExpandedBody`], whose `!` is at this position, stays there although
+    /// its code is known.
+    fn has_own_text(&self, bang: usize) -> bool {
+        let (Some(_), CodeText::Body(calls)) = (self.map, self.scopes.text()) else {
+            return false;
+        };
+        let call = calls.at(bang);
+        call.is_some_and(|call| matches!(call.code, CodeOfCall::Expanded { .. }))
     }
 
     /// Reads the tokens of a macro that are no expressions: each `{ .. }` that is a block, and the
@@ -1233,7 +1465,14 @@ impl Inferrer<'_> {
                 syn::Lit::Int(int) if !int.suffix().is_empty() => Some(Ty::named(int.suffix())),
                 _ => None,
             },
-            Expr::Paren(inner) => self.expr(&inner.expr),
+            Expr::Paren(inner) => {
+                // The code of a call that is a value is in a `(..)`.
+                let start = inner.paren_token.span.open().byte_range().start;
+                self.start_pieces(start);
+                let ty = self.expr(&inner.expr);
+                self.record_value(start, Place::Value, ty.as_ref());
+                ty
+            }
             Expr::Group(inner) => self.expr(&inner.expr),
             Expr::Reference(inner) => self.expr(&inner.expr).map(Ty::referenced),
             Expr::RawAddr(inner) => {
@@ -1574,8 +1813,9 @@ impl Inferrer<'_> {
             .within
             .zip(passed)
             .and_then(|(within, passed)| within.type_of_call(at, passed, &self.scopes));
+        let of_text = self.values.and_then(|values| values.get(&at)).cloned();
         let of_args = self.macro_args(mac);
-        of_code.or(of_args)
+        of_code.or(of_text).or(of_args)
     }
 
     /// Reads the arguments of a macro call, and returns the type of the call if the macro is one

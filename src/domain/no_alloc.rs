@@ -2,20 +2,20 @@
 //! that it calls ([`E0404`](crate::domain::code::RsfxCode::E0404)). An allocating function need
 //! not declare it: the bodies of the program are analyzed.
 //!
-//! A body is analyzed as tokens, so that no form of expression and no argument of a macro is
-//! missed. Not followed: the handler of an effect, a closure that is passed in, an operator, and
-//! code outside the program other than the names in `allocates` and `method_allocates`.
+//! All the code of a body is analyzed, with the arguments of its macro calls. Not followed: the
+//! handler of an effect, a closure that is passed in, an operator, and code outside the program other
+//! than the names in `allocates` and `method_allocates`.
 //!
 //! The code of the macro calls in a body, and in a `requires`, is read in the place of the call
-//! ([`ExpandedBody`](crate::domain::expanded_body::ExpandedBody)), so `Self` in it is the type of the
-//! `impl` with the call. The message names the macro for code in its rules. If a call cannot be
-//! expanded, all the rules of its macro are read, and all of its arguments.
+//! ([`ExpandedBody`](crate::domain::expanded_body::ExpandedBody)), or as a text of its own
+//! ([`call_code`](crate::domain::call_code)). In both, `Self` is the type of the `impl` with the
+//! call. The message names the macro for code in its rules. If a call cannot be expanded, all the
+//! rules of its macro are read, and all of its arguments.
 //!
-//! A [`CodeReader`] finds the names in the tokens and what each refers to. Here, each one is
-//! classified:
+//! [`names`] finds the names in the code and what each refers to. Here, each one is classified:
 //!
 //! ```text
-//! body --> CodeReader --> Allocations
+//! body --> names::read --> Allocations
 //!   a path: Resolved      Local     --> nothing: the code of an item in the body is analyzed where
 //!                                       it is written
 //!                         Outside   --> a function of the program, or one of the standard library
@@ -41,19 +41,18 @@ use proc_macro2::{TokenStream, TokenTree};
 
 use crate::domain::ast::{Attr, ContractKind, Diagnostic, Effect, Program};
 use crate::domain::code::RsfxCode;
-use crate::domain::expanded_body::{CodeOfFn, TextKind};
-use crate::domain::generated_items::CodeText;
+use crate::domain::expanded_body::{CodeOfFn, Location, SourcePlace, TextKind};
 use crate::domain::macro_code::{
-    CodeReader, Context, Environment, MAX_DEREFS, Member, Members, NameVisitor, Place, Role, Site,
-    is_punct, is_same_type, written,
+    Environment, MAX_DEREFS, Member, Members, is_punct, is_same_type, written,
 };
+use crate::domain::names::{self, Context, Name};
 use crate::domain::rule_scope::RuleScope;
-use crate::domain::scopes::{LocalItem, Resolved, Scopes};
+use crate::domain::scopes::{LocalItem, Resolved};
 use crate::domain::symbols::{
     ARRAY, Found, Home, Imports, Placed, Receiver, SLICE, Symbols, Ty, contracts_with_args,
     params_of,
 };
-use crate::domain::types::{ReturnTypes, infer_expanded};
+use crate::domain::types::{Around, ReturnTypes, infer_expanded};
 
 /// Checks an expanded program.
 pub fn check_no_alloc(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
@@ -249,13 +248,13 @@ struct Bodies<'a> {
 /// The allocations and the calls in a body.
 #[derive(Default)]
 struct Facts {
-    allocates: Vec<(String, Site)>,
+    allocates: Vec<(String, Location)>,
     calls: Vec<Call>,
 }
 
 struct Call {
     shown: String,
-    site: Site,
+    site: Location,
     /// The functions that may be called, by their index in [`ProgramReturns`].
     candidates: Vec<usize>,
     /// Whether the type of the receiver is known: if not, the call may refer to any method of that
@@ -374,12 +373,17 @@ impl Bodies<'_> {
         let func = &*placed.func;
         let mut bounds = placed.bounds.clone();
         bounds.extend(params_of(func).bounds);
-        let allocations = Allocations {
+        let mut allocations = Allocations {
             bodies: self,
             recorded: BTreeSet::new(),
             facts: Facts::default(),
         };
         // A body and a contract are each read as a whole.
+        let around = Around {
+            owner: placed.owner_type(),
+            bounds,
+            ..Around::default()
+        };
         let none = Members::default();
         let environment = Environment {
             symbols: self.symbols,
@@ -387,15 +391,18 @@ impl Bodies<'_> {
             returns: &self.returns,
             members: &none,
         };
-        let owner = placed.owner_type();
-        let scopes = Scopes::new(self.symbols, &placed.module, CodeText::without_calls());
-        let mut reader = CodeReader::new(environment, owner, bounds, scopes, allocations);
         let mut read = |placed: &Placed<'_>, kind: TextKind| {
             // A text that cannot be parsed is reported elsewhere.
             if let Some(code) = self.symbols.expanded_body(placed) {
                 let types = infer_expanded(&code, placed, self.symbols, &self.returns);
-                let code = CodeOfFn::new(placed, code, kind);
-                reader.read_expanded(&Rc::new(code), Rc::new(types));
+                let code = Rc::new(CodeOfFn::new(placed, code, kind));
+                names::read(
+                    &code,
+                    Rc::new(types),
+                    &around,
+                    environment,
+                    &mut |name, context, location| allocations.add(name, context, location),
+                );
             }
         };
         read(placed, TextKind::Body);
@@ -406,7 +413,7 @@ impl Bodies<'_> {
                 read(&code, TextKind::Contract(number));
             }
         }
-        reader.finish().facts
+        allocations.facts
     }
 
     /// Calls [`ProgramReturns::functions`].
@@ -604,17 +611,30 @@ struct Allocations<'a> {
     facts: Facts,
 }
 
-impl NameVisitor for Allocations<'_> {
+/// [`Location::place`]
+type Place = (TextKind, SourcePlace);
+
+impl Allocations<'_> {
+    fn add(&mut self, name: Name<'_>, context: &Context<'_, '_>, site: Location) {
+        match name {
+            Name::Path {
+                may_call: false, ..
+            } => {}
+            Name::Path { path, resolved, .. } => self.path(path, resolved, context, site),
+            Name::Method { name, ty } => self.method(name, ty, context.members, site),
+            Name::Macro { path } => self.unknown_macro(path, site),
+        }
+    }
+
+    /// Adds a path that may be called.
     fn path(
         &mut self,
         path: &[String],
-        _role: Role,
         resolved: Resolved,
-        may_call: bool,
         context: &Context<'_, '_>,
-        site: Site,
+        site: Location,
     ) {
-        let Some(last) = path.last().filter(|_| may_call) else {
+        let Some(last) = path.last() else {
             return;
         };
         let shown = path.join("::");
@@ -673,7 +693,7 @@ impl NameVisitor for Allocations<'_> {
         }
     }
 
-    fn method(&mut self, name: &str, ty: Option<Ty>, members: &Members, site: Site) {
+    fn method(&mut self, name: &str, ty: Option<Ty>, members: &Members, site: Location) {
         let mut ty = ty.filter(Ty::is_known);
         let shown = format!(".{name}()");
         if let Some(known) = &ty {
@@ -723,20 +743,18 @@ impl NameVisitor for Allocations<'_> {
         }
     }
 
-    fn unknown_macro(&mut self, path: &[String], site: Site) {
+    fn unknown_macro(&mut self, path: &[String], site: Location) {
         if let Some(name @ ("vec" | "format")) = path.last().map(String::as_str) {
             self.record_allocation(format!("{name}!"), site);
         }
     }
-}
 
-impl Allocations<'_> {
     /// Whether a fact at this place is new, and records that it is there.
     fn is_new(&mut self, place: Place, candidates: &[usize]) -> bool {
         self.recorded.insert((place, candidates.to_vec()))
     }
 
-    fn record_allocation(&mut self, shown: String, site: Site) {
+    fn record_allocation(&mut self, shown: String, site: Location) {
         if self.is_new(site.place, &[]) {
             self.facts.allocates.push((shown, site));
         }
@@ -749,7 +767,7 @@ impl Allocations<'_> {
     }
 
     /// Records the allocation or the calls of a clone, which depend only on the type.
-    fn clone_of(&mut self, ty: &Ty, members: &Members, shown: String, site: Site) {
+    fn clone_of(&mut self, ty: &Ty, members: &Members, shown: String, site: Location) {
         let mut clones = Vec::new();
         let ty = ty.clone().owned();
         let allocation = self
@@ -1381,6 +1399,31 @@ fn hot(key: &Key, row: &Row, names: &[Name], at: At) {
                 let codes: Vec<String> = diags.iter().map(|d| d.code.to_string()).collect();
                 assert_eq!(codes, ["E0404"], "{diags:?}");
             }
+        }
+    }
+
+    /// The code of a macro that does not fit in the body is a chain of texts, each as deep as a text
+    /// may be. They are not read inside one another.
+    #[test]
+    fn a_chain_of_macros_does_not_overflow_the_stack() {
+        let chain = format!("deep!($($t)*){}", ".max(1)".repeat(10));
+        for (step, levels) in [("Some(deep!($($t)*)).unwrap_or(0)", 60), (&chain, 35)] {
+            let src = format!(
+                "macro_rules! deep {{\n\
+                     () => {{ vec![1].len() }};\n\
+                     (a $($t:tt)*) => {{ {step} }};\n\
+                 }}\n\
+                 #[no_alloc]\n\
+                 fn f() -> usize {{ deep!({}) }}\n",
+                "a ".repeat(levels)
+            );
+            let check = move || {
+                let diags = check_effects(&parse_program(&src).unwrap());
+                diags.iter().map(|d| d.code.clone()).collect::<Vec<_>>()
+            };
+            let thread = std::thread::Builder::new().stack_size(2 << 20);
+            let codes = thread.spawn(check).unwrap().join().unwrap();
+            assert_eq!(codes, [RsfxCode::E0404], "{levels} levels of {step}");
         }
     }
 

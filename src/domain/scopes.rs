@@ -58,6 +58,9 @@ pub enum TextId {
     /// The body or the contract that is read.
     #[default]
     Written,
+    /// The text of a call whose code is not in the text with the call, `around`. Its `!` is at
+    /// `call` there.
+    Own { around: Rc<TextId>, call: usize },
     /// The piece of this number in the expansion of the call in the body whose `!` is at `call`.
     Piece { call: usize, number: usize },
     /// All the rules of a macro.
@@ -728,6 +731,34 @@ impl BlockItems {
     }
 }
 
+/// The scopes around a place, for code that is read later as if it were there
+/// ([`Scopes::within`]).
+#[derive(Clone, Default)]
+pub struct ScopesAround {
+    frames: Vec<Frame>,
+    /// [`Scopes::declared`]
+    declared: Rc<HashMap<Home, Rc<TypeDecl>>>,
+}
+
+impl ScopesAround {
+    /// [`Scopes::marks`]. They tell the scopes apart as long as these are kept.
+    pub fn marks(&self) -> Vec<usize> {
+        marks_among(&self.frames, |_| true)
+    }
+}
+
+/// [`Scopes::marks_among`]
+fn marks_among(frames: &[Frame], counts: impl Fn(usize) -> bool) -> Vec<usize> {
+    let mut marks = Vec::new();
+    for (at, frame) in frames.iter().enumerate().rev() {
+        let mark = Rc::as_ptr(&frame.scope).addr();
+        if counts(at) && !frame.scope.is_empty() && !marks.contains(&mark) {
+            marks.push(mark);
+        }
+    }
+    marks
+}
+
 /// The scopes that enclose the current place in the body of a function of `module`, the innermost
 /// last.
 #[derive(Clone)]
@@ -751,6 +782,30 @@ impl<'a> Scopes<'a> {
             text,
             frames: Vec::new(),
             declared: Rc::default(),
+        }
+    }
+
+    /// Those of code in `text` that stands where the scopes `around` are.
+    pub fn within(
+        symbols: &'a Symbols,
+        module: &'a str,
+        text: CodeText,
+        around: &ScopesAround,
+    ) -> Self {
+        Self {
+            symbols,
+            module,
+            text,
+            frames: around.frames.clone(),
+            declared: Rc::clone(&around.declared),
+        }
+    }
+
+    /// The scopes around the current place.
+    pub fn around(&self) -> ScopesAround {
+        ScopesAround {
+            frames: self.frames.clone(),
+            declared: Rc::clone(&self.declared),
         }
     }
 
@@ -833,14 +888,7 @@ impl<'a> Scopes<'a> {
     /// The same, as if there were only the scopes that `counts` accepts. It is given the number of
     /// scopes around each.
     pub fn marks_among(&self, counts: impl Fn(usize) -> bool) -> Vec<usize> {
-        let mut marks = Vec::new();
-        for (at, frame) in self.frames.iter().enumerate().rev() {
-            let mark = Rc::as_ptr(&frame.scope).addr();
-            if counts(at) && !frame.scope.is_empty() && !marks.contains(&mark) {
-                marks.push(mark);
-            }
-        }
-        marks
+        marks_among(&self.frames, counts)
     }
 
     /// The scopes around the current place, the innermost last.
@@ -1970,7 +2018,7 @@ mod tests {
         assert_eq!(written.home, ty_in(CodeText::without_calls()).home);
         let symbols = symbols_of("macro_rules! m { () => {}; }");
         let calls = symbols.calls_of_body("m!()".parse().unwrap(), "", None);
-        let CodeOfCall::Expanded(expansion) = &calls.at(1).unwrap().code else {
+        let CodeOfCall::Expanded { expansion, .. } = &calls.at(1).unwrap().code else {
             panic!("not expanded");
         };
         let piece = |call, number| {
