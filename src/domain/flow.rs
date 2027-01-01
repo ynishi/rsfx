@@ -2807,7 +2807,7 @@ impl<'a> Walk<'a> {
                 }
             }
             let is_type = self.symbols.declares_type(name);
-            is_type.then(|| Ty::named(name.written()))
+            is_type.then(|| Ty::unplaced(name.written(), Vec::new()))
         })
     }
 
@@ -5253,6 +5253,8 @@ impl<'a> Walk<'a> {
         let op = traits.find_map(|effect| self.symbols.op(effect, &last));
         let op = on_struct.or_else(|| op.cloned());
         let sig = op.as_ref().map(|op| FnSig {
+            source: symbols::Source::Operation,
+            handles: false,
             module: String::new(),
             owner: None,
             owner_ty: None,

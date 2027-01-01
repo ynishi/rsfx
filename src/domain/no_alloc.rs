@@ -613,7 +613,7 @@ impl ProgramReturns<'_> {
     ) -> Member<Vec<usize>> {
         let any = |all: Vec<usize>| (!all.is_empty()).then_some(all);
         if !matches!(ty.home, Home::Body { .. }) {
-            if members.names.contains(name) {
+            if members.facts.names.contains(name) {
                 return Member::InBody;
             }
             return any(self.provided(name.key())).map_or(Member::Unknown, Member::Provided);
@@ -710,7 +710,7 @@ impl Allocations<'_> {
                 is_receiver_known: true,
             });
         } else if let Some((ty, of)) = of_type {
-            let ty = Ty::named(ty.written()).at(Home::Written(of.to_vec()));
+            let ty = Ty::placed(ty.written(), Vec::new(), Home::Written(of.to_vec()));
             let ty = context.scopes.resolve_type(ty, context.owner);
             self.clone_of(&ty, context.members, shown, site);
         } else if found.iter().any(|found| self.allocates(found)) {
@@ -819,7 +819,7 @@ impl Allocations<'_> {
         let ty = self
             .bodies
             .symbols
-            .resolve_type(Ty::named(ty.written()), &found.module)
+            .resolve_type(Ty::unplaced(ty.written(), Vec::new()), &found.module)
             .name;
         matches!(
             (ty.key(), name.key()),

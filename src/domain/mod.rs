@@ -1,6 +1,7 @@
 pub mod ast;
 pub mod body;
 pub(crate) mod call_code;
+pub(crate) mod callees;
 pub mod cfg;
 pub mod cfg_args;
 pub mod cfg_doubt;
@@ -53,6 +54,7 @@ pub mod targets;
 pub mod test_code;
 pub mod trait_impls;
 pub mod type_decls;
+pub(crate) mod type_facts;
 pub mod types;
 pub mod unified_diff;
 pub mod verus_lower;

@@ -2,6 +2,8 @@
 
 mod adapter;
 mod app;
+#[cfg(test)]
+mod callee_oracle;
 mod domain;
 
 use std::path::PathBuf;
