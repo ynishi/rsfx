@@ -149,6 +149,10 @@ impl SourceStore for MutatedSource<'_> {
         self.store.write_generated(path, content)
     }
 
+    fn write_source(&self, path: &Path, _: &str) -> Result<()> {
+        bail!("`rsfx mutate` does not change {}", path.display())
+    }
+
     fn current_dir(&self) -> Result<PathBuf> {
         self.store.current_dir()
     }
@@ -496,6 +500,10 @@ mod tests {
             Ok(())
         }
 
+        fn write_source(&self, path: &Path, _: &str) -> Result<()> {
+            bail!("wrote {}", path.display())
+        }
+
         fn current_dir(&self) -> Result<PathBuf> {
             Ok(PathBuf::from("/"))
         }
@@ -574,6 +582,10 @@ mod tests {
 
         fn write_generated(&self, _: &Path, _: &str) -> Result<()> {
             Ok(())
+        }
+
+        fn write_source(&self, path: &Path, _: &str) -> Result<()> {
+            bail!("wrote {}", path.display())
         }
 
         fn current_dir(&self) -> Result<PathBuf> {
