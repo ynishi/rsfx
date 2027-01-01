@@ -10,12 +10,10 @@ use crate::domain::ast::{
     Attr, Contract, ContractKind, DocComment, Effect, FnDecl, Item, Program, Qualifiers, Visibility,
 };
 use crate::domain::changes::{Changes, IN_IMPL, Part, in_impl};
-use crate::domain::contract_check::parse_no_contract;
 use crate::domain::flow::{Edits, capability_param};
 use crate::domain::macros::Configured;
-use crate::domain::no_swallow::parse_allow_swallow;
-use crate::domain::no_wildcard_match::parse_allow_wildcard_match;
-use crate::domain::parser::blank_no_contract;
+use crate::domain::opt_out::is_written_opt_out;
+use crate::domain::parser::blank_opt_outs;
 use crate::domain::symbols::{Open, Placed, Symbols, params_of, submodule};
 use crate::domain::types::{Copies, copies};
 use crate::domain::verus_lower::{names, where_at};
@@ -257,7 +255,7 @@ fn lower_items(
                 }
                 lower_docs(&decl.docs, out, span_map, out_line);
                 let (mut raw_trait, mut blanked) = (decl.raw_trait.clone(), decl.blanked.clone());
-                blank_no_contract(&mut raw_trait, &mut blanked, false);
+                blank_opt_outs(&mut raw_trait, &mut blanked, false);
                 let text = apply_edits(&raw_trait, &edits);
                 let first = decl.span.line;
                 lower_lines(&text, first, &blanked, out, span_map, out_line);
@@ -280,7 +278,7 @@ fn lower_items(
             } => {
                 lower_docs(docs, out, span_map, out_line);
                 let (mut text, mut blanked) = (text.clone(), blanked.clone());
-                blank_no_contract(&mut text, &mut blanked, false);
+                blank_opt_outs(&mut text, &mut blanked, false);
                 let text = apply_edits(&text, &changes.at(above, Part::Whole));
                 lower_lines(&text, span.line, &blanked, out, span_map, out_line);
                 out.push('\n');
@@ -296,7 +294,7 @@ fn lower_items(
                     lower_docs(&member.docs, out, span_map, out_line);
                     let edits = changes.at(above, Part::Member(nth));
                     let (mut text, mut blanked) = (member.text.clone(), BTreeSet::new());
-                    blank_no_contract(&mut text, &mut blanked, true);
+                    blank_opt_outs(&mut text, &mut blanked, true);
                     let text = apply_edits(&in_impl(&text), &edits);
                     let (text, first) = (&text[IN_IMPL.len()..text.len() - 1], member.span.line);
                     lower_lines(text, first, &blanked, out, span_map, out_line);
@@ -413,9 +411,7 @@ fn lower_function(
             && !attr.is_no_alloc()
             && !attr.is_no_swallow()
             && !attr.is_no_wildcard_match()
-            && parse_no_contract(attr).is_none()
-            && parse_allow_swallow(attr).is_none()
-            && parse_allow_wildcard_match(attr).is_none()
+            && !is_written_opt_out(attr)
     };
     let post = Postconditions {
         contracts: Postcondition::all(checked_after(func, covers)),

@@ -8,6 +8,10 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- `#[allow_swallow]` and `#[allow_wildcard_match]` now work on a method in the `impl` of a trait, on a default method of a trait, and on an `extern "C"` function. They had no effect there, and `rustc` rejected them. On a function without a body they are not needed, so they are `W0403` and `W0404`. In code that a `#[cfg(..)]` removes for `rustc`, such as that of `#[cfg(test)]`, they are checked as well: one without a reason is an error now (#109).
+
 ## [0.4.0] - 2026-12-31
 
 ### Upgrading from 0.3

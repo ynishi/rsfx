@@ -1,14 +1,15 @@
-//! Contract substance classification, `#[no_contract]` attribute parsing, and body assertion
+//! Contract substance classification, reason-bearing attribute parsing, and body assertion
 //! detection.
 //!
 //! This module is the single decision owner for:
 //! - [`classify_contract`]: whether a `requires` / `ensures` / `covers` clause is substantive or
 //!   vacuous (used for [`W0401`](crate::domain::code::RsfxCode::W0401),
 //!   [`E0403`](crate::domain::code::RsfxCode::E0403), and PBT `PASS` / `SMOKE` classification).
-//! - [`parse_reason_attr`] / [`parse_no_contract`]: parsing reason-bearing outer attributes
-//!   (`#[no_contract = "<non-empty reason>"]`, `#[allow_swallow = "<non-empty reason>"]`).
-//! - [`passed_functions`]: the functions in Rust that rsfx passes through whose `#[no_contract]`
-//!   is read: it is checked, and left out of the generated Rust.
+//! - [`parse_reason_attr`]: parsing reason-bearing outer attributes, such as those of the
+//!   [opt-outs](crate::domain::opt_out).
+//! - [`passed_functions`]: the functions in Rust that rsfx passes through whose
+//!   [opt-outs](crate::domain::opt_out) are left out of the generated Rust, and checked where there
+//!   is no body.
 //! - [`body_has_assertion`]: whether a `#[property]` function body contains a non-trivial
 //!   `assert!` / `assert_eq!` / `assert_ne!` invocation.
 //!
@@ -113,9 +114,6 @@ pub enum ReasonAttr {
     Malformed,
 }
 
-/// Parsed form of a `#[no_contract ...]` outer attribute.
-pub type NoContractAttr = ReasonAttr;
-
 /// Classify whether `contract` on `func` is substantive or vacuous.
 ///
 /// Unparseable expressions are treated as [`ContractSubstance::Substantive`] so that
@@ -204,14 +202,6 @@ pub fn parse_reason_attr(attr: &Attr, attr_name: &str) -> Option<ReasonAttr> {
     }
 }
 
-/// The name of the attribute that opts a function out of `#[require_contracts]`.
-pub const NO_CONTRACT_ATTR: &str = "no_contract";
-
-/// Whether it is an outer `#[no_contract ...]` attribute, well formed or not.
-pub fn is_no_contract(attr: &syn::Attribute) -> bool {
-    matches!(attr.style, syn::AttrStyle::Outer) && attr.path().is_ident(NO_CONTRACT_ATTR)
-}
-
 /// A function in Rust that rsfx passes through.
 pub struct PassedFn {
     pub name: syn::Ident,
@@ -262,14 +252,6 @@ pub fn passed_functions(items: &[syn::Item]) -> Vec<PassedFn> {
         }
     }
     all
-}
-
-/// Parse an outer `#[no_contract ...]` attribute.
-///
-/// Returns `None` for inner attributes, non-`no_contract` attributes, or syntactically invalid
-/// attributes (which remain in the lowered Rust so `rustc` rejects them).
-pub fn parse_no_contract(attr: &Attr) -> Option<NoContractAttr> {
-    parse_reason_attr(attr, NO_CONTRACT_ATTR)
 }
 
 /// Return `true` if `func.body` contains at least one non-trivial `assert!`, `assert_eq!`, or
@@ -827,38 +809,36 @@ mod tests {
     }
 
     #[test]
-    fn parses_no_contract_attributes() {
+    fn parses_reason_attributes() {
         let mk = |text: &str, is_inner: bool| Attr {
             text: text.to_string(),
             span: Span::new(1),
             is_inner,
         };
-        assert_eq!(
-            parse_no_contract(&mk(r#"#[no_contract = "pure delegation"]"#, false)),
-            Some(NoContractAttr::Valid("pure delegation".to_string()))
-        );
-        assert_eq!(
-            parse_no_contract(&mk(r#"#[no_contract = ""]"#, false)),
-            Some(NoContractAttr::EmptyReason)
-        );
-        assert_eq!(
-            parse_no_contract(&mk(r#"#[no_contract = "   "]"#, false)),
-            Some(NoContractAttr::EmptyReason)
-        );
-        assert_eq!(
-            parse_no_contract(&mk("#[no_contract]", false)),
-            Some(NoContractAttr::Malformed)
-        );
-        assert_eq!(
-            parse_no_contract(&mk("#[no_contract = 42]", false)),
-            Some(NoContractAttr::Malformed)
-        );
-        assert_eq!(parse_no_contract(&mk("#[no_contract = ]", false)), None);
-        assert_eq!(
-            parse_no_contract(&mk(r#"#![no_contract = "inner"]"#, true)),
-            None
-        );
-        assert_eq!(parse_no_contract(&mk("#[must_use]", false)), None);
+        for name in ["no_contract", "allow_swallow", "allow_wildcard_match"] {
+            let parse = |text: String| parse_reason_attr(&mk(&text, false), name);
+            assert_eq!(
+                parse(format!(r#"#[{name} = "pure delegation"]"#)),
+                Some(ReasonAttr::Valid("pure delegation".to_string()))
+            );
+            assert_eq!(
+                parse(format!(r#"#[{name} = ""]"#)),
+                Some(ReasonAttr::EmptyReason)
+            );
+            assert_eq!(
+                parse(format!(r#"#[{name} = "   "]"#)),
+                Some(ReasonAttr::EmptyReason)
+            );
+            assert_eq!(parse(format!("#[{name}]")), Some(ReasonAttr::Malformed));
+            assert_eq!(
+                parse(format!("#[{name} = 42]")),
+                Some(ReasonAttr::Malformed)
+            );
+            assert_eq!(parse(format!("#[{name} = ]")), None);
+            let inner = mk(&format!(r#"#![{name} = "inner"]"#), true);
+            assert_eq!(parse_reason_attr(&inner, name), None);
+            assert_eq!(parse("#[must_use]".to_string()), None);
+        }
     }
 
     #[test]
