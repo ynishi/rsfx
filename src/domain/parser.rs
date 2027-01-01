@@ -16,7 +16,8 @@ use crate::domain::ast::{
 use crate::domain::body::{Body, parse_body};
 use crate::domain::cfg;
 use crate::domain::changes::IN_IMPL;
-use crate::domain::contract_check::{NO_CONTRACT_ATTR, is_no_contract, passed_functions};
+use crate::domain::contract_check::passed_functions;
+use crate::domain::opt_out;
 
 /// Parse an `.rsfx` source file into effect aliases, effect traits, linear structs,
 /// top-level functions, and pass-through Rust items. It resolves no effect or alias names:
@@ -2029,11 +2030,11 @@ fn blank_mark(text: &mut String, mark: Range<usize>, blanked: &mut BTreeSet<usiz
     blanked.extend(last..last + empty);
 }
 
-/// Blanks, as [`blank_mark`] does, the `#[no_contract]` of each function that rsfx reads in Rust
-/// that it passes through ([`passed_functions`]). `rustc` does not know the attribute. With
+/// Blanks, as [`blank_mark`] does, the [opt-outs](opt_out) of each function that rsfx reads in
+/// Rust that it passes through ([`passed_functions`]). `rustc` does not know these attributes. With
 /// `in_impl`, `text` is a member of an `impl`.
-pub fn blank_no_contract(text: &mut String, blanked: &mut BTreeSet<usize>, in_impl: bool) {
-    if !text.contains(NO_CONTRACT_ATTR) {
+pub fn blank_opt_outs(text: &mut String, blanked: &mut BTreeSet<usize>, in_impl: bool) {
+    if !opt_out::occurs_in(text) {
         return;
     }
     let prefix = if in_impl { IN_IMPL } else { "" };
@@ -2044,7 +2045,7 @@ pub fn blank_no_contract(text: &mut String, blanked: &mut BTreeSet<usize>, in_im
     };
     let functions = passed_functions(&file.items);
     let attrs = functions.iter().flat_map(|func| &func.attrs);
-    for attr in attrs.filter(|attr| is_no_contract(attr)) {
+    for attr in attrs.filter(|attr| opt_out::is_opt_out(attr)) {
         let at = attr.span().byte_range();
         blank_mark(
             text,
