@@ -312,13 +312,13 @@ fn uninferred_receiver_type_is_a_warning() {
     }
     pub fn deref(l: Lent<'_>) -> usize { l.text.len() } // UNSURE
     pub fn bound<T: std::ops::Deref<Target = Attr>>(t: T) -> usize { t.text.len() } // UNSURE
-    macro_rules! len { ($a:expr) => { $a.text.len() } } // UNSURE
-    pub fn own_macro(a: &Attr) -> usize { len!(a) }
+    macro_rules! len { ($a:expr) => { $a.text.len() } }
+    pub fn own_macro(a: &Attr) -> usize { len!(a) } // SEALED
     macro_rules! odd { ($($t:tt)*) => { 0 } }
     pub fn unread(a: &Attr) -> usize {
         let _ = a;
-        let n: usize = odd!(a => a.text); // UNSURE
-        n + odd!(a => Attr { text, .. }) // UNSURE
+        let n: usize = odd!(a => a.text);
+        n + odd!(a => Attr { text, .. })
     }
     pub fn guard(m: &std::sync::Mutex<Attr>) -> usize {
         let held: std::sync::MutexGuard<'_, Attr> = m.lock().unwrap();
@@ -496,13 +496,511 @@ fn checks_macro_arguments() {
     macro_rules! made { ($e:expr) => { $e } }
     pub fn quoted() -> usize { quote!(#a.text).len() }
     pub fn given(text: String, a: &Attr) -> usize {
-        let one = made!(Attr { text, line: 1 }); // UNSURE
+        let one = made!(Attr { text, line: 1 });
         let two = made!(a.text.len()); // SEALED
         one.line + two
     }
 "#,
         ),
     );
+}
+
+/// The messages of the diagnostics on the lines of `src` with this mark, without the line.
+fn messages<'o>(output: &'o str, src: &str, mark: &str) -> Vec<&'o str> {
+    let lines = marked(src, mark);
+    let message = |line: &'o str| {
+        let (at, message) = line.split_once("main.rsfx:")?.1.split_once(": ")?;
+        lines.contains(&at.parse().ok()?).then_some(message)
+    };
+    output.lines().filter_map(message).collect()
+}
+
+/// The type of the value that a macro makes, and what it does with its arguments, are known.
+#[test]
+fn the_code_of_a_macro_is_checked_where_it_is_called() {
+    check_all(&[
+        (
+            "macro-value",
+            format!(
+                "{TWO_ORDERS}
+fn make() -> order::Order {{ order::Order::new() }}
+fn make_other() -> other::Order {{ other::Order::new() }}
+macro_rules! made {{ () => {{ make() }}; }}
+macro_rules! other {{ () => {{ make_other() }}; }}
+fn sealed() -> u32 {{
+    let order = made!();
+    order.total // SEALED
+}}
+fn free() -> u32 {{
+    let order = other!();
+    order.total
+}}"
+            ),
+        ),
+        (
+            "macro-drops-and-declares",
+            format!(
+                "{TWO_ORDERS}
+macro_rules! ignore {{ ($($t:tt)*) => {{ 1u32 }}; }}
+macro_rules! declare {{ () => {{ struct Order {{ total: u32 }} }}; }}
+fn dropped() -> u32 {{ ignore!(order::Order {{ total: 1 }}) }}
+fn count() -> u32 {{
+    declare!();
+    let order = Order {{ total: 1 }};
+    order.total
+}}"
+            ),
+        ),
+        (
+            "macro-pattern",
+            format!(
+                "{TWO_ORDERS}
+macro_rules! total {{ ($e:expr) => {{ {{ let order::Order {{ total }} = $e; total }} }}; }}
+macro_rules! bound {{ ($p:pat) => {{ $p }}; }}
+fn by_the_macro() -> u32 {{ total!(order::Order::new()) }} // SEALED
+fn as_argument() -> u32 {{
+    let bound!(order::Order {{ total }}) = order::Order::new(); // SEALED
+    1
+}}"
+            ),
+        ),
+        // The line is that of the argument, once for both uses.
+        (
+            "macro-argument",
+            format!(
+                "{TWO_ORDERS}
+macro_rules! twice {{ ($e:expr) => {{ $e + $e }}; }}
+macro_rules! field {{ ($e:expr, $f:ident) => {{ $e.$f }}; }}
+fn used(order: &order::Order) -> u32 {{
+    twice!(
+        order.total // SEALED
+    ) + field!(
+        order,
+        total // SEALED
+    )
+}}"
+            ),
+        ),
+        (
+            "macro-of-the-body",
+            format!(
+                "{TWO_ORDERS}
+fn f(order: &order::Order, other: &other::Order) -> u32 {{
+    macro_rules! total {{ ($e:expr) => {{ $e.total }}; }}
+    total!(other)
+        + total!(order) // SEALED
+        + total!(order) // SEALED
+}}"
+            ),
+        ),
+        (
+            "macro-of-the-body-that-is-accepted",
+            format!(
+                "{TWO_ORDERS}
+fn f(other: &other::Order) -> u32 {{
+    macro_rules! total {{ ($e:expr) => {{ $e.total }}; }}
+    total!(other)
+}}"
+            ),
+        ),
+        // Where the type of the second one is unknown, the error for the first one says enough.
+        (
+            "macro-of-the-body-with-an-unknown-type",
+            format!(
+                "{TWO_ORDERS}
+fn f(order: &order::Order, held: std::sync::MutexGuard<'_, order::Order>) -> u32 {{
+    macro_rules! total {{ ($e:expr) => {{ $e.total }}; }}
+    total!(order) // SEALED
+        + total!(held)
+}}"
+            ),
+        ),
+        (
+            "macro-in-a-contract",
+            format!(
+                "{TWO_ORDERS}
+macro_rules! total {{ ($e:expr) => {{ $e.total }}; }}
+fn f(order: &order::Order) -> u32
+    requires total!(order) > 0 // SEALED
+{{
+    1
+}}"
+            ),
+        ),
+    ]);
+}
+
+/// The code of a macro counts as code of the module that defines it, also where it is called.
+#[test]
+fn a_macro_may_access_what_its_module_may() {
+    check_all(&[(
+        "macro-of-another-module",
+        "mod ast { pub struct Attr { pub text: u32 } }
+#[seal_fields(crate::ast::Attr::text)]
+mod classifier {
+    macro_rules! text { ($a:expr) => { $a.text }; }
+    pub(crate) use text;
+    pub fn own(a: &crate::ast::Attr) -> u32 { crate::classifier::text!(a) }
+    pub fn of_another(a: &crate::ast::Attr) -> u32 { crate::consumer::raw!(a) } // SEALED
+}
+mod consumer {
+    macro_rules! raw { ($a:expr) => { $a.text }; }
+    pub(crate) use raw;
+    pub fn allowed(a: &crate::ast::Attr) -> u32 { crate::classifier::text!(a) }
+    pub fn passed(a: &crate::ast::Attr) -> u32 {
+        crate::classifier::text!(crate::ast::Attr { text: a.text }) // SEALED
+    }
+}"
+        .to_string(),
+    )]);
+}
+
+#[test]
+fn the_message_names_the_macro_and_its_module() {
+    let src = "mod ast { pub struct Attr { pub text: u32 } }
+#[seal_fields(crate::ast::Attr::text)]
+mod classifier {}
+mod consumer {
+    macro_rules! len { ($a:expr) => { $a.text }; }
+    pub(crate) use len;
+    pub fn own_macro(a: &crate::ast::Attr) -> u32 { len!(a) } // SEALED
+}
+macro_rules! outer { ($a:expr) => { crate::consumer::len!($a) }; }
+macro_rules! id { ($e:expr) => { $e }; }
+fn nested(a: &ast::Attr) -> u32 { outer!(a) } // SEALED
+fn of_body(a: &ast::Attr) -> u32 {
+    macro_rules! text { () => { a.text }; }
+    text!() // SEALED
+}
+fn argument(a: &ast::Attr) -> u32 { id!(a.text) } // SEALED
+fn main() {}
+";
+    let output = check("macro-named", src);
+    let rest =
+        "the field `Attr::text`, which `#[seal_fields(..)]` restricts to module `classifier`";
+    let expected = [
+        format!("macro `len` in module `consumer`, called in function `own_macro`, uses {rest}"),
+        format!("macro `len` in module `consumer`, called in function `nested`, uses {rest}"),
+        format!("function `of_body` in the crate root uses {rest} (in the expansion of `text!`)"),
+        format!("function `argument` in the crate root uses {rest}"),
+    ];
+    let mut found = messages(&output, src, "SEALED");
+    // In the order of the lines.
+    found.sort_by_key(|message| expected.iter().position(|one| one == message));
+    assert_eq!(found, expected, "{output}");
+}
+
+/// A field that is selected by its position is used by the module that writes the parentheses, not
+/// by that of the part in its place.
+#[test]
+fn a_field_by_position_is_used_by_the_module_of_the_parentheses() {
+    let program = |owner: &str, user: &str| {
+        format!(
+            "mod ast {{
+    pub struct Pair(pub u32, pub u32);
+    pub struct Attr {{ pub text: u32, pub line: u32 }}
+}}
+#[seal_fields(crate::ast::Pair::0, crate::ast::Attr::text)]
+mod owner {{
+    {owner}
+}}
+mod user {{
+    {user}
+}}"
+        )
+    };
+    let bound = "pub fn f(a: crate::ast::Pair) -> u32 { crate::owner::first!(a, x, x) }";
+    check_all(&[
+        (
+            "position-pattern",
+            program(
+                "macro_rules! first { ($a:expr, $p:pat, $v:expr) => {{ let crate::ast::Pair($p, _) = $a; $v }}; }
+    pub(crate) use first;",
+                bound,
+            ),
+        ),
+        (
+            "position-ident",
+            program(
+                "macro_rules! first { ($a:expr, $x:ident) => {{ let crate::ast::Pair($x, _) = $a; $x }}; }
+    pub(crate) use first;",
+                "pub fn f(a: crate::ast::Pair) -> u32 { crate::owner::first!(a, x) }",
+            ),
+        ),
+        (
+            "position-assignee",
+            program(
+                "macro_rules! put { ($a:expr, $x:ident) => { crate::ast::Pair($x, _) = $a; }; }
+    pub(crate) use put;",
+                "pub fn f(a: crate::ast::Pair) -> u32 { let mut x = 0; crate::owner::put!(a, x); x }",
+            ),
+        ),
+        (
+            "position-path",
+            program(
+                "macro_rules! first { ($a:expr, $s:path, $p:pat, $v:expr) => {{ let $s($p, _) = $a; $v }}; }
+    pub(crate) use first;",
+                "pub fn f(a: crate::ast::Pair) -> u32 { crate::owner::first!(a, crate::ast::Pair, x, x) }",
+            ),
+        ),
+        (
+            "position-named",
+            program(
+                "macro_rules! first { ($a:expr, $p:pat, $v:expr) => {{ let crate::ast::Attr { text: $p, .. } = $a; $v }}; }
+    pub(crate) use first;",
+                "pub fn f(a: crate::ast::Attr) -> u32 { crate::owner::first!(a, x, x) }",
+            ),
+        ),
+        (
+            "position-handed-on",
+            program(
+                "macro_rules! bind { ($q:pat, $a:expr, $v:expr) => {{ let $q = $a; $v }}; }
+    macro_rules! first { ($a:expr, $p:pat, $v:expr) => { crate::owner::bind!(crate::ast::Pair($p, _), $a, $v) }; }
+    pub(crate) use {bind, first};",
+                bound,
+            ),
+        ),
+        (
+            "position-handed-on-as-tokens",
+            program(
+                "macro_rules! bind { ($a:expr, $v:expr, $($q:tt)*) => {{ let $($q)* = $a; $v }}; }
+    macro_rules! first { ($a:expr, $p:ident, $v:expr) => { crate::owner::bind!($a, $v, crate::ast::Pair($p, _)) }; }
+    pub(crate) use {bind, first};",
+                bound,
+            ),
+        ),
+        (
+            "position-generated-macro",
+            program(
+                "macro_rules! make { ($n:ident) => { macro_rules! $n { ($a:expr, $p:pat, $v:expr) => {{ let crate::ast::Pair($p, _) = $a; $v }}; } }; }
+    pub(crate) use make;",
+                "pub fn f(a: crate::ast::Pair) -> u32 { crate::owner::make!(first); first!(a, x, x) }",
+            ),
+        ),
+    ]);
+
+    let rest = "the field `Pair::0`, which `#[seal_fields(..)]` restricts to module `owner`";
+    // The part is of a macro of the owner, and the parentheses are not.
+    let part = program(
+        "macro_rules! small { () => { 0..=9 }; }
+    pub(crate) use small;",
+        "pub fn f(a: crate::ast::Pair) -> bool { match a { crate::ast::Pair(crate::owner::small!(), _) => true, _ => false } } // SEALED",
+    );
+    // The part is an argument of the call, and the parentheses are of its macro.
+    let parentheses = program(
+        "",
+        "macro_rules! first { ($a:expr, $x:ident) => {{ let crate::ast::Pair($x, _) = $a; $x }}; }
+    pub fn f(a: crate::ast::Pair) -> u32 { first!(a, x) } // SEALED",
+    );
+    // The macro of the owner only passes on the pattern that the call has.
+    let passed_on = program(
+        "macro_rules! bind { ($q:pat, $a:expr, $v:expr) => {{ let $q = $a; $v }}; }
+    pub(crate) use bind;",
+        "pub fn f(a: crate::ast::Pair) -> u32 { crate::owner::bind!(crate::ast::Pair(x, _), a, x) } // SEALED",
+    );
+    for (name, src, message) in [
+        (
+            "position-passed-on",
+            passed_on,
+            format!("function `f` in module `user` uses {rest}"),
+        ),
+        (
+            "position-part-of-owner",
+            part,
+            format!("function `f` in module `user` uses {rest}"),
+        ),
+        (
+            "position-parentheses-of-a-macro",
+            parentheses,
+            format!("macro `first` in module `user`, called in function `f`, uses {rest}"),
+        ),
+    ] {
+        let src = format!("{src}\nfn main() {{}}\n");
+        let output = check(name, &src);
+        assert_eq!(messages(&output, &src, "SEALED"), [message], "{output}");
+    }
+}
+
+/// No rule is checked at a call outside every body, contract and value, so the rules of the macros
+/// that it leads to are read where they are written.
+#[test]
+fn the_rules_of_a_macro_are_read_if_a_call_outside_the_code_leads_to_them() {
+    const TEXT: &str = "mod ast {
+    pub struct Attr { pub text: u32 }
+    pub struct Note { pub text: u32 }
+    pub const ATTR: Attr = Attr { text: 3 };
+}
+#[seal_fields(crate::ast::Attr::text)]
+mod owner {}
+macro_rules! text { ($a:expr) => { $a.text }; } // UNSURE
+fn g(n: &ast::Note) -> u32 { text!(n) }
+";
+    let outside = [
+        (
+            "outside-field",
+            "struct Buf { all: [u8; text!(crate::ast::ATTR) as usize] }",
+        ),
+        (
+            "outside-discriminant",
+            "enum E { A = text!(crate::ast::ATTR) as isize }",
+        ),
+        (
+            "outside-parameter",
+            "fn h(all: [u8; text!(crate::ast::ATTR) as usize]) {}",
+        ),
+        (
+            "outside-where",
+            "fn h() where [u8; text!(crate::ast::ATTR) as usize]: Sized {}",
+        ),
+        (
+            "outside-method",
+            "struct S; impl S { fn h(&self, all: [u8; text!(crate::ast::ATTR) as usize]) {} }",
+        ),
+        (
+            "outside-trait-method",
+            "trait T { fn h(all: [u8; text!(crate::ast::ATTR) as usize]); }",
+        ),
+        (
+            "outside-const",
+            "const C: [u8; text!(crate::ast::ATTR) as usize] = [0; 3];",
+        ),
+        (
+            "outside-associated-const",
+            "struct S; impl S { const C: [u8; text!(crate::ast::ATTR) as usize] = [0; 3]; }",
+        ),
+        (
+            "outside-associated-type",
+            "trait T { type A; } struct S; impl T for S { type A = [u8; text!(crate::ast::ATTR) as usize]; }",
+        ),
+        (
+            "outside-type-macro",
+            "macro_rules! bytes { () => { [u8; text!(crate::ast::ATTR) as usize] }; }\nstruct Buf { all: bytes!() }",
+        ),
+        (
+            "outside-in-a-module",
+            "mod inner { struct Buf { all: [u8; text!(crate::ast::ATTR) as usize] } }",
+        ),
+    ];
+    let cases = outside.map(|(name, code)| (name, format!("{TEXT}{code}")));
+    check_all(&cases);
+
+    // The calls in bodies and values, and the rules of another macro, are no calls outside of them.
+    let inside = "macro_rules! wrap { ($a:expr) => { text!($a) }; }
+const N: u32 = text!(&ast::Note { text: 1 });
+static M: u32 = wrap!(&ast::Note { text: 1 });
+struct S;
+impl S { const C: u32 = text!(&ast::Note { text: 1 }); }
+trait T {
+    const D: u32 = text!(&ast::Note { text: 1 });
+    fn h(n: &ast::Note) -> u32 { text!(n) }
+}";
+    let text = TEXT.replace(" // UNSURE", "");
+    check_all(&[("outside-none", format!("{text}{inside}"))]);
+}
+
+/// A macro of another module with the same rules is not the one that a call has judged, and a call
+/// of which it is not certain which macro it is one of may be of each of its name.
+#[test]
+fn a_call_judges_its_own_macro_and_an_uncertain_one_none() {
+    const AST: &str = "mod ast {
+    pub struct Attr { pub text: u32 }
+    pub struct Note { pub text: u32 }
+}
+#[seal_fields(crate::ast::Attr::text)]
+mod owner {}
+";
+    check_all(&[
+        (
+            "definition-of-another-module",
+            format!(
+                "{AST}mod a {{
+    macro_rules! text {{ ($a:expr) => {{ $a.text }}; }}
+    pub fn f(a: &crate::ast::Note) -> u32 {{ text!(a) }}
+}}
+mod b {{
+    macro_rules! text {{ ($a:expr) => {{ $a.text }}; }} // UNSURE
+}}"
+            ),
+        ),
+        (
+            "uncertain-macro",
+            format!(
+                "{AST}mod a {{
+    macro_rules! text {{ ($a:expr) => {{ $a.text }}; }} // UNSURE
+    pub(crate) use text;
+    pub fn f(a: &crate::ast::Note) -> u32 {{ text!(a) }}
+}}
+mod b {{
+    use crate::a::text;
+    pub fn f(a: &crate::ast::Note) -> u32 {{ text!(a) }}
+}}
+mod c {{
+    macro_rules! text {{ ($a:expr) => {{ 0 }}; }}
+}}"
+            ),
+        ),
+    ]);
+}
+
+/// The rules of a macro are read where it is defined only if no call tells what they do.
+#[test]
+fn the_rules_of_a_macro_are_read_where_they_are_not_judged_at_a_call() {
+    // A call with more code than is put in its place is not expanded.
+    let long = "x".repeat(60_000);
+    check_all(&[
+        (
+            "rules-not-called",
+            format!(
+                "{TWO_ORDERS}
+macro_rules! never {{ ($e:expr) => {{ $e.total }}; }} // UNSURE
+macro_rules! one {{
+    (a $e:expr) => {{ $e.total }};
+    (b $e:expr) => {{ $e.total }}; // UNSURE
+}}
+fn f(order: &other::Order) -> u32 {{
+    macro_rules! own {{
+        (a $e:expr) => {{ $e.total }};
+        (b $e:expr) => {{ $e.total }}; // UNSURE
+    }}
+    one!(a order) + own!(a order)
+}}"
+            ),
+        ),
+        // The function that the call generates is not checked here.
+        (
+            "rules-called-in-a-module",
+            format!(
+                "{TWO_ORDERS}
+macro_rules! total {{ ($e:expr) => {{ $e.total }}; }} // UNSURE
+macro_rules! make {{ ($n:ident) => {{ fn $n(order: &other::Order) -> u32 {{ total!(order) }} }}; }}
+make!(made);
+fn f(order: &other::Order) -> u32 {{ total!(order) + made(order) }}"
+            ),
+        ),
+        (
+            "rules-called-in-an-impl",
+            format!(
+                "{TWO_ORDERS}
+macro_rules! make {{ ($n:ident) => {{ fn $n(order: &other::Order) -> u32 {{ order.total }} }}; }} // UNSURE
+struct S;
+impl S {{ make!(made); }}
+fn f(order: &other::Order) -> u32 {{ S::made(order) }}"
+            ),
+        ),
+        (
+            "rules-not-expanded",
+            format!(
+                "{TWO_ORDERS}
+macro_rules! total {{ ($e:expr) => {{ $e.total }}; }} // UNSURE
+macro_rules! long {{ ($e:expr) => {{ {{ let _ = \"{long}\"; total!($e) }} }}; }}
+fn f(order: &other::Order) -> u32 {{
+    macro_rules! own {{ ($e:expr) => {{ $e.total }}; }} // UNSURE
+    macro_rules! long_own {{ ($e:expr) => {{ {{ let _ = \"{long}\"; own!($e) }} }}; }}
+    total!(order) + long!(order) + own!(order) + long_own!(order)
+}}"
+            ),
+        ),
+    ]);
 }
 
 #[test]

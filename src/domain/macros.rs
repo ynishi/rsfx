@@ -6,8 +6,8 @@
 //! program is expanded:
 //!
 //! ```text
-//! Configured --> written    `#[deps(..)]` and `#[seal_fields(..)]`, which read a macro where it is
-//!            |              defined
+//! Configured --> written    `#[deps(..)]`, which reads a macro where it is defined, and
+//!            |              `#[seal_fields(..)]`, which reads it where a body calls it
 //!            --> expanded   the names of the program (`Symbols::of`), every other rule, the proofs
 //!            |              (`verus_lower`), the value generators of `rsfx test` (`own_types`)
 //!            --> unexpanded the warning W0408
@@ -21,10 +21,10 @@
 //! ([`Macros::code_of_call`]). That code is read for effects, allocations and constructions
 //! ([`macro_code`](crate::domain::macro_code)), or all the rules of the macro if the call cannot be
 //! expanded, and the items in it are in scope around the call
-//! ([`generated_items`](crate::domain::generated_items)). For `#[no_swallow]` and
-//! `#[no_wildcard_match]`, it is put in the place of the call
-//! ([`expanded_body`](crate::domain::expanded_body)). [`Macros::cfgs_in_call`] finds the predicates
-//! in that code.
+//! ([`generated_items`](crate::domain::generated_items)). For `#[no_swallow]`,
+//! `#[no_wildcard_match]`, `#[seal_fields(..)]`, `#[owns(..)]` and `#[no_alloc]`, it is put in the
+//! place of the call ([`expanded_body`](crate::domain::expanded_body)). [`Macros::cfgs_in_call`]
+//! finds the predicates in that code.
 //!
 //! ## `#[cfg(..)]`
 //!
@@ -481,8 +481,13 @@ pub struct Definition {
     pub plain: TokenStream,
     /// The position of its name where it is defined (`None`: in a module).
     pub name_at: Option<usize>,
+    /// The module that defines it (`None`: a function body does).
+    pub module: Option<String>,
     /// The tokens of the rules, by their position. Those that an expansion adds are not in it.
     tokens: BTreeMap<usize, RuleToken>,
+    /// The other positions in the rules, each with that in the text in which the macro is defined:
+    /// if generated code defines it, those of the delimiters that the rules of a macro write.
+    others: BTreeMap<usize, usize>,
 }
 
 struct RuleToken {
@@ -503,27 +508,37 @@ impl Definition {
     ) -> Self {
         let (rules, moved) =
             relabeled(rules.clone()).unwrap_or_else(|| (rules.clone(), Vec::new()));
-        let tokens = moved.into_iter().filter_map(|(at, before)| {
+        let mut tokens = BTreeMap::new();
+        let mut others = BTreeMap::new();
+        for (at, before) in moved {
             let defined_at = before.byte_range().start;
-            let written = written(defined_at)?;
-            let token = RuleToken {
-                defined_at,
-                written,
-            };
-            Some((at, token))
-        });
+            match written(defined_at) {
+                Some(written) => {
+                    let token = RuleToken {
+                        defined_at,
+                        written,
+                    };
+                    tokens.insert(at, token);
+                }
+                None => {
+                    others.insert(at, defined_at);
+                }
+            }
+        }
         Self {
             id,
             name,
-            tokens: tokens.collect(),
+            tokens,
+            others,
             plain: plain(rules.clone()),
             rules,
             name_at,
+            module: None,
         }
     }
 
-    /// A macro of a module, the one of this number in the program.
-    fn of_program(number: usize, name: String, rules: &TokenStream) -> Self {
+    /// A macro of this module, the one of this number in the program.
+    fn of_program(number: usize, name: String, rules: &TokenStream, module: &str) -> Self {
         // The rules are the text in which their tokens are written.
         let mut one = Self::new(MacroId::Program(number), name, rules, None, |at| {
             Some(Written::at_call_site(at))
@@ -531,6 +546,7 @@ impl Definition {
         for (at, token) in &mut one.tokens {
             token.written.at = *at;
         }
+        one.module = Some(module.to_string());
         one
     }
 
@@ -611,6 +627,13 @@ impl Definition {
     pub fn positions(&self) -> impl Iterator<Item = (usize, usize)> {
         let tokens = self.tokens.iter();
         tokens.map(|(at, token)| (*at, token.defined_at))
+    }
+
+    /// The same for the positions that [`Self::written`] does not know.
+    pub fn other_positions(&self) -> impl Iterator<Item = (usize, usize)> {
+        self.others
+            .iter()
+            .map(|(at, defined_at)| (*at, *defined_at))
     }
 }
 
@@ -891,10 +914,73 @@ impl Macros {
             unexpanded,
             staying,
             local: Vec::new(),
+            defined: BTreeMap::new(),
             calls: BodyCalls::default(),
         };
         reader.read(tokens);
         reader.calls
+    }
+
+    /// The macros whose rules the code of a call with these arguments may be from: that of the call,
+    /// and those that its arguments and these rules call. Of a call for which it is not certain which
+    /// macro it is one of, that is every macro of the name.
+    pub fn macros_behind(
+        &self,
+        called: &CallInBody,
+        args: &TokenStream,
+        module: &str,
+    ) -> Vec<Rc<Definition>> {
+        let may_be = |path: &[String], resolved: Option<(Rc<Definition>, bool)>| match resolved {
+            Some((definition, true)) => vec![definition],
+            Some((_, false)) => {
+                let all = self.definitions_named(path, &called.local);
+                all.into_iter().cloned().collect()
+            }
+            None => Vec::new(),
+        };
+        let own = (Rc::clone(&called.definition), called.is_certain);
+        let mut found = may_be(std::slice::from_ref(&called.definition.name), Some(own));
+        let mut followed: BTreeSet<MacroId> = found.iter().map(|one| one.id.clone()).collect();
+        let mut paths = NamedPaths::default();
+        paths.collect(args.clone());
+        let mut at = 0;
+        while let Some(one) = found.get(at) {
+            paths.collect(one.plain.clone());
+            at += 1;
+            for path in paths.may_be_called() {
+                let call = BodyCall {
+                    path,
+                    args,
+                    module,
+                    local: &called.local,
+                };
+                for inner in may_be(path, self.resolved(&call)) {
+                    if followed.insert(inner.id.clone()) {
+                        found.push(inner);
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// The macros of a module with this name and with rules whose tokens are at the same positions as
+    /// these, in the text of the item: one, unless a `#[cfg(..)]` selects one of several.
+    pub fn definitions_at(
+        &self,
+        module: &str,
+        name: &str,
+        rules: &TokenStream,
+    ) -> Vec<Rc<Definition>> {
+        let mut spans = Vec::new();
+        token_spans(rules, &mut spans);
+        let written: BTreeSet<usize> = spans.iter().map(|span| span.byte_range().start).collect();
+        let is_same = |one: &&MacroDef| {
+            let defined_at = one.definition.positions().map(|(_, at)| at);
+            one.module == module && defined_at.collect::<BTreeSet<_>>() == written
+        };
+        let all = self.all.get(name).into_iter().flatten().filter(is_same);
+        all.map(|one| Rc::clone(&one.definition)).collect()
     }
 
     /// The names that an item may have in the code that a call of this macro generates, as far as
@@ -1078,6 +1164,8 @@ struct CallsOfBody<'a> {
     staying: &'a StayingCalls,
     /// The macros in scope that are none of the program.
     local: Vec<Rc<Definition>>,
+    /// Every macro that the text defines so far, by the position of its name.
+    defined: BTreeMap<usize, Rc<Definition>>,
     calls: BodyCalls,
 }
 
@@ -1087,7 +1175,10 @@ impl CallsOfBody<'_> {
         let mut at = 0;
         while let Some(token) = tokens.get(at) {
             if let Some((name, rules)) = local_definition(&tokens[at..]) {
-                self.local.push(Rc::new(Definition::in_body(name, &rules)));
+                let definition = Rc::new(Definition::in_body(name, &rules));
+                let name = name.span().byte_range().start;
+                self.defined.insert(name, Rc::clone(&definition));
+                self.local.push(definition);
                 at += DEFINITION_LEN;
                 continue;
             }
@@ -1115,17 +1206,26 @@ impl CallsOfBody<'_> {
 
     fn call(&mut self, path: &[String], args: &TokenStream, bang: usize) {
         if let Some(known) = self.staying.missing.get(&bang) {
+            // As this text defines it: elsewhere, its tokens have other positions.
+            let here = |one: &Rc<Definition>| {
+                let name = known.defined_at.get(one.id());
+                let defined = name.and_then(|name| self.defined.get(name));
+                Rc::clone(defined.unwrap_or(one))
+            };
+            let definition = here(&known.definition);
+            let local: Vec<Rc<Definition>> = known.local.iter().map(here).collect();
             let call = BodyCall {
                 path,
                 args,
                 module: self.module,
-                local: &known.local,
+                local: &local,
             };
+            let is_known = self.macros.is_known_as(&definition, &call);
             let call = CallInBody {
-                definition: Rc::clone(&known.definition),
-                local: known.local.clone(),
+                definition,
+                local,
                 is_certain: known.missing.is_certain,
-                is_known: self.macros.is_known_as(&known.definition, &call),
+                is_known,
                 code: CodeOfCall::Rules(known.missing.clone()),
             };
             self.calls.own.insert(bang, call);
@@ -1516,8 +1616,10 @@ pub struct Piece {
     /// The code in a `{ .. }`. The calls in it are as written.
     pub code: TokenStream,
     /// The tokens of the code, by their position. Those that are neither in the rules nor in the
-    /// arguments are not in it.
+    /// arguments are not in it, nor are the delimiters that the rules of a macro write.
     pub tokens: BTreeMap<usize, Token>,
+    /// Where the expansion has each delimiter from, by the position of the opening one.
+    pub delimiters: BTreeMap<usize, TokenFrom>,
     /// The calls of macros of the body or of the program, and of those whose arguments are not code,
     /// by the position of their `!`.
     calls: BTreeMap<usize, Called>,
@@ -1534,6 +1636,7 @@ impl Piece {
             definition,
             code,
             tokens,
+            delimiters: BTreeMap::new(),
             calls: BTreeMap::new(),
             definitions: BTreeMap::new(),
             defines: Vec::new(),
@@ -1641,6 +1744,8 @@ pub struct MissingCall {
     pub definition: Rc<Definition>,
     pub local: Vec<Rc<Definition>>,
     pub missing: Missing,
+    /// The position of the name of each of these macros that the text defines.
+    pub defined_at: BTreeMap<MacroId, usize>,
 }
 
 /// The calls in generated code that stay where that code is put in the place of a call. They are not
@@ -1845,8 +1950,10 @@ impl<'a> Expander<'a> {
         let code = TokenStream::from(TokenTree::Group(Group::new(Delimiter::Brace, code)));
         let (code, moved) = relabeled(code).ok_or(NotExpanded::Syntax)?;
         let number = self.pieces.len();
-        let tokens = tokens_from(moved, definition, args);
-        let piece = Piece::new(Rc::clone(definition), plain(code.clone()), tokens);
+        let (tokens, delimiters) =
+            tokens_from(moved, &delimiters_in(code.clone()), definition, args);
+        let mut piece = Piece::new(Rc::clone(definition), plain(code.clone()), tokens);
+        piece.delimiters = delimiters;
         self.pieces.push(piece);
         self.calls += 1;
         self.seen.insert(call, number);
@@ -2038,6 +2145,23 @@ impl<'a> Expander<'a> {
     }
 }
 
+/// The positions of the opening delimiters in some code.
+fn delimiters_in(code: TokenStream) -> BTreeSet<usize> {
+    let mut found = BTreeSet::new();
+    let mut left = vec![code];
+    while let Some(code) = left.pop() {
+        for token in code {
+            if let TokenTree::Group(group) = token {
+                if group.delimiter() != Delimiter::None {
+                    found.insert(group.span().byte_range().start);
+                }
+                left.push(group.stream());
+            }
+        }
+    }
+    found
+}
+
 /// Whether the `macro_rules!`s in the group at this index are in scope only up to its end: those in
 /// a `{ .. }`, unless these are the braces of a macro call, which are none around the code that it
 /// generates.
@@ -2048,11 +2172,15 @@ pub fn ends_definitions(tokens: &[TokenTree], at: usize) -> bool {
 }
 
 /// The tokens of an expansion, by their new position. `moved` has each with its span before.
+///
+/// Returns the delimiters among them, which are at `delimiters`, also on their own: one that the
+/// rules write is not among the tokens, so where it is written is read as for the token after it.
 fn tokens_from(
     moved: Vec<(usize, proc_macro2::Span)>,
+    delimiters: &BTreeSet<usize>,
     definition: &Definition,
     args: &Args,
-) -> BTreeMap<usize, Token> {
+) -> (BTreeMap<usize, Token>, BTreeMap<usize, TokenFrom>) {
     let numbers = args.spans.iter().enumerate();
     let numbers: HashMap<usize, usize> = numbers
         .map(|(number, span)| (span.byte_range().start, number))
@@ -2064,25 +2192,30 @@ fn tokens_from(
         first.is_some_and(|first| first.join(span).is_some())
     };
     let level = definition.level(args);
-    let of = |(at, before): (usize, proc_macro2::Span)| {
+    let mut tokens = BTreeMap::new();
+    let mut delimiters_from = BTreeMap::new();
+    for (at, before) in moved {
         let start = before.byte_range().start;
-        let token = if is_in(args.spans.first().copied(), before) {
-            let number = *numbers.get(&start)?;
-            Token {
-                written: args.written.get(number)?.clone()?,
-                from: TokenFrom::Args(number),
-            }
-        } else if is_in(of_rules, before) {
-            Token {
-                written: definition.written(start, level)?,
-                from: TokenFrom::Rules(start),
-            }
+        let from = if is_in(args.spans.first().copied(), before) {
+            numbers.get(&start).map(|number| TokenFrom::Args(*number))
         } else {
-            return None;
+            is_in(of_rules, before).then_some(TokenFrom::Rules(start))
         };
-        Some((at, token))
-    };
-    moved.into_iter().filter_map(of).collect()
+        let Some(from) = from else { continue };
+        let is_delimiter = delimiters.contains(&at);
+        if is_delimiter {
+            delimiters_from.insert(at, from);
+        }
+        let written = match from {
+            TokenFrom::Args(number) => args.written.get(number).cloned().flatten(),
+            TokenFrom::Rules(_) if is_delimiter => None,
+            TokenFrom::Rules(at) => definition.written(at, level),
+        };
+        if let Some(written) = written {
+            tokens.insert(at, Token { written, from });
+        }
+    }
+    (tokens, delimiters_from)
 }
 
 /// Collects the span of each token, that of a group before those in it. A unit of [`opaque`] counts
@@ -2403,7 +2536,7 @@ fn macro_def(
         return None;
     };
     let name = item.ident.as_ref()?.to_string();
-    let definition = Definition::of_program(number, name.clone(), &item.mac.tokens);
+    let definition = Definition::of_program(number, name.clone(), &item.mac.tokens, module);
     Some(MacroDef {
         module: module.to_string(),
         name,
@@ -3650,7 +3783,7 @@ fn detached(mut tokens: Vec<TokenTree>) -> Vec<TokenTree> {
 enum Part {
     /// One token of rustc, or a unit of [`opaque`].
     Token(Vec<TokenTree>),
-    Group(Delimiter, Vec<Part>),
+    Group(Delimiter, proc_macro2::Span, Vec<Part>),
     /// `$name:kind` in a matcher, and `$name` in a transcriber.
     Name {
         name: String,
@@ -3690,7 +3823,7 @@ fn parts(tokens: TokenStream, is_matcher: bool) -> Option<Vec<Part>> {
         match token {
             TokenTree::Group(group) if group.delimiter() != Delimiter::None => {
                 let inner = parts(group.stream(), is_matcher)?;
-                all.push(Part::Group(group.delimiter(), inner));
+                all.push(Part::Group(group.delimiter(), group.span(), inner));
             }
             TokenTree::Punct(p) if p.as_char() == '$' => match tokens.get(at)? {
                 TokenTree::Ident(name) => {
@@ -3796,7 +3929,7 @@ fn add_steps(parts: &[Part], depth: usize, steps: &mut Vec<Step>) -> Result<(), 
                 [TokenTree::Group(_)] => Step::Unit,
                 tokens => Step::Token(token_text(tokens)),
             }),
-            Part::Group(delimiter, inner) => {
+            Part::Group(delimiter, _, inner) => {
                 steps.push(Step::Open(*delimiter));
                 add_steps(inner, depth, steps)?;
                 steps.push(Step::Close);
@@ -4069,7 +4202,7 @@ fn names_in(parts: &[Part], names: &mut Vec<String>) {
         match part {
             Part::Token(_) => {}
             Part::Name { name, .. } => names.push(name.clone()),
-            Part::Group(_, inner) | Part::Repeat { inner, .. } => names_in(inner, names),
+            Part::Group(_, _, inner) | Part::Repeat { inner, .. } => names_in(inner, names),
         }
     }
 }
@@ -4381,11 +4514,10 @@ fn transcribe(parts: &[Part], bindings: &Bindings) -> Option<TokenStream> {
     for part in parts {
         match part {
             Part::Token(tokens) => out.extend(tokens.iter().cloned()),
-            Part::Group(delimiter, inner) => {
-                out.extend([TokenTree::Group(Group::new(
-                    *delimiter,
-                    transcribe(inner, bindings)?,
-                ))]);
+            Part::Group(delimiter, span, inner) => {
+                let mut group = Group::new(*delimiter, transcribe(inner, bindings)?);
+                group.set_span(*span);
+                out.extend([TokenTree::Group(group)]);
             }
             Part::Name { name, written, .. } => match bindings.get(name) {
                 Some(Value::One(tokens)) => out.extend(tokens.clone()),

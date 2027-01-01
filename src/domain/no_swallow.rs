@@ -48,7 +48,7 @@ use syn::visit::Visit;
 
 use crate::domain::ast::{Attr, Diagnostic, Program};
 use crate::domain::code::RsfxCode;
-use crate::domain::expanded_body::{CodeOfFn, ExpandedBody, Location, warn_unread};
+use crate::domain::expanded_body::{CodeOfFn, ExpandedBody, Location, TextKind, warn_unread};
 use crate::domain::leaving::{MacroExit, is_continuing_in_std, is_logging, macro_exit};
 use crate::domain::macro_code::{Members, Method};
 use crate::domain::no_alloc::ProgramReturns;
@@ -135,7 +135,7 @@ pub fn scan_swallows(
     };
     let block = &code.body.block;
     let mut scanner = SwallowScanner {
-        code: CodeOfFn::new(placed, Rc::clone(&code)),
+        code: CodeOfFn::new(placed, Rc::clone(&code), TextKind::Body),
         reading: types::infer_expanded(&code, placed, symbols, returns),
         symbols,
         members: LazyCell::new(|| {
@@ -197,7 +197,7 @@ fn check_fn(
 }
 
 struct SwallowScanner<'a, F> {
-    code: CodeOfFn<'a>,
+    code: CodeOfFn,
     reading: BodyTypes,
     symbols: &'a Symbols,
     /// The functions of the types that the body declares.

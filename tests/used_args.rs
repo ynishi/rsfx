@@ -1617,9 +1617,10 @@ fn limits() {
                 "fn f() -> u32 with { Store } { m!(put(1)) }",
             ],
         ),
+        // Not a limitation: the macro drops the literal.
         (
             "limit_seal",
-            "W0405",
+            "",
             &[
                 IGNORE,
                 "#[seal_fields(S::n)]\nmod a { pub struct S { pub n: u32 } }\n",

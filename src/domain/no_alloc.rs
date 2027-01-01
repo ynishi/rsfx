@@ -6,6 +6,11 @@
 //! missed. Not followed: the handler of an effect, a closure that is passed in, an operator, and
 //! code outside the program other than the names in `allocates` and `method_allocates`.
 //!
+//! The code of the macro calls in a body, and in a `requires`, is read in the place of the call
+//! ([`ExpandedBody`](crate::domain::expanded_body::ExpandedBody)), so `Self` in it is the type of the
+//! `impl` with the call. The message names the macro for code in its rules. If a call cannot be
+//! expanded, all the rules of its macro are read, and all of its arguments.
+//!
 //! A [`CodeReader`] finds the names in the tokens and what each refers to. Here, each one is
 //! classified:
 //!
@@ -34,13 +39,13 @@ use std::rc::Rc;
 
 use proc_macro2::{TokenStream, TokenTree};
 
-use crate::domain::ast::{Attr, ContractKind, Diagnostic, Effect, FnDecl, Program};
-use crate::domain::body::parse_body;
+use crate::domain::ast::{Attr, ContractKind, Diagnostic, Effect, Program};
 use crate::domain::code::RsfxCode;
+use crate::domain::expanded_body::{CodeOfFn, TextKind};
 use crate::domain::generated_items::CodeText;
 use crate::domain::macro_code::{
-    CodeReader, Context, Environment, Lines, MAX_DEREFS, Member, Members, NameVisitor, Place, Role,
-    Site, is_punct, is_same_type, written,
+    CodeReader, Context, Environment, MAX_DEREFS, Member, Members, NameVisitor, Place, Role, Site,
+    is_punct, is_same_type, written,
 };
 use crate::domain::rule_scope::RuleScope;
 use crate::domain::scopes::{LocalItem, Resolved, Scopes};
@@ -48,7 +53,7 @@ use crate::domain::symbols::{
     ARRAY, Found, Home, Imports, Placed, Receiver, SLICE, Symbols, Ty, contracts_with_args,
     params_of,
 };
-use crate::domain::types::{BodyTypes, ReturnTypes, infer_types};
+use crate::domain::types::{ReturnTypes, infer_expanded};
 
 /// Checks an expanded program.
 pub fn check_no_alloc(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
@@ -244,13 +249,13 @@ struct Bodies<'a> {
 /// The allocations and the calls in a body.
 #[derive(Default)]
 struct Facts {
-    allocates: Vec<(String, usize)>,
+    allocates: Vec<(String, Site)>,
     calls: Vec<Call>,
 }
 
 struct Call {
     shown: String,
-    line: usize,
+    site: Site,
     /// The functions that may be called, by their index in [`ProgramReturns`].
     candidates: Vec<usize>,
     /// Whether the type of the receiver is known: if not, the call may refer to any method of that
@@ -271,21 +276,21 @@ impl Bodies<'_> {
         let placed = self.returns.placed(at);
         let func = &*placed.func;
         let file = self.symbols.file_of(&placed.module);
-        let mut report = |problem: String, line: usize| {
+        let mut report = |problem: String, line: usize, macro_name: Option<&str>| {
             let message = format!("function `{}` is marked `#[no_alloc]` {problem}", func.name);
             let mut diagnostic = Diagnostic::new(RsfxCode::E0404, message, line).in_file(file);
-            diagnostic.name_macro(placed.expanded_from.as_deref());
+            diagnostic.name_macro(macro_name);
             diagnostics.push(diagnostic);
         };
         if let Some(alloc) = self.declared_alloc(placed) {
-            report(format!("but declares `{alloc}` effect"), func.span.line);
+            let expanded_from = placed.expanded_from.as_deref();
+            let problem = format!("but declares `{alloc}` effect");
+            report(problem, func.span.line, expanded_from);
         }
         let facts = self.facts(at);
-        for (alloc, line) in &facts.allocates {
-            report(
-                format!("and cannot perform heap allocation `{alloc}`"),
-                *line,
-            );
+        for (alloc, site) in &facts.allocates {
+            let problem = format!("and cannot perform heap allocation `{alloc}`");
+            report(problem, site.line, site.macro_name.as_deref());
         }
         for call in &facts.calls {
             if let Some(chain) = self.allocation_path(&call.candidates) {
@@ -294,13 +299,11 @@ impl Bodies<'_> {
                 } else {
                     " (the type of the receiver is unknown here, and one of the methods of that name allocates)"
                 };
-                report(
-                    format!(
-                        "and cannot call `{}`, which allocates: {chain}{note}",
-                        call.shown
-                    ),
-                    call.line,
+                let problem = format!(
+                    "and cannot call `{}`, which allocates: {chain}{note}",
+                    call.shown
                 );
+                report(problem, call.site.line, call.site.macro_name.as_deref());
             }
         }
     }
@@ -340,7 +343,7 @@ impl Bodies<'_> {
                 facts
                     .allocates
                     .first()
-                    .map(|(alloc, line)| format!("`{alloc}` ({})", place(*line)))
+                    .map(|(alloc, site)| format!("`{alloc}` ({})", place(site.line)))
             };
             if let Some(end) = end {
                 let mut chain = vec![end];
@@ -369,9 +372,6 @@ impl Bodies<'_> {
     fn read(&self, at: usize) -> Facts {
         let placed = self.returns.placed(at);
         let func = &*placed.func;
-        let Ok(tokens) = func.body.parse::<TokenStream>() else {
-            return Facts::default();
-        };
         let mut bounds = placed.bounds.clone();
         bounds.extend(params_of(func).bounds);
         let allocations = Allocations {
@@ -388,26 +388,25 @@ impl Bodies<'_> {
             members: &none,
         };
         let owner = placed.owner_type();
-        let text = CodeText::of(placed, self.symbols);
-        let scopes = Scopes::new(self.symbols, &placed.module, text.clone());
+        let scopes = Scopes::new(self.symbols, &placed.module, CodeText::without_calls());
         let mut reader = CodeReader::new(environment, owner, bounds, scopes, allocations);
-        let lines = Lines::From(func.body_span.line);
-        reader.read(text, tokens, &blocks_of(func), self.types(placed), lines);
+        let mut read = |placed: &Placed<'_>, kind: TextKind| {
+            // A text that cannot be parsed is reported elsewhere.
+            if let Some(code) = self.symbols.expanded_body(placed) {
+                let types = infer_expanded(&code, placed, self.symbols, &self.returns);
+                let code = CodeOfFn::new(placed, code, kind);
+                reader.read_expanded(&Rc::new(code), Rc::new(types));
+            }
+        };
+        read(placed, TextKind::Body);
         // The `requires` are checked on each call, so they count too.
         let contracts = func.contracts.iter().zip(contracts_with_args(placed));
-        for (contract, code) in contracts.filter(|(one, _)| one.kind == ContractKind::Requires) {
-            if let Ok(tokens) = code.func.body.parse() {
-                let lines = Lines::At(contract.span.line);
-                let text = CodeText::of(&code, self.symbols);
-                let blocks = blocks_of(&code.func);
-                reader.read(text, tokens, &blocks, self.types(&code), lines);
+        for (number, (contract, code)) in contracts.enumerate() {
+            if contract.kind == ContractKind::Requires {
+                read(&code, TextKind::Contract(number));
             }
         }
         reader.finish().facts
-    }
-
-    fn types(&self, placed: &Placed<'_>) -> Rc<BodyTypes> {
-        Rc::new(infer_types(placed, self.symbols, &self.returns))
     }
 
     /// Calls [`ProgramReturns::functions`].
@@ -557,13 +556,6 @@ fn is_to_read(seen: &[Ty], ty: &Ty) -> bool {
     held.is_empty() || (parts <= MAX_PARTS && !held.iter().any(|one| is_same_type(one, ty)))
 }
 
-/// The body of a function as a syntax tree: nothing if it cannot be parsed, which is reported
-/// elsewhere.
-pub(crate) fn blocks_of(func: &FnDecl) -> Vec<syn::Block> {
-    let body = parse_body(&func.body, func.body_span.line);
-    body.into_iter().map(|body| body.block).collect()
-}
-
 /// Whether it is a function of this type, or of an `impl` of this trait. The handlers of an effect
 /// are not included: which handler an effect uses is determined elsewhere.
 fn of_placed(placed: &Placed<'_>, owner: &str) -> bool {
@@ -626,7 +618,6 @@ impl NameVisitor for Allocations<'_> {
             return;
         };
         let shown = path.join("::");
-        let line = site.line;
         let (found, local) = resolved.parts();
         let owner = context.owner.map(|owner| owner.name.as_str());
         let is_of_self = matches!(path, [first, _, ..] if first == "Self");
@@ -645,15 +636,12 @@ impl NameVisitor for Allocations<'_> {
             let returns = &self.bodies.returns;
             match returns.member(context.members, &ty, last, false) {
                 Member::InBody => {}
-                Member::Provided(candidates) => self.record_call(
-                    site.place,
-                    Call {
-                        shown,
-                        line,
-                        candidates,
-                        is_receiver_known: true,
-                    },
-                ),
+                Member::Provided(candidates) => self.record_call(Call {
+                    shown,
+                    site,
+                    candidates,
+                    is_receiver_known: true,
+                }),
                 Member::Unknown if last == "clone" => {
                     self.clone_of(&ty, context.members, shown, site);
                 }
@@ -670,13 +658,12 @@ impl NameVisitor for Allocations<'_> {
             _ => None,
         };
         if !candidates.is_empty() {
-            let call = Call {
+            self.record_call(Call {
                 shown,
-                line,
+                site,
                 candidates,
                 is_receiver_known: true,
-            };
-            self.record_call(site.place, call);
+            });
         } else if let Some((ty, of)) = of_type {
             let ty = Ty::named(ty).at(Home::Written(of.to_vec()));
             let ty = context.scopes.resolve_type(ty, context.owner);
@@ -721,18 +708,18 @@ impl NameVisitor for Allocations<'_> {
         let is_receiver_known = ty.is_some();
         let call = Call {
             shown,
-            line: site.line,
+            site,
             candidates,
             is_receiver_known,
         };
         if is_receiver_known && !call.candidates.is_empty() {
-            self.record_call(site.place, call);
+            self.record_call(call);
         } else if method_allocates(name)
             || ty.is_some_and(|ty| method_of_std_allocates(&ty.name, name))
         {
-            self.record_allocation(call.shown, site);
+            self.record_allocation(call.shown, call.site);
         } else if !call.candidates.is_empty() && !is_std_method_name(name) {
-            self.record_call(site.place, call);
+            self.record_call(call);
         }
     }
 
@@ -751,12 +738,12 @@ impl Allocations<'_> {
 
     fn record_allocation(&mut self, shown: String, site: Site) {
         if self.is_new(site.place, &[]) {
-            self.facts.allocates.push((shown, site.line));
+            self.facts.allocates.push((shown, site));
         }
     }
 
-    fn record_call(&mut self, place: Place, call: Call) {
-        if self.is_new(place, &call.candidates) {
+    fn record_call(&mut self, call: Call) {
+        if self.is_new(call.site.place, &call.candidates) {
             self.facts.calls.push(call);
         }
     }
@@ -771,13 +758,12 @@ impl Allocations<'_> {
         if let Some(allocation) = allocation {
             self.record_allocation(format!("{shown}` of `{allocation}"), site);
         } else if !clones.is_empty() {
-            let call = Call {
+            self.record_call(Call {
                 shown,
-                line: site.line,
+                site,
                 candidates: clones,
                 is_receiver_known: true,
-            };
-            self.record_call(site.place, call);
+            });
         }
     }
 

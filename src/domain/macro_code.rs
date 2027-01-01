@@ -23,6 +23,11 @@
 //! the rules of its macro are read instead. Which text is read, and so which code a call in it
 //! generates, is the [`CodeText`] of the scopes.
 //!
+//! In an [`ExpandedBody`](crate::domain::expanded_body::ExpandedBody)
+//! ([`CodeReader::read_expanded`]), the code of most calls stands in their place already and is read
+//! as part of the body. Only the calls that stay there are read as above. Its source map tells the
+//! line, the place and the macro of each name ([`Site`]).
+//!
 //! The items that a call generates are read here in its code only. That they are in scope around
 //! the call as well is up to [`Scopes`], and for their members to [`Members`].
 //!
@@ -98,6 +103,7 @@ use quote::ToTokens;
 use syn::visit::{self, Visit};
 
 use crate::domain::body::take_blocks;
+use crate::domain::expanded_body::{CodeOfFn, SourcePlace, TextKind};
 use crate::domain::generated_items::{
     CallPosition, CodeText, GeneratedItem, bang_of, generated_at, items_of,
 };
@@ -333,22 +339,35 @@ impl<'ast> Visit<'ast> for Roles {
 }
 
 /// Where a name is.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Site {
     pub(crate) place: Place,
     pub(crate) line: usize,
+    /// The macro whose expansion has the name, in an
+    /// [`ExpandedBody`](crate::domain::expanded_body::ExpandedBody) (`None` also in another text).
+    pub(crate) macro_name: Option<String>,
 }
 
 /// Tells the places of a body apart: where a token is written, and for one in the rules of a macro
 /// of the program, the call in the body that leads to it.
 pub(crate) type Place = usize;
 
-/// What a [`Place`] stands for. A position in a body is that of a text and that in the text.
+/// What a [`Place`] stands for.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Token {
-    Written(usize, usize),
+    Written(PlaceInText),
     /// The innermost call in the body, and the token in the rules of a macro.
-    Generated((usize, usize), Source),
+    Generated(PlaceInText, Source),
+}
+
+/// A position in a body.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum PlaceInText {
+    /// In an [`ExpandedBody`](crate::domain::expanded_body::ExpandedBody):
+    /// [`Location::place`](crate::domain::expanded_body::Location::place).
+    Expanded(TextKind, SourcePlace),
+    /// In another one: its id, and the position in it.
+    Written(usize, usize),
 }
 
 /// What holds around a path.
@@ -365,18 +384,21 @@ pub(crate) struct Context<'r, 'a> {
 
 /// The source line of the tokens.
 #[derive(Clone, Copy)]
-pub(crate) enum Lines {
+pub(crate) enum Lines<'c> {
     /// The text starts on this line.
     From(usize),
     /// Every token counts as this line: the expansion of a macro, at its call.
     At(usize),
+    /// The text is this one, which knows the line of each token.
+    Of(&'c CodeOfFn),
 }
 
-impl Lines {
+impl Lines<'_> {
     fn of(self, token: &TokenTree) -> usize {
         match self {
             Self::From(first) => first + token.span().start().line - 1,
             Self::At(line) => line,
+            Self::Of(code) => code.location(start_of(token)).line,
         }
     }
 }
@@ -1195,6 +1217,9 @@ struct Text {
     /// Tells it from the other texts of this [`CodeReader`].
     id: usize,
     code: CodeText,
+    /// The same text with its source map, if it is an
+    /// [`ExpandedBody`](crate::domain::expanded_body::ExpandedBody).
+    expanded: Option<Rc<CodeOfFn>>,
     types: Rc<BodyTypes>,
     /// For the code of a macro: the names that refer to a variable where they are written, as an
     /// argument or in the rules of a macro of the body.
@@ -1244,6 +1269,28 @@ impl Text {
         let is_around = || given.is_some_and(|given| given.contains_key(&at));
         // If the piece can be parsed, it shows what binds the other names.
         is_certain && (is_around() || piece.block().is_none())
+    }
+
+    fn place(&self, at: usize) -> PlaceInText {
+        match &self.expanded {
+            Some(code) => {
+                let (kind, place) = code.location(at).place;
+                PlaceInText::Expanded(kind, place)
+            }
+            None => PlaceInText::Written(self.id, at),
+        }
+    }
+
+    /// The macro to name for the token at this position of a body.
+    fn macro_name(&self, at: usize) -> Option<String> {
+        self.expanded.as_ref()?.location(at).macro_name
+    }
+
+    /// The macro to name for the code that a call of the macro `name` at this position of a body
+    /// leads to.
+    fn name_of_call(&self, at: usize, name: &str) -> Option<String> {
+        let location = self.expanded.as_ref()?.location(at);
+        Some(location.macro_name.unwrap_or_else(|| name.to_string()))
     }
 
     /// Where the token at this position is written (`None`: it is not in a source text).
@@ -1402,7 +1449,7 @@ struct ReadCall {
 }
 
 impl ReadArgs {
-    fn add(&mut self, tokens: TokenStream, lines: Lines) {
+    fn add(&mut self, tokens: TokenStream, lines: Lines<'_>) {
         let tokens: Vec<TokenTree> = tokens.into_iter().collect();
         let mut at = 0;
         while at < tokens.len() {
@@ -1462,6 +1509,8 @@ struct CallSite {
     /// The innermost call that is written in the body.
     place: (usize, usize),
     line: usize,
+    /// [`Site::macro_name`] for its code.
+    macro_name: Option<String>,
     /// The position of the `!` of the call in the body whose expansion is read.
     bang: usize,
 }
@@ -1768,6 +1817,7 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
             text: Rc::new(Text {
                 id: 0,
                 code: scopes.text().clone(),
+                expanded: None,
                 types: Rc::default(),
                 around: BTreeMap::new(),
                 braces: HashMap::new(),
@@ -1805,11 +1855,28 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
         tokens: TokenStream,
         blocks: &[syn::Block],
         types: Rc<BodyTypes>,
-        lines: Lines,
+        lines: Lines<'_>,
     ) {
         self.scopes.in_text(code);
         self.local.clear();
-        self.read_in_text(tokens, blocks, types, lines);
+        self.read_in_text(tokens, blocks, types, lines, None);
+    }
+
+    /// The same for a text in which the code of the macro calls stands in their place. `types` are
+    /// those of [`infer_expanded`](crate::domain::types::infer_expanded).
+    pub(crate) fn read_expanded(&mut self, text: &Rc<CodeOfFn>, types: Rc<BodyTypes>) {
+        let code = text.code();
+        self.scopes.in_text(code.text());
+        self.local.clear();
+        let blocks = std::slice::from_ref(&code.body.block);
+        let expanded = Some(Rc::clone(text));
+        self.read_in_text(
+            code.tokens.clone(),
+            blocks,
+            types,
+            Lines::Of(text),
+            expanded,
+        );
     }
 
     /// Reads what counts of the arguments of a macro call in the body, on `line`. `blocks` are the
@@ -1824,17 +1891,19 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
     ) {
         self.counted = counted;
         self.args_of.push(bang_of(call));
-        self.read_in_text(call.tokens.clone(), blocks, types, Lines::At(line));
+        let lines = Lines::At(line);
+        self.read_in_text(call.tokens.clone(), blocks, types, lines, None);
         self.args_of.pop();
     }
 
-    /// Reads tokens of the current text of the scopes, a body.
+    /// Reads tokens of the current text of the scopes, a body. `expanded` as in [`Text`].
     fn read_in_text(
         &mut self,
         tokens: TokenStream,
         blocks: &[syn::Block],
         types: Rc<BodyTypes>,
-        lines: Lines,
+        lines: Lines<'_>,
+        expanded: Option<Rc<CodeOfFn>>,
     ) {
         // The types of another text have nothing to do with those of this one.
         self.members = self.environment.members.clone();
@@ -1844,7 +1913,8 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
         };
         let code = self.scopes.text().clone();
         let syntax = Syntax::Blocks(blocks);
-        self.text = self.new_text(code, types, BTreeMap::new(), &syntax, roles);
+        let text = self.new_text(code, types, BTreeMap::new(), &syntax, roles);
+        self.text = Rc::new(Text { expanded, ..text });
         self.tokens(tokens, lines);
     }
 
@@ -1863,9 +1933,9 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
         let roles = Roles::default();
         let code = self.scopes.text().clone();
         let syntax = Syntax::Call(call, position);
-        self.text = self.new_text(code, types, BTreeMap::new(), &syntax, roles);
+        self.text = Rc::new(self.new_text(code, types, BTreeMap::new(), &syntax, roles));
         let at = start_of_path(None, &call.path);
-        let site = self.site(at, line);
+        let site = self.site(at, at, line);
         self.outermost_call(&MacroCall {
             path: &names_of(&call.path),
             args: call.tokens.clone(),
@@ -1889,7 +1959,7 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
         around: BTreeMap<usize, Certainty>,
         syntax: &Syntax<'_>,
         roles: Roles,
-    ) -> Rc<Text> {
+    ) -> Text {
         self.ids += 1;
         let outer = self.scopes.in_text(code.clone());
         let mut braces = Braces::new(&mut self.scopes, &mut self.members);
@@ -1914,31 +1984,49 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
             ..
         } = braces;
         self.scopes.in_text(outer);
-        Rc::new(Text {
+        Text {
             id: self.ids,
             code,
+            expanded: None,
             types,
             around,
             braces: starts,
             member_calls,
             roles: RefCell::new(roles),
-        })
+        }
     }
 
-    /// This position of the current text.
-    fn site(&mut self, at: usize, line: usize) -> Site {
-        let source = self.text.written(at).map(|written| written.source());
+    /// The name whose first and last tokens are at these positions of the current text, on `line`.
+    fn site(&mut self, first: usize, last: usize, line: usize) -> Site {
+        let source = self.text.written(first).map(|written| written.source());
         let token = match (source, &self.call) {
-            (Some(Source::Body(at)), Some(call)) => Token::Written(call.body.id, at),
-            (Some(source), Some(call)) => Token::Generated(call.place, source),
-            _ => Token::Written(self.text.id, at),
+            (Some(Source::Body(at)), Some(call)) => Token::Written(call.body.place(at)),
+            (Some(source), Some(call)) => Token::Generated(call.body.place(call.place.1), source),
+            _ => Token::Written(self.text.place(first)),
         };
         let next = self.places.len();
         let place = *self.places.entry(token).or_insert(next);
-        Site { place, line }
+        Site {
+            place,
+            line,
+            macro_name: self.macro_name(last),
+        }
     }
 
-    fn tokens(&mut self, tokens: TokenStream, lines: Lines) {
+    /// The macro to name for the token at this position of the current text.
+    fn macro_name(&self, at: usize) -> Option<String> {
+        let Some(call) = &self.call else {
+            return self.text.macro_name(at);
+        };
+        let written = self.text.written(at);
+        match written.filter(|written| written.origin.is_call_site()) {
+            // An argument of the call.
+            Some(written) => call.body.macro_name(written.at),
+            None => call.macro_name.clone(),
+        }
+    }
+
+    fn tokens(&mut self, tokens: TokenStream, lines: Lines<'_>) {
         let tokens: Vec<TokenTree> = tokens.into_iter().collect();
         let mut at = 0;
         while at < tokens.len() {
@@ -1964,7 +2052,7 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
     }
 
     /// Reads the tokens of a group, in the scope that starts at its `{`.
-    fn group(&mut self, group: &Group, lines: Lines) {
+    fn group(&mut self, group: &Group, lines: Lines<'_>) {
         let at = group.span_open().byte_range().start;
         let text = Rc::clone(&self.text);
         let brace = text.braces.get(&at);
@@ -1997,10 +2085,10 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
     }
 
     /// Reads a name at the index `at`. Returns the index at which to continue.
-    fn name(&mut self, tokens: &[TokenTree], at: usize, name: &Name, lines: Lines) -> usize {
+    fn name(&mut self, tokens: &[TokenTree], at: usize, name: &Name, lines: Lines<'_>) -> usize {
         let Name { path, end, kind } = name;
         let place = start_of(&tokens[at]);
-        let line = lines.of(&tokens[end - 1]);
+        let last_token = &tokens[end - 1];
         // The marks of a name are for the text of the body.
         let is_absent = matches!(self.text.code, CodeText::Body(_)) && !self.counted.item(place);
         match kind {
@@ -2012,7 +2100,7 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
                 if let Some(last) = path.last()
                     && !self.uses_method_of_args(tokens, at, ty.as_ref())
                 {
-                    let site = self.site(place, line);
+                    let site = self.site(place, start_of(last_token), lines.of(last_token));
                     self.visitor.method(last, ty, &self.members, site);
                 }
             }
@@ -2034,7 +2122,7 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
                 if is_read || self.is_declared_from_args(path) {
                     return *end;
                 }
-                let site = self.site(place, line);
+                let site = self.site(place, start_of(last_token), lines.of(last_token));
                 let resolved = self.scopes.resolve(path, Namespace::Value);
                 let context = Context {
                     scopes: &self.scopes,
@@ -2182,7 +2270,7 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
 
     /// Adds a macro that the text defines. Which macro a call in the rules of another macro refers
     /// to is not always known, so the rules of one that is defined there are read here.
-    fn define(&mut self, name: &Ident, rules: TokenStream, lines: Lines) {
+    fn define(&mut self, name: &Ident, rules: TokenStream, lines: Lines<'_>) {
         let definition = match &self.text.code {
             CodeText::Body(_) => {
                 let definition = Rc::new(Definition::in_body(name, &rules));
@@ -2217,12 +2305,18 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
     /// Reads the code that a macro call leads to. Returns the index at which to continue: those of a
     /// call in the body are read here, and others with the rest of the tokens, unless the call is in
     /// generated code and is expanded there.
-    fn macro_call(&mut self, tokens: &[TokenTree], at: usize, name: &Name, lines: Lines) -> usize {
+    fn macro_call(
+        &mut self,
+        tokens: &[TokenTree],
+        at: usize,
+        name: &Name,
+        lines: Lines<'_>,
+    ) -> usize {
         let Name { path, end, .. } = name;
         let place = start_of(&tokens[at]);
         let bang = tokens.get(*end).map_or(place, start_of);
-        let line = lines.of(&tokens[end - 1]);
-        let site = self.site(place, line);
+        let last = &tokens[end - 1];
+        let site = self.site(place, start_of(last), lines.of(last));
         let mut call = MacroCall {
             path,
             args: args_after(tokens, *end),
@@ -2279,7 +2373,7 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
                 Some(Called::NotCode) => return end + 2,
                 None => {
                     if !self.uses_macro_of_args(&tokens[at..*end], path) {
-                        self.visitor.unknown_macro(path, site);
+                        self.visitor.unknown_macro(path, call.site);
                     }
                 }
             },
@@ -2362,7 +2456,7 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
             return CallArgs::AsWritten;
         }
         let Some(called) = calls.at(call.bang) else {
-            self.visitor.unknown_macro(call.path, call.site);
+            self.visitor.unknown_macro(call.path, call.site.clone());
             return CallArgs::AsWritten;
         };
         self.local.clone_from(&called.local);
@@ -2374,6 +2468,7 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
             args: Rc::new(args),
             place: (self.text.id, call.at),
             line: call.site.line,
+            macro_name: text.name_of_call(call.at, called.definition.name()),
             bang: call.bang,
         });
         self.used = UsedArgs::default();
@@ -2501,6 +2596,8 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
                     return;
                 }
                 site.line = read.line;
+                let name = expansion.piece(number).definition.name();
+                site.macro_name = outer.body.name_of_call(written.at, name);
             }
             if let Source::Body(at) = written.source() {
                 site.place = (outer.body.id, at);
@@ -2635,7 +2732,7 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
             Some(position) => items_of(piece, *position),
         };
         let syntax = members.map_or_else(|| Syntax::Blocks(piece.blocks()), Syntax::Members);
-        let text = self.new_text(code, types, around, &syntax, roles);
+        let text = Rc::new(self.new_text(code, types, around, &syntax, roles));
         self.open.push(number);
         self.code_of_macro(piece.code.clone(), text, defined, call.line);
         self.open.pop();
@@ -2696,7 +2793,8 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
         // Which of the rules applies is not known, so no role is.
         let roles = Roles::default();
         let syntax = Syntax::Blocks(&blocks);
-        let text = self.new_text(code, Rc::new(types), BTreeMap::new(), &syntax, roles);
+        let types = Rc::new(types);
+        let text = Rc::new(self.new_text(code, types, BTreeMap::new(), &syntax, roles));
         self.open_rules.push(definition.id().clone());
         self.code_of_macro(definition.plain.clone(), text, defined, call.line);
         self.open_rules.pop();
@@ -2718,7 +2816,7 @@ impl<'a, V: NameVisitor> CodeReader<'a, V> {
         });
         match definition {
             Some(definition) => self.rules(&definition),
-            None => self.visitor.unknown_macro(call.path, call.site),
+            None => self.visitor.unknown_macro(call.path, call.site.clone()),
         }
     }
 
@@ -2750,7 +2848,7 @@ struct MacroCall<'t> {
     path: &'t [String],
     args: TokenStream,
     /// The lines of the arguments.
-    read: Lines,
+    read: Lines<'t>,
     /// The position of the first name of the path.
     at: usize,
     /// The position of the `!`.
