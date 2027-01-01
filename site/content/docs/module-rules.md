@@ -86,7 +86,7 @@ Three more attributes apply to every function and method of a module and of its 
 | `#[no_swallow]` | code that silently discards the error of a `Result` (`E0408`) | `#[allow_swallow = "<reason>"]` |
 | `#[no_wildcard_match]` | a catch-all arm that hides variants of an enum of the program (`E0410`) | `#[allow_wildcard_match = "<reason>"]` |
 
-`#[no_swallow]` and `#[no_wildcard_match]` may also be placed on a single function or method. An opt-out without a reason is an error (`E0407`, `E0409`, `E0411`), and an unnecessary opt-out gives a warning (`W0402`, `W0403`, `W0404`), so that stale opt-outs do not remain.
+`#[no_swallow]` and `#[no_wildcard_match]` may also be placed on a single function or method. An opt-out without a reason is an error (`E0407`, `E0409`, `E0411`), and an unnecessary opt-out gives a warning (`W0402`, `W0403`, `W0404`), so that stale opt-outs do not remain. An opt-out does not work on a function that a macro generates: write the function outside the macro.
 
 [Contracts & Testing](../contracts-and-testing/#vacuous-contracts) defines which contracts are vacuous.
 

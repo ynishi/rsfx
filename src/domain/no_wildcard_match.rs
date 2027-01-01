@@ -53,7 +53,8 @@
 //! - `if let`, `let else`, `matches!`, and a `match` in the arguments of a macro that is none of the
 //!   program, or in the arguments or the code of a call that
 //!   [stays](crate::domain::expanded_body) in the body;
-//! - attributes of a function inside a raw Rust item (those of a module still reach it);
+//! - `#[no_wildcard_match]` on a function in Rust that rsfx passes through, such as a method in the
+//!   `impl` of a trait: `rustc` rejects it (that of a module still applies);
 //! - a variant that appears only inside a slice pattern (`[Token::Ident, ..]`);
 //! - a `match` on a value of unknown type with no variant in its arms;
 //! - the initializers of `const` and `static`, and the expressions of contracts.
@@ -67,24 +68,16 @@ use syn::visit::Visit;
 
 use crate::domain::ast::{Attr, Diagnostic, Program};
 use crate::domain::code::RsfxCode;
-use crate::domain::contract_check::{ReasonAttr, parse_reason_attr};
 use crate::domain::expanded_body::{CodeOfFn, Location, warn_unread};
 use crate::domain::no_alloc::ProgramReturns;
-use crate::domain::opt_out::{self, OptOut, OptOutRule};
+use crate::domain::opt_out::{self, ALLOW_WILDCARD_MATCH, OptOut};
 use crate::domain::pattern::{is_irrefutable, is_plain};
-use crate::domain::rule_scope::{RuleScope, any_function};
+use crate::domain::rule_scope::RuleScope;
 use crate::domain::scopes::{Namespace, Scopes};
 use crate::domain::symbols::{
     Declaration, Home, Placed, Shape, Symbols, Ty, names_of, names_of_expr,
 };
 use crate::domain::types::{self, BodyTypes, ReturnTypes};
-
-/// `#[allow_wildcard_match = "..."]`, the opt-out of `#[no_wildcard_match]`.
-const ALLOW_WILDCARD_MATCH: OptOutRule = OptOutRule {
-    attr: "allow_wildcard_match",
-    invalid_code: RsfxCode::E0411,
-    unneeded_code: RsfxCode::W0404,
-};
 
 /// A `match` that hides variants behind a catch-all arm.
 struct Hit {
@@ -92,14 +85,6 @@ struct Hit {
     location: Location,
     /// The hidden variants, formatted for the diagnostic.
     hidden: String,
-}
-
-/// Parse an outer `#[allow_wildcard_match ...]` attribute.
-///
-/// Returns `None` for inner attributes, other attributes, or syntactically invalid attributes
-/// (which remain in the lowered Rust so `rustc` rejects them).
-pub fn parse_allow_wildcard_match(attr: &Attr) -> Option<ReasonAttr> {
-    parse_reason_attr(attr, ALLOW_WILDCARD_MATCH.attr)
 }
 
 /// Enforce `#[no_wildcard_match]` ([`E0410`](crate::domain::code::RsfxCode::E0410)) and validate
@@ -115,12 +100,7 @@ pub fn check_no_wildcard_match(
         |module| module.no_wildcard_match,
         Attr::is_no_wildcard_match,
     );
-    let has_opt_out = any_function(program, |func| {
-        func.attrs
-            .iter()
-            .any(|attr| parse_allow_wildcard_match(attr).is_some())
-    });
-    if scope.is_empty() && !has_opt_out {
+    if scope.is_empty() && !opt_out::may_occur(program, &ALLOW_WILDCARD_MATCH) {
         return;
     }
     let (code, _) = symbols.code_of(program);
@@ -131,6 +111,14 @@ pub fn check_no_wildcard_match(
         }
         check_fn(placed, scope.covers(placed), symbols, &returns, diagnostics);
     }
+    let unneeded = "not subject to `#[no_wildcard_match]`";
+    opt_out::check_declarations(
+        program,
+        symbols,
+        &ALLOW_WILDCARD_MATCH,
+        unneeded,
+        diagnostics,
+    );
 }
 
 fn check_fn(
@@ -519,35 +507,8 @@ fn is_irrefutable_payload(pat: &Pat) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::ast::Span;
     use crate::domain::effect_check::check_effects;
     use crate::domain::parser::parse_program;
-
-    #[test]
-    fn parses_allow_wildcard_match_attributes() {
-        let mk = |text: &str, is_inner: bool| Attr {
-            text: text.to_string(),
-            span: Span::new(1),
-            is_inner,
-        };
-        assert_eq!(
-            parse_allow_wildcard_match(&mk(r#"#[allow_wildcard_match = "a default"]"#, false)),
-            Some(ReasonAttr::Valid("a default".to_string()))
-        );
-        assert_eq!(
-            parse_allow_wildcard_match(&mk(r#"#[allow_wildcard_match = " "]"#, false)),
-            Some(ReasonAttr::EmptyReason)
-        );
-        assert_eq!(
-            parse_allow_wildcard_match(&mk("#[allow_wildcard_match]", false)),
-            Some(ReasonAttr::Malformed)
-        );
-        assert_eq!(
-            parse_allow_wildcard_match(&mk(r#"#![allow_wildcard_match = "inner"]"#, true)),
-            None
-        );
-        assert_eq!(parse_allow_wildcard_match(&mk("#[must_use]", false)), None);
-    }
 
     #[test]
     fn reports_one_hit_per_match_that_hides_variants() {

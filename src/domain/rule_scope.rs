@@ -46,7 +46,7 @@ impl RuleScope {
 }
 
 /// Whether any function or `impl` method of the program satisfies `pred`.
-pub fn any_function(program: &Program, pred: impl Fn(&FnDecl) -> bool) -> bool {
+fn any_function(program: &Program, pred: impl Fn(&FnDecl) -> bool) -> bool {
     any_function_dyn(program, &pred)
 }
 
