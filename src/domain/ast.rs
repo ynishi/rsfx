@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::cfg;
 use crate::domain::code::{Code, RsfxCode};
+use crate::domain::word::{Word, joined, text_key};
 
 /// Source location (1-based line number) for diagnostics and span mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,7 +73,7 @@ impl Attr {
 
     /// Whether it is `#[test]`: the function is a test for `cargo test`.
     pub fn is_test(&self) -> bool {
-        self.text.trim() == "#[test]"
+        matches!(self.text.trim(), "#[test]" | "#[r#test]")
     }
 }
 
@@ -100,7 +101,7 @@ macro_rules! names {
             pub fn name(&self) -> &str {
                 match self {
                     $(Self::$value => $name,)*
-                    $(Self::$other(name) => name,)?
+                    $(Self::$other(name) => name.written(),)?
                     $(Self::$wrapped(of) => of.name(),)?
                 }
             }
@@ -181,7 +182,7 @@ pub enum Effect {
     Implicit(ImplicitEffect),
     /// An effect of the program: an `#[effect]` it declares, a type parameter of a function, or a
     /// name that is not resolved yet.
-    Custom(String),
+    Custom(Word),
 }
 
 impl Effect {
@@ -189,7 +190,16 @@ impl Effect {
     /// only: the name of an [`ImplicitEffect`] is also returned as custom, because an alias of that name
     /// takes precedence.
     pub fn parse(name: &str) -> Self {
-        Self::from_name(name).unwrap_or_else(|| Self::Custom(name.to_string()))
+        let name = Word::from_source(name);
+        Self::from_name(name.key()).unwrap_or(Self::Custom(name))
+    }
+
+    /// The name as it is compared (see [`Word::key`]).
+    pub fn key(&self) -> &str {
+        match self {
+            Self::Custom(name) => name.key(),
+            _ => self.name(),
+        }
     }
 
     /// Returns the effect of rsfx that has this name, built-in or an [`ImplicitEffect`].
@@ -201,7 +211,7 @@ impl Effect {
     /// that forbids the built-in effect applies to both.
     pub fn has_name_of(&self, built_in: &Effect) -> bool {
         match self {
-            Self::Custom(name) => Self::from_name(name).as_ref() == Some(built_in),
+            Self::Custom(name) => Self::from_name(name.key()).as_ref() == Some(built_in),
             Self::Console
             | Self::Fs
             | Self::Clock
@@ -220,13 +230,16 @@ impl Effect {
         match self {
             Self::Console | Self::Fs | Self::Net | Self::Blocking => true,
             Self::Implicit(implicit) => implicit.is_external_io(),
-            Self::Custom(name) => Self::of_rsfx(name).is_some_and(|of| of.is_external_io()),
+            Self::Custom(name) => Self::of_rsfx(name.key()).is_some_and(|of| of.is_external_io()),
             Self::Clock | Self::Stm | Self::Async | Self::Alloc => false,
         }
     }
 
     pub fn capability_param_name(&self) -> String {
-        format!("__eff_{self}")
+        match self {
+            Self::Custom(name) => format!("__eff_{}", name.stem()),
+            _ => format!("__eff_{self}"),
+        }
     }
 
     /// Returns a distinct number for each variant, the built-in ones in the order of their table.
@@ -252,12 +265,12 @@ impl Effect {
 impl Ord for Effect {
     fn cmp(&self, other: &Self) -> Ordering {
         let key = |effect: &Self| {
-            let built_in = Self::from_name(effect.name());
+            let built_in = Self::from_name(effect.key());
             built_in.map_or(usize::MAX, |built_in| built_in.variant())
         };
         key(self)
             .cmp(&key(other))
-            .then_with(|| self.name().cmp(other.name()))
+            .then_with(|| self.key().cmp(other.key()))
             .then_with(|| self.variant().cmp(&other.variant()))
     }
 }
@@ -284,8 +297,8 @@ pub enum EffectGrade {
 /// State transition index for an effect (`Effect(Pre -> Post)`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateTransition {
-    pub from: String,
-    pub to: String,
+    pub from: Word,
+    pub to: Word,
 }
 
 /// Effect requirement entry in a `with { ... }` clause.
@@ -331,7 +344,9 @@ impl fmt::Display for Mark {
         match self {
             Self::Mut => f.write_str("mut"),
             Self::Grade(n) => write!(f, "[{n}]"),
-            Self::Step(step) => write!(f, "({} -> {})", step.from, step.to),
+            Self::Step(step) => {
+                write!(f, "({} -> {})", step.from.written(), step.to.written())
+            }
         }
     }
 }
@@ -425,7 +440,7 @@ impl EffectSet {
 /// Named effect boundary policy declared as `type OrderWrite = { OrderTx(Open -> Committed), Audit[1] };`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectAliasDecl {
-    pub name: String,
+    pub name: Word,
     pub effects: EffectSet,
     /// The names in it that are rejected, each with its [`Why`].
     pub unresolved: Vec<UnresolvedEffect>,
@@ -449,7 +464,7 @@ pub struct AliasUse {
 /// single alias, or it is an alias written with a modifier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnresolvedEffect {
-    pub name: String,
+    pub name: Word,
     pub why: Why,
 }
 
@@ -630,7 +645,7 @@ impl ContractKind {
 /// Method metadata on an `#[effect] trait`, including optional `#[transition(A -> B)]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectMethod {
-    pub name: String,
+    pub name: Word,
     pub generics: String,
     pub takes_mut: bool,
     pub return_type: Option<String>,
@@ -658,7 +673,7 @@ pub struct EffectMethod {
 pub struct EffectTraitDecl {
     pub docs: Vec<DocComment>,
     pub effect: Effect,
-    pub name: String,
+    pub name: Word,
     /// The trait as Rust, with rsfx-specific syntax replaced by blanks.
     pub raw_trait: String,
     /// The byte offset of `raw_trait` in its file.
@@ -679,7 +694,7 @@ pub struct MemberExpansion {
     /// Their position in the text of the block.
     pub range: Range<usize>,
     /// The name of the macro.
-    pub name: String,
+    pub name: Word,
 }
 
 /// A struct with an rsfx attribute: a linear resource (`#[linear] struct Name { ... }`), or a
@@ -687,7 +702,7 @@ pub struct MemberExpansion {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructDecl {
     pub docs: Vec<DocComment>,
-    pub name: String,
+    pub name: Word,
     pub raw_struct: String,
     /// As in [`EffectTraitDecl`], for the lines of `raw_struct`.
     pub blanked: BTreeSet<usize>,
@@ -706,22 +721,22 @@ pub struct LinearMark {
 
 impl EffectMethod {
     /// Returns the names of its type parameters.
-    pub fn type_params(&self) -> Vec<String> {
+    pub fn type_params(&self) -> Vec<Word> {
         type_params_in(&self.generics)
     }
 }
 
 /// Returns the names of the type parameters in a `<..>`.
-fn type_params_in(generics: &str) -> Vec<String> {
+fn type_params_in(generics: &str) -> Vec<Word> {
     // rustc reports generics that cannot be parsed.
     syn::parse_str::<syn::Generics>(generics)
         .map(|generics| param_names(&generics))
         .unwrap_or_default()
 }
 
-pub fn param_names(generics: &syn::Generics) -> Vec<String> {
+pub fn param_names(generics: &syn::Generics) -> Vec<Word> {
     let params = generics.type_params();
-    params.map(|param| param.ident.to_string()).collect()
+    params.map(|param| Word::of(&param.ident)).collect()
 }
 
 /// The visibility of an item, as it is written.
@@ -794,7 +809,7 @@ pub struct FnDecl {
     pub attrs: Vec<Attr>,
     pub visibility: Visibility,
     pub qualifiers: Qualifiers,
-    pub name: String,
+    pub name: Word,
     pub generics: String,
     pub params: String,
     pub return_type: Option<String>,
@@ -848,7 +863,7 @@ pub struct RawMember {
     /// One member as it is written, or all the members a macro call at this place expands to.
     pub text: String,
     /// The name of the program macro it was expanded from, as in [`Item::RawRust`].
-    pub expanded_from: Option<String>,
+    pub expanded_from: Option<Word>,
     pub span: Span,
 }
 
@@ -856,14 +871,14 @@ pub struct RawMember {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealedField {
     /// The path of its struct, relative to the module.
-    pub of: Vec<String>,
-    pub field: String,
+    pub of: Vec<Word>,
+    pub field: Word,
 }
 
 impl SealedField {
     /// The path as it is written in the attribute, with normal spacing.
     pub fn path(&self) -> String {
-        format!("{}::{}", self.of.join("::"), self.field)
+        format!("{}::{}", joined(&self.of), self.field.written())
     }
 }
 
@@ -874,8 +889,8 @@ pub struct ModuleContract {
     pub allow_effects: Option<EffectSet>,
     /// The names of `#[allow_effects(..)]` that are rejected, each with its [`Why`].
     pub unresolved: Vec<UnresolvedEffect>,
-    pub allowed_deps: Option<BTreeSet<String>>,
-    pub owns: Option<BTreeSet<String>>,
+    pub allowed_deps: Option<BTreeSet<Word>>,
+    pub owns: Option<BTreeSet<Word>>,
     pub require_contracts: bool,
     pub no_alloc: bool,
     pub no_swallow: bool,
@@ -891,7 +906,7 @@ pub enum Item {
         docs: Vec<DocComment>,
         attrs: String,
         visibility: Visibility,
-        name: String,
+        name: Word,
         contract: ModuleContract,
         /// If the file of the module was searched for and not read, the reason.
         missing: Option<String>,
@@ -901,7 +916,7 @@ pub enum Item {
         docs: Vec<DocComment>,
         attrs: String,
         visibility: Visibility,
-        name: String,
+        name: Word,
         contract: ModuleContract,
         program: Program,
         span: Span,
@@ -921,7 +936,7 @@ pub enum Item {
         blanked: BTreeSet<usize>,
         /// The name of the outermost program macro it was expanded from. Only
         /// [`Configured::of`](crate::domain::macros::Configured::of) creates items with this set.
-        expanded_from: Option<String>,
+        expanded_from: Option<Word>,
         /// The parts of `text` that macro calls among the members of a block expanded to. Empty if
         /// all of it was expanded from a macro.
         members_from: Vec<MemberExpansion>,
@@ -932,7 +947,7 @@ pub enum Item {
 /// `#[mock(Store, Clock)]` on a type: `rsfx test` generates values of it to handle these effects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MockDecl {
-    pub ty: String,
+    pub ty: Word,
     pub of: MockOf,
     /// The `#[cfg(..)]` of the type.
     pub cfg: String,
@@ -945,14 +960,14 @@ pub enum MockOf {
     /// `#[mock]` or `#[mock()]`.
     Nothing,
     /// At least one name: an empty list is `Nothing`.
-    Effects(Vec<String>),
+    Effects(Vec<Word>),
     /// It cannot be parsed: the error.
     Malformed(String),
 }
 
 impl MockOf {
     /// Returns the names of `Effects`, and an empty slice for the other variants.
-    pub fn effects(&self) -> &[String] {
+    pub fn effects(&self) -> &[Word] {
         match self {
             Self::Effects(names) => names,
             Self::Nothing | Self::Malformed(_) => &[],
@@ -972,7 +987,7 @@ pub struct Program {
     /// The effects of rsfx whose name is shared by an `#[effect]` of the program, each with that
     /// name, as [`effect_names`](crate::domain::effect_names) found them in the whole program. Only
     /// the root records them: the `Program` of a nested module has none.
-    pub shadowed_effects: BTreeMap<Effect, String>,
+    pub shadowed_effects: BTreeMap<Effect, Word>,
 }
 
 impl FnDecl {
@@ -983,7 +998,7 @@ impl FnDecl {
     }
 
     /// Returns the names of its type parameters.
-    pub fn type_params(&self) -> Vec<String> {
+    pub fn type_params(&self) -> Vec<Word> {
         type_params_in(&self.generics)
     }
 
@@ -1047,6 +1062,17 @@ pub enum About {
 }
 
 impl Diagnostic {
+    /// Whether the other one says the same. Two configurations may write a name in two ways, with
+    /// `r#` and without it.
+    pub fn is_same(&self, other: &Self) -> bool {
+        let place = |one: &Self| (one.severity, one.line, one.about);
+        place(self) == place(other)
+            && self.code == other.code
+            && self.file == other.file
+            && (self.message == other.message
+                || text_key(&self.message) == text_key(&other.message))
+    }
+
     /// Creates a diagnostic with a code of rsfx, which determines the severity.
     pub fn new(code: RsfxCode, message: impl Into<String>, line: usize) -> Self {
         Self {
@@ -1179,12 +1205,12 @@ mod tests {
             assert_eq!(effect, Effect::Implicit(implicit));
             assert_eq!(effect.to_string(), name);
             // A written name is an effect of the program until names are resolved.
-            assert_eq!(Effect::parse(name), Effect::Custom(name.to_string()));
+            assert_eq!(Effect::parse(name), Effect::Custom(Word::from_source(name)));
             assert_eq!(Effect::of_rsfx(name), Some(effect.clone()));
-            assert_ne!(effect, Effect::Custom(name.to_string()));
+            assert_ne!(effect, Effect::Custom(Word::from_source(name)));
             assert_eq!(effect.is_external_io(), is_external_io, "{name}");
             // An effect of the program with that name is classified the same way.
-            let own = Effect::Custom(name.to_string());
+            let own = Effect::Custom(Word::from_source(name));
             assert_eq!(own.is_external_io(), is_external_io, "{name}");
         }
     }
@@ -1193,20 +1219,20 @@ mod tests {
     fn an_effect_of_the_program_differs_from_a_built_in_one_of_the_same_name() {
         for name in BUILT_IN {
             let built_in = Effect::parse(name);
-            let own = Effect::Custom(name.to_string());
+            let own = Effect::Custom(Word::from_source(name));
             assert_ne!(own, built_in, "{name}");
             assert!(own.has_name_of(&built_in), "{name}");
             assert!(built_in.has_name_of(&built_in), "{name}");
             assert_eq!(own.is_external_io(), built_in.is_external_io(), "{name}");
         }
-        assert!(Effect::Custom("Fs".to_string()).has_name_of(&Effect::Fs));
-        assert!(!Effect::Custom("Mine".to_string()).has_name_of(&Effect::Fs));
+        assert!(Effect::Custom(Word::from_source("Fs")).has_name_of(&Effect::Fs));
+        assert!(!Effect::Custom(Word::from_source("Mine")).has_name_of(&Effect::Fs));
         assert!(!Effect::Clock.has_name_of(&Effect::Fs));
     }
 
     #[test]
     fn effects_are_ordered_by_name_and_equal_only_to_themselves() {
-        let own = |name: &str| Effect::Custom(name.to_string());
+        let own = |name: &str| Effect::Custom(Word::from_source(name));
         let ordered = [
             Effect::Console,
             own("Console"),

@@ -56,6 +56,7 @@ use syn::visit::Visit;
 use crate::domain::ast::{Attr, Contract, ContractKind, FnDecl};
 use crate::domain::body::parse_body;
 use crate::domain::symbols::foreign_item;
+use crate::domain::word::Word;
 
 /// Why a contract clause is considered vacuous.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,13 +155,13 @@ pub fn classify_contract(func: &FnDecl, contract: &Contract) -> ContractSubstanc
         ContractKind::Covers => !covers_verdict,
     };
     if speaks_of_result {
-        bindings.insert("result".to_string());
+        bindings.insert(Word::from_source("result"));
     }
 
     if expr_references_any(&expr, &bindings) {
         return ContractSubstance::Substantive;
     }
-    let result = BTreeSet::from(["result".to_string()]);
+    let result = BTreeSet::from([Word::from_source("result")]);
     if covers_verdict && expr_references_any(&expr, &result) {
         ContractSubstance::Vacuous(VacuousReason::PassingVerdict)
     } else {
@@ -275,19 +276,14 @@ fn unwrap_parens(mut expr: &syn::Expr) -> &syn::Expr {
     }
 }
 
-fn unraw(ident: &syn::Ident) -> String {
-    let text = ident.to_string();
-    text.strip_prefix("r#").unwrap_or(&text).to_string()
-}
-
-fn collect_fn_bindings(func: &FnDecl) -> Option<BTreeSet<String>> {
+fn collect_fn_bindings(func: &FnDecl) -> Option<BTreeSet<Word>> {
     let head = syn::parse_str::<syn::ItemFn>(&format!("fn f{}{} {{}}", func.generics, func.params))
         .ok()?;
     let mut bindings = BTreeSet::new();
     for input in &head.sig.inputs {
         match input {
             syn::FnArg::Receiver(_) => {
-                bindings.insert("self".to_string());
+                bindings.insert(Word::from_source("self"));
             }
             syn::FnArg::Typed(pat_ty) => {
                 collect_pat_bindings(&pat_ty.pat, &mut bindings);
@@ -296,16 +292,16 @@ fn collect_fn_bindings(func: &FnDecl) -> Option<BTreeSet<String>> {
     }
     for param in &head.sig.generics.params {
         if let syn::GenericParam::Const(const_param) = param {
-            bindings.insert(unraw(&const_param.ident));
+            bindings.insert(Word::of(&const_param.ident));
         }
     }
     Some(bindings)
 }
 
-fn collect_pat_bindings(pat: &syn::Pat, out: &mut BTreeSet<String>) {
+fn collect_pat_bindings(pat: &syn::Pat, out: &mut BTreeSet<Word>) {
     match pat {
         syn::Pat::Ident(pi) => {
-            out.insert(unraw(&pi.ident));
+            out.insert(Word::of(&pi.ident));
             if let Some((_, sub)) = &pi.subpat {
                 collect_pat_bindings(sub, out);
             }
@@ -342,7 +338,7 @@ fn collect_pat_bindings(pat: &syn::Pat, out: &mut BTreeSet<String>) {
     }
 }
 
-fn remove_pat_bindings(pat: &syn::Pat, bindings: &mut BTreeSet<String>) {
+fn remove_pat_bindings(pat: &syn::Pat, bindings: &mut BTreeSet<Word>) {
     let mut bound = BTreeSet::new();
     collect_pat_bindings(pat, &mut bound);
     for name in bound {
@@ -350,7 +346,7 @@ fn remove_pat_bindings(pat: &syn::Pat, bindings: &mut BTreeSet<String>) {
     }
 }
 
-fn cond_references_any(expr: &syn::Expr, bindings: &BTreeSet<String>) -> (bool, BTreeSet<String>) {
+fn cond_references_any(expr: &syn::Expr, bindings: &BTreeSet<Word>) -> (bool, BTreeSet<Word>) {
     match unwrap_parens(expr) {
         syn::Expr::Let(el) => {
             let referenced = expr_references_any(&el.expr, bindings);
@@ -367,7 +363,7 @@ fn cond_references_any(expr: &syn::Expr, bindings: &BTreeSet<String>) -> (bool, 
     }
 }
 
-fn block_references_any(block: &syn::Block, bindings: &BTreeSet<String>) -> bool {
+fn block_references_any(block: &syn::Block, bindings: &BTreeSet<Word>) -> bool {
     let mut scoped = bindings.clone();
     for stmt in &block.stmts {
         match stmt {
@@ -400,13 +396,13 @@ fn block_references_any(block: &syn::Block, bindings: &BTreeSet<String>) -> bool
     false
 }
 
-fn type_references_any(ty: &syn::Type, bindings: &BTreeSet<String>) -> bool {
+fn type_references_any(ty: &syn::Type, bindings: &BTreeSet<Word>) -> bool {
     match ty {
         syn::Type::Path(tp) => {
             if tp.qself.is_none()
                 && tp.path.leading_colon.is_none()
                 && tp.path.segments.len() == 1
-                && bindings.contains(&unraw(&tp.path.segments[0].ident))
+                && bindings.contains(&Word::of(&tp.path.segments[0].ident))
             {
                 return true;
             }
@@ -428,7 +424,7 @@ fn type_references_any(ty: &syn::Type, bindings: &BTreeSet<String>) -> bool {
     }
 }
 
-fn path_args_reference_any(path: &syn::Path, bindings: &BTreeSet<String>) -> bool {
+fn path_args_reference_any(path: &syn::Path, bindings: &BTreeSet<Word>) -> bool {
     for seg in &path.segments {
         if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
             for arg in &ab.args {
@@ -447,7 +443,7 @@ fn path_args_reference_any(path: &syn::Path, bindings: &BTreeSet<String>) -> boo
     false
 }
 
-fn expr_references_any(expr: &syn::Expr, bindings: &BTreeSet<String>) -> bool {
+fn expr_references_any(expr: &syn::Expr, bindings: &BTreeSet<Word>) -> bool {
     if bindings.is_empty() {
         return false;
     }
@@ -456,7 +452,7 @@ fn expr_references_any(expr: &syn::Expr, bindings: &BTreeSet<String>) -> bool {
             if ep.qself.is_none()
                 && ep.path.leading_colon.is_none()
                 && ep.path.segments.len() == 1
-                && bindings.contains(&unraw(&ep.path.segments[0].ident))
+                && bindings.contains(&Word::of(&ep.path.segments[0].ident))
             {
                 return true;
             }
@@ -586,7 +582,7 @@ fn expr_references_any(expr: &syn::Expr, bindings: &BTreeSet<String>) -> bool {
     }
 }
 
-fn tokens_reference_any(stream: TokenStream, bindings: &BTreeSet<String>) -> bool {
+fn tokens_reference_any(stream: TokenStream, bindings: &BTreeSet<Word>) -> bool {
     let mut prev_sep = false;
     for tt in stream {
         match tt {
@@ -597,7 +593,7 @@ fn tokens_reference_any(stream: TokenStream, bindings: &BTreeSet<String>) -> boo
                 }
             }
             TokenTree::Ident(ident) => {
-                if !prev_sep && bindings.contains(&unraw(&ident)) {
+                if !prev_sep && bindings.contains(&Word::of(&ident)) {
                     return true;
                 }
                 prev_sep = false;
@@ -625,8 +621,8 @@ impl<'ast> Visit<'ast> for AssertionFinder {
         let Some(last) = mac.path.segments.last() else {
             return;
         };
-        let name = last.ident.to_string();
-        match name.as_str() {
+        let name = Word::of(&last.ident);
+        match name.key() {
             "assert_eq" | "assert_ne" => {
                 self.found = true;
             }

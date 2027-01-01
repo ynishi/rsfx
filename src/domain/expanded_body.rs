@@ -92,6 +92,7 @@ use crate::domain::macros::{
 };
 use crate::domain::scopes::TextId;
 use crate::domain::symbols::{Placed, Symbols, names_of};
+use crate::domain::word::Word;
 use crate::domain::written::{Places, StatementPlace, WrittenBody};
 
 /// The maximum number of bytes that the code of macros may add to one body. A macro that calls
@@ -555,11 +556,11 @@ impl ExpandedBody {
         let func = &*placed.func;
         let message = format!(
             "the macro calls in function `{}` are not expanded, because rsfx cannot parse the body with their code in it: `#[no_swallow]` and `#[no_wildcard_match]` do not check that code, and the checks of effects and linear values only search it for effects",
-            func.name
+            func.name.written()
         );
         let line = func.body_span.line;
         let mut warning = Diagnostic::new(RsfxCode::W0408, message, line);
-        warning.name_macro(placed.expanded_from.as_deref());
+        warning.name_macro(placed.expanded_from.as_ref().map(Word::written));
         Some(warning)
     }
 }
@@ -1055,7 +1056,10 @@ impl CodeOfFn {
             kind,
             line: placed.func.span.line,
             lines: LinesInFile::From(placed.func.body_span.line),
-            expanded_from: placed.expanded_from.clone(),
+            expanded_from: placed
+                .expanded_from
+                .as_ref()
+                .map(|one| one.written().to_string()),
         }
     }
 
@@ -1333,7 +1337,7 @@ impl Sites {
 
     fn args(&mut self, call: &syn::Macro) {
         let name = names_of(&call.path).pop().unwrap_or_default();
-        if takes_pattern(&name) {
+        if takes_pattern(name.key()) {
             match matches_args(call) {
                 Some(args) => {
                     self.visit_expr(&args.value);
@@ -1343,7 +1347,7 @@ impl Sites {
                 None => self.unparsed(&call.tokens),
             }
         } else {
-            match macro_args(&name, call) {
+            match macro_args(name.key(), call) {
                 Some(args) => args.iter().for_each(|arg| self.visit_expr(arg)),
                 None => self.unparsed(&call.tokens),
             }
@@ -2294,7 +2298,8 @@ impl Writer {
             (None, Some(outer)) => outer.at_call_site,
             (at_call_site, _) => {
                 let call = at_call_site.map_or(splice.bang, |bang| bang.at);
-                self.calls.insert(call, definition.name().to_string());
+                self.calls
+                    .insert(call, definition.name().written().to_string());
                 call
             }
         };
@@ -2950,7 +2955,10 @@ mod user {
         with_code(source, false, |body, _| {
             let of = |name: &str| {
                 let at = *positions_of(body, name).last().unwrap();
-                let name = body.map.macro_of(at).map(|one| one.name().to_string());
+                let name = body
+                    .map
+                    .macro_of(at)
+                    .map(|one| one.name().written().to_string());
                 (name, body.map.module_of(at).map(str::to_string))
             };
             let some = |name: &str, module: &str| (Some(name.into()), Some(module.into()));
@@ -3029,7 +3037,7 @@ fn f() {
         let (code, _) = symbols.code_of(&configured.expanded);
         let body = symbols.expanded_body(&code[0]).unwrap();
         let macros = symbols.macros_of_calls(&body, "");
-        let names: BTreeSet<&str> = macros.iter().map(|one| one.name()).collect();
+        let names: BTreeSet<&str> = macros.iter().map(|one| one.name().written()).collect();
         assert_eq!(names, BTreeSet::from(["low", "mid", "named"]));
     }
 
@@ -3070,7 +3078,10 @@ ensures result >= one!()
     fn staying_call(code: &ExpandedBody, name: &str) -> usize {
         let mut found = None;
         visit_calls(code.tokens.clone(), &mut |call| {
-            let macro_of = code.calls.at(call.bang).map(|own| own.definition.name());
+            let macro_of = code
+                .calls
+                .at(call.bang)
+                .map(|own| own.definition.name().written());
             if found.is_none() && macro_of == Some(name) {
                 found = Some(call.bang);
             }

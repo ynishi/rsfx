@@ -83,7 +83,7 @@ fn marked_modules(
         {
             marked_modules(
                 program,
-                &submodule(module, name),
+                &submodule(module, name.key()),
                 marked || mark(contract),
                 mark,
                 out,

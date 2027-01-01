@@ -44,6 +44,7 @@ use crate::domain::macros::{
 };
 use crate::domain::scopes::TextId;
 use crate::domain::symbols::{Placed, Symbols, names_of};
+use crate::domain::word::Word;
 
 /// The text that some code of a body is in. It determines what the macro calls in it generate.
 #[derive(Clone)]
@@ -141,14 +142,14 @@ pub struct GeneratedItems {
 /// leads to.
 #[derive(Debug, Clone)]
 pub struct UnexpandedCall {
-    pub name: String,
+    pub name: Word,
     /// The macro of the call in the body, if this call is in its expansion.
-    pub expanded_from: Option<String>,
+    pub expanded_from: Option<Word>,
     pub why: NotExpanded,
     /// Whether the scope or the path determines the macro.
     pub is_certain: bool,
     /// The names that an item in its expansion may have.
-    pub names: BTreeSet<String>,
+    pub names: BTreeSet<Word>,
 }
 
 /// The items that a call in `text` declares in the scope around it.
@@ -252,8 +253,8 @@ impl Reader {
     ) {
         let outermost = from.map(|from| from.piece(from.outermost().0));
         self.found.unexpanded.push(UnexpandedCall {
-            name: definition.name().to_string(),
-            expanded_from: outermost.map(|piece| piece.definition.name().to_string()),
+            name: definition.name().clone(),
+            expanded_from: outermost.map(|piece| piece.definition.name().clone()),
             why: missing.why,
             is_certain: self.is_certain && missing.is_certain,
             names: missing.names,
@@ -441,7 +442,7 @@ impl<'ast> Visit<'ast> for UnexpandedCalls {
     fn visit_macro(&mut self, call: &'ast syn::Macro) {
         if names_of(&call.path)
             .last()
-            .is_some_and(|name| is_quote(name))
+            .is_some_and(|name| is_quote(name.key()))
         {
             return;
         }

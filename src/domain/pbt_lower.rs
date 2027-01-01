@@ -65,6 +65,7 @@ use crate::domain::own_types::{OwnTypes, ParamGen};
 use crate::domain::reach::{MarkedFunctions, PANICKED_IN, Site, Sites, mark_functions, marked};
 use crate::domain::symbols::{Open, Placed, Symbols, function_name, head_of, submodule};
 use crate::domain::type_decls::{Head, TypeScope};
+use crate::domain::word::{Word, text_key};
 
 /// Whether a PBT target verifies a substantive property or only checks for absence of panics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,7 +233,9 @@ impl LeftOut {
             all.collect(program, "", &symbols);
             all
         });
-        all.names.retain(|name| !there.names.contains(name));
+        let there_names: BTreeSet<String> = there.names.iter().map(|name| text_key(name)).collect();
+        all.names
+            .retain(|name| !there_names.contains(&text_key(name)));
         all.mocks.retain(|mock| !there.mocks.contains(mock));
         all
     }
@@ -250,7 +253,7 @@ impl LeftOut {
                 Item::Function(func) => vec![Placed::function(func, module)],
                 Item::ImplBlock(block) => symbols.methods_of(block, module),
                 Item::ModInline { name, program, .. } => {
-                    self.collect(program, &submodule(module, name), symbols);
+                    self.collect(program, &submodule(module, name.key()), symbols);
                     continue;
                 }
                 _ => continue,
@@ -263,7 +266,7 @@ impl LeftOut {
 
 /// The name of a property, as used in output.
 fn name_of(placed: &Placed<'_>) -> String {
-    function_name(&placed.module, placed.owner.as_deref(), &placed.func.name)
+    function_name(&placed.module, placed.owner.as_ref(), &placed.func.name)
 }
 
 /// Lower an `.rsfx` program into a deterministic PBT runner binary with SplitMix64 PRNG,
@@ -412,12 +415,8 @@ fn mock_of(decl: &EffectTraitDecl, scope: &TypeScope<'_>) -> Option<BuiltInMock>
         && read.generics.params.is_empty()
         && read.supertraits.iter().all(|bound| match bound {
             syn::TypeParamBound::Trait(bound) => {
-                let name = bound
-                    .path
-                    .segments
-                    .last()
-                    .map(|last| last.ident.to_string());
-                matches!(name.as_deref(), Some("Send" | "Sync"))
+                let name = bound.path.segments.last().map(|last| Word::of(&last.ident));
+                matches!(name.as_ref().map(Word::key), Some("Send" | "Sync"))
             }
             _ => true,
         });
@@ -434,7 +433,7 @@ fn mock_of(decl: &EffectTraitDecl, scope: &TypeScope<'_>) -> Option<BuiltInMock>
     if !alone || !fits || !method.effects.is_empty() {
         return None;
     }
-    match (decl.name.as_str(), method.name.as_str(), method.takes_mut) {
+    match (decl.name.key(), method.name.key(), method.takes_mut) {
         ("Clock", "now", false) => Some(BuiltInMock::Clock),
         ("Draw", "next_u64", true) => Some(BuiltInMock::Draw),
         _ => None,
@@ -448,7 +447,7 @@ struct Walk<'a> {
     symbols: &'a Symbols,
     own: OwnTypes<'a>,
     /// The types of the program that have to be generated.
-    needed: BTreeSet<(String, String)>,
+    needed: BTreeSet<(String, Word)>,
     asked: &'a TestOptions,
     /// See [`RunnerOptions::literals`].
     more_literals: Option<&'a LiteralsByName>,
@@ -493,7 +492,7 @@ impl Walk<'_> {
         for mock in &program.mocks {
             self.mocks.push(Mock {
                 module: module.to_string(),
-                ty: mock.ty.clone(),
+                ty: mock.ty.written().to_string(),
                 cfg: mock.cfg.clone(),
                 effects: mock
                     .of
@@ -507,7 +506,7 @@ impl Walk<'_> {
         for item in &program.items {
             match item {
                 Item::EffectTrait(decl) => {
-                    let path = submodule(module, &decl.name);
+                    let path = submodule(module, decl.name.key());
                     self.declared
                         .insert(decl.effect.clone(), format!("crate::{path}"));
                     let fits = mock_of(decl, &self.own.scope(module));
@@ -521,7 +520,11 @@ impl Walk<'_> {
                     program,
                     ..
                 } => {
-                    self.collect_mocks(program, &submodule(module, name), &cfg::text_in(attrs));
+                    self.collect_mocks(
+                        program,
+                        &submodule(module, name.key()),
+                        &cfg::text_in(attrs),
+                    );
                 }
                 _ => {}
             }
@@ -668,9 +671,12 @@ impl Walk<'_> {
                     name,
                     program,
                     ..
-                } if self.module(program, &submodule(module, name))? => {
+                } if self.module(program, &submodule(module, name.key()))? => {
                     let cfg = cfg::text_in(attrs);
-                    calls.push_str(&format!("    {cfg}{name}::__rsfx_tests(__rsfx_run);\n"));
+                    calls.push_str(&format!(
+                        "    {cfg}{}::__rsfx_tests(__rsfx_run);\n",
+                        name.written()
+                    ));
                 }
                 _ => {}
             }
@@ -739,11 +745,10 @@ impl Walk<'_> {
         });
         let why = why.or_else(|| {
             for arg in &args {
-                match self.own.needed(
-                    &arg.param.generated,
-                    &placed.module,
-                    placed.owner.as_deref(),
-                ) {
+                match self
+                    .own
+                    .needed(&arg.param.generated, &placed.module, placed.owner.as_ref())
+                {
                     Ok(needed) => self.needed.extend(needed),
                     Err(why) => return Some(why),
                 }
@@ -763,7 +768,7 @@ impl Walk<'_> {
             self.skipped.push((name, why));
             return Ok(None);
         }
-        let runner = format!("__rsfx_pbt_{}_{}", self.properties.len(), func.name);
+        let runner = format!("__rsfx_pbt_{}_{}", self.properties.len(), func.name.stem());
         let kind = classify_property(func, is_property, returned.verdict());
         let covers = func
             .contracts
@@ -792,7 +797,7 @@ impl Walk<'_> {
             name: &name,
             call: {
                 let own = checking_name(func, CoversIn::Counted);
-                let own = format!("{own}{}", instantiation.turbofish);
+                let own = format!("{}{}", own.written(), instantiation.turbofish);
                 if within.is_some() {
                     format!("Self::{own}")
                 } else {
@@ -1019,7 +1024,11 @@ fn emit_property_runner(
         .map(|one| {
             format!(
                 "({})",
-                renamed(&instantiation.expr(one), "self", "__rsfx_self")
+                renamed(
+                    &instantiation.expr(one),
+                    &Word::from_source("self"),
+                    "__rsfx_self"
+                )
             )
         })
         .collect();

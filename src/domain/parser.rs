@@ -18,6 +18,7 @@ use crate::domain::cfg;
 use crate::domain::changes::IN_IMPL;
 use crate::domain::contract_check::passed_functions;
 use crate::domain::opt_out;
+use crate::domain::word::Word;
 
 /// Parse an `.rsfx` source file into effect aliases, effect traits, linear structs,
 /// top-level functions, and pass-through Rust items. It resolves no effect or alias names:
@@ -227,7 +228,7 @@ fn collect_mocks(program: &mut Program) {
                     };
                     for mark in attrs.iter().filter(|attr| attr.path().is_ident("mock")) {
                         mocks.push(MockDecl {
-                            ty: name.to_string(),
+                            ty: Word::of(name),
                             of: parse_mock(mark),
                             cfg: cfg::text_of(attrs),
                             span: Span::new(span.line + mark.span().start().line - 1),
@@ -256,8 +257,8 @@ fn parse_mock(mark: &syn::Attribute) -> MockOf {
     if segments.any(|segment| !segment.arguments.is_none()) {
         return MockOf::Malformed("an effect takes no type arguments".to_string());
     }
-    let last = |path: &syn::Path| path.segments.last().map(|last| last.ident.to_string());
-    let names: Vec<String> = paths.iter().filter_map(last).collect();
+    let last = |path: &syn::Path| path.segments.last().map(|last| Word::of(&last.ident));
+    let names: Vec<Word> = paths.iter().filter_map(last).collect();
     match names.is_empty() {
         true => MockOf::Nothing,
         false => MockOf::Effects(names),
@@ -352,7 +353,7 @@ impl<'a> Parser<'a> {
         for (start, using) in &body.usings {
             self.syntax.push(Syntax::Using {
                 word: at + start..at + start + "using".len(),
-                name: using.name.clone(),
+                name: using.name.written().to_string(),
                 name_at: at + using.name_at,
             });
         }
@@ -535,12 +536,12 @@ impl<'a> Parser<'a> {
         let visibility = self.consume_visibility()?;
         self.consume_keyword("mod");
         let name = self.parse_ident()?;
-        self.record_attrs(row_attrs, &name);
+        self.record_attrs(row_attrs, name.written());
         self.skip_ws_and_comments();
         self.bump();
         let items = self.parse_items(true)?;
         if self.bump() != Some('}') {
-            bail!("line {start_line}: unclosed `mod {name}`");
+            bail!("line {start_line}: unclosed `mod {}`", name.written());
         }
         Ok(Item::ModInline {
             docs,
@@ -672,10 +673,14 @@ impl<'a> Parser<'a> {
             bail!("line {}: expected `mod`", self.line);
         }
         let name = self.parse_ident()?;
-        self.record_attrs(row_attrs, &name);
+        self.record_attrs(row_attrs, name.written());
         self.skip_ws_and_comments();
         if self.bump() != Some(';') {
-            bail!("line {}: expected `;` after `mod {name}`", self.line);
+            bail!(
+                "line {}: expected `;` after `mod {}`",
+                self.line,
+                name.written()
+            );
         }
         Ok(Item::ModDecl {
             docs,
@@ -720,7 +725,11 @@ impl<'a> Parser<'a> {
         let name = self.parse_ident()?;
         self.skip_ws_and_comments();
         if self.bump() != Some('=') {
-            bail!("line {}: expected `=` in effect alias `{name}`", self.line);
+            bail!(
+                "line {}: expected `=` in effect alias `{}`",
+                self.line,
+                name.written()
+            );
         }
         let raw_effects = self.consume_balanced('{', '}')?;
         let at = self.in_source(self.pos - raw_effects.len()..self.pos);
@@ -1144,7 +1153,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_ident(&mut self) -> Result<String> {
+    fn parse_ident(&mut self) -> Result<Word> {
         self.skip_ws_and_comments();
         let start = self.pos;
         if self
@@ -1164,7 +1173,7 @@ impl<'a> Parser<'a> {
                         break;
                     }
                 }
-                Ok(self.src[start..self.pos].to_string())
+                Ok(Word::from_source(&self.src[start..self.pos]))
             }
             _ => bail!("line {}: expected identifier", self.line),
         }
@@ -1459,7 +1468,7 @@ impl<'a> Parser<'a> {
 
     /// Parses a path of `::`-separated identifiers.
     fn parse_path(&mut self) -> Result<String> {
-        let mut path = self.parse_ident()?;
+        let mut path = self.parse_ident()?.written().to_string();
         loop {
             let mut ahead = self.lookahead();
             ahead.skip_ws_and_comments();
@@ -1468,7 +1477,7 @@ impl<'a> Parser<'a> {
             }
             ahead.bump_bytes(2);
             let segment = ahead.parse_ident()?;
-            path = format!("{path}::{segment}");
+            path = format!("{path}::{}", segment.written());
             (self.pos, self.line) = (ahead.pos, ahead.line);
         }
     }
@@ -1711,7 +1720,7 @@ fn extract_module_contract(
             for part in inner.split(',') {
                 let name = part.trim();
                 if !name.is_empty() {
-                    deps.insert(name.to_string());
+                    deps.insert(Word::from_source(name));
                 }
             }
         } else if let Some(inner) = trimmed
@@ -1722,7 +1731,7 @@ fn extract_module_contract(
             for part in inner.split(',') {
                 let name = part.trim();
                 if !name.is_empty() {
-                    owned.insert(name.to_string());
+                    owned.insert(Word::from_source(name));
                 }
             }
         } else if trimmed == "#[require_contracts]" {
@@ -1790,19 +1799,20 @@ pub fn is_seal_fields(attr: &syn::Attribute) -> bool {
 
 /// `path::Type::field`, or `path::Type::0`.
 fn sealed_field(input: ParseStream<'_>) -> syn::Result<SealedField> {
-    let mut of = vec![syn::Ident::parse_any(input)?.to_string()];
+    let mut of = vec![Word::of(&syn::Ident::parse_any(input)?)];
     loop {
         if of.len() == 1 || input.peek(syn::Token![::]) {
             input.parse::<syn::Token![::]>()?;
         } else {
-            let field = of.pop().unwrap_or_default();
+            // `of` has the first name, so there is one.
+            let field = of.pop().ok_or_else(|| input.error("expected a field"))?;
             return Ok(SealedField { of, field });
         }
         if input.peek(syn::LitInt) {
-            let field = input.parse::<syn::Index>()?.index.to_string();
+            let field = Word::from_source(&input.parse::<syn::Index>()?.index.to_string());
             return Ok(SealedField { of, field });
         }
-        of.push(syn::Ident::parse_any(input)?.to_string());
+        of.push(Word::of(&syn::Ident::parse_any(input)?));
     }
 }
 
@@ -1973,19 +1983,21 @@ fn parse_effect_spec(raw: &str, line: usize) -> Result<(EffectSpec, String)> {
 /// A transition as written, but with normal spacing around the `->`. The whitespace in the name of a
 /// state is part of the name.
 fn transition_entry(states: &StateTransition) -> String {
-    format!("{} -> {}", states.from, states.to)
+    format!("{} -> {}", states.from.written(), states.to.written())
 }
 
 fn parse_transition(raw: &str, line: usize) -> Result<StateTransition> {
     let Some((from, to)) = raw.split_once("->") else {
         bail!("line {line}: expected `Pre -> Post` transition, got `{raw}`");
     };
-    let from = from.trim().to_string();
-    let to = to.trim().to_string();
+    let (from, to) = (from.trim(), to.trim());
     if from.is_empty() || to.is_empty() {
         bail!("line {line}: incomplete state transition `{raw}`");
     }
-    Ok(StateTransition { from, to })
+    Ok(StateTransition {
+        from: Word::from_source(from),
+        to: Word::from_source(to),
+    })
 }
 
 fn split_top_level_commas(input: &str) -> Vec<&str> {
@@ -2141,7 +2153,7 @@ fn read_effect_trait(
             continue;
         }
         let name = parser.parse_ident()?;
-        parser.record_attrs(row_attrs, &name);
+        parser.record_attrs(row_attrs, name.written());
         parser.skip_ws_and_comments();
         let generics = if parser.peek_char() == Some('<') {
             parser.consume_balanced('<', '>')?
@@ -2262,15 +2274,6 @@ fn is_ident_start(ch: char) -> bool {
 pub fn is_ident_continue(ch: char) -> bool {
     unicode_ident::is_xid_continue(ch)
 }
-
-/// The keywords of Rust, with the reserved ones, but without `Self`.
-pub const KEYWORDS: [&str; 51] = [
-    "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate",
-    "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if", "impl",
-    "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref",
-    "return", "self", "static", "struct", "super", "trait", "true", "try", "type", "typeof",
-    "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
-];
 
 #[cfg(test)]
 mod tests {

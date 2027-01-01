@@ -54,6 +54,7 @@ use std::rc::Rc;
 use anyhow::{Result, anyhow};
 use proc_macro2::{Ident, Span};
 use quote::ToTokens;
+use syn::ext::IdentExt;
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
@@ -89,13 +90,14 @@ use crate::domain::std_effects::{
     io_function, outside, outside_effect, static_effect, std_method_effect,
 };
 use crate::domain::symbols::{
-    self, ARRAY, Callee, FnSig, Found, Open, Placed, Receiver, Shadowing, Symbols, Ty, any_of,
-    is_console_macro, names_of, names_of_expr, params_of,
+    self, ARRAY, Callee, FieldsOf, FnSig, Found, Open, Placed, Receiver, Shadowing, Symbols, Ty,
+    any_of, names_of, names_of_expr, params_of,
 };
 use crate::domain::types::{
     self, Around, AroundMacros, Binding, BodyTypes, Copies, Passed, copies, innermost_variable,
     inserted_type_args, is_container, is_inserting, is_iterator, iteration_item, macros_of_text,
 };
+use crate::domain::word::{Word, is_name, joined, text_key};
 
 /// Source edits for the generated Rust: each replaces a piece of the body as it is written. The key
 /// is the range of the piece and the byte the edit refers to (`0`: no byte, as for a capability).
@@ -132,7 +134,10 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
     let func = &*placed.func;
     let Some(code) = symbols.expanded_body(placed) else {
         parse_body(&func.body, func.body_span.line)?;
-        return Err(anyhow!("rsfx cannot read the body of `{}`", func.name));
+        return Err(anyhow!(
+            "rsfx cannot read the body of `{}`",
+            func.name.written()
+        ));
     };
     let mut available = func.effects.clone();
     for using in code.usings() {
@@ -146,7 +151,7 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
         placed,
         func,
         module: &placed.module,
-        owner: placed.owner.as_deref(),
+        owner: placed.owner.as_ref(),
         owner_type: placed.owner_type(),
         symbols,
         body_types: Rc::clone(&body.types),
@@ -300,7 +305,7 @@ enum Line {
 /// ([`innermost_variable`]).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct LocalName {
-    text: String,
+    text: Word,
     origin: Origin,
     /// Where the token is written ([`Written::at`]). The names of the function's head have none.
     at: usize,
@@ -310,7 +315,7 @@ impl LocalName {
     /// A name that no macro generates.
     fn plain(text: &str) -> Self {
         Self {
-            text: text.to_string(),
+            text: Word::from_source(text),
             origin: Origin::default(),
             at: 0,
         }
@@ -405,7 +410,7 @@ struct State {
     reachable: bool,
     vars: Vec<Var>,
     usage: Usage,
-    index: BTreeMap<Effect, String>,
+    index: BTreeMap<Effect, Word>,
     /// The calls on the way to here that may have left the function or a loop instead, each with a
     /// number of its own. Where two paths join, one that has more of them than the other does not
     /// count ([`Self::is_surer_than`]).
@@ -451,7 +456,7 @@ const REST: &str = "{rest}";
 /// An exit from the function.
 struct Exit {
     usage: Usage,
-    index: BTreeMap<Effect, String>,
+    index: BTreeMap<Effect, Word>,
     is_error: bool,
     /// [`State::doubts`]
     doubts: BTreeSet<usize>,
@@ -489,7 +494,7 @@ struct Walk<'a> {
     placed: &'a Placed<'a>,
     func: &'a FnDecl,
     module: &'a str,
-    owner: Option<&'a str>,
+    owner: Option<&'a Word>,
     /// The same type, with its home.
     owner_type: Option<Ty>,
     symbols: &'a Symbols,
@@ -524,7 +529,7 @@ struct Walk<'a> {
     /// The parameters that are closures: they run with the function's capabilities.
     closure_params: BTreeSet<LocalName>,
     /// The trait that bounds each type parameter.
-    bounds: HashMap<String, Ty>,
+    bounds: HashMap<Word, Ty>,
     /// In a handler: any effect is allowed here.
     unrestricted: bool,
     /// In an `async` block or closure: blocking the thread here delays other tasks.
@@ -570,7 +575,7 @@ struct Walk<'a> {
     /// The enclosing functions defined in the body, the innermost last.
     inner_fns: Vec<InnerFn>,
     /// The name of the type that the innermost enclosing `impl` in the body is for.
-    owner_of_item: Option<String>,
+    owner_of_item: Option<Word>,
 }
 
 /// The text that is walked, with what depends on the positions in it.
@@ -700,7 +705,7 @@ impl Needs {
         match name {
             Name::Path { path, resolved, .. } => {
                 let value = context.scopes.value_of(path, resolved);
-                let shown = path.join("::");
+                let shown = joined(path);
                 let mut needs = Self::of_callee(&value.callee(None), false, &shown, symbols);
                 if value.is_state() {
                     needs.effects.insert(static_effect());
@@ -713,10 +718,9 @@ impl Needs {
             }
             Name::Method { name, ty } => Self::of_method(name, ty.as_ref(), context, symbols),
             Name::Macro { path } => Self {
-                effects: path
-                    .last()
-                    .filter(|name| is_console_macro(name))
-                    .map(|_| Effect::Console)
+                effects: (context.scopes)
+                    .is_console(path)
+                    .then_some(Effect::Console)
                     .into_iter()
                     .collect(),
                 capability: None,
@@ -725,12 +729,12 @@ impl Needs {
     }
 
     fn of_method(
-        name: &str,
+        name: &Word,
         ty: Option<&Ty>,
         context: &Context<'_, '_>,
         symbols: &Symbols,
     ) -> Self {
-        let shown = format!(".{name}()");
+        let shown = format!(".{}()", name.written());
         let local = ty.map(Ty::pointee).filter(|ty| ty.is_local());
         let of_body = local.map(|ty| context.members.callee(symbols, ty, name));
         let target = match of_body {
@@ -743,7 +747,7 @@ impl Needs {
         };
         let Some(target) = target.filter(Ty::is_known) else {
             return Self {
-                effects: std_method_effect(None, name).into_iter().collect(),
+                effects: std_method_effect(None, name.key()).into_iter().collect(),
                 capability: None,
             };
         };
@@ -755,7 +759,7 @@ impl Needs {
             && !pointee.is_local()
             && !symbols.types.contains(&pointee.name)
         {
-            needs.effects.extend(std_method_effect(None, name));
+            needs.effects.extend(std_method_effect(None, name.key()));
         }
         needs
     }
@@ -836,9 +840,9 @@ impl NeedsInCode {
 
 /// The method `name` of a value of the type `ty`, or if that has none, of the `Deref` target of the
 /// type: any method of this name, because it is not known which type that is.
-fn method_behind<'s>(symbols: &'s Symbols, ty: Option<&Ty>, name: &str) -> Callee<'s> {
+fn method_behind<'s>(symbols: &'s Symbols, ty: Option<&Ty>, name: &Word) -> Callee<'s> {
     match symbols.method(ty, name) {
-        Callee::Unknown if !ty.is_some_and(|ty| types::is_std(&ty.pointee().name)) => {
+        Callee::Unknown if !ty.is_some_and(|ty| types::is_std(ty.pointee().name.key())) => {
             symbols.method(None, name)
         }
         callee => callee,
@@ -864,7 +868,7 @@ struct Inside<'i> {
     values: Vec<&'i Expr>,
     calls: Vec<&'i syn::Macro>,
     /// The name of the type that it is an `impl` for.
-    owner: Option<String>,
+    owner: Option<Word>,
 }
 
 impl<'i> Inside<'i> {
@@ -991,7 +995,7 @@ struct Site<'p> {
     /// The path of the struct, as written.
     path: String,
     /// The name of the struct the path resolves to.
-    of: String,
+    of: Word,
     /// The type of the value it is matched against.
     ty: Ty,
     /// The steps to it from the value the whole pattern is matched against.
@@ -1055,7 +1059,7 @@ enum Meaning {
 struct BoundName<'p> {
     name: &'p syn::PatIdent,
     /// The field it is the shorthand for (`T { id }`).
-    field: Option<String>,
+    field: Option<Word>,
     is_sure: bool,
 }
 
@@ -1066,7 +1070,8 @@ impl<'a> Walk<'a> {
         let receiver = params.receiver;
         self.bounds.extend(params.bounds);
         if receiver != Receiver::None {
-            let ty = self.owner.map(Ty::named).map(|ty| match receiver {
+            let owner = self.owner.map(|owner| Ty::named(owner.written()));
+            let ty = owner.map(|ty| match receiver {
                 Receiver::Ref => ty.referenced(),
                 _ => ty,
             });
@@ -1075,7 +1080,7 @@ impl<'a> Walk<'a> {
         for param in &params.typed {
             let is_closure = is_closure_type(&param.ty, &params.closure_type_params);
             if is_closure && let Pat::Ident(name) = &*param.pat {
-                let name = LocalName::plain(&name.ident.to_string());
+                let name = LocalName::plain(Word::of(&name.ident).written());
                 self.closure_params.insert(name);
             }
             let ty = self.ty(&param.ty);
@@ -1091,7 +1096,7 @@ impl<'a> Walk<'a> {
                 RsfxCode::E0111,
                 format!(
                     "function `{}` has the type parameter `{param}` in its `with`, but no `#[effect] trait` bounds it",
-                    func.name
+                    func.name.written()
                 ),
                 Line::Head,
             );
@@ -1109,7 +1114,7 @@ impl<'a> Walk<'a> {
                     RsfxCode::E0112,
                     format!(
                         "function `{}` takes `{effect}` as a capability, but that struct has type parameters; let it hold a `&dyn` of the trait, or take it as an argument",
-                        func.name
+                        func.name.written()
                     ),
                     Line::Head,
                 );
@@ -1135,7 +1140,7 @@ impl<'a> Walk<'a> {
             if !symbols.effects.values().any(|e| *e == effect) {
                 let message = format!(
                     "`using {}` names no `#[effect]` trait or struct",
-                    using.name
+                    using.name.written()
                 );
                 let (one, place) =
                     self.located(RsfxCode::E0106, message, self.line_at(using.header.start));
@@ -1169,7 +1174,7 @@ impl<'a> Walk<'a> {
                         RsfxCode::E0301,
                         format!(
                             "function `{}` declares `{effect}[{n}]`, but invokes `{effect}` {}{uncounted}",
-                            func.name,
+                            func.name.written(),
                             count.describe()
                         ),
                         Line::Head,
@@ -1188,8 +1193,10 @@ impl<'a> Walk<'a> {
                 self.report(
                     RsfxCode::E0302,
                     format!(
-                        "function `{}` must end `{effect}` in state `{to}`, but ended in `{end}`",
-                        func.name
+                        "function `{}` must end `{effect}` in state `{}`, but ended in `{}`",
+                        func.name.written(),
+                        to.written(),
+                        end.written()
                     ),
                     Line::Head,
                 );
@@ -1213,11 +1220,11 @@ impl<'a> Walk<'a> {
 
     /// The name at this token of the text.
     fn name(&self, name: &Ident) -> LocalName {
-        self.name_in(name.span(), name.to_string())
+        self.name_in(name.span(), Word::of(name))
     }
 
     /// A name that is in the token of this span, such as in a format string.
-    fn name_in(&self, token: Span, text: String) -> LocalName {
+    fn name_in(&self, token: Span, text: Word) -> LocalName {
         let written = self.text.code().map.written(token.byte_range().start);
         let written = written.unwrap_or_else(|| Written::at_call_site(0));
         LocalName {
@@ -1291,7 +1298,7 @@ impl<'a> Walk<'a> {
                 "in an argument that a macro uses more than once, and not each use needs it; bind the value with `let` first"
             }
         };
-        let message = format!("function `{}` {does} {why}", self.func.name);
+        let message = format!("function `{}` {does} {why}", self.func.name.written());
         self.report(RsfxCode::E0107, message, Line::Of { text, at: one.at });
     }
 
@@ -1474,7 +1481,7 @@ impl<'a> Walk<'a> {
                 let at = field_at(idx, rest, count, fields);
                 prepend_step(
                     self.outermost(part, type_of(at).as_ref(), linear),
-                    &at.to_string(),
+                    &Word::from_source(&at.to_string()),
                     fields,
                 )
             })
@@ -1489,7 +1496,7 @@ impl<'a> Walk<'a> {
             };
             is_linear.then_some(of)
         };
-        let site = |path: &syn::Path, of: String| match ty.filter(|ty| ty.name == of) {
+        let site = |path: &syn::Path, of: Word| match ty.filter(|ty| ty.name == of) {
             Some(ty) => vec![Outer {
                 sites: vec![Site {
                     pat,
@@ -1558,7 +1565,7 @@ impl<'a> Walk<'a> {
                         if is_open {
                             all
                         } else {
-                            prepend_step(all, &idx.to_string(), count)
+                            prepend_step(all, &Word::from_source(&idx.to_string()), count)
                         }
                     })
                     .collect()
@@ -1608,7 +1615,7 @@ impl<'a> Walk<'a> {
         ty: Option<&Ty>,
     ) -> Vec<Outer<'p>> {
         // Nothing is moved out of a type that has an `impl Drop`.
-        if self.is_of_drop(&self.shape_named(path, ty)) {
+        if self.is_of_drop(&self.shape_named(path, ty).of) {
             all.iter_mut().for_each(|one| one.can_move = false);
         }
         // A variant adds a step to the path; a struct adds none.
@@ -1622,10 +1629,10 @@ impl<'a> Walk<'a> {
     /// names from it.
     fn binds_the_same(&self, one: &Site<'_>, other: &Site<'_>) -> bool {
         let again = |site: &Site<'_>| match self.bound_again(site.pat, Some(&site.ty)) {
-            Some((again, _)) => written(&again),
-            None => written(site.pat),
+            Some((again, _)) => text_key(&written(&again)),
+            None => text_key(&written(site.pat)),
         };
-        one.path == other.path
+        text_key(&one.path) == text_key(&other.path)
             && self.symbols.is_one_type(&one.ty, &other.ty)
             && again(one) == again(other)
     }
@@ -1634,10 +1641,10 @@ impl<'a> Walk<'a> {
     /// type `whole`.
     fn parts_of<'t>(
         &'t self,
-        owner: &'t str,
+        owner: &'t FieldsOf,
         whole: Option<&'t Ty>,
     ) -> (usize, impl Fn(usize) -> Option<Ty> + 't) {
-        let argument = match owner {
+        let argument = match owner.alone() {
             "Some" | "Ok" => Some(0),
             "Err" => Some(1),
             _ => None,
@@ -1650,36 +1657,41 @@ impl<'a> Walk<'a> {
                 ty.by_ref |= whole.by_ref;
                 Some(ty)
             }
-            None => self.symbols.full_field(owner, &at.to_string(), whole),
+            None => {
+                let at = Word::from_source(&at.to_string());
+                self.symbols.full_field(owner, &at, whole)
+            }
         };
         (count, part)
     }
 
     /// The type of the field `member` of a value of `base`.
-    fn field_of(&self, base: &Ty, member: &str) -> Option<Ty> {
+    fn field_of(&self, base: &Ty, member: &Word) -> Option<Ty> {
         let mut ty = if base.is_tuple() {
-            base.args.get(member.parse::<usize>().ok()?)?.clone()
+            base.args.get(member.key().parse::<usize>().ok()?)?.clone()
         } else {
-            self.symbols.field(&base.name, member, Some(base))?
+            let of = FieldsOf::of_struct(&base.name);
+            self.symbols.field(&of, member, Some(base))?
         };
         ty.by_ref |= base.by_ref;
         Some(self.bounded(ty))
     }
 
     /// The struct that a path in a pattern names, or else the result of [`Self::owner_of`].
-    fn shape_named(&self, path: &syn::Path, whole: Option<&Ty>) -> String {
+    fn shape_named(&self, path: &syn::Path, whole: Option<&Ty>) -> FieldsOf {
         self.struct_named(path, whole)
+            .map(|name| FieldsOf::of_struct(&name))
             .unwrap_or_else(|| self.owner_of(path, whole))
     }
 
     /// The struct that a path in a pattern names (`None`: it names no struct, or a variant).
-    fn struct_named(&self, path: &syn::Path, whole: Option<&Ty>) -> Option<String> {
+    fn struct_named(&self, path: &syn::Path, whole: Option<&Ty>) -> Option<Word> {
         let owner = self.owner_of(path, whole);
-        if owner.contains("::") {
+        if owner.variant.is_some() {
             return None;
         }
-        if self.symbols.is_struct(&owner) {
-            return Some(owner);
+        if self.symbols.is_struct(&owner.of) {
+            return Some(owner.of);
         }
         // Through an alias (`use m::Q as R`).
         let named = self.type_named(&self.expand(&names_of(path), Namespace::Type))?;
@@ -1687,16 +1699,15 @@ impl<'a> Walk<'a> {
     }
 
     /// Whether the struct `name` is linear, in a value of `ty`.
-    fn is_linear_struct(&self, name: &str, ty: Option<&Ty>) -> bool {
-        let named = Ty::named(name);
-        let whole = ty.filter(|ty| ty.name == name).unwrap_or(&named);
+    fn is_linear_struct(&self, name: &Word, ty: Option<&Ty>) -> bool {
+        let named = Ty::named(name.written());
+        let whole = ty.filter(|ty| ty.name == *name).unwrap_or(&named);
         self.symbols.is_linear(whole)
     }
 
     /// Whether a struct, or the enum of a variant (`Enum::Variant`), has an `impl Drop`.
-    fn is_of_drop(&self, owner: &str) -> bool {
-        self.symbols
-            .has_drop(owner.split("::").next().unwrap_or(owner))
+    fn is_of_drop(&self, owner: &Word) -> bool {
+        self.symbols.has_drop(owner)
     }
 
     /// Returns how to move the struct pattern at these positions. `None`: it is left unchanged,
@@ -1704,7 +1715,7 @@ impl<'a> Walk<'a> {
     /// literal in it contains a line break (an edit adds no line), a name in it may or may not be
     /// a binding, [`Self::bound_again`] returns `None`, or [`Self::home_of`] returns
     /// [`Home::Stays`].
-    fn part(&self, sites: &[Site<'_>], used: &BTreeSet<String>, expr: &Expr) -> Option<Part> {
+    fn part(&self, sites: &[Site<'_>], used: &BTreeSet<Word>, expr: &Expr) -> Option<Part> {
         let first = sites.first()?;
         let written_start =
             |pat: &Pat| (self.text.code().map).written_start(pat.span().byte_range().start);
@@ -1725,7 +1736,7 @@ impl<'a> Walk<'a> {
         }
         let in_guard = bound
             .iter()
-            .any(|one| used.contains(&one.name.ident.to_string()));
+            .any(|one| used.contains(&Word::of(&one.name.ident)));
         // The guard needs the names before the body, next to the binding of the whole value: Rust
         // allows that only if no binding is by reference and all bound values are `Copy`.
         if in_guard
@@ -1901,8 +1912,7 @@ impl<'a> Walk<'a> {
         if has_unnamed_variant(&variants, &named)? {
             return Some(true);
         }
-        let is_taken =
-            |variant: &String| cases.iter().any(|case| self.covers_variant(case, variant));
+        let is_taken = |variant: &Word| cases.iter().any(|case| self.covers_variant(case, variant));
         named.iter().all(is_taken).then_some(false)
     }
 
@@ -1916,12 +1926,9 @@ impl<'a> Walk<'a> {
     }
 
     /// The variant a path of a pattern names, by its own name alone.
-    fn variant_name(&self, path: &syn::Path, ty: Option<&Ty>) -> String {
+    fn variant_name(&self, path: &syn::Path, ty: Option<&Ty>) -> Word {
         let owner = self.owner_of(path, ty);
-        match owner.split_once("::") {
-            Some((_, variant)) => variant.to_string(),
-            None => owner,
-        }
+        owner.variant.unwrap_or(owner.of)
     }
 
     /// The variants of the enum a path of a pattern names one of, each with whether a value of `ty`
@@ -1931,7 +1938,7 @@ impl<'a> Walk<'a> {
         &self,
         path: &syn::Path,
         ty: Option<&Ty>,
-    ) -> Option<Vec<(String, Option<bool>)>> {
+    ) -> Option<Vec<(Word, Option<bool>)>> {
         if self.struct_named(path, None).is_some() {
             return Some(Vec::new());
         }
@@ -1941,24 +1948,25 @@ impl<'a> Walk<'a> {
             let whole = whole.as_ref().filter(|ty| ty.is_wrapper())?;
             self.symbols.is_inhabited(whole.args.get(at)?)
         };
-        let mut variants = match owner.split_once("::") {
-            Some((of, _)) => {
-                let whole = whole.as_ref().filter(|ty| ty.name == of);
-                let is_inhabited = |variant: &String| {
+        let mut variants = match &owner.variant {
+            Some(_) => {
+                let of = &owner.of;
+                let whole = whole.as_ref().filter(|ty| ty.name == *of);
+                let is_inhabited = |variant: &Word| {
                     let has = self.symbols.variant_is_inhabited(of, variant, whole);
                     (variant.clone(), has)
                 };
                 let all = self.symbols.variants_of(of)?;
                 all.iter().map(is_inhabited).collect::<Vec<_>>()
             }
-            None => match owner.as_str() {
+            None => match owner.of.key() {
                 "Some" => vec![
-                    ("Some".to_string(), argument(0)),
-                    ("None".to_string(), Some(true)),
+                    (Word::from_source("Some"), argument(0)),
+                    (Word::from_source("None"), Some(true)),
                 ],
                 "Ok" | "Err" => vec![
-                    ("Ok".to_string(), argument(0)),
-                    ("Err".to_string(), argument(1)),
+                    (Word::from_source("Ok"), argument(0)),
+                    (Word::from_source("Err"), argument(1)),
                 ],
                 _ => return None,
             },
@@ -1977,7 +1985,7 @@ impl<'a> Walk<'a> {
         if !is_plain(name) {
             return Meaning::Binds;
         }
-        let text = name.ident.to_string();
+        let text = Word::of(&name.ident);
         let value = self.text.scopes.value(std::slice::from_ref(&text));
         // Of the items declared in a body, a pattern can shadow only a function.
         let is_local_value = matches!(
@@ -1991,7 +1999,7 @@ impl<'a> Walk<'a> {
             || self.variant_named(&value.found).is_some();
         if is_value {
             Meaning::Value
-        } else if text.starts_with(char::is_uppercase) {
+        } else if text.key().starts_with(char::is_uppercase) {
             Meaning::Unknown
         } else {
             Meaning::Binds
@@ -2004,7 +2012,7 @@ impl<'a> Walk<'a> {
     }
 
     /// The names `pat` binds; `field` is the one it is the shorthand of.
-    fn bindings<'p>(&self, pat: &'p Pat, field: Option<String>, out: &mut Vec<BoundName<'p>>) {
+    fn bindings<'p>(&self, pat: &'p Pat, field: Option<Word>, out: &mut Vec<BoundName<'p>>) {
         match pat {
             Pat::Ident(name) => {
                 let meaning = self.meaning(name);
@@ -2096,9 +2104,7 @@ impl<'a> Walk<'a> {
                 .iter()
                 .all(|case| self.binds_only_copies(case, ty)),
             Pat::Struct(parts) => {
-                let owner = self
-                    .struct_named(&parts.path, None)
-                    .unwrap_or_else(|| self.owner_of(&parts.path, None));
+                let owner = self.shape_named(&parts.path, None);
                 parts.fields.iter().all(|part| {
                     let member = member_name(&part.member);
                     let of = self.symbols.field_decl(&owner, &member);
@@ -2106,15 +2112,16 @@ impl<'a> Walk<'a> {
                 })
             }
             Pat::TupleStruct(parts) => {
-                let owner = self
-                    .struct_named(&parts.path, None)
-                    .unwrap_or_else(|| self.owner_of(&parts.path, None));
-                match owner.as_str() {
+                let owner = self.shape_named(&parts.path, None);
+                match owner.alone() {
                     "Some" | "Ok" => all(&parts.elems, &|_| type_argument(ty, 0), 1),
                     "Err" => all(&parts.elems, &|_| type_argument(ty, 1), 1),
                     _ => all(
                         &parts.elems,
-                        &|at| self.symbols.field_decl(&owner, &at.to_string()).cloned(),
+                        &|at| {
+                            let at = Word::from_source(&at.to_string());
+                            self.symbols.field_decl(&owner, &at).cloned()
+                        },
                         self.symbols.fields_of(&owner).len(),
                     ),
                 }
@@ -2152,7 +2159,7 @@ impl<'a> Walk<'a> {
                 let inner = inner.span().byte_range().start;
                 (map.written_up_to(name.start, inner)?, String::new())
             }
-            (None, Some(field)) => (map.written_range(&name)?, format!("{field}: _")),
+            (None, Some(field)) => (map.written_range(&name)?, format!("{}: _", field.written())),
             (None, None) => (map.written_range(&name)?, "_".to_string()),
         };
         // An edit neither adds nor removes lines.
@@ -2188,7 +2195,7 @@ impl<'a> Walk<'a> {
             Expr::Unary(inner) if matches!(inner.op, syn::UnOp::Deref(_)) => {
                 let step = match self.type_in_place(&inner.expr) {
                     Some(ty) if ty.name == "Box" && !ty.by_ref => Moves::Taken,
-                    Some(ty) if self.is_concrete_type(&ty) || is_pointer(&ty.name) => {
+                    Some(ty) if self.is_concrete_type(&ty) || is_pointer(ty.name.key()) => {
                         Moves::Refused
                     }
                     _ => Moves::Unknown,
@@ -2200,22 +2207,23 @@ impl<'a> Walk<'a> {
     }
 
     /// The same for the field `field` of a value of `of`.
-    fn can_move_field(&self, of: &Ty, field: &str) -> Moves {
+    fn can_move_field(&self, of: &Ty, field: &Word) -> Moves {
         if of.by_ref {
             return Moves::Refused;
         }
         if of.is_tuple() {
             return Moves::Taken;
         }
-        match of.name.as_str() {
+        match of.name.key() {
             "Box" => match of.args.first() {
                 Some(inner) => self.can_move_field(inner, field),
                 None => Moves::Unknown,
             },
-            name if self.symbols.is_struct(name) => {
+            _ if self.symbols.is_struct(&of.name) => {
+                let name = FieldsOf::of_struct(&of.name);
                 // A struct without the field is a pointer to one that has it.
-                let has_field = self.symbols.fields_of(name).iter().any(|one| one == field);
-                if has_field && !self.symbols.has_drop(name) {
+                let has_field = self.symbols.fields_of(&name).iter().any(|one| one == field);
+                if has_field && !self.symbols.has_drop(&of.name) {
                     Moves::Taken
                 } else {
                     Moves::Refused
@@ -2232,7 +2240,7 @@ impl<'a> Walk<'a> {
         ty.by_ref
             || ty.is_tuple()
             || ty.is_wrapper()
-            || matches!(ty.name.as_str(), "Box" | ARRAY)
+            || matches!(ty.name.key(), "Box" | ARRAY)
             || self.symbols.types.contains(&ty.name)
     }
 
@@ -2313,7 +2321,7 @@ impl<'a> Walk<'a> {
     /// The variable that contains a place, and the steps from the variable to the place. `*` and
     /// parentheses add no step. `None` for an indexed place, which uses the indexed value as a
     /// whole.
-    fn place_path(&self, expr: &Expr) -> Option<(usize, Vec<String>)> {
+    fn place_path(&self, expr: &Expr) -> Option<(usize, Vec<Word>)> {
         match expr {
             Expr::Path(path) => {
                 let var = self.var_at(path.path.get_ident()?)?;
@@ -2352,7 +2360,7 @@ impl<'a> Walk<'a> {
     fn record_use_of_var(
         &mut self,
         var: usize,
-        place: &[String],
+        place: &[Word],
         how: &Use<'_>,
         at: Span,
         when: usize,
@@ -2379,7 +2387,8 @@ impl<'a> Walk<'a> {
             };
             let message = format!(
                 "linear value `{}` in function `{}` is used again{round}, but the pattern on line {destructured_on} destructured it",
-                self.state.vars[var].name.text, self.func.name
+                self.state.vars[var].name.text.written(),
+                self.func.name.written()
             );
             self.report(RsfxCode::E0206, message, self.line(at));
         }
@@ -2403,10 +2412,10 @@ impl<'a> Walk<'a> {
         let Some(text) = text_of(format) else {
             return;
         };
-        let given: Vec<String> = args
+        let given: Vec<Word> = args
             .iter()
             .filter_map(|arg| match arg {
-                Expr::Assign(named) => root_name(&named.left).map(ToString::to_string),
+                Expr::Assign(named) => root_name(&named.left).map(Word::of),
                 _ => None,
             })
             .collect();
@@ -2538,13 +2547,14 @@ impl<'a> Walk<'a> {
     fn drop_is_unobservable(&self, site: &Site<'_>) -> bool {
         let mut bound = Vec::new();
         self.bindings(site.pat, None, &mut bound);
-        let is_copied = |field: &String| {
-            let ty = self.symbols.field_decl(&site.of, field);
+        let of = FieldsOf::of_struct(&site.of);
+        let is_copied = |field: &Word| {
+            let ty = self.symbols.field_decl(&of, field);
             ty.is_some_and(|ty| copies(ty) == Copies::Yes)
         };
         bound.iter().all(|one| one.name.by_ref.is_none())
             && !self.symbols.has_drop(&site.of)
-            && self.symbols.fields_of(&site.of).iter().all(is_copied)
+            && self.symbols.fields_of(&of).iter().all(is_copied)
     }
 
     /// Writes the edits that make each part bind its value by move.
@@ -2720,7 +2730,7 @@ impl<'a> Walk<'a> {
 
     /// The items of the modules, or of another crate, that a path may resolve to: none if it
     /// resolves to an item declared in the body.
-    fn expand(&self, names: &[String], namespace: Namespace) -> Vec<Found> {
+    fn expand(&self, names: &[Word], namespace: Namespace) -> Vec<Found> {
         self.text.scopes.resolve(names, namespace).parts().0
     }
 
@@ -2754,7 +2764,7 @@ impl<'a> Walk<'a> {
                 _ => name,
             })
             .find(|name| self.symbols.types.contains(*name))
-            .map(Ty::named)
+            .map(|name| Ty::named(name.written()))
     }
 
     // ---- linear values ----
@@ -2806,7 +2816,7 @@ impl<'a> Walk<'a> {
                 RsfxCode::E0201,
                 format!(
                     "linear value of type `{ty}` in function `{}` is discarded without being consumed",
-                    self.func.name
+                    self.func.name.written()
                 ),
                 line,
             );
@@ -2836,12 +2846,13 @@ impl<'a> Walk<'a> {
         let message = if var.name.text == REST {
             format!(
                 "function `{}` may exit a `for` over linear values (`{ty}`) before it consumes all of them; the rest is dropped",
-                self.func.name
+                self.func.name.written()
             )
         } else {
             format!(
                 "linear value `{}: {ty}` in function `{}` {how}",
-                var.name.text, self.func.name
+                var.name.text.written(),
+                self.func.name.written()
             )
         };
         self.report(RsfxCode::E0201, message, var.line);
@@ -2923,7 +2934,7 @@ impl<'a> Walk<'a> {
         if self.unrestricted && !needs_param {
             return;
         }
-        let func = &self.func.name;
+        let func = self.func.name.written();
         if self.in_async && effect.has_name_of(&Effect::Blocking) {
             let shown = self.shown(effect);
             self.report(
@@ -3050,9 +3061,9 @@ impl<'a> Walk<'a> {
 
     /// The effect that a name refers to: a type parameter of the function, or an effect of the
     /// program.
-    fn effect_named(&self, name: &str) -> Option<&Effect> {
+    fn effect_named(&self, name: &Word) -> Option<&Effect> {
         let mut open = self.open.keys();
-        open.find(|effect| effect.to_string() == name)
+        open.find(|effect| Word::from_source(&effect.to_string()) == *name)
             .or_else(|| self.symbols.effects.get(name))
     }
 
@@ -3070,7 +3081,7 @@ impl<'a> Walk<'a> {
             let bounds = sig.open.get(&spec.effect);
             let mut spec = spec.clone();
             if let Some(bounds) = bounds {
-                spec.effect = self.effect_for(&spec.effect, bounds, &sig.name)?;
+                spec.effect = self.effect_for(&spec.effect, bounds, sig.name.written())?;
             }
             let is_given = bounds.is_some() || sig.given.contains(&spec.effect);
             if is_given && self.symbols.is_capability(&spec.effect, &self.open) {
@@ -3117,7 +3128,7 @@ impl<'a> Walk<'a> {
                 let [param, one, other] = [param, *one, *other].map(|effect| self.shown(effect));
                 Err(format!(
                     "function `{}` calls `{callee}`, whose type parameter `{param}` is ambiguous here: both `{one}` and `{other}` satisfy its bounds",
-                    self.func.name
+                    self.func.name.written()
                 ))
             }
         }
@@ -3155,13 +3166,19 @@ impl<'a> Walk<'a> {
         let is_mut = loan.mutability.is_some();
         let borrow = if is_mut { "&mut " } else { "&" };
         let line = self.line(loan.span());
-        self.require(&effect, is_mut, LOAN, &format!("{borrow}{name}"), line);
+        self.require(
+            &effect,
+            is_mut,
+            LOAN,
+            &format!("{borrow}{}", name.written()),
+            line,
+        );
         // The borrower may use it any number of times.
         self.use_effect(&effect, Count { min: 0, max: None });
         let at = loan.and_token.span().byte_range().start..path.span().byte_range().end;
         let text = format!("{borrow}*{}", self.capability(&effect));
         self.edit(Spot::tokens(at), text, &effect, None);
-        Some(Ty::named(&name).referenced())
+        Some(Ty::named(name.written()).referenced())
     }
 
     /// `*Struct`: a copy of the value that is the capability for an `#[effect] struct`.
@@ -3177,17 +3194,17 @@ impl<'a> Walk<'a> {
             &effect,
             false,
             LOAN,
-            &format!("*{name}"),
+            &format!("*{}", name.written()),
             self.line(unary.span()),
         );
         self.use_effect(&effect, Count { min: 0, max: None });
         let text = format!("*{}", self.capability(&effect));
         self.edit(Spot::tokens(unary.span().byte_range()), text, &effect, None);
-        Some(Ty::named(&name))
+        Some(Ty::named(name.written()))
     }
 
     /// The effect that a path in value position names.
-    fn capability_named(&self, path: &syn::ExprPath) -> Option<(String, Effect)> {
+    fn capability_named(&self, path: &syn::ExprPath) -> Option<(Word, Effect)> {
         let names = names_of_expr(path);
         let is_variable = |name: &Ident| self.root(name).is_some();
         if names.len() == 1
@@ -3239,8 +3256,9 @@ impl<'a> Walk<'a> {
             self.report_state_error(
                 effect,
                 format!(
-                    "calls `{callee}` requiring `{shown}` state `{}`, but current state is `{current}`",
-                    step.from
+                    "calls `{callee}` requiring `{shown}` state `{}`, but current state is `{}`",
+                    step.from.written(),
+                    current.written()
                 ),
                 line,
             );
@@ -3255,7 +3273,7 @@ impl<'a> Walk<'a> {
         if self.reported_state_errors.insert(effect.clone()) {
             self.report(
                 RsfxCode::E0302,
-                format!("function `{}` {message}", self.func.name),
+                format!("function `{}` {message}", self.func.name.written()),
                 line,
             );
         }
@@ -3364,7 +3382,7 @@ impl<'a> Walk<'a> {
                     RsfxCode::E0110,
                     format!(
                         "function `{}` makes a call that takes both `{other}` and `{effect}`, but here the same `{held}` provides both, and one of them is `mut`; let the callee take one effect that covers both",
-                        self.func.name
+                        self.func.name.written()
                     ),
                     line,
                 );
@@ -3441,7 +3459,7 @@ impl<'a> Walk<'a> {
             RsfxCode::E0105,
             format!(
                 "function `{}` calls `{callee}`, which is ambiguous: functions of that name have different effects; name its module, or give the receiver a type",
-                self.func.name
+                self.func.name.written()
             ),
             line,
         );
@@ -3504,7 +3522,9 @@ impl<'a> Walk<'a> {
                 Some(other) => {
                     let shown = self.shown(&effect);
                     let message = format!(
-                        "has divergent `{shown}` states across branches (`{state}` vs `{other}`)"
+                        "has divergent `{shown}` states across branches (`{}` vs `{}`)",
+                        state.written(),
+                        other.written()
                     );
                     self.report_state_error(&effect, message, line);
                 }
@@ -3748,7 +3768,7 @@ impl<'a> Walk<'a> {
         for input in &sig.inputs {
             match input {
                 syn::FnArg::Receiver(this) => {
-                    let name = self.name_in(this.self_token.span, "self".to_string());
+                    let name = self.name_in(this.self_token.span, Word::from_source("self"));
                     all.push((name, written(&this.ty)));
                 }
                 syn::FnArg::Typed(param) => match &*param.pat {
@@ -3845,7 +3865,7 @@ impl<'a> Walk<'a> {
     }
 
     fn is_unit_struct(&self, name: &syn::PatIdent) -> bool {
-        let names = [name.ident.to_string()];
+        let names = [Word::of(&name.ident)];
         is_plain(name)
             && self
                 .symbols
@@ -3860,10 +3880,10 @@ impl<'a> Walk<'a> {
         let ty = self.or_linear(ty.cloned(), read);
         let ty = ty.as_ref();
         match pat {
-            Pat::Ident(ident) if ident.ident == "None" => self.take(place),
+            Pat::Ident(ident) if Word::of(&ident.ident) == "None" => self.take(place),
             Pat::Ident(ident)
                 if ty.is_some_and(|ty| {
-                    self.symbols.has_variant(&ty.name, &ident.ident.to_string())
+                    self.symbols.has_variant(&ty.name, &Word::of(&ident.ident))
                 }) =>
             {
                 self.take(place);
@@ -3876,7 +3896,7 @@ impl<'a> Walk<'a> {
                 let ty = ty.cloned();
                 // The parameters are not in the text.
                 let name = match line {
-                    Line::Head => LocalName::plain(&ident.ident.to_string()),
+                    Line::Head => LocalName::plain(Word::of(&ident.ident).written()),
                     Line::Of { .. } => self.name(&ident.ident),
                 };
                 if ident.by_ref.is_some() {
@@ -3904,8 +3924,8 @@ impl<'a> Walk<'a> {
             }
             Pat::Wild(_) => self.discard_temporary(ty, place, line),
             Pat::TupleStruct(parts) => {
-                let name = parts.path.segments.last().map(|s| s.ident.to_string());
-                if matches!(name.as_deref(), Some("Ok" | "Some"))
+                let name = parts.path.segments.last().map(|s| Word::of(&s.ident));
+                if matches!(name.as_ref().map(Word::key), Some("Ok" | "Some"))
                     && let Some(payload) = ty.and_then(Ty::payload)
                     && let Some(inner) = parts.elems.first()
                 {
@@ -3928,8 +3948,8 @@ impl<'a> Walk<'a> {
                         Some(rest) if idx > rest => (fields.len() + idx).saturating_sub(count),
                         _ => idx,
                     };
-                    named.insert(at.to_string());
-                    self.bind_field(part, &owner, &at.to_string(), ty, line);
+                    named.insert(Word::from_source(&at.to_string()));
+                    self.bind_field(part, &owner, &Word::from_source(&at.to_string()), ty, line);
                 }
                 self.drop_unnamed_fields(&owner, &named, ty, line);
             }
@@ -3992,7 +4012,14 @@ impl<'a> Walk<'a> {
         }
     }
 
-    fn bind_field(&mut self, pat: &Pat, owner: &str, field: &str, whole: Option<&Ty>, line: Line) {
+    fn bind_field(
+        &mut self,
+        pat: &Pat,
+        owner: &FieldsOf,
+        field: &Word,
+        whole: Option<&Ty>,
+        line: Line,
+    ) {
         let ty = self.symbols.field(owner, field, whole);
         self.bind_pat_at(
             pat,
@@ -4005,8 +4032,8 @@ impl<'a> Walk<'a> {
     /// The fields that a pattern leaves to `..`: a linear value among them is dropped.
     fn drop_unnamed_fields(
         &mut self,
-        owner: &str,
-        named: &BTreeSet<String>,
+        owner: &FieldsOf,
+        named: &BTreeSet<Word>,
         whole: Option<&Ty>,
         line: Line,
     ) {
@@ -4022,29 +4049,26 @@ impl<'a> Walk<'a> {
 
     /// The struct that a path names, or the variant (`Enum::Variant`), where a value of `whole` is
     /// destructured or constructed.
-    fn owner_of(&self, path: &syn::Path, whole: Option<&Ty>) -> String {
+    fn owner_of(&self, path: &syn::Path, whole: Option<&Ty>) -> FieldsOf {
         let names = names_of(path);
         let last = names.last().cloned().unwrap_or_default();
         if let Some(whole) = whole.filter(|whole| self.symbols.has_variant(&whole.name, &last)) {
-            return format!("{}::{last}", whole.name);
+            return FieldsOf::of_variant(&whole.name, &last);
         }
         if let Some(variant) = self.variant_named(&self.expand(&names, Namespace::Value)) {
             return variant;
         }
         match self.owner {
-            Some(owner) if last == "Self" => owner.to_string(),
-            _ => last,
+            Some(owner) if last == "Self" => FieldsOf::of_struct(owner),
+            _ => FieldsOf::of_struct(&last),
         }
     }
 
-    /// The variant a path names (`Enum::Variant`).
-    fn variant_named(&self, found: &[Found]) -> Option<String> {
+    fn variant_named(&self, found: &[Found]) -> Option<FieldsOf> {
         let variant = self.symbols.variant_among(found, self.owner);
-        variant.map(|variant| variant.to_string())
+        variant.map(|variant| FieldsOf::of_variant(&variant.of, &variant.name))
     }
 
-    /// Whether `pat` is irrefutable for its type, including a pattern that destructures a struct,
-    /// which [`is_irrefutable`] does not recognize.
     fn cannot_fail(&self, pat: &Pat) -> bool {
         let is_struct = |path: &syn::Path| self.struct_named(path, None).is_some();
         match pat {
@@ -4067,11 +4091,11 @@ impl<'a> Walk<'a> {
     }
 
     /// Whether `pat` matches every value of this variant.
-    fn covers_variant(&self, pat: &Pat, variant: &str) -> bool {
+    fn covers_variant(&self, pat: &Pat, variant: &Word) -> bool {
         let is_named = |path: &syn::Path| {
             path.segments
                 .last()
-                .is_some_and(|last| last.ident == variant)
+                .is_some_and(|last| Word::of(&last.ident) == *variant)
         };
         match pat {
             Pat::TupleStruct(parts) => {
@@ -4098,7 +4122,8 @@ impl<'a> Walk<'a> {
                     .path
                     .segments
                     .last()
-                    .is_some_and(|last| last.ident == "Ok" || last.ident == "Some")
+                    .map(|last| Word::of(&last.ident))
+                    .is_some_and(|last| last == "Ok" || last == "Some")
                     && parts.elems.iter().all(|part| self.cannot_fail(part))
             }
             Pat::Paren(inner) => self.matches_every_payload(&inner.pat),
@@ -4228,7 +4253,7 @@ impl<'a> Walk<'a> {
     fn emptiness_test(&self, expr: &Expr) -> Option<(usize, bool)> {
         match expr {
             Expr::Paren(inner) => self.emptiness_test(&inner.expr),
-            Expr::MethodCall(call) if call.method == "is_empty" => {
+            Expr::MethodCall(call) if Word::of(&call.method) == "is_empty" => {
                 self.container_var(&call.receiver).map(|idx| (idx, true))
             }
             Expr::Binary(both) => {
@@ -4243,7 +4268,7 @@ impl<'a> Walk<'a> {
                 let is_zero =
                     matches!(&right.lit, syn::Lit::Int(int) if int.base10_digits() == "0");
                 let idx = self.container_var(&call.receiver)?;
-                (is_zero && call.method == "len").then_some((idx, is_empty))
+                (is_zero && Word::of(&call.method) == "len").then_some((idx, is_empty))
             }
             _ => None,
         }
@@ -4254,7 +4279,7 @@ impl<'a> Walk<'a> {
         let Expr::Path(path) = expr else { return None };
         let idx = self.var_at(path.path.get_ident()?)?;
         let ty = self.state.vars[idx].ty.as_ref()?;
-        (is_container(&ty.name) && self.symbols.is_linear(ty)).then_some(idx)
+        (is_container(ty.name.key()) && self.symbols.is_linear(ty)).then_some(idx)
     }
 
     /// If `pat` matches every `Some` and it did not match, the container that `expr` (`v.pop()`)
@@ -4271,12 +4296,12 @@ impl<'a> Walk<'a> {
         let Some(idx) = self.container_var(&call.receiver) else {
             return;
         };
-        let name = call.method.to_string();
+        let name = Word::of(&call.method);
         let ty = self.state.vars[idx].ty.as_ref();
-        let signals_empty = match ty.is_some_and(|ty| is_iterator(&ty.name)) {
-            true => matches!(name.as_str(), "next" | "next_back" | "peek"),
+        let signals_empty = match ty.is_some_and(|ty| is_iterator(ty.name.key())) {
+            true => matches!(name.key(), "next" | "next_back" | "peek"),
             false => matches!(
-                name.as_str(),
+                name.key(),
                 "pop"
                     | "pop_front"
                     | "pop_back"
@@ -4418,8 +4443,8 @@ impl<'a> Walk<'a> {
             } else {
                 self.bind_pat(&arm.pat, scrutinee.as_ref(), place);
             }
-            let is_none = matches!(&arm.pat, Pat::Ident(name) if name.ident == "None")
-                || matches!(&arm.pat, Pat::Path(name) if name.path.is_ident("None"));
+            let is_none = matches!(&arm.pat, Pat::Ident(name) if Word::of(&name.ident) == "None")
+                || matches!(&arm.pat, Pat::Path(name) if is_name(&name.path, "None"));
             let some_taken = taken
                 .iter()
                 .any(|pat| !is_irrefutable(pat) && self.matches_every_payload(pat));
@@ -4727,8 +4752,8 @@ impl<'a> Walk<'a> {
 
     fn struct_literal(&mut self, literal: &syn::ExprStruct) -> Option<Ty> {
         let owner = self.owner_of(&literal.path, None);
-        let ty = if owner.contains("::") {
-            Some(Ty::named(&owner))
+        let ty = if owner.variant.is_some() {
+            Some(Ty::named(owner.of.written()))
         } else {
             self.type_named(&self.expand(&names_of(&literal.path), Namespace::Type))
         };
@@ -4745,7 +4770,7 @@ impl<'a> Walk<'a> {
         }
         if let Some(rest) = &literal.rest {
             // The explicitly written fields are not moved from it.
-            let written: Vec<String> = literal
+            let written: Vec<Word> = literal
                 .fields
                 .iter()
                 .map(|field| member_name(&field.member))
@@ -4773,7 +4798,7 @@ impl<'a> Walk<'a> {
                 .filter(|var| var.holds != Holds::Nothing)
                 .map(|var| {
                     let ty = var.ty.as_ref().map(Ty::to_string).unwrap_or_default();
-                    (var.name.text.clone(), ty)
+                    (var.name.text.written().to_string(), ty)
                 })
                 .collect();
             for (name, ty) in held {
@@ -4781,7 +4806,7 @@ impl<'a> Walk<'a> {
                     RsfxCode::E0203,
                     format!(
                         "linear value `{name}: {ty}` in function `{}` is held across an `.await` point",
-                        self.func.name
+                        self.func.name.written()
                     ),
                     await_line,
                 );
@@ -4818,7 +4843,7 @@ impl<'a> Walk<'a> {
         }
         let value = self.text.scopes.value(&names);
         let line = self.line(path.span());
-        let callee = names.join("::");
+        let callee = joined(&names);
         if value.is_state() {
             self.use_static(&callee, line);
             return (None, Place::Temp);
@@ -4912,7 +4937,7 @@ impl<'a> Walk<'a> {
             all.map(|(idx, part)| (part, type_of(field_at(idx, rest, count, fields))))
                 .collect::<Vec<_>>()
         };
-        let field = |owner: &str, field: &str| {
+        let field = |owner: &FieldsOf, field: &Word| {
             let ty = self.symbols.field(owner, field, Some(whole?));
             ty.filter(Ty::is_known)
         };
@@ -4920,7 +4945,7 @@ impl<'a> Walk<'a> {
             Expr::Tuple(tuple) => {
                 let whole = whole.filter(|ty| ty.is_tuple());
                 let part = |at: usize| {
-                    let ty = self.field_of(whole?, &at.to_string());
+                    let ty = self.field_of(whole?, &Word::from_source(&at.to_string()));
                     ty.filter(Ty::is_known)
                 };
                 let count = whole.map_or(0, |ty| ty.args.len());
@@ -4942,7 +4967,7 @@ impl<'a> Walk<'a> {
                     return None;
                 };
                 let owner = self.shape_named(&path.path, whole);
-                let part = |at: usize| field(&owner, &at.to_string());
+                let part = |at: usize| field(&owner, &Word::from_source(&at.to_string()));
                 let count = self.symbols.fields_of(&owner).len();
                 Some(row(&call.args, &part, count))
             }
@@ -5005,8 +5030,8 @@ impl<'a> Walk<'a> {
             return None;
         };
         let names = names_of_expr(path);
-        let callee = names.join("::");
-        let last = names.last().map(String::as_str).unwrap_or_default();
+        let callee = joined(&names);
+        let last = names.last().map_or("", Word::key);
 
         if let Some(name) = path.path.get_ident()
             && self.root(name).is_some()
@@ -5042,7 +5067,9 @@ impl<'a> Walk<'a> {
             if !symbols.is_port_struct(effect) {
                 return true;
             }
-            on_struct = symbols.struct_op(effect, last);
+            on_struct = names
+                .last()
+                .and_then(|last| symbols.struct_op(effect, last));
             on_struct.is_some()
         });
         if let Some(effect) = effect {
@@ -5086,15 +5113,14 @@ impl<'a> Walk<'a> {
     ) -> Option<Ty> {
         let line = self.line(call.func.span());
         let args = ArgsEnd::of(&call.args);
-        let last = path.path.segments.last()?.ident.to_string();
-        let last = last.as_str();
+        let last = Word::of(&path.path.segments.last()?.ident);
         let mut traits = std::iter::once(effect).chain(self.open.get(effect).into_iter().flatten());
-        let op = traits.find_map(|effect| self.symbols.op(effect, last));
+        let op = traits.find_map(|effect| self.symbols.op(effect, &last));
         let op = on_struct.or_else(|| op.cloned());
         let sig = op.as_ref().map(|op| FnSig {
             module: String::new(),
             owner: None,
-            name: last.to_string(),
+            name: last.clone(),
             receiver: Receiver::Ref,
             effects: op.given.clone(),
             ret: None,
@@ -5137,12 +5163,12 @@ impl<'a> Walk<'a> {
     fn unknown_call(
         &mut self,
         call: &syn::ExprCall,
-        names: &[String],
+        names: &[Word],
         found: &[Found],
     ) -> Option<Ty> {
         let line = self.line(call.func.span());
-        let callee = names.join("::");
-        let last = names.last().map(String::as_str).unwrap_or_default();
+        let callee = joined(names);
+        let last = names.last().map_or("", Word::key);
         let given = self.args(&call.args, None);
         let is_io_fn = if let Some(method) = found.iter().find_map(|found| io_function(&found.path))
         {
@@ -5158,8 +5184,8 @@ impl<'a> Walk<'a> {
         let is_io_wrapper_ctor = matches!(
             names,
             [.., ty, ctor]
-                if matches!(ty.as_str(), "BufReader" | "BufWriter" | "LineWriter")
-                    && matches!(ctor.as_str(), "new" | "with_capacity")
+                if matches!(ty.key(), "BufReader" | "BufWriter" | "LineWriter")
+                    && matches!(ctor.key(), "new" | "with_capacity")
         );
         if let [.., of, name] = names
             && of == "mem"
@@ -5187,8 +5213,8 @@ impl<'a> Walk<'a> {
         let given = given
             .into_iter()
             .enumerate()
-            .map(|(idx, ty)| (idx.to_string(), ty));
-        let given: Vec<(String, Option<Ty>)> = given.collect();
+            .map(|(idx, ty)| (Word::from_source(&idx.to_string()), ty));
+        let given: Vec<(Word, Option<Ty>)> = given.collect();
         if let Some(variant) = variant {
             return Some(self.symbols.constructed_type(&variant, &given));
         }
@@ -5245,10 +5271,10 @@ impl<'a> Walk<'a> {
 
     fn method_call(&mut self, call: &syn::ExprMethodCall) -> Option<Ty> {
         let line = self.line(call.method.span());
-        let name = call.method.to_string();
+        let name = Word::of(&call.method);
         let (ty, place) = self.place(&call.receiver);
         if let Some(wrapped) = ty.as_ref().filter(|ty| ty.is_wrapper()) {
-            return self.wrapper_call(call, &name, wrapped, place, line);
+            return self.wrapper_call(call, name.key(), wrapped, place, line);
         }
         let symbols = self.symbols;
         let on = match &ty {
@@ -5262,12 +5288,12 @@ impl<'a> Walk<'a> {
         };
         let container = on
             .as_ref()
-            .filter(|on| is_container(&on.name) && !symbols.types.contains(&on.name));
+            .filter(|on| is_container(on.name.key()) && !symbols.types.contains(&on.name));
         if let Some(on) = container
-            && (symbols.is_linear(&on.clone().owned()) || is_inserting(&name))
+            && (symbols.is_linear(&on.clone().owned()) || is_inserting(name.key()))
             && matches!(symbols.method(Some(on), &name), Callee::Unknown)
         {
-            return self.container_call(call, &name, on, place, line);
+            return self.container_call(call, name.key(), on, place, line);
         }
         let local = on.as_ref().map(Ty::pointee).filter(|on| on.is_local());
         let of_body = local.map(|on| self.declared().members.callee(symbols, on, &name));
@@ -5292,7 +5318,7 @@ impl<'a> Walk<'a> {
                 let sig = &*sig;
                 self.args(&call.args, Some(sig));
                 let args = ArgsEnd::of(&call.args);
-                self.call_known(sig, &name, line, call.paren_token, args);
+                self.call_known(sig, name.written(), line, call.paren_token, args);
                 if sig.receiver == Receiver::Ref {
                     self.discard_temporary(ty.as_ref(), place, line);
                 }
@@ -5300,24 +5326,24 @@ impl<'a> Walk<'a> {
             }
             Callee::Ambiguous => {
                 self.args(&call.args, None);
-                self.ambiguous(&name, line);
+                self.ambiguous(name.written(), line);
                 None
             }
             Callee::Std(effect) => {
                 self.args(&call.args, None);
-                self.call_std(&effect, &name, line);
+                self.call_std(&effect, name.written(), line);
                 None
             }
             Callee::Unknown => {
                 let given = self.args(&call.args, None);
                 let is_known_std_receiver = on
                     .as_ref()
-                    .is_some_and(|on| types::is_std(&on.pointee().name));
+                    .is_some_and(|on| types::is_std(on.pointee().name.key()));
                 if !is_known_std_receiver {
-                    self.check_external_io_args(&call.args, &given, &name, line);
+                    self.check_external_io_args(&call.args, &given, name.written(), line);
                 }
                 self.discard_temporary(ty.as_ref(), place, line);
-                matches!(name.as_str(), "clone" | "to_owned")
+                matches!(name.key(), "clone" | "to_owned")
                     .then(|| ty.map(Ty::owned))
                     .flatten()
             }
@@ -5342,12 +5368,12 @@ impl<'a> Walk<'a> {
     /// methods.
     fn determines_methods(&self, ty: &Ty) -> bool {
         let ty = ty.pointee();
-        let is_own = |name: &String| {
+        let is_own = |name: &Word| {
             self.symbols.types.contains(name) || self.symbols.effects.contains_key(name)
         };
         std::iter::once(&ty.name).chain(&ty.also).any(is_own)
             || ty.is_local()
-            || types::is_std(&ty.name)
+            || types::is_std(ty.name.key())
             || ty.is_tuple()
             || outside(ty).is_some()
     }
@@ -5375,10 +5401,10 @@ impl<'a> Walk<'a> {
     ) -> Option<Ty> {
         let given = self.args(&call.args, None);
         let by_ref = on.by_ref;
-        let is_iterator = is_iterator(&on.name);
+        let is_iterator = is_iterator(on.name.key());
         // `into_iter().map(drop)`
         let drops = call.args.iter().any(|arg| {
-            matches!(arg, Expr::Path(path) if path.path.segments.last().is_some_and(|last| last.ident == "drop"))
+            matches!(arg, Expr::Path(path) if path.path.segments.last().is_some_and(|last| Word::of(&last.ident) == "drop"))
         });
         if is_inserting(name) && !is_iterator {
             if name == "append"
@@ -5445,7 +5471,7 @@ impl<'a> Walk<'a> {
                 RsfxCode::E0201,
                 format!(
                     "function `{}` may drop linear values of `{}` with `{name}`",
-                    self.func.name,
+                    self.func.name.written(),
                     on.clone().owned()
                 ),
                 line,
@@ -5549,7 +5575,7 @@ impl<'a> Walk<'a> {
             "map_err" | "or_else" | "or" | "inspect" | "take" | "filter" => Some(wrapped.clone()),
             "ok" => again("Option", payload),
             "ok_or" | "ok_or_else" => again("Result", payload),
-            "map" => again(&wrapped.name, given),
+            "map" => again(wrapped.name.written(), given),
             "and_then" | "map_or" | "map_or_else" => given,
             "as_ref" | "as_mut" => Some(wrapped.clone().referenced()),
             "clone" | "cloned" | "copied" => Some(Ty {
@@ -5565,7 +5591,8 @@ impl<'a> Walk<'a> {
         if code.takes_no_code(mac) {
             return None;
         }
-        let name = names_of(&mac.path).pop().unwrap_or_default();
+        let path = names_of(&mac.path);
+        let name = path.last().cloned().unwrap_or_default();
         let line = self.line(mac.path.span());
         if let Some(text) = self.text_of_call(mac) {
             return self.code_of_call(mac, text, Wanted::Nothing).0;
@@ -5584,12 +5611,12 @@ impl<'a> Walk<'a> {
                 RsfxCode::E0107,
                 format!(
                     "function `{}` includes Rust with `include!`, which rsfx cannot analyze; make it a `mod`",
-                    self.func.name
+                    self.func.name.written()
                 ),
                 line,
             );
-        } else if is_console_macro(&name) {
-            self.require(&Effect::Console, false, "macro", &name, line);
+        } else if self.text.scopes.is_console(&path) {
+            self.require(&Effect::Console, false, "macro", name.written(), line);
             self.use_effect(
                 &Effect::Console,
                 Count {
@@ -5614,7 +5641,7 @@ impl<'a> Walk<'a> {
     fn staying_call(
         &mut self,
         mac: &syn::Macro,
-        name: &str,
+        name: &Word,
         staying: Staying<'_>,
         line: Line,
     ) -> Option<Ty> {
@@ -5640,7 +5667,9 @@ impl<'a> Walk<'a> {
             self.exit_of_macro(mac);
         }
         let macros = (self.symbols).macros_of_call(self.text.code(), mac, self.module);
-        if rules_may_leave(&macros) || (macro_args(name, mac).is_none() && args_may_leave(mac)) {
+        if rules_may_leave(&macros)
+            || (macro_args(name.key(), mac).is_none() && args_may_leave(mac))
+        {
             self.doubt();
         }
         value
@@ -5820,11 +5849,11 @@ impl<'a> Walk<'a> {
 
     /// A call whose code is known, but not walked. What it does is not known beyond what its names
     /// need, and nothing is reported that depends on it.
-    fn unwalked_call(&mut self, mac: &syn::Macro, name: &str, may_leave: bool, line: Line) {
+    fn unwalked_call(&mut self, mac: &syn::Macro, name: &Word, may_leave: bool, line: Line) {
         let symbols = self.symbols;
         let (call, number) = self.code_behind(mac);
         let mut needs = NeedsInCode::default();
-        let is_written = macro_args(name, mac).is_some();
+        let is_written = macro_args(name.key(), mac).is_some();
         self.read_names(|here| {
             let texts = call.code.texts_behind(number);
             here.read_texts(texts, &mut |name, context, location| {
@@ -5853,7 +5882,7 @@ impl<'a> Walk<'a> {
 
     /// Walks the arguments of a call as they are written, only for the effects that they use, with their
     /// states, and the capabilities that they pass: their place in the control flow is not known.
-    fn needs_of_args(&mut self, mac: &syn::Macro, name: &str, line: Line) {
+    fn needs_of_args(&mut self, mac: &syn::Macro, name: &Word, line: Line) {
         let before = self.state.clone();
         let (known, exits) = (self.diagnostics.len(), self.exits.len());
         let loops = std::mem::take(&mut self.loops);
@@ -5927,12 +5956,12 @@ impl<'a> Walk<'a> {
     }
 
     /// Walks the arguments of a macro call as they are written.
-    fn macro_args(&mut self, mac: &syn::Macro, name: &str, line: Line) -> Option<Ty> {
-        let Some(args) = macro_args(name, mac) else {
+    fn macro_args(&mut self, mac: &syn::Macro, name: &Word, line: Line) -> Option<Ty> {
+        let Some(args) = macro_args(name.key(), mac) else {
             self.opaque_macro(name, mac, line);
             return None;
         };
-        let read_only = read_only_macro(name);
+        let read_only = read_only_macro(name.key());
         let only_reads = read_only.is_some();
         let mut value = None;
         if only_reads {
@@ -5951,7 +5980,7 @@ impl<'a> Walk<'a> {
                         .value(std::slice::from_ref(&name.text))
                         .is_state()
                     {
-                        self.use_static(&name.text, line);
+                        self.use_static(name.text.written(), line);
                     }
                 }
             }
@@ -5982,14 +6011,20 @@ impl<'a> Walk<'a> {
                     }
                     _ => self.borrow_value(arg),
                 };
-                if at == 0 && matches!(name, "write" | "writeln") {
-                    self.use_io_method(arg, ty.as_ref(), "write_fmt", &format!("{name}!"), line);
+                if at == 0 && matches!(name.key(), "write" | "writeln") {
+                    self.use_io_method(
+                        arg,
+                        ty.as_ref(),
+                        "write_fmt",
+                        &format!("{}!", name.written()),
+                        line,
+                    );
                 }
             } else {
                 value = self.value(arg, false);
             }
         }
-        if matches!(name, "assert" | "ensure")
+        if matches!(name.key(), "assert" | "ensure")
             && let Some((idx, true)) = args.first().and_then(|arg| self.emptiness_test(arg))
         {
             self.take(Place::Var(idx));
@@ -6019,7 +6054,7 @@ impl<'a> Walk<'a> {
 
     /// A macro whose arguments are not Rust expressions: they must contain nothing that the checks
     /// track.
-    fn opaque_macro(&mut self, name: &str, mac: &syn::Macro, line: Line) {
+    fn opaque_macro(&mut self, name: &Word, mac: &syn::Macro, line: Line) {
         let symbols = self.symbols;
         let mut needs = NeedsInCode::default();
         self.read_names(|here| {
@@ -6033,23 +6068,24 @@ impl<'a> Walk<'a> {
             let var = self.var_at(name);
             var.is_some_and(|var| self.state.vars[var].holds != Holds::Nothing)
         });
-        let linear = linear.map(ToString::to_string);
+        let linear = linear.map(|name| Word::of(name).written().to_string());
         self.require_needs(name, &needs.rest(), linear, line);
     }
 
     /// Requires what the code of a macro needs at this point. `linear` is a linear value in arguments
     /// that cannot be parsed.
-    fn require_needs(&mut self, name: &str, needs: &Needs, linear: Option<String>, line: Line) {
+    fn require_needs(&mut self, name: &Word, needs: &Needs, linear: Option<String>, line: Line) {
         for effect in &needs.effects {
-            self.require(effect, false, "macro", name, line);
+            self.require(effect, false, "macro", name.written(), line);
             self.use_effect(effect, Count { min: 0, max: None });
         }
         if let Some(followed) = needs.capability.clone().or(linear) {
             self.report(
                 RsfxCode::E0107,
                 format!(
-                    "function `{}` uses `{followed}` inside `{name}!`, which rsfx cannot analyze; bind the value with `let` first",
-                    self.func.name
+                    "function `{}` uses `{followed}` inside `{}!`, which rsfx cannot analyze; bind the value with `let` first",
+                    self.func.name.written(),
+                    name.written()
                 ),
                 line,
             );
@@ -6135,7 +6171,7 @@ impl<'a> Walk<'a> {
                     RsfxCode::E0108,
                     format!(
                         "function `{}` has a `with |..|` closure that is not passed directly to a function with effects",
-                        self.func.name
+                        self.func.name.written()
                     ),
                     line,
                 ),
@@ -6191,13 +6227,13 @@ impl<'a> Walk<'a> {
 
     /// Code that may run any number of times must leave every indexed effect in the state it
     /// found it.
-    fn check_same_index(&mut self, before: &BTreeMap<Effect, String>, within: &str, line: Line) {
+    fn check_same_index(&mut self, before: &BTreeMap<Effect, Word>, within: &str, line: Line) {
         for (effect, state) in before {
             if self.state.index.get(effect).is_some_and(|now| now != state) {
                 let shown = self.shown(effect);
                 self.report_state_error(
                     effect,
-                    format!("transitions `{shown}` out of state `{state}` inside {within}, which may run any number of times"),
+                    format!("transitions `{shown}` out of state `{}` inside {within}, which may run any number of times", state.written()),
                     line,
                 );
             }
@@ -6307,7 +6343,7 @@ impl<'a> Walk<'a> {
                     let shown = self.shown(effect);
                     self.report_state_error(
                         effect,
-                        format!("transitions `{shown}` out of state `{state}` inside a loop, which may run any number of times"),
+                        format!("transitions `{shown}` out of state `{}` inside a loop, which may run any number of times", state.written()),
                         line,
                     );
                 }
@@ -6421,13 +6457,13 @@ impl ArgsEnd {
 fn makes_empty(expr: &Expr) -> bool {
     match expr {
         Expr::Paren(inner) => makes_empty(&inner.expr),
-        Expr::Path(path) => path.path.is_ident("None"),
+        Expr::Path(path) => is_name(&path.path, "None"),
         Expr::Array(array) => array.elems.is_empty(),
-        Expr::Macro(call) => call.mac.path.is_ident("vec") && call.mac.tokens.is_empty(),
+        Expr::Macro(call) => is_name(&call.mac.path, "vec") && call.mac.tokens.is_empty(),
         Expr::Call(call) => matches!(
             &*call.func,
             Expr::Path(path) if path.path.segments.last().is_some_and(|last| {
-                last.ident == "with_capacity" || (call.args.is_empty() && (last.ident == "new" || last.ident == "default"))
+                Word::of(&last.ident) == "with_capacity" || (call.args.is_empty()     && (Word::of(&last.ident) == "new" || Word::of(&last.ident) == "default"))
             })
         ),
         _ => false,
@@ -6435,7 +6471,7 @@ fn makes_empty(expr: &Expr) -> bool {
 }
 
 fn may_be_empty(ty: &Ty) -> bool {
-    !ty.by_ref && (ty.name == "Option" || (is_container(&ty.name) && ty.name != ARRAY))
+    !ty.by_ref && (ty.name == "Option" || (is_container(ty.name.key()) && ty.name != ARRAY))
 }
 
 /// `__eff_Store: &mut dyn Store`
@@ -6460,7 +6496,7 @@ fn root_name(expr: &Expr) -> Option<&Ident> {
 
 /// Whether a parameter's type is a closure bound (`impl FnMut(..)`, `&mut dyn FnMut(..)`,
 /// or a generic type parameter `F` bounded by `Fn` / `FnMut` / `FnOnce`).
-fn is_closure_type(ty: &syn::Type, closure_type_params: &BTreeSet<String>) -> bool {
+fn is_closure_type(ty: &syn::Type, closure_type_params: &BTreeSet<Word>) -> bool {
     let bounds = match ty {
         syn::Type::ImplTrait(ty) => &ty.bounds,
         syn::Type::TraitObject(ty) => &ty.bounds,
@@ -6468,24 +6504,26 @@ fn is_closure_type(ty: &syn::Type, closure_type_params: &BTreeSet<String>) -> bo
             return path
                 .path
                 .get_ident()
-                .is_some_and(|ident| closure_type_params.contains(&ident.to_string()));
+                .is_some_and(|ident| closure_type_params.contains(&Word::of(ident)));
         }
         syn::Type::Reference(ty) => return is_closure_type(&ty.elem, closure_type_params),
         syn::Type::Paren(ty) => return is_closure_type(&ty.elem, closure_type_params),
         _ => return false,
     };
     bounds.iter().any(|bound| match bound {
-        syn::TypeParamBound::Trait(bound) => bound.path.segments.last().is_some_and(|last| {
-            matches!(last.ident.to_string().as_str(), "Fn" | "FnMut" | "FnOnce")
-        }),
+        syn::TypeParamBound::Trait(bound) => {
+            bound.path.segments.last().is_some_and(|last| {
+                matches!(Word::of(&last.ident).key(), "Fn" | "FnMut" | "FnOnce")
+            })
+        }
         _ => false,
     })
 }
 
-fn member_name(member: &syn::Member) -> String {
+fn member_name(member: &syn::Member) -> Word {
     match member {
-        syn::Member::Named(name) => name.to_string(),
-        syn::Member::Unnamed(idx) => idx.index.to_string(),
+        syn::Member::Named(name) => Word::of(name),
+        syn::Member::Unnamed(idx) => Word::from_source(&idx.index.to_string()),
     }
 }
 
@@ -6495,7 +6533,7 @@ fn is_error(expr: &Expr) -> bool {
         Expr::Paren(inner) => is_error(&inner.expr),
         Expr::Call(call) => matches!(
             &*call.func,
-            Expr::Path(path) if path.path.segments.last().is_some_and(|last| last.ident == "Err")
+            Expr::Path(path) if path.path.segments.last().is_some_and(|last| Word::of(&last.ident) == "Err")
         ),
         _ => false,
     }
@@ -6534,9 +6572,9 @@ fn start_of(block: &syn::Block) -> usize {
 
 /// Prepends to the path of each site a step into the field or variant `name`; `arity` is as in
 /// [`Step`].
-fn prepend_step<'p>(mut all: Vec<Outer<'p>>, name: &str, arity: usize) -> Vec<Outer<'p>> {
+fn prepend_step<'p>(mut all: Vec<Outer<'p>>, name: &Word, arity: usize) -> Vec<Outer<'p>> {
     for site in all.iter_mut().flat_map(|one| &mut one.sites) {
-        let name = name.to_string();
+        let name = name.clone();
         site.at.insert(0, Step { name, arity });
     }
     all
@@ -6595,7 +6633,7 @@ fn read_only_macro(name: &str) -> Option<ReadOnly> {
 
 /// Whether a value may be a variant among these that is not one of the `named` ones (`None`:
 /// unknown).
-fn has_unnamed_variant(variants: &[(String, Option<bool>)], named: &[String]) -> Option<bool> {
+fn has_unnamed_variant(variants: &[(Word, Option<bool>)], named: &[Word]) -> Option<bool> {
     let others = variants
         .iter()
         .filter(|(variant, _)| !named.contains(variant));
@@ -6636,12 +6674,11 @@ fn is_pointer(name: &str) -> bool {
 }
 
 /// The names of variables that an expression may use; including too many is harmless.
-fn names_used(expr: &Expr) -> BTreeSet<String> {
-    struct Names(BTreeSet<String>);
+fn names_used(expr: &Expr) -> BTreeSet<Word> {
+    struct Names(BTreeSet<Word>);
     impl<'ast> Visit<'ast> for Names {
         fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
-            self.0
-                .extend(path.path.get_ident().map(ToString::to_string));
+            self.0.extend(path.path.get_ident().map(Word::of));
         }
 
         fn visit_lit_str(&mut self, text: &'ast syn::LitStr) {
@@ -6650,12 +6687,12 @@ fn names_used(expr: &Expr) -> BTreeSet<String> {
 
         fn visit_macro(&mut self, mac: &'ast syn::Macro) {
             let name = names_of(&mac.path).pop().unwrap_or_default();
-            match macro_args(&name, mac) {
+            match macro_args(name.key(), mac) {
                 Some(args) => args.iter().for_each(|arg| self.visit_expr(arg)),
                 None => {
                     let mut names = Vec::new();
                     ident_tokens(mac.tokens.clone(), &mut names);
-                    self.0.extend(names.iter().map(ToString::to_string));
+                    self.0.extend(names.iter().map(Word::of));
                 }
             }
         }
@@ -6750,13 +6787,18 @@ fn text_of(expr: &Expr) -> Option<String> {
 }
 
 /// The names that a format string captures from the enclosing scope: `"{COUNT:?}"`.
-pub fn names_in_format(text: &str) -> Vec<String> {
+pub fn names_in_format(text: &str) -> Vec<Word> {
     let text = text.replace("{{", "");
     let parts = text.split('{').skip(1);
     let names = parts.filter_map(|part| part.split(['}', ':']).next());
+    // A keyword is captured as `{type}`, and is the variable `r#type`. `{r#a}` is an error.
+    let is_captured = |name: &str| {
+        let ident = syn::parse::Parser::parse_str(syn::Ident::parse_any, name);
+        name != "_" && ident.is_ok_and(|ident| ident == name)
+    };
     names
-        .filter(|name| syn::parse_str::<syn::Ident>(name).is_ok())
-        .map(str::to_string)
+        .filter(|name| !name.starts_with("r#") && is_captured(name))
+        .map(Word::captured)
         .collect()
 }
 

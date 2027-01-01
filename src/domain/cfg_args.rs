@@ -36,6 +36,7 @@ use crate::domain::changes::{IN_IMPL, in_impl};
 use crate::domain::macro_args::{Matches, macro_args, matches_args, takes_pattern};
 use crate::domain::macros::{BodyCall, Definition, MacroKind, Macros};
 use crate::domain::symbols::{names_of, submodule};
+use crate::domain::word::{Word, is_name};
 
 /// The arguments of a macro call, in the first of these forms in which they can be parsed.
 enum ReadArgs {
@@ -49,12 +50,12 @@ enum ReadArgs {
 impl ReadArgs {
     fn of(mac: &syn::Macro) -> Self {
         let name = names_of(&mac.path).pop().unwrap_or_default();
-        if takes_pattern(&name)
+        if takes_pattern(name.key())
             && let Some(matches) = matches_args(mac)
         {
             return Self::Matches(Box::new(matches));
         }
-        if let Some(exprs) = macro_args(&name, mac) {
+        if let Some(exprs) = macro_args(name.key(), mac) {
             return Self::Exprs(exprs);
         }
         if let Ok(stmts) = syn::Block::parse_within.parse2(mac.tokens.clone()) {
@@ -83,7 +84,7 @@ impl ReadArgs {
 fn mentions(tokens: &TokenStream, name: &str) -> bool {
     tokens.clone().into_iter().any(|token| match token {
         TokenTree::Group(group) => mentions(&group.stream(), name),
-        TokenTree::Ident(ident) => ident == name,
+        TokenTree::Ident(ident) => Word::of(&ident) == name,
         _ => false,
     })
 }
@@ -174,7 +175,7 @@ pub fn compile_errors(
 
     impl<'ast> Visit<'ast> for Found {
         fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-            if mac.path.is_ident("compile_error") {
+            if is_name(&mac.path, "compile_error") {
                 self.0.push(mac.clone());
             }
         }
@@ -408,7 +409,7 @@ fn for_each_text(
         };
         match item {
             Item::ModInline { name, program, .. } => {
-                for_each_text(program, &submodule(module, name), file, visit);
+                for_each_text(program, &submodule(module, name.key()), file, visit);
             }
             Item::Function(func) => {
                 put(&mut func.body, Syntax::Body, func.body_span.line, false);

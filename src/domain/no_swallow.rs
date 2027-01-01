@@ -57,6 +57,7 @@ use crate::domain::rule_scope::RuleScope;
 use crate::domain::scopes::Scopes;
 use crate::domain::symbols::{Home, Placed, Symbols, Ty, names_of};
 use crate::domain::types::{self, BodyTypes, ReturnTypes};
+use crate::domain::word::Word;
 
 /// Category of silent `Result` error-swallowing pattern detected under `#[no_swallow]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,7 +173,14 @@ fn check_fn(
         Some(_) => None,
     };
     let (name, attrs) = (&func.name, &func.attrs);
-    let opt_out = opt_out::check(name, attrs, file, &ALLOW_SWALLOW, unneeded, diagnostics);
+    let opt_out = opt_out::check(
+        name.written(),
+        attrs,
+        file,
+        &ALLOW_SWALLOW,
+        unneeded,
+        diagnostics,
+    );
     if opt_out == OptOut::Exempt {
         return;
     }
@@ -184,7 +192,7 @@ fn check_fn(
     for hit in found.hits {
         let message = format!(
             "function `{}` is in a `#[no_swallow]` scope and {}",
-            func.name,
+            func.name.written(),
             hit.kind.description()
         );
         let Location {
@@ -218,7 +226,7 @@ impl<F: FnOnce() -> Members> SwallowScanner<'_, F> {
 
     /// The type whose method is called: that of the receiver, or for a type of the body that does
     /// not have the method, what it dereferences to (`None`: it is not known).
-    fn receiver_ty(&self, call: &syn::ExprMethodCall, name: &str) -> Option<Ty> {
+    fn receiver_ty(&self, call: &syn::ExprMethodCall, name: &Word) -> Option<Ty> {
         let receivers = &self.reading.receivers;
         let known = receivers.get(&call.method.span().byte_range().start);
         let ty = known.or_else(|| self.reading.expr(&call.receiver))?;
@@ -248,14 +256,14 @@ impl<F: FnOnce() -> Members> SwallowScanner<'_, F> {
 
 impl<'ast, F: FnOnce() -> Members> Visit<'ast> for SwallowScanner<'_, F> {
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-        let name = call.method.to_string();
+        let name = Word::of(&call.method);
         let discards = matches!(
-            name.as_str(),
+            name.key(),
             "ok" | "unwrap_or_else" | "unwrap_or" | "unwrap_or_default"
         );
         let recv_ty = discards.then(|| self.receiver_ty(call, &name)).flatten();
         let recv_ty = recv_ty.as_ref();
-        match name.as_str() {
+        match name.key() {
             "ok" if call.args.is_empty() && (recv_ty.is_none() || is_result(recv_ty)) => {
                 self.hit(SwallowKind::OkMethod, call.method.span());
             }
@@ -365,32 +373,22 @@ fn unwrap_parens(mut expr: &syn::Expr) -> &syn::Expr {
     }
 }
 
-fn unraw(ident: &syn::Ident) -> String {
-    let text = ident.to_string();
-    text.strip_prefix("r#").unwrap_or(&text).to_string()
-}
-
 fn is_result_ufcs(func: &syn::Expr, method_name: &str) -> bool {
     let syn::Expr::Path(ep) = unwrap_parens(func) else {
         return false;
     };
-    let segs: Vec<String> = ep
-        .path
-        .segments
-        .iter()
-        .map(|s| s.ident.to_string())
-        .collect();
+    let segs = names_of(&ep.path);
     if let Some(qself) = &ep.qself {
         let is_res_ty = Ty::of(&qself.ty).pointee().name == "Result";
         return is_res_ty && segs.last().is_some_and(|m| m == method_name);
     }
-    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    let refs: Vec<&str> = segs.iter().map(Word::key).collect();
     matches!(refs.as_slice(), [.., "Result", m] if *m == method_name)
 }
 
 fn is_result_variant_path(path: &syn::Path, variant: &str) -> bool {
-    let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
-    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    let segs = names_of(path);
+    let refs: Vec<&str> = segs.iter().map(Word::key).collect();
     matches!(refs.as_slice(), [v] | [.., "Result", v] if *v == variant)
 }
 
@@ -417,7 +415,7 @@ fn if_has_terminal_else(expr_if: &syn::ExprIf) -> bool {
 fn is_discard_pat(pat: &syn::Pat) -> bool {
     match pat {
         syn::Pat::Wild(_) => true,
-        syn::Pat::Ident(pi) => unraw(&pi.ident).starts_with('_'),
+        syn::Pat::Ident(pi) => Word::of(&pi.ident).key().starts_with('_'),
         syn::Pat::Type(pt) => is_discard_pat(&pt.pat),
         syn::Pat::Paren(pp) => is_discard_pat(&pp.pat),
         _ => false,
@@ -446,7 +444,7 @@ fn pat_has_result_variant(pat: &syn::Pat, variant: &str) -> bool {
 fn pat_is_ignored_binding(pat: &syn::Pat) -> bool {
     match pat {
         syn::Pat::Wild(_) | syn::Pat::Rest(_) => true,
-        syn::Pat::Ident(pi) => unraw(&pi.ident).starts_with('_'),
+        syn::Pat::Ident(pi) => Word::of(&pi.ident).key().starts_with('_'),
         syn::Pat::Paren(pp) => pat_is_ignored_binding(&pp.pat),
         syn::Pat::Reference(pr) => pat_is_ignored_binding(&pr.pat),
         syn::Pat::Tuple(pt) => pt.elems.iter().all(pat_is_ignored_binding),
@@ -463,7 +461,7 @@ fn pat_discards_err(pat: &syn::Pat, has_ok_arm: bool) -> bool {
         syn::Pat::Wild(_) => has_ok_arm,
         syn::Pat::Ident(pi) => match &pi.subpat {
             Some((_, sub)) => pat_discards_err(sub, has_ok_arm),
-            None => has_ok_arm && unraw(&pi.ident).starts_with('_'),
+            None => has_ok_arm && Word::of(&pi.ident).key().starts_with('_'),
         },
         syn::Pat::TupleStruct(pts) if is_result_variant_path(&pts.path, "Err") => {
             pts.elems.iter().all(pat_is_ignored_binding)
@@ -476,13 +474,8 @@ fn is_diverging_call(call: &syn::ExprCall) -> bool {
     let syn::Expr::Path(ep) = unwrap_parens(&call.func) else {
         return false;
     };
-    let segs: Vec<String> = ep
-        .path
-        .segments
-        .iter()
-        .map(|s| s.ident.to_string())
-        .collect();
-    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    let segs = names_of(&ep.path);
+    let refs: Vec<&str> = segs.iter().map(Word::key).collect();
     matches!(refs.as_slice(), [.., "process", "exit"])
 }
 
@@ -516,7 +509,7 @@ struct ArmFlow {
     /// A path returns a non-`Err` fallback value (e.g. `return 0`).
     returns_non_err: bool,
     /// Labels of the `break`s whose target is not resolved yet (`None`: the innermost loop).
-    breaks: Vec<Option<String>>,
+    breaks: Vec<Option<Word>>,
     /// A path ends with a macro that may leave the function or continue. It does not count as one
     /// that falls through, so that no arm is reported for it.
     is_unknown: bool,
@@ -567,9 +560,9 @@ impl ArmFlow {
     }
 
     /// Resolves the `break`s that `is_target` accepts: they reach the code after the target.
-    fn resolve_breaks(mut self, is_target: impl Fn(Option<&str>) -> bool) -> Self {
+    fn resolve_breaks(mut self, is_target: impl Fn(Option<&Word>) -> bool) -> Self {
         let before = self.breaks.len();
-        self.breaks.retain(|label| !is_target(label.as_deref()));
+        self.breaks.retain(|label| !is_target(label.as_ref()));
         self.falls_through |= self.breaks.len() < before;
         self
     }
@@ -581,8 +574,8 @@ impl ArmFlow {
     }
 }
 
-fn label_name(label: Option<&syn::Label>) -> Option<String> {
-    label.map(|l| l.name.ident.to_string())
+fn label_name(label: Option<&syn::Label>) -> Option<Word> {
+    label.map(|l| Word::of(&l.name.ident))
 }
 
 /// Tells the control flow of the macro calls that are in the text of a body.
@@ -625,7 +618,7 @@ fn loop_body_flow(
     let mut flow = block_flow(body, false, macros);
     // The end of the body jumps back to the start of the loop, not past it.
     flow.falls_through = false;
-    flow.resolve_breaks(|target| target.is_none() || target == own.as_deref())
+    flow.resolve_breaks(|target| target.is_none() || target == own.as_ref())
 }
 
 /// `allow_tail_err`: `expr` is in a position whose value is the value of the arm, where a plain
@@ -638,7 +631,7 @@ fn expr_flow(expr: &syn::Expr, allow_tail_err: bool, macros: &MacroFlows<'_>) ->
         syn::Expr::Macro(em) => macros.flow_of(&em.mac),
         syn::Expr::Continue(_) => ArmFlow::diverges(),
         syn::Expr::Break(eb) => ArmFlow {
-            breaks: vec![eb.label.as_ref().map(|l| l.ident.to_string())],
+            breaks: vec![eb.label.as_ref().map(|l| Word::of(&l.ident))],
             ..ArmFlow::default()
         },
         syn::Expr::Return(er) => ArmFlow {
@@ -649,7 +642,7 @@ fn expr_flow(expr: &syn::Expr, allow_tail_err: bool, macros: &MacroFlows<'_>) ->
         syn::Expr::Block(eb) => {
             let own = label_name(eb.label.as_ref());
             block_flow(&eb.block, allow_tail_err, macros)
-                .resolve_breaks(|target| target.is_some() && target == own.as_deref())
+                .resolve_breaks(|target| target.is_some() && target == own.as_ref())
         }
         syn::Expr::If(ei) => {
             let else_flow = ei

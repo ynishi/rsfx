@@ -48,9 +48,10 @@ use crate::domain::generated_items::{
 };
 use crate::domain::macros::MacroId;
 use crate::domain::symbols::{
-    Callee, Declaration, Fields, FnSig, Form, Found, Home, Imports, Shape, Symbols, Ty, bare,
-    foreign_item, names_of, static_type, thread_locals, type_params,
+    Callee, Declaration, Fields, FnSig, Form, Found, Home, Imports, Shape, Symbols, Ty,
+    foreign_item, is_console_macro, names_of, static_type, thread_locals, type_params,
 };
+use crate::domain::word::{Word, joined};
 
 /// The text in which a type of a body is declared: positions in two texts are not comparable.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -188,7 +189,7 @@ impl Value<'_> {
     }
 
     /// The function it is. `owner` is the type that `Self` refers to there.
-    pub fn callee(&self, owner: Option<&str>) -> Callee<'_> {
+    pub fn callee(&self, owner: Option<&Word>) -> Callee<'_> {
         match &self.foreign {
             Some(sig) => Callee::Known(sig),
             None => self.symbols.function(&self.found, owner),
@@ -212,7 +213,7 @@ enum Decl {
     /// Only what a path leads to: a scope declares the enum.
     Variant {
         of: Rc<TypeDecl>,
-        name: String,
+        name: Word,
     },
 }
 
@@ -232,7 +233,7 @@ impl TypeDecl {
         Self {
             home: Home::Body {
                 text: text.id(),
-                name: name.to_string(),
+                name: Word::of(name),
                 at: name.span().byte_range().start,
             },
             ..Self::default()
@@ -258,7 +259,7 @@ impl TypeDecl {
     }
 
     /// The variant that `name` refers to in this namespace: one with named fields is no value.
-    fn variant(self: &Rc<Self>, name: &str, namespace: Namespace) -> Option<Decl> {
+    fn variant(self: &Rc<Self>, name: &Word, namespace: Namespace) -> Option<Decl> {
         let (name, fields) = self.declaration.variant(name)?;
         let is_there = fields.form != Form::Named || namespace == Namespace::Type;
         is_there.then(|| Decl::Variant {
@@ -271,12 +272,12 @@ impl TypeDecl {
 /// `type Name<T> = path::Target<Args>;`, which resolves to that path.
 #[derive(Debug, Clone)]
 struct Alias {
-    target: Vec<String>,
+    target: Vec<Word>,
     /// The type arguments of the target, as written, with each type parameter of the alias as
     /// [`Ty::param`].
     args: Vec<Ty>,
     /// The names of these parameters.
-    params: Vec<String>,
+    params: Vec<Word>,
     /// Whether it is not private.
     is_public: bool,
 }
@@ -285,7 +286,7 @@ struct Alias {
 #[derive(Debug, Clone)]
 struct AliasArgs {
     args: Vec<Ty>,
-    params: Vec<String>,
+    params: Vec<Word>,
 }
 
 /// The maximum number of parts of the type arguments that an alias gives. Beyond it, they are not
@@ -343,17 +344,17 @@ struct Declared {
 /// The items and `use`s of one block, or of one `mod` in a body.
 #[derive(Debug, Clone, Default)]
 struct BlockScope {
-    values: HashMap<String, Declared>,
-    types: HashMap<String, Declared>,
+    values: HashMap<Word, Declared>,
+    types: HashMap<Word, Declared>,
     uses: Imports,
     /// Those of [`Self::uses`] that are not private to the `mod`.
     public_uses: Imports,
-    aliases: HashMap<String, Alias>,
+    aliases: HashMap<Word, Alias>,
     /// The names of what macro calls generate here, each with the calls in the body that lead to
     /// it, by the position of their `!`.
-    generated: HashMap<String, BTreeSet<usize>>,
+    generated: HashMap<Word, BTreeSet<usize>>,
     /// The names that the items of macro calls that cannot be expanded may have.
-    unexpanded: BTreeSet<String>,
+    unexpanded: BTreeSet<Word>,
     is_module: bool,
 }
 
@@ -409,7 +410,7 @@ impl BlockScope {
     }
 
     /// Whether it declares or imports something by this name, in any namespace.
-    fn has(&self, name: &str) -> bool {
+    fn has(&self, name: &Word) -> bool {
         self.values.contains_key(name)
             || self.types.contains_key(name)
             || self.aliases.contains_key(name)
@@ -433,10 +434,10 @@ impl BlockScope {
         if let Some(call) = text.call_in_body(bang_of(call)) {
             let names = generated.values.keys().chain(generated.types.keys());
             let names = names.chain(generated.aliases.keys());
-            let imported = generated.uses.names.keys().map(|name| bare(name));
-            let names = names.map(String::as_str).chain(imported);
+            let imported = generated.uses.names.keys();
+            let names = names.chain(imported);
             for name in names {
-                let calls = self.generated.entry(name.to_string()).or_default();
+                let calls = self.generated.entry(name.clone()).or_default();
                 calls.insert(call);
             }
         }
@@ -569,15 +570,19 @@ impl BlockScope {
         // In `type Name<T> = T;`, the path names no item.
         let target = target.filter(|target| {
             let mut params = item.generics.type_params();
-            !params.any(|param| target.first().is_some_and(|first| param.ident == *first))
+            !params.any(|param| {
+                target
+                    .first()
+                    .is_some_and(|first| Word::of(&param.ident) == *first)
+            })
         });
         match target {
             Some(target) => {
-                let name = bare(&item.ident.to_string()).to_string();
+                let name = Word::of(&item.ident);
                 let params = type_params(&item.generics);
                 // The name of a `const` parameter reads as a type, but is no type argument.
                 let consts = item.generics.const_params();
-                let consts: Vec<String> = consts.map(|param| param.ident.to_string()).collect();
+                let consts: Vec<Word> = consts.map(|param| Word::of(&param.ident)).collect();
                 let mut args = Ty::full(&item.ty).args;
                 args.retain(|arg| {
                     !matches!(&arg.home, Home::Written(path) if path.len() == 1 && consts.contains(&path[0]))
@@ -586,7 +591,10 @@ impl BlockScope {
                 let alias = Alias {
                     target,
                     args: args.collect(),
-                    params: params.iter().map(|param| Ty::param(param).name).collect(),
+                    params: params
+                        .iter()
+                        .map(|param| Ty::param(param.key()).name)
+                        .collect(),
                     is_public: is_public(&item.vis),
                 };
                 self.aliases.insert(name, alias);
@@ -627,7 +635,7 @@ fn is_public(vis: &syn::Visibility) -> bool {
 }
 
 fn declare(
-    table: &mut HashMap<String, Declared>,
+    table: &mut HashMap<Word, Declared>,
     name: &syn::Ident,
     decl: Decl,
     vis: &syn::Visibility,
@@ -636,10 +644,10 @@ fn declare(
         decl,
         is_public: is_public(vis),
     };
-    put(table, bare(&name.to_string()).to_string(), declared);
+    put(table, Word::of(name), declared);
 }
 
-fn put(table: &mut HashMap<String, Declared>, name: String, declared: Declared) {
+fn put(table: &mut HashMap<Word, Declared>, name: Word, declared: Declared) {
     match table.entry(name) {
         Entry::Vacant(entry) => {
             entry.insert(declared);
@@ -666,8 +674,8 @@ type Chain = Vec<Rc<BlockScope>>;
 #[derive(Debug, Clone)]
 struct Import {
     /// The path of the glob, as seen from the module of the function.
-    glob: Vec<String>,
-    path: Vec<String>,
+    glob: Vec<Word>,
+    path: Vec<Word>,
 }
 
 /// Where the resolution of a path inside the body ends.
@@ -676,7 +684,7 @@ enum End {
     /// At an item declared in the last scope of the chain.
     Local(Decl, Chain),
     /// Not in the body: the path to resolve from the module of the function.
-    Written(Vec<String>),
+    Written(Vec<Word>),
     Imported(Import),
     /// A `mod` declared in the body has nothing of the name, or it may be that of an item that a
     /// macro call generates which cannot be expanded.
@@ -709,7 +717,7 @@ struct Named {
 /// the namespace, and whether only what is not private counts. A name that is still being resolved
 /// provides nothing to itself.
 #[derive(Default)]
-struct Lookup(HashMap<(usize, String, Namespace, bool), Named>);
+struct Lookup(HashMap<(usize, Word, Namespace, bool), Named>);
 
 /// A type as written in a scope, without its type arguments.
 enum TypeHead {
@@ -845,11 +853,10 @@ impl<'a> Scopes<'a> {
     /// Whether `path` is the name of an item or of a `use` that the call in the body whose `!` is
     /// at `call` generates in a scope around it. In the arguments of that call, the name is that of
     /// the item to declare, and what the item is used for shows only in the generated code.
-    pub fn is_generated_by(&self, path: &[String], call: usize) -> bool {
+    pub fn is_generated_by(&self, path: &[Word], call: usize) -> bool {
         let [name] = path else {
             return false;
         };
-        let name = bare(name);
         for frame in self.frames.iter().rev() {
             if frame.scope.has(name) {
                 let calls = frame.scope.generated.get(name);
@@ -914,7 +921,7 @@ impl<'a> Scopes<'a> {
     }
 
     /// What a path resolves to here. Variables are not considered: see [`Self::hides_variable`].
-    pub fn resolve(&self, path: &[String], namespace: Namespace) -> Resolved {
+    pub fn resolve(&self, path: &[Word], namespace: Namespace) -> Resolved {
         let walked = self.walk(&self.chain(), path, namespace, &mut Lookup::default());
         match walked.end {
             End::Local(decl, within) => Resolved::Local(self.local(decl, &within)),
@@ -922,16 +929,28 @@ impl<'a> Scopes<'a> {
         }
     }
 
+    /// Whether a call of a macro by this path counts as one that writes to the console: it has the
+    /// name of one of the standard library, and no `use` gives this name to another macro here
+    /// (`use m::note as dbg;`).
+    pub fn is_console(&self, path: &[Word]) -> bool {
+        if !path.last().is_some_and(|name| is_console_macro(name.key())) {
+            return false;
+        }
+        let (found, _) = self.resolve(path, Namespace::Value).parts();
+        let is_other = |one: &Found| self.symbols.is_other_than_console(one);
+        found.is_empty() || !found.iter().all(is_other)
+    }
+
     /// The same as [`Self::resolve`] for a path in value position, with what a use of it requires.
-    pub fn value(&self, path: &[String]) -> Value<'a> {
+    pub fn value(&self, path: &[Word]) -> Value<'a> {
         self.value_of(path, self.resolve(path, Namespace::Value))
     }
 
     /// What a path in value position is that was resolved here.
-    pub fn value_of(&self, path: &[String], resolved: Resolved) -> Value<'a> {
+    pub fn value_of(&self, path: &[Word], resolved: Resolved) -> Value<'a> {
         let (found, local) = resolved.parts();
         let foreign = matches!(local, Some(LocalItem::Foreign))
-            .then(|| Symbols::foreign_sig(self.module, &path.join("::")));
+            .then(|| Symbols::foreign_sig(self.module, &Word::from_source(&joined(path))));
         Value {
             symbols: self.symbols,
             found,
@@ -965,8 +984,8 @@ impl<'a> Scopes<'a> {
 
     /// The type that `Self` refers to in a trait declared here.
     pub fn owner_in_trait(&self, item: &syn::ItemTrait) -> Ty {
-        let name = item.ident.to_string();
-        let of = Ty::named(&name).at(Home::Written(vec![name]));
+        let name = Word::of(&item.ident);
+        let of = Ty::named(name.written()).at(Home::Written(vec![name]));
         self.resolve_type(of, None)
     }
 
@@ -982,7 +1001,7 @@ impl<'a> Scopes<'a> {
 
     /// The struct or the variant that a path written here names. `owner` is the type that `Self`
     /// refers to.
-    pub fn shape(&self, path: &[String], namespace: Namespace, owner: Option<&Ty>) -> Shape {
+    pub fn shape(&self, path: &[Word], namespace: Namespace, owner: Option<&Ty>) -> Shape {
         if let Some((first, rest)) = path.split_first()
             && first == "Self"
         {
@@ -1007,7 +1026,7 @@ impl<'a> Scopes<'a> {
     }
 
     /// What `Self`, with these segments behind it, names.
-    fn shape_of_owner(&self, rest: &[String], owner: Option<&Ty>) -> Shape {
+    fn shape_of_owner(&self, rest: &[Word], owner: Option<&Ty>) -> Shape {
         let Some(home) = owner.map(|owner| &owner.home) else {
             return Shape::Unknown;
         };
@@ -1033,7 +1052,7 @@ impl<'a> Scopes<'a> {
     /// The type of the value that an expression makes with this path (`None`: the path names no
     /// struct or variant that rsfx knows, or this use of it makes no value of it). `owner` is the
     /// type that `Self` refers to.
-    pub fn constructed(&self, path: &[String], by: Construction, owner: Option<&Ty>) -> Option<Ty> {
+    pub fn constructed(&self, path: &[Word], by: Construction, owner: Option<&Ty>) -> Option<Ty> {
         let shape = self.shape(path, by.namespace(), owner);
         let (home, form) = match shape {
             Shape::Struct(home) => match self.declaration(&home)? {
@@ -1057,7 +1076,7 @@ impl<'a> Scopes<'a> {
             return Some(self.own_type(owner).owned());
         }
         let ty = match &home {
-            Home::Own { name, .. } => Ty::named(name),
+            Home::Own { name, .. } => Ty::named(name.written()),
             _ => Ty::local(Vec::new()),
         };
         Some(ty.at(home))
@@ -1077,24 +1096,24 @@ impl<'a> Scopes<'a> {
 
     /// Whether `name` as a value is not the variable number `var`: a block entered since it was
     /// bound shadows it, or a `mod` was entered.
-    pub fn hides_variable(&self, name: &str, var: usize) -> bool {
+    pub fn hides_variable(&self, name: &Word, var: usize) -> bool {
         let from = self.frames.partition_point(|frame| frame.bound <= var);
         self.hides_since(name, from)
     }
 
     /// The same for a parameter of a function in a body, which is bound where there were `depth`
     /// scopes.
-    pub fn hides_since(&self, name: &str, depth: usize) -> bool {
+    pub fn hides_since(&self, name: &Word, depth: usize) -> bool {
         self.hides_in(name, depth, Namespace::Value)
     }
 
     /// Whether `name` as a type is not the type parameter that an item declares where there were
     /// `depth` scopes: a block entered since shadows it, or a `mod` was entered.
-    pub fn hides_param(&self, name: &str, depth: usize) -> bool {
+    pub fn hides_param(&self, name: &Word, depth: usize) -> bool {
         self.hides_in(name, depth, Namespace::Type)
     }
 
-    fn hides_in(&self, name: &str, depth: usize, namespace: Namespace) -> bool {
+    fn hides_in(&self, name: &Word, depth: usize, namespace: Namespace) -> bool {
         if depth >= self.frames.len() {
             return false;
         }
@@ -1138,11 +1157,11 @@ impl<'a> Scopes<'a> {
     fn walk(
         &self,
         chain: &[Rc<BlockScope>],
-        path: &[String],
+        path: &[Word],
         namespace: Namespace,
         lookup: &mut Lookup,
     ) -> Walked {
-        let written = |path: &[String]| Walked {
+        let written = |path: &[Word]| Walked {
             end: End::Written(path.to_vec()),
             possible: Vec::new(),
             args: None,
@@ -1154,7 +1173,7 @@ impl<'a> Scopes<'a> {
                 args: None,
             };
         };
-        match first.as_str() {
+        match first.key() {
             "self" | "super" => return self.relative(chain, path, namespace, lookup),
             "crate" | "Self" => return written(path),
             _ => {}
@@ -1180,7 +1199,7 @@ impl<'a> Scopes<'a> {
     fn relative(
         &self,
         chain: &[Rc<BlockScope>],
-        path: &[String],
+        path: &[Word],
         namespace: Namespace,
         lookup: &mut Lookup,
     ) -> Walked {
@@ -1190,7 +1209,7 @@ impl<'a> Scopes<'a> {
         let mut rest = path;
         while level > 0
             && let Some((first, behind)) = rest.split_first()
-            && matches!(first.as_str(), "self" | "super")
+            && matches!(first.key(), "self" | "super")
         {
             level -= usize::from(first == "super");
             rest = behind;
@@ -1209,8 +1228,8 @@ impl<'a> Scopes<'a> {
             // From the module of the function on, `Symbols` resolves the path.
             None => {
                 let mut written = rest.to_vec();
-                if !matches!(written.first().map(String::as_str), Some("self" | "super")) {
-                    written.insert(0, "self".to_string());
+                if !matches!(written.first().map(Word::key), Some("self" | "super")) {
+                    written.insert(0, Word::from_source("self"));
                 }
                 End::Written(written)
             }
@@ -1226,7 +1245,7 @@ impl<'a> Scopes<'a> {
     fn onward(
         &self,
         walked: Walked,
-        rest: &[String],
+        rest: &[Word],
         namespace: Namespace,
         lookup: &mut Lookup,
     ) -> Walked {
@@ -1283,7 +1302,7 @@ impl<'a> Scopes<'a> {
     fn named(
         &self,
         chain: &[Rc<BlockScope>],
-        name: &str,
+        name: &Word,
         namespace: Namespace,
         public_only: bool,
         lookup: &mut Lookup,
@@ -1292,7 +1311,7 @@ impl<'a> Scopes<'a> {
             return Named::default();
         };
         let address = Rc::as_ptr(scope).addr();
-        let key = (address, bare(name).to_string(), namespace, public_only);
+        let key = (address, name.clone(), namespace, public_only);
         if let Some(known) = lookup.0.get(&key) {
             return known.clone();
         }
@@ -1307,7 +1326,7 @@ impl<'a> Scopes<'a> {
         &self,
         scope: &BlockScope,
         chain: &[Rc<BlockScope>],
-        name: &str,
+        name: &Word,
         namespace: Namespace,
         public_only: bool,
         lookup: &mut Lookup,
@@ -1321,11 +1340,11 @@ impl<'a> Scopes<'a> {
             Namespace::Value => &scope.values,
             Namespace::Type => &scope.types,
         };
-        let item = table.get(bare(name));
+        let item = table.get(name);
         if let Some(item) = item.filter(|item| item.is_public || !public_only) {
             return declared(End::Local(item.decl.clone(), chain.to_vec()));
         }
-        let alias = scope.aliases.get(bare(name));
+        let alias = scope.aliases.get(name);
         let alias = alias.filter(|alias| alias.is_public || !public_only);
         if let Some(alias) = alias.filter(|_| namespace == Namespace::Type) {
             let walked = self.walk(chain, &alias.target, namespace, lookup);
@@ -1353,7 +1372,7 @@ impl<'a> Scopes<'a> {
                 };
             }
         }
-        if scope.unexpanded.contains(bare(name)) {
+        if scope.unexpanded.contains(name) {
             // It is not known in which namespace, so it does not hide a variable.
             return Named {
                 end: Some(End::Nothing),
@@ -1422,7 +1441,7 @@ impl<'a> Scopes<'a> {
     fn presence_of_target(
         &self,
         chain: &[Rc<BlockScope>],
-        target: &[String],
+        target: &[Word],
         walked: &Walked,
         namespace: Namespace,
         lookup: &mut Lookup,
@@ -1461,8 +1480,8 @@ impl<'a> Scopes<'a> {
     fn through_glob(
         &self,
         chain: &[Rc<BlockScope>],
-        glob: &[String],
-        name: &str,
+        glob: &[Word],
+        name: &Word,
         namespace: Namespace,
         lookup: &mut Lookup,
     ) -> Named {
@@ -1488,7 +1507,7 @@ impl<'a> Scopes<'a> {
         };
         let import = Import {
             glob,
-            path: vec![name.to_string()],
+            path: vec![name.clone()],
         };
         let end = End::Imported(import.clone());
         match self.presence(&end, namespace) {
@@ -1649,7 +1668,7 @@ impl<'a> Scopes<'a> {
 }
 
 /// The namespace of a segment that `rest` follows, in a path to resolve in `namespace`.
-fn namespace_of_first(rest: &[String], namespace: Namespace) -> Namespace {
+fn namespace_of_first(rest: &[Word], namespace: Namespace) -> Namespace {
     if rest.is_empty() {
         namespace
     } else {
@@ -1666,6 +1685,7 @@ fn entered(chain: &[Rc<BlockScope>], inside: &Rc<BlockScope>) -> Chain {
 
 #[cfg(test)]
 mod tests {
+    use crate::domain::word::{Word, joined};
     use std::rc::Rc;
 
     use super::{Construction, LocalItem, Namespace, Resolved, Scopes};
@@ -1699,8 +1719,8 @@ mod tests {
         Scopes::new(symbols, "", CodeText::without_calls())
     }
 
-    fn names(path: &str) -> Vec<String> {
-        path.split("::").map(str::to_string).collect()
+    fn names(path: &str) -> Vec<Word> {
+        path.split("::").map(Word::from_source).collect()
     }
 
     /// Calls `test` with the scopes of a body that declares [`TYPES`], and with those of a body in a
@@ -1724,7 +1744,7 @@ mod tests {
 
     fn declared_name(home: &Home) -> String {
         match home {
-            Home::Own { name, .. } | Home::Body { name, .. } => name.clone(),
+            Home::Own { name, .. } | Home::Body { name, .. } => name.written().to_string(),
             other => format!("{other:?}"),
         }
     }
@@ -1736,7 +1756,7 @@ mod tests {
         for block in blocks {
             scopes.enter_block(&syn::parse_str(block).unwrap(), 0);
         }
-        let path: Vec<String> = path.split("::").map(str::to_string).collect();
+        let path: Vec<Word> = path.split("::").map(Word::from_source).collect();
         scopes.resolve(&path, Namespace::Value)
     }
 
@@ -1746,7 +1766,7 @@ mod tests {
 
     fn outside(blocks: &[&str], path: &str) -> Vec<String> {
         let found = resolved(blocks, path).parts().0;
-        found.iter().map(|one| one.path.join("::")).collect()
+        found.iter().map(|one| joined(&one.path)).collect()
     }
 
     /// Whether a block with these statements shadows a variable `name` bound outside it.
@@ -1754,7 +1774,7 @@ mod tests {
         let symbols = Symbols::default();
         let mut scopes = scopes_of(&symbols);
         scopes.enter_block(&syn::parse_str(block).unwrap(), 1);
-        scopes.hides_variable(name, 0)
+        scopes.hides_variable(&Word::from_source(name), 0)
     }
 
     #[test]
@@ -1871,7 +1891,9 @@ mod tests {
             for (path, namespace, expected) in cases {
                 let shape = match scopes.shape(&names(path), namespace, None) {
                     Shape::Struct(home) => format!("struct {}", declared_name(&home)),
-                    Shape::Variant { of, name } => format!("{}::{name}", declared_name(&of)),
+                    Shape::Variant { of, name } => {
+                        format!("{}::{}", declared_name(&of), name.written())
+                    }
                     Shape::Other => "other".to_string(),
                     Shape::Unknown => "unknown".to_string(),
                 };
@@ -1951,7 +1973,7 @@ mod tests {
         let Some(Declaration::Enum(variants)) = of_enum else {
             panic!("{of_enum:?}");
         };
-        let variants: Vec<&str> = variants.iter().map(|(name, _)| name.as_str()).collect();
+        let variants: Vec<&str> = variants.iter().map(|(name, _)| name.written()).collect();
         assert_eq!(variants, ["B", "A"]);
         assert!(matches!(of_struct, Some(Declaration::Struct(fields)) if fields.names == ["a"]));
     }
@@ -1993,15 +2015,18 @@ mod tests {
         let symbols = symbols_of("mod a { pub enum E { A } } mod b { pub enum E { B } struct F; }");
         let of = |module: &str| Home::Own {
             module: module.to_string(),
-            name: "E".to_string(),
+            name: Word::from_source("E"),
         };
-        assert_eq!(symbols.enums_named("E"), [of("a"), of("b")]);
-        assert!(symbols.enums_named("F").is_empty());
+        assert_eq!(
+            symbols.enums_named(&Word::from_source("E")),
+            [of("a"), of("b")]
+        );
+        assert!(symbols.enums_named(&Word::from_source("F")).is_empty());
         let scopes = scopes_of(&symbols);
         let shape = scopes.shape(&names("b::E::B"), Namespace::Value, None);
         let expected = Shape::Variant {
             of: of("b"),
-            name: "B".to_string(),
+            name: Word::from_source("B"),
         };
         assert_eq!(shape, expected);
         let shape = scopes.shape(&names("b::E::A"), Namespace::Value, None);
@@ -2014,8 +2039,8 @@ mod tests {
         let mut scopes = scopes_of(&symbols);
         scopes.enter_block(&syn::parse_str("{ fn abs() {} }").unwrap(), 0);
         scopes.enter_module(&[], 1);
-        let abs = ["abs".to_string()];
+        let abs = [Word::from_source("abs")];
         assert!(scopes.resolve(&abs, Namespace::Value).parts().1.is_none());
-        assert!(scopes.hides_variable("abs", 0));
+        assert!(scopes.hides_variable(&Word::from_source("abs"), 0));
     }
 }

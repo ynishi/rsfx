@@ -7,13 +7,14 @@ use quote::ToTokens;
 use syn::visit_mut::{self, VisitMut};
 
 use crate::domain::lower::renamed;
+use crate::domain::word::{Word, is_name};
 
 #[derive(Clone, Default)]
 pub struct Instantiation {
-    types: BTreeMap<String, syn::Type>,
-    consts: BTreeMap<String, syn::Expr>,
+    types: BTreeMap<Word, syn::Type>,
+    consts: BTreeMap<Word, syn::Expr>,
     /// The lifetimes that outlive the call: those of an `impl`.
-    lifetimes: BTreeSet<String>,
+    lifetimes: BTreeSet<Word>,
     /// `::<u64, _>`
     pub turbofish: String,
 }
@@ -28,24 +29,25 @@ impl Instantiation {
                 syn::GenericParam::Lifetime(param) => {
                     instantiation
                         .lifetimes
-                        .insert(param.lifetime.ident.to_string());
+                        .insert(Word::of(&param.lifetime.ident));
                 }
                 syn::GenericParam::Const(param) => {
                     let is_bool =
-                        matches!(&param.ty, syn::Type::Path(ty) if ty.path.is_ident("bool"));
+                        matches!(&param.ty, syn::Type::Path(ty) if is_name(&ty.path, "bool"));
                     let value: syn::Expr = if is_bool {
                         syn::parse_quote!(true)
                     } else {
                         syn::parse_quote!(3)
                     };
                     turbofish_args.push(value.to_token_stream().to_string());
-                    instantiation.consts.insert(param.ident.to_string(), value);
+                    instantiation.consts.insert(Word::of(&param.ident), value);
                 }
                 syn::GenericParam::Type(param) => {
-                    let name = param.ident.to_string();
+                    let name = Word::of(&param.ident);
                     let ty = type_for(&bounds_on(generics, param)).map_err(|bound| {
                         format!(
-                            "it is generic, and `rsfx test` has no concrete type for `{name}: {bound}`"
+                            "it is generic, and `rsfx test` has no concrete type for `{}: {bound}`",
+                            name.written()
                         )
                     })?;
                     turbofish_args.push(match &ty {
@@ -86,14 +88,15 @@ impl Instantiation {
             .find(|(_, ty)| matches!(ty, syn::Type::ImplTrait(_)));
         match function {
             Some((name, _)) => Err(format!(
-                "it is generic, and `{name}` is bound by a function trait, whose type cannot be named"
+                "it is generic, and `{}` is bound by a function trait, whose type cannot be named",
+                name.written()
             )),
             None => Ok(instantiation),
         }
     }
 
     /// An instantiation that renames types.
-    pub fn renaming(names: impl IntoIterator<Item = (String, syn::Ident)>) -> Self {
+    pub fn renaming(names: impl IntoIterator<Item = (Word, syn::Ident)>) -> Self {
         let types = names
             .into_iter()
             .map(|(from, to)| (from, syn::parse_quote!(#to)));
@@ -138,7 +141,7 @@ impl Instantiation {
         let name = reference
             .lifetime
             .as_ref()
-            .map(|lifetime| lifetime.ident.to_string());
+            .map(|lifetime| Word::of(&lifetime.ident));
         name.is_some_and(|name| name == "static" || self.lifetimes.contains(&name))
     }
 
@@ -169,7 +172,7 @@ pub fn bounds_on(generics: &syn::Generics, param: &syn::TypeParam) -> Vec<syn::T
         .flat_map(|clause| &clause.predicates)
     {
         if let syn::WherePredicate::Type(of) = predicate
-            && matches!(&of.bounded_ty, syn::Type::Path(ty) if ty.path.is_ident(&param.ident))
+            && matches!(&of.bounded_ty, syn::Type::Path(ty) if ty.path.get_ident().is_some_and(|name| Word::of(name) == Word::of(&param.ident)))
         {
             all.extend(of.bounds.iter().cloned());
         }
@@ -192,7 +195,7 @@ pub fn type_for(bounds: &[syn::TypeParamBound]) -> Result<syn::Type, String> {
             syn::PathArguments::AngleBracketed(args) => args.args.first(),
             _ => None,
         };
-        let ty: syn::Type = match (last.ident.to_string().as_str(), first) {
+        let ty: syn::Type = match (Word::of(&last.ident).key(), first) {
             (
                 "Send" | "Sync" | "Sized" | "Unpin" | "Copy" | "Clone" | "Debug" | "Display"
                 | "Default" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "ToString",
@@ -201,12 +204,12 @@ pub fn type_for(bounds: &[syn::TypeParamBound]) -> Result<syn::Type, String> {
             ("Fn" | "FnMut" | "FnOnce", _) => syn::parse_quote!(impl #of),
             ("Into", Some(syn::GenericArgument::Type(ty))) => ty.clone(),
             ("AsRef", Some(syn::GenericArgument::Type(syn::Type::Path(ty))))
-                if ty.path.is_ident("str") =>
+                if is_name(&ty.path, "str") =>
             {
                 syn::parse_quote!(::std::string::String)
             }
             ("IntoIterator", Some(syn::GenericArgument::AssocType(item)))
-                if item.ident == "Item" =>
+                if Word::of(&item.ident) == "Item" =>
             {
                 let ty = &item.ty;
                 syn::parse_quote!(::std::vec::Vec<#ty>)
@@ -236,7 +239,7 @@ fn is_trait(bound: &syn::TypeParamBound, name: &str) -> bool {
         .path
         .segments
         .last()
-        .is_some_and(|last| last.ident == name)
+        .is_some_and(|last| Word::of(&last.ident) == name)
 }
 
 struct Instantiate<'a>(&'a Instantiation);
@@ -244,7 +247,7 @@ struct Instantiate<'a>(&'a Instantiation);
 impl Instantiate<'_> {
     fn constant(&self, path: &syn::Path) -> Option<syn::Expr> {
         path.get_ident()
-            .and_then(|name| self.0.consts.get(&name.to_string()))
+            .and_then(|name| self.0.consts.get(&Word::of(name)))
             .cloned()
     }
 }
@@ -254,7 +257,7 @@ impl VisitMut for Instantiate<'_> {
         if let syn::Type::Path(path) = ty
             && path.qself.is_none()
             && let Some(name) = path.path.get_ident()
-            && let Some(to) = self.0.types.get(&name.to_string())
+            && let Some(to) = self.0.types.get(&Word::of(name))
         {
             *ty = to.clone();
             return;

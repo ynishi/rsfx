@@ -29,19 +29,20 @@ use crate::domain::scopes::{
     Construction, LocalItem, Namespace, Resolved, Scopes, ScopesAround, TextId,
 };
 use crate::domain::symbols::{
-    ARRAY, Found, Home, Imports, Placed, Receiver, SLICE, Shape, Symbols, Ty, bounds_of, names_of,
-    names_of_expr, params_of, type_params,
+    ARRAY, FieldsOf, Found, Home, Imports, Placed, Receiver, SLICE, Shape, Symbols, Ty, bounds_of,
+    names_of, names_of_expr, params_of, type_params,
 };
+use crate::domain::word::Word;
 
 /// The return types of the functions of the program.
 pub trait ReturnTypes {
     fn of_path(
         &self,
         found: &[Found],
-        owner: Option<&str>,
-        bounds: &HashMap<String, Ty>,
+        owner: Option<&Word>,
+        bounds: &HashMap<Word, Ty>,
     ) -> Option<Ty>;
-    fn of_method(&self, on: &Ty, name: &str) -> Option<Ty>;
+    fn of_method(&self, on: &Ty, name: &Word) -> Option<Ty>;
 }
 
 /// What a name of one segment is, where it refers to no item.
@@ -91,7 +92,7 @@ pub enum Binding {
     /// the code of a call that stays there.
     Token(TextId, usize),
     /// The head of the function, which has only one variable of a name.
-    Param(String),
+    Param(Word),
 }
 
 impl Binding {
@@ -105,7 +106,7 @@ impl Binding {
 /// A variable in scope at a macro call.
 #[derive(Debug, Clone)]
 pub struct Variable {
-    pub name: String,
+    pub name: Word,
     /// `None`: it is not known which token binds it.
     pub binding: Option<Binding>,
     pub certainty: Certainty,
@@ -124,9 +125,9 @@ pub(crate) struct Around {
     pub(crate) scopes: ScopesAround,
     /// The type that `Self` refers to.
     pub(crate) owner: Option<Ty>,
-    pub(crate) bounds: HashMap<String, Ty>,
+    pub(crate) bounds: HashMap<Word, Ty>,
     /// [`Inferrer::params`]
-    pub(crate) params: Vec<(String, usize)>,
+    pub(crate) params: Vec<(Word, usize)>,
 }
 
 /// What the rules of a macro name that is known where it is defined, by their position in the rules.
@@ -341,7 +342,7 @@ pub(crate) fn infer_call(
 fn variables_outside(code: &ExpandedBody, around: &Around, in_rules: &Passed) -> Vec<Var> {
     let mut names = Vec::new();
     ident_tokens(code.tokens.clone(), &mut names);
-    let mut all: BTreeMap<(String, Origin), Var> = BTreeMap::new();
+    let mut all: BTreeMap<(Word, Origin), Var> = BTreeMap::new();
     for name in names {
         let at = name.span().byte_range().start;
         let argument = code.map.around(at);
@@ -402,8 +403,8 @@ pub fn copies(ty: &syn::Type) -> Copies {
         syn::Type::Path(path) if path.qself.is_none() => {
             let name = path.path.get_ident();
             let last = path.path.segments.last();
-            if name.is_some_and(|name| is_primitive(&name.to_string()))
-                || last.is_some_and(|last| last.ident == "PhantomData")
+            if name.is_some_and(|name| is_primitive(Word::of(name).key()))
+                || last.is_some_and(|last| Word::of(&last.ident) == "PhantomData")
             {
                 Copies::Yes
             } else {
@@ -416,7 +417,7 @@ pub fn copies(ty: &syn::Type) -> Copies {
 
 /// A variable in scope.
 struct Var {
-    name: String,
+    name: Word,
     /// The origin of the token that binds it.
     origin: Origin,
     /// [`Variable::binding`]
@@ -431,9 +432,9 @@ struct Inferrer<'a> {
     owner: Option<Ty>,
     /// The type parameters in scope, each with the number of scopes around the item that declares
     /// it.
-    params: Vec<(String, usize)>,
+    params: Vec<(Word, usize)>,
     /// The trait bounding each of them that has a bound.
-    bounds: HashMap<String, Ty>,
+    bounds: HashMap<Word, Ty>,
     /// The items and `use`s of the enclosing blocks and `mod`s of the body.
     scopes: Scopes<'a>,
     symbols: &'a Symbols,
@@ -492,21 +493,21 @@ fn is_set(name: &str) -> bool {
 /// The element type of a container, borrowed if `by_ref`: the element of a map is a pair.
 fn element_type(ty: &Ty, by_ref: bool) -> Option<Ty> {
     let borrow_if = |ty: Ty| if by_ref { ty.referenced() } else { ty };
-    if is_map(&ty.name) {
+    if is_map(ty.name.key()) {
         let parts = [0, 1].map(|at| arg(ty, at).map(borrow_if));
         return Some(Ty::tuple(parts.into()));
     }
-    let has = is_sequence(&ty.name)
+    let has = is_sequence(ty.name.key())
         || ty.name == COLLECTED
-        || is_set(&ty.name)
-        || matches!(ty.name.as_str(), "Option" | "Result");
+        || is_set(ty.name.key())
+        || matches!(ty.name.key(), "Option" | "Result");
     if has { arg(ty, 0).map(borrow_if) } else { None }
 }
 
 /// The item type that `for` and `into_iter` yield from a value.
 pub fn iteration_item(ty: &Ty) -> Option<Ty> {
     let ty = ty.pointee();
-    match ty.name.as_str() {
+    match ty.name.key() {
         ITERATOR | RANGE | "Iterator" | "IntoIterator" => arg(ty, 0),
         _ => element_type(ty, ty.by_ref),
     }
@@ -514,7 +515,7 @@ pub fn iteration_item(ty: &Ty) -> Option<Ty> {
 
 /// The type of `*value`.
 fn deref_type(ty: Ty) -> Ty {
-    if !ty.by_ref && matches!(ty.name.as_str(), "Box" | "Rc" | "Arc") {
+    if !ty.by_ref && matches!(ty.name.key(), "Box" | "Rc" | "Arc") {
         return arg(&ty, 0).unwrap_or_else(Ty::unknown);
     }
     ty.owned()
@@ -522,7 +523,7 @@ fn deref_type(ty: Ty) -> Ty {
 
 /// The type that `as_deref` returns.
 fn as_deref_type(ty: Ty) -> Ty {
-    match ty.name.as_str() {
+    match ty.name.key() {
         "String" => Ty::named("str"),
         "Vec" => Ty::with(SLICE, ty.args),
         "Box" | "Rc" | "Arc" => arg(&ty, 0).unwrap_or_else(Ty::unknown),
@@ -533,7 +534,7 @@ fn as_deref_type(ty: Ty) -> Ty {
 
 /// The type of its clone, or of `to_owned` on it.
 fn owned_clone(ty: Ty) -> Ty {
-    match ty.name.as_str() {
+    match ty.name.key() {
         "str" => Ty::named("String"),
         SLICE => Ty::with("Vec", ty.args),
         _ => ty.owned(),
@@ -553,12 +554,15 @@ fn fill_unknown(annotated: Ty, inferred: Option<Ty>) -> Ty {
         if annotated.is_wrapper() && item.name == annotated.name {
             let mut parts = item.args.into_iter();
             let all = Ty::with(COLLECTED, vec![parts.next().unwrap_or_else(Ty::unknown)]);
-            let inferred = Ty::with(&annotated.name, std::iter::once(all).chain(parts).collect());
+            let inferred = Ty::with(
+                annotated.name.written(),
+                std::iter::once(all).chain(parts).collect(),
+            );
             return fill_unknown(annotated, Some(inferred));
         }
-        let parts = if is_map(&annotated.name) && item.is_tuple() {
+        let parts = if is_map(annotated.name.key()) && item.is_tuple() {
             item.args
-        } else if is_sequence(&annotated.name) || is_set(&annotated.name) {
+        } else if is_sequence(annotated.name.key()) || is_set(annotated.name.key()) {
             vec![item]
         } else {
             return annotated;
@@ -646,7 +650,7 @@ impl Inferrer<'_> {
 
     /// The items of the modules, or of another crate, that a path may resolve to: none if it
     /// resolves to an item declared in the body.
-    fn expand(&self, names: &[String], namespace: Namespace) -> Vec<Found> {
+    fn expand(&self, names: &[Word], namespace: Namespace) -> Vec<Found> {
         self.scopes.resolve(names, namespace).parts().0
     }
 
@@ -672,19 +676,19 @@ impl Inferrer<'_> {
     /// The variable a name refers to: the innermost of that name and origin, unless a scope of the
     /// body shadows it.
     fn var_named(&self, name: &Ident) -> Option<usize> {
-        self.var_from(&name.to_string(), &self.origin_of(name))
+        self.var_from(&Word::of(name), &self.origin_of(name))
     }
 
-    fn var_from(&self, name: &str, origin: &Origin) -> Option<usize> {
+    fn var_from(&self, name: &Word, origin: &Origin) -> Option<usize> {
         let at = self.last_var(name, origin)?;
         (!self.scopes.hides_variable(name, at)).then_some(at)
     }
 
     /// Calls [`innermost_variable`].
-    fn last_var(&self, name: &str, origin: &Origin) -> Option<usize> {
+    fn last_var(&self, name: &Word, origin: &Origin) -> Option<usize> {
         let is_it = |at: usize, origin: &Origin| {
             let var = &self.vars[at];
-            var.name == name && var.origin == *origin
+            var.name == *name && var.origin == *origin
         };
         let around = |number, _: &Origin| self.macros.get(&self.map?.defined_at(number)?).copied();
         innermost_variable(self.vars.len(), origin, is_it, around)
@@ -720,7 +724,7 @@ impl Inferrer<'_> {
     fn add_variable(&mut self, name: &syn::Ident, ty: Option<Ty>) {
         self.record(name, NameUse::Binding);
         self.vars.push(Var {
-            name: name.to_string(),
+            name: Word::of(name),
             origin: self.origin_of(name),
             binding: Some(self.binding_of(name)),
             ty,
@@ -737,7 +741,7 @@ impl Inferrer<'_> {
         let origin = receiver.as_ref().map(|name| self.origin_of(name));
         let binding = receiver.map(|name| self.binding_of(&name));
         self.vars.push(Var {
-            name: "self".to_string(),
+            name: Word::from_source("self"),
             origin: origin.unwrap_or_default(),
             binding,
             ty,
@@ -745,8 +749,8 @@ impl Inferrer<'_> {
         });
     }
 
-    fn owner_name(&self) -> Option<&str> {
-        self.owner.as_ref().map(|owner| owner.name.as_str())
+    fn owner_name(&self) -> Option<&Word> {
+        self.owner.as_ref().map(|owner| &owner.name)
     }
 
     fn owner_home(&self) -> Home {
@@ -758,19 +762,18 @@ impl Inferrer<'_> {
     fn annotated(&self, ty: &syn::Type) -> Option<Ty> {
         let params = self.params.iter();
         let params = params.filter(|(name, depth)| !self.scopes.hides_param(name, *depth));
-        let params: Vec<String> = params.map(|(name, _)| name.clone()).collect();
+        let params: Vec<Word> = params.map(|(name, _)| name.clone()).collect();
         let ty = Ty::full(ty).mark_params(&params);
         let ty = self.scopes.resolve_type(ty, self.owner.as_ref());
         Some(self.bounded(ty))
     }
 
     /// The type of the value that an expression makes with this path.
-    fn constructed(&self, names: &[String], by: Construction) -> Option<Ty> {
+    fn constructed(&self, names: &[Word], by: Construction) -> Option<Ty> {
         let known = self.scopes.constructed(names, by, self.owner.as_ref());
         known.or_else(|| {
             let (shape, home) = self.named_alike(names, Namespace::Type)?;
-            let name = shape.split("::").next()?;
-            Some(Ty::named(name).at(home))
+            Some(Ty::named(shape.of.written()).at(home))
         })
     }
 
@@ -779,21 +782,21 @@ impl Inferrer<'_> {
     /// fields are not known). `whole` is the type of the value.
     fn destructured(
         &self,
-        names: &[String],
+        names: &[Word],
         namespace: Namespace,
         whole: Option<&Ty>,
-    ) -> Option<(String, Home)> {
+    ) -> Option<(FieldsOf, Home)> {
         let last = names.last()?;
         if let Some(whole) = whole.filter(|whole| self.symbols.has_variant(&whole.name, last)) {
-            return Some((format!("{}::{last}", whole.name), whole.home.clone()));
+            return Some((FieldsOf::of_variant(&whole.name, last), whole.home.clone()));
         }
         match self.scopes.shape(names, namespace, self.owner.as_ref()) {
             Shape::Struct(home) => match &home {
-                Home::Own { name, .. } => Some((name.clone(), home)),
+                Home::Own { name, .. } => Some((FieldsOf::of_struct(name), home)),
                 _ => None,
             },
             Shape::Variant { of, name } => match &of {
-                Home::Own { name: of_name, .. } => Some((format!("{of_name}::{name}"), of)),
+                Home::Own { name: of_name, .. } => Some((FieldsOf::of_variant(of_name, &name), of)),
                 _ => None,
             },
             Shape::Other | Shape::Unknown => self.named_alike(names, namespace),
@@ -802,20 +805,24 @@ impl Inferrer<'_> {
 
     /// The struct, or the variant (`Enum::Variant`), of the program with the name of one that no
     /// module is known to declare, and the home of that one: in another crate, or unknown.
-    fn named_alike(&self, names: &[String], namespace: Namespace) -> Option<(String, Home)> {
+    fn named_alike(&self, names: &[Word], namespace: Namespace) -> Option<(FieldsOf, Home)> {
         let found = self.expand(names, namespace);
-        let is_declared = |found: &Found, name: &str| {
+        let is_declared = |found: &Found, name: &Word| {
             let there = self.symbols.declaration_at(&found.module, name);
             there.is_some()
         };
         let shape = found.iter().find_map(|found| match found.path.as_slice() {
             [of] | [of, _] if is_declared(found, of) => None,
             [.., of, variant] if self.symbols.has_variant(of, variant) => {
-                Some(format!("{of}::{variant}"))
+                Some(FieldsOf::of_variant(of, variant))
             }
             // It is an item of that type.
             [.., of, _] if self.symbols.types.contains(of) => None,
-            [.., name] => Some(name.clone()).filter(|name| self.symbols.types.contains(name)),
+            [.., name] => self
+                .symbols
+                .types
+                .contains(name)
+                .then(|| FieldsOf::of_struct(name)),
             [] => None,
         })?;
         Some((shape, self.symbols.home_among(found)))
@@ -833,8 +840,8 @@ impl Inferrer<'_> {
     /// Replaces a type parameter with its bound, which is all that is known of it. Nothing is known
     /// of one without a bound.
     fn bounded(&self, mut ty: Ty) -> Ty {
-        let name = ty.param_name().unwrap_or(&ty.name);
-        if let Some(bound) = self.bounds.get(name) {
+        let name = ty.param_name().map(Word::from_source);
+        if let Some(bound) = self.bounds.get(name.as_ref().unwrap_or(&ty.name)) {
             let bound = self.symbols.resolve_type(bound.clone(), self.module);
             (ty.name, ty.also, ty.home) = (bound.name, bound.also, bound.home);
         }
@@ -851,13 +858,13 @@ impl Inferrer<'_> {
         let ty = known(ty);
         match pat {
             Pat::Ident(name) => {
-                let is_value = name.ident == "None"
+                let is_value = Word::of(&name.ident) == "None"
                     || ty.as_ref().is_some_and(|ty| {
-                        self.symbols.has_variant(&ty.name, &name.ident.to_string())
+                        self.symbols.has_variant(&ty.name, &Word::of(&name.ident))
                     })
                     || (is_plain(name)
                         && self.symbols.is_unit_struct(
-                            &self.expand(&[name.ident.to_string()], Namespace::Value),
+                            &self.expand(&[Word::of(&name.ident)], Namespace::Value),
                         ));
                 if is_value {
                     return;
@@ -902,7 +909,7 @@ impl Inferrer<'_> {
             }
             Pat::TupleStruct(parts) => {
                 let names = names_of(&parts.path);
-                let last = names.last().map(String::as_str);
+                let last = names.last().map(Word::key);
                 if matches!(last, Some("Ok" | "Some" | "Err")) {
                     let whole = ty.filter(Ty::is_wrapper);
                     let at = usize::from(last == Some("Err"));
@@ -922,7 +929,8 @@ impl Inferrer<'_> {
                 let count = symbols.fields_of(&shape).len();
                 let is_sure = symbols.is_only_one(&home);
                 let of = |at: usize| {
-                    let part = symbols.full_field(&shape, &at.to_string(), ty.as_ref());
+                    let at = Word::from_source(&at.to_string());
+                    let part = symbols.full_field(&shape, &at, ty.as_ref());
                     part.map(|part| if is_sure { part } else { part.of_any_home() })
                 };
                 self.bind_elements(parts.elems.iter().collect(), count, of);
@@ -938,14 +946,14 @@ impl Inferrer<'_> {
                 }
             }
             Pat::Slice(parts) => {
-                let whole = ty.filter(|ty| is_sequence(&ty.name));
+                let whole = ty.filter(|ty| is_sequence(ty.name.key()));
                 let part = whole.as_ref().and_then(|ty| element_type(ty, ty.by_ref));
                 for inner in &parts.elems {
                     match inner {
                         // `rest @ ..`
                         Pat::Ident(name) if name.subpat.is_some() => {
                             let rest = whole.clone().map(|ty| Ty {
-                                name: SLICE.to_string(),
+                                name: Word::from_source(SLICE),
                                 ..ty
                             });
                             self.add_variable(&name.ident, rest);
@@ -1246,9 +1254,9 @@ impl Inferrer<'_> {
         uses_and_names(rest.clone(), &mut Imports::default(), &mut names);
         let mut idents = Vec::new();
         ident_tokens(rest.clone(), &mut idents);
-        let bound = idents.iter().map(|name| (name.to_string(), name));
+        let bound = idents.iter().map(|name| (Word::of(name), name));
         let bound = bound.filter(|(name, _)| names.contains(name));
-        let mut bound: BTreeSet<(String, Origin)> = bound
+        let mut bound: BTreeSet<(Word, Origin)> = bound
             .map(|(name, token)| (name, self.origin_of(token)))
             .collect();
         // A variable that is certainly in scope stays certain.
@@ -1353,12 +1361,14 @@ impl Inferrer<'_> {
                 let base = base.pointee();
                 let name = member(&field.member);
                 if base.is_tuple() {
-                    let part = arg(base, name.parse().ok()?)?;
+                    let part = arg(base, name.key().parse().ok()?)?;
                     return Some(if base.by_ref { part.referenced() } else { part });
                 }
-                let ty = self.symbols.full_field(&base.name, &name, Some(base));
+                let ty =
+                    self.symbols
+                        .full_field(&FieldsOf::of_struct(&base.name), &name, Some(base));
                 let ty = self.by_unique_name(&base.home, ty);
-                let ty = ty.or_else(|| pipe_of(base, &name));
+                let ty = ty.or_else(|| pipe_of(base, name.key()));
                 known(ty.map(|ty| self.bounded(ty)))
             }
             Expr::Index(index) => {
@@ -1366,21 +1376,21 @@ impl Inferrer<'_> {
                 let at = self.expr(&index.index);
                 let base = base?.pointee().clone();
                 if at.is_some_and(|at| at.name == RANGE) {
-                    let name = if is_sequence(&base.name) {
+                    let name = if is_sequence(base.name.key()) {
                         SLICE
                     } else {
                         "str"
                     };
                     return Some(
                         Ty {
-                            name: name.to_string(),
+                            name: Word::from_source(name),
                             ..base
                         }
                         .owned(),
                     );
                 }
-                let at = usize::from(is_map(&base.name));
-                arg(&base, at).filter(|_| is_map(&base.name) || is_sequence(&base.name))
+                let at = usize::from(is_map(base.name.key()));
+                arg(&base, at).filter(|_| is_map(base.name.key()) || is_sequence(base.name.key()))
             }
             Expr::Range(range) => {
                 let ends = self.all(range.start.iter().chain(&range.end).map(|end| &**end));
@@ -1484,7 +1494,7 @@ impl Inferrer<'_> {
                     | BinOp::Or(_) => Some(Ty::named("bool")),
                     // The output type of an operator implemented by the program is not looked up.
                     _ => {
-                        let is_number = |ty: &Ty| is_number(&ty.name);
+                        let is_number = |ty: &Ty| is_number(ty.name.key());
                         let ty = left.filter(|ty| is_number(ty) || ty.name == "String");
                         ty.or(right.filter(is_number)).map(Ty::owned)
                     }
@@ -1544,7 +1554,7 @@ impl Inferrer<'_> {
                 }
                 let names = names_of_expr(path);
                 let first = given.first().cloned().flatten();
-                match names.last()?.as_str() {
+                match names.last()?.key() {
                     "Some" => option_of(first),
                     "Ok" => Some(Ty::with(
                         "Result",
@@ -1564,7 +1574,7 @@ impl Inferrer<'_> {
     }
 
     /// The return type of a call of this path, inferred from the path alone.
-    fn path_return(&self, names: &[String]) -> Option<Ty> {
+    fn path_return(&self, names: &[Word]) -> Option<Ty> {
         let found = match self.scopes.resolve(names, Namespace::Value) {
             Resolved::Local(LocalItem::Function(ret)) => return known(ret),
             Resolved::Local(_) => return self.constructed(names, Construction::Call),
@@ -1601,13 +1611,17 @@ impl Inferrer<'_> {
             return Some(ty);
         }
         let [.., ty, name] = names else { return None };
-        let ty = self.symbols.resolve_type(Ty::named(ty), self.module);
+        let ty = self
+            .symbols
+            .resolve_type(Ty::named(ty.written()), self.module);
         let is_constructor = matches!(
-            name.as_str(),
+            name.key(),
             "new" | "with_capacity" | "from" | "from_iter" | "default"
         );
-        let is_std =
-            is_sequence(&ty.name) || is_set(&ty.name) || is_map(&ty.name) || is_number(&ty.name);
+        let is_std = is_sequence(ty.name.key())
+            || is_set(ty.name.key())
+            || is_map(ty.name.key())
+            || is_number(ty.name.key());
         (is_constructor && (is_std || ty.name == "String")).then_some(ty)
     }
 
@@ -1627,12 +1641,7 @@ impl Inferrer<'_> {
         }
         let first = given.into_iter().next().flatten();
         let or_unknown = |ty: Option<Ty>| ty.unwrap_or_else(Ty::unknown);
-        match names
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .as_slice()
-        {
+        match names.iter().map(Word::key).collect::<Vec<_>>().as_slice() {
             ["Some"] => option_of(first),
             ["Ok"] => Some(Ty::with("Result", vec![or_unknown(first), Ty::unknown()])),
             ["Err"] => Some(Ty::with("Result", vec![Ty::unknown(), or_unknown(first)])),
@@ -1646,10 +1655,10 @@ impl Inferrer<'_> {
                     .as_ref()
                     .filter(|_| constructed.args.is_empty())
                     .and_then(iteration_item);
-                let is_std = is_container(&constructed.name)
+                let is_std = is_container(constructed.name.key())
                     && !self.symbols.types.contains(&constructed.name);
                 Some(match item.filter(|_| is_std) {
-                    Some(item) if is_map(&constructed.name) => Ty {
+                    Some(item) if is_map(constructed.name.key()) => Ty {
                         args: item.args,
                         ..constructed
                     },
@@ -1676,7 +1685,7 @@ impl Inferrer<'_> {
     /// Reads the arguments of a macro call, and returns the type of the call if the macro is one
     /// of the standard library.
     fn macro_args(&mut self, mac: &syn::Macro) -> Option<Ty> {
-        let name = mac.path.segments.last()?.ident.to_string();
+        let name = Word::of(&mac.path.segments.last()?.ident);
         if name == "matches" {
             let Some(Matches { value, pat, guard }) = matches_args(mac) else {
                 self.unparsed(&mac.tokens);
@@ -1689,7 +1698,7 @@ impl Inferrer<'_> {
             self.vars.truncate(base);
             return None;
         }
-        let Some(args) = macro_args(&name, mac) else {
+        let Some(args) = macro_args(name.key(), mac) else {
             self.unparsed(&mac.tokens);
             return None;
         };
@@ -1708,7 +1717,7 @@ impl Inferrer<'_> {
             _ => self.expr(arg),
         });
         let first = given.collect::<Vec<_>>().into_iter().fold(None, join);
-        match name.as_str() {
+        match name.key() {
             "vec" => Some(Ty::with("Vec", vec![first.unwrap_or_else(Ty::unknown)])),
             "format" => Some(Ty::named("String")),
             _ => None,
@@ -1718,7 +1727,7 @@ impl Inferrer<'_> {
     // ---- methods ----
 
     fn method_call(&mut self, call: &syn::ExprMethodCall) -> Option<Ty> {
-        let name = call.method.to_string();
+        let name = Word::of(&call.method);
         let ty = known(self.expr(&call.receiver));
         let Some(ty) = ty else {
             self.all(&call.args);
@@ -1729,7 +1738,7 @@ impl Inferrer<'_> {
             .insert(call.method.span().byte_range().start, ty.clone());
         // `clone` on an `Rc` clones the `Rc`, not its pointee.
         let on = if name == "clone" { &ty } else { ty.pointee() };
-        if self.symbols.types.contains(&on.name) || !is_std(&on.name) {
+        if self.symbols.types.contains(&on.name) || !is_std(on.name.key()) {
             let on = on.clone();
             self.all(&call.args);
             let ty = self.by_unique_name(&on.home, self.returns.of_method(&on, &name));
@@ -1738,11 +1747,11 @@ impl Inferrer<'_> {
         }
         let mut on = on.clone();
         on.by_ref |= ty.by_ref;
-        let given = match on.name.as_str() {
-            "Option" | "Result" => self.on_wrapper(call, &name, &on),
-            ITERATOR | "Iterator" | RANGE => self.on_iterator(call, &name, &on),
-            "str" | "String" => self.on_text(call, &name),
-            _ => self.on_container(call, &name, &on),
+        let given = match on.name.key() {
+            "Option" | "Result" => self.on_wrapper(call, name.key(), &on),
+            ITERATOR | "Iterator" | RANGE => self.on_iterator(call, name.key(), &on),
+            "str" | "String" => self.on_text(call, name.key()),
+            _ => self.on_container(call, name.key(), &on),
         };
         given.unwrap_or_else(|| {
             self.all(&call.args);
@@ -1755,7 +1764,7 @@ impl Inferrer<'_> {
     fn infer_args(&mut self, into: &Expr, args: Option<Vec<Ty>>) {
         if let (Expr::Path(path), Some(args)) = (into, args)
             && let Some(name) = path.path.get_ident()
-            && let Some(var) = self.last_var(&name.to_string(), &self.origin_of(name))
+            && let Some(var) = self.last_var(&Word::of(name), &self.origin_of(name))
             && let Some(ty) = &mut self.vars[var].ty
         {
             let inferred = Ty { args, ..ty.clone() };
@@ -1764,8 +1773,8 @@ impl Inferrer<'_> {
     }
 
     /// The return types of methods that are recognized by name.
-    fn by_method_name(&self, name: &str, on: Option<&Ty>) -> Option<Ty> {
-        match name {
+    fn by_method_name(&self, name: &Word, on: Option<&Ty>) -> Option<Ty> {
+        match name.key() {
             "to_string" => Some(Ty::named("String")),
             "clone" => on.cloned().map(Ty::owned),
             "to_owned" => on.cloned().map(owned_clone),
@@ -1773,18 +1782,21 @@ impl Inferrer<'_> {
                 on.and_then(|on| arg(on, 0)).map(Ty::referenced)
             }
             "lock" | "read" | "write"
-                if on.is_some_and(|on| matches!(on.name.as_str(), "Mutex" | "RwLock")) =>
+                if on.is_some_and(|on| matches!(on.name.key(), "Mutex" | "RwLock")) =>
             {
                 let inside = on.and_then(|on| arg(on, 0)).map(Ty::referenced)?;
                 Some(Ty::with("Result", vec![inside, Ty::unknown()]))
             }
-            _ if on.is_some_and(|on| returns_receiver(&on.name, name)) => {
+            _ if on.is_some_and(|on| returns_receiver(on.name.key(), name.key())) => {
                 on.cloned().map(Ty::referenced)
             }
             "as_ref" | "as_mut" | "borrow" | "borrow_mut" => on.cloned().map(Ty::referenced),
             "as_str" => Some(Ty::named("str").referenced()),
             "min" | "max" | "abs" | "pow" | "clamp" | "saturating_sub" | "saturating_add"
-            | "wrapping_add" => on.filter(|on| is_number(&on.name)).cloned().map(Ty::owned),
+            | "wrapping_add" => on
+                .filter(|on| is_number(on.name.key()))
+                .cloned()
+                .map(Ty::owned),
             _ => None,
         }
     }
@@ -1805,7 +1817,7 @@ impl Inferrer<'_> {
         let whole = |ty: Option<Ty>| {
             let args = std::iter::once(ty).chain((!is_option).then(|| error.clone()));
             Some(Ty::with(
-                &on.name,
+                on.name.written(),
                 args.map(|ty| ty.unwrap_or_else(Ty::unknown)).collect(),
             ))
         };
@@ -1887,7 +1899,7 @@ impl Inferrer<'_> {
             "and" => first.and_then(|other| self.expr(other)),
             "as_ref" | "as_mut" => {
                 let args = on.args.iter().cloned().map(Ty::referenced).collect();
-                Some(Ty::with(&on.name, args))
+                Some(Ty::with(on.name.written(), args))
             }
             "as_deref" | "as_deref_mut" => whole(inside.map(as_deref_type)),
             "clone" | "take" | "replace" => {
@@ -2080,13 +2092,13 @@ impl Inferrer<'_> {
         name: &str,
         on: &Ty,
     ) -> Option<Option<Ty>> {
-        let is_map = is_map(&on.name);
+        let is_map = is_map(on.name.key());
         let first = call.args.first();
         let borrowed = |at: usize| arg(on, at).map(Ty::referenced);
         let slice = || {
             Some(
                 Ty {
-                    name: SLICE.to_string(),
+                    name: Word::from_source(SLICE),
                     ..on.clone()
                 }
                 .referenced(),
@@ -2186,7 +2198,7 @@ pub fn is_inserting(name: &str) -> bool {
 /// The type arguments of a container, inferred from the arguments of one of these methods.
 pub fn inserted_type_args(name: &str, on: &Ty, given: &[Option<Ty>]) -> Option<Vec<Ty>> {
     let first = given.first().cloned().flatten();
-    let of_map = is_map(&on.name);
+    let of_map = is_map(on.name.key());
     match name {
         "extend" | "append" => {
             let item = first.as_ref().map(|from| Ty {
@@ -2203,7 +2215,9 @@ pub fn inserted_type_args(name: &str, on: &Ty, given: &[Option<Ty>]) -> Option<V
                 .collect(),
         ),
         // `Vec::insert(at, value)`
-        "insert" if is_sequence(&on.name) => given.get(1).cloned().flatten().map(|ty| vec![ty]),
+        "insert" if is_sequence(on.name.key()) => {
+            given.get(1).cloned().flatten().map(|ty| vec![ty])
+        }
         _ => first.map(|ty| vec![ty]),
     }
 }
@@ -2280,9 +2294,9 @@ pub fn is_std(name: &str) -> bool {
         || is_map(name)
 }
 
-pub fn member(member: &syn::Member) -> String {
+pub fn member(member: &syn::Member) -> Word {
     match member {
-        syn::Member::Named(name) => name.to_string(),
-        syn::Member::Unnamed(at) => at.index.to_string(),
+        syn::Member::Named(name) => Word::of(name),
+        syn::Member::Unnamed(at) => Word::from_source(&at.index.to_string()),
     }
 }

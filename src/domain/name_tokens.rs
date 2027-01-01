@@ -37,6 +37,7 @@ use crate::domain::members::{Brace, is_punct};
 use crate::domain::names::{CallAt, PathAt, Reader, Role, Use};
 use crate::domain::symbols::Ty;
 use crate::domain::types::AroundMacro;
+use crate::domain::word::Word;
 
 // ---- what is next ----
 
@@ -52,7 +53,7 @@ pub(crate) enum Next<'t> {
 
 /// A name or a path among some tokens.
 pub(crate) struct NameInTokens {
-    pub(crate) path: Vec<String>,
+    pub(crate) path: Vec<Word>,
     /// The index after it.
     pub(crate) end: usize,
     pub(crate) kind: NameKind,
@@ -159,7 +160,7 @@ fn starts_value(tokens: &[TokenTree], at: usize) -> bool {
 
 /// The segments of a path and the index where it ends: `a::b::<T>::c`, and `<a::T<U> as Trait>::c`
 /// as `T::c`.
-fn read_path(tokens: &[TokenTree], from: usize) -> (Vec<String>, usize) {
+fn read_path(tokens: &[TokenTree], from: usize) -> (Vec<Word>, usize) {
     let mut path = Vec::new();
     let mut at = from;
     if is_punct(tokens.get(at), '<') {
@@ -174,17 +175,17 @@ fn read_path(tokens: &[TokenTree], from: usize) -> (Vec<String>, usize) {
             path = read_path(tokens, at).0;
         } else {
             // `<[T]>::to_vec`
-            path.push("_".to_string());
+            path.push(Word::from_source("_"));
         }
         at = end;
     } else if let Some(TokenTree::Ident(ident)) = tokens.get(at) {
-        path.push(ident.to_string());
+        path.push(Word::of(ident));
         at += 1;
     }
     while is_punct(tokens.get(at), ':') && is_punct(tokens.get(at + 1), ':') {
         match tokens.get(at + 2) {
             Some(TokenTree::Ident(ident)) => {
-                path.push(ident.to_string());
+                path.push(Word::of(ident));
                 at += 3;
             }
             Some(TokenTree::Punct(p)) if p.as_char() == '<' => at = skip_angles(tokens, at + 2),
@@ -258,7 +259,11 @@ fn read_name(
     let last = start_of(&tokens[end - 1]);
     match kind {
         NameKind::Other => {}
-        NameKind::Method => reader.method(path.last().map_or("", String::as_str), first),
+        NameKind::Method => {
+            if let Some(last) = path.last() {
+                reader.method(last, first);
+            }
+        }
         NameKind::Path {
             is_called,
             may_call,
@@ -309,10 +314,10 @@ pub(crate) fn read_rules(reader: &mut Reader<'_, '_>, rules: &RulesOfCall, bang:
     let mut reading = RulesReader {
         location: reader
             .text
-            .location_in_rules(bang, rules.definition.name(), 0, 0),
+            .location_in_rules(bang, rules.definition.name().written(), 0, 0),
         reader,
         bang,
-        name: rules.definition.name().to_string(),
+        name: rules.definition.name().written().to_string(),
         local: rules.local.clone(),
         owner,
         bounds,
@@ -334,7 +339,7 @@ struct RulesReader<'x, 'r, 'a> {
     local: Vec<Rc<Definition>>,
     /// Those around the call.
     owner: Option<Ty>,
-    bounds: HashMap<String, Ty>,
+    bounds: HashMap<Word, Ty>,
     /// The rules that were read: the macro, and the scopes around it, those in rules apart.
     read: BTreeSet<(MacroId, Vec<ScopeInRules>, Vec<usize>)>,
     /// The scopes around the current token that are in the rules of macros, which are the innermost
@@ -423,7 +428,7 @@ impl RulesReader<'_, '_, '_> {
                 // the rules of one that is defined there are read here.
                 Next::Definition(name, rules) => {
                     self.tokens(rules, text);
-                    let read = Definition::without_rules(name.to_string());
+                    let read = Definition::without_rules(Word::of(name));
                     self.local.push(Rc::new(read));
                     at + DEFINITION_LEN
                 }

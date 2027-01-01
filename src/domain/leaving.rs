@@ -20,6 +20,7 @@ use crate::domain::generated_items::bang_of;
 use crate::domain::macro_args::{macro_args, std_macro, takes_no_code};
 use crate::domain::macros::{Called, Definition, Expansion, Piece, call_before, is_certainly_of};
 use crate::domain::symbols::names_of;
+use crate::domain::word::Word;
 
 /// How a macro affects the control flow around it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,8 +37,8 @@ pub enum MacroExit {
 
 /// Classifies `mac` by the last segment of its path.
 pub fn macro_exit(mac: &syn::Macro) -> MacroExit {
-    let name = mac.path.segments.last().map(|last| last.ident.to_string());
-    name.map_or(MacroExit::Continues, |name| exit_of(&name))
+    let name = mac.path.segments.last().map(|last| Word::of(&last.ident));
+    name.map_or(MacroExit::Continues, |name| exit_of(name.key()))
 }
 
 fn exit_of(name: &str) -> MacroExit {
@@ -53,8 +54,8 @@ fn exit_of(name: &str) -> MacroExit {
 /// `false`: it always panics, or the standard library has none of that name, or one that may do
 /// anything (`include!`). Whether `mac` is that macro is for the caller to decide.
 pub fn is_continuing_in_std(mac: &syn::Macro) -> bool {
-    let name = mac.path.segments.last().map(|last| last.ident.to_string());
-    name.is_some_and(|name| continues_in_std(&name))
+    let name = mac.path.segments.last().map(|last| Word::of(&last.ident));
+    name.is_some_and(|name| continues_in_std(name.key()))
 }
 
 fn continues_in_std(name: &str) -> bool {
@@ -69,8 +70,8 @@ pub fn is_logging(mac: &syn::Macro) -> bool {
     logs(&names_of(&mac.path))
 }
 
-fn logs(path: &[String]) -> bool {
-    let names: Vec<&str> = path.iter().map(String::as_str).collect();
+fn logs(path: &[Word]) -> bool {
+    let names: Vec<&str> = path.iter().map(Word::key).collect();
     matches!(
         names.as_slice(),
         ["trace" | "debug" | "info" | "warn" | "error"]
@@ -85,7 +86,7 @@ fn logs(path: &[String]) -> bool {
 /// `?`, a `break`, a `continue` or a macro of which it is not known that it continues. They are all
 /// the rules that the code of a call may be from.
 pub fn rules_may_leave(definitions: &[Rc<Definition>]) -> bool {
-    let own: BTreeSet<&str> = definitions.iter().map(|one| one.name()).collect();
+    let own: BTreeSet<&Word> = definitions.iter().map(|one| one.name()).collect();
     definitions.iter().any(|definition| {
         let tokens: Vec<TokenTree> = definition.plain.clone().into_iter().collect();
         // `(matcher) => { code }`
@@ -99,7 +100,7 @@ pub fn rules_may_leave(definitions: &[Rc<Definition>]) -> bool {
         });
         codes.any(|code| {
             leaves(code, &|path, _| match path.last() {
-                Some(name) if own.contains(name.as_str()) => Call::Continues,
+                Some(name) if own.contains(name) => Call::Continues,
                 _ => call_by_name(path),
             })
         })
@@ -157,7 +158,7 @@ impl Exits<'_> {
     }
 
     /// What the call whose `!` is at this position does, and the number of the piece to follow.
-    fn call(&self, path: &[String], bang: usize) -> (Call, Option<usize>) {
+    fn call(&self, path: &[Word], bang: usize) -> (Call, Option<usize>) {
         match self.piece.called(bang) {
             Some(Called::Piece {
                 number,
@@ -191,7 +192,7 @@ impl<'ast> Visit<'ast> for Exits<'_> {
             _ if number.is_some() => self.called.extend(number),
             Call::NotCode => {}
             Call::MayLeave => self.may_leave = true,
-            Call::Continues => match macro_args(path.last().map_or("", String::as_str), mac) {
+            Call::Continues => match macro_args(path.last().map_or("", Word::key), mac) {
                 Some(args) => args.iter().for_each(|arg| self.visit_expr(arg)),
                 None => self.tokens(mac.tokens.clone()),
             },
@@ -211,8 +212,8 @@ enum Call {
     MayLeave,
 }
 
-fn call_by_name(path: &[String]) -> Call {
-    match path.last() {
+fn call_by_name(path: &[Word]) -> Call {
+    match path.last().map(Word::key) {
         Some(name) if takes_no_code(name) => Call::NotCode,
         Some(name) if continues_in_std(name) || logs(path) => Call::Continues,
         _ => Call::MayLeave,
@@ -221,7 +222,7 @@ fn call_by_name(path: &[String]) -> Call {
 
 /// Whether some code may leave what is around it. `call` tells what the macro call with this path and
 /// the `!` at this position does.
-fn leaves(code: TokenStream, call: &dyn Fn(&[String], usize) -> Call) -> bool {
+fn leaves(code: TokenStream, call: &dyn Fn(&[Word], usize) -> Call) -> bool {
     let tokens: Vec<TokenTree> = code.into_iter().collect();
     let mut no_code = None;
     tokens.iter().enumerate().any(|(at, token)| {

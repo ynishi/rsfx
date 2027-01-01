@@ -50,6 +50,7 @@ use crate::domain::parser::is_ident_continue;
 use crate::domain::symbols::{Ty, function_name, submodule};
 use crate::domain::test_code::is_cfg_test;
 use crate::domain::unified_diff::FileChanges;
+use crate::domain::word::Word;
 
 /// A replacement of one range of a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -309,8 +310,8 @@ fn collect_functions(
     let file = program.file.as_deref().unwrap_or(file);
     let in_test_code = in_test_code || of_module(program).needs(&test);
     let is_main =
-        |name: &str, owner: Option<&str>| module.is_empty() && owner.is_none() && name == "main";
-    let parsed = |func: &FnDecl, owner: Option<&str>, is_excluded: bool| {
+        |name: &Word, owner: Option<&Word>| module.is_empty() && owner.is_none() && name == "main";
+    let parsed = |func: &FnDecl, owner: Option<&Word>, is_excluded: bool| {
         let is_marked = |attr: &Attr| attr.is_property() || attr.is_generator() || attr.is_test();
         WrittenFunction {
             name: function_name(module, owner, &func.name),
@@ -360,13 +361,13 @@ fn collect_functions(
             }
             Item::RawRust { text, text_at, .. } => {
                 functions.extend(raw_functions(text).into_iter().map(|func| WrittenFunction {
-                    name: function_name(module, func.owner.as_deref(), &func.name),
+                    name: function_name(module, func.owner.as_ref(), &func.name),
                     file: file.to_string(),
                     body: text_at + func.body.start..text_at + func.body.end,
                     is_const: func.is_const,
                     is_excluded: in_test_code
                         || func.is_excluded
-                        || is_main(&func.name, func.owner.as_deref()),
+                        || is_main(&func.name, func.owner.as_ref()),
                     fixed_bodies: func.fixed_bodies,
                     head: None,
                 }));
@@ -378,7 +379,7 @@ fn collect_functions(
                 ..
             } => collect_functions(
                 program,
-                &submodule(module, name),
+                &submodule(module, name.key()),
                 file,
                 in_test_code || is_cfg_test(&outer(attrs)),
                 functions,
@@ -403,8 +404,8 @@ fn fixed_bodies(written: Option<&str>) -> &'static [&'static str] {
 /// A function in the raw Rust of an item.
 pub struct RawFunction {
     /// The type or the trait around it.
-    owner: Option<String>,
-    name: String,
+    owner: Option<Word>,
+    name: Word,
     /// In the text of the item.
     pub body: Range<usize>,
     is_const: bool,
@@ -415,17 +416,19 @@ pub struct RawFunction {
 /// Returns the functions with a body in raw Rust, without those nested in other functions. rustc
 /// reports text that does not parse.
 pub fn raw_functions(text: &str) -> Vec<RawFunction> {
-    let of =
-        |owner: Option<&str>, attrs: &[syn::Attribute], sig: &syn::Signature, body: &syn::Block| {
-            RawFunction {
-                owner: owner.map(str::to_string),
-                name: sig.ident.to_string(),
-                body: body.span().byte_range(),
-                is_const: sig.constness.is_some(),
-                is_excluded: is_excluded(attrs),
-                fixed_bodies: bodies_of(&sig.output),
-            }
-        };
+    let of = |owner: Option<&Word>,
+              attrs: &[syn::Attribute],
+              sig: &syn::Signature,
+              body: &syn::Block| {
+        RawFunction {
+            owner: owner.cloned(),
+            name: Word::of(&sig.ident),
+            body: body.span().byte_range(),
+            is_const: sig.constness.is_some(),
+            is_excluded: is_excluded(attrs),
+            fixed_bodies: bodies_of(&sig.output),
+        }
+    };
     let items = syn::parse_file(text).map(|file| file.items);
     let mut functions = Vec::new();
     for item in items.unwrap_or_default() {
@@ -445,7 +448,7 @@ pub fn raw_functions(text: &str) -> Vec<RawFunction> {
                 }
             }
             syn::Item::Trait(decl) => {
-                let owner = decl.ident.to_string();
+                let owner = Word::of(&decl.ident);
                 for member in &decl.items {
                     if let syn::TraitItem::Fn(func) = member
                         && let Some(body) = &func.default
@@ -476,7 +479,10 @@ fn is_excluded_impl(block: &syn::ItemImpl) -> bool {
         .as_ref()
         .and_then(|(_, path, _)| path.segments.last());
     is_cfg_test(&block.attrs)
-        || of_trait.is_some_and(|last| last.ident == "Debug" || last.ident == "Display")
+        || of_trait.is_some_and(|last| {
+            let name = Word::of(&last.ident);
+            name == "Debug" || name == "Display"
+        })
 }
 
 impl Replacement {
@@ -717,7 +723,7 @@ fn bodies_of(returns: &syn::ReturnType) -> &'static [&'static str] {
     let Some(last) = path.segments.last() else {
         return &[];
     };
-    match last.ident.to_string().as_str() {
+    match Word::of(&last.ident).key() {
         "bool" => &["{ true }", "{ false }"],
         "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128"
         | "isize" => &["{ 0 }", "{ 1 }"],

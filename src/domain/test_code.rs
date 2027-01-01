@@ -4,6 +4,7 @@
 use crate::domain::ast::{Attr, FnDecl, Item, Program};
 use crate::domain::cfg::{Atom, Pred, attrs_of, outer};
 use crate::domain::generators::has_generator;
+use crate::domain::word::is_name;
 
 /// Returns the program without the test code that has no property to test, no mock, and no
 /// generator.
@@ -95,6 +96,6 @@ fn is_test(item: &Item) -> bool {
 
 /// Whether an item with these attributes is compiled for tests only.
 pub fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|attr| attr.path().is_ident("test"))
+    attrs.iter().any(|attr| is_name(attr.path(), "test"))
         || Pred::of(attrs).needs(&Atom::new("test", None))
 }

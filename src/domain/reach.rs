@@ -13,6 +13,7 @@ use crate::domain::ast::{Attr, FnDecl, Item, Program};
 use crate::domain::body::parse_body;
 use crate::domain::leaving::{MacroExit, macro_exit};
 use crate::domain::mutants::{WrittenFunction, raw_functions};
+use crate::domain::word::is_name;
 
 /// A coverage site in a property.
 #[derive(Debug, Clone)]
@@ -262,10 +263,10 @@ fn is_trivial_statement(statement: &syn::Stmt) -> bool {
 fn is_trivial(expr: &syn::Expr) -> bool {
     match expr {
         syn::Expr::Lit(lit) => matches!(lit.lit, syn::Lit::Bool(_)),
-        syn::Expr::Path(path) => path.path.is_ident("None"),
+        syn::Expr::Path(path) => is_name(&path.path, "None"),
         syn::Expr::Tuple(tuple) => tuple.elems.is_empty(),
         syn::Expr::Call(call) => {
-            matches!(&*call.func, syn::Expr::Path(path) if path.path.is_ident("Some"))
+            matches!(&*call.func, syn::Expr::Path(path) if is_name(&path.path, "Some"))
                 && call.args.iter().all(is_trivial)
         }
         syn::Expr::Return(back) => back.expr.as_ref().is_none_or(|expr| is_trivial(expr)),

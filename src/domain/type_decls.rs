@@ -17,6 +17,7 @@ use crate::domain::ast::{Item, Program};
 use crate::domain::cfg::Pred;
 use crate::domain::macros::Configured;
 use crate::domain::symbols::{MAX_STEPS, Symbols, names_of, submodule};
+use crate::domain::word::Word;
 
 /// The primitive types that a path names.
 const PRIMITIVES: [&str; 17] = [
@@ -25,7 +26,7 @@ const PRIMITIVES: [&str; 17] = [
 ];
 
 /// A type by its module and name.
-pub type Key = (String, String);
+pub type Key = (String, Word);
 
 /// The declaration of a type.
 pub struct TypeDecl {
@@ -34,7 +35,7 @@ pub struct TypeDecl {
     /// Its fields are all visible to other code.
     pub is_open: bool,
     /// The fields of the struct, or of each variant.
-    pub shapes: Vec<(Option<String>, syn::Fields)>,
+    pub shapes: Vec<(Option<Word>, syn::Fields)>,
     pub is_public: bool,
     /// It holds capabilities.
     pub is_port: bool,
@@ -45,9 +46,9 @@ pub struct TypeDecl {
 /// The declaration of a type alias.
 pub struct Alias {
     /// The names of its generic parameters, in order.
-    pub params: Vec<String>,
+    pub params: Vec<Word>,
     /// The types that its parameters stand for where an argument is omitted, by parameter.
-    pub defaults: HashMap<String, syn::Type>,
+    pub defaults: HashMap<Word, syn::Type>,
     pub ty: syn::Type,
     /// As in [`TypeDecl`].
     pub has_place: bool,
@@ -79,7 +80,7 @@ impl TypeDecls {
                 Item::EffectStruct(decl) => self.raw(&decl.raw_struct, module, true, has_place),
                 Item::ModInline { name, program, .. } => {
                     let written = written.and_then(|written| written_module(written, name));
-                    self.module(program, written, &submodule(module, name));
+                    self.module(program, written, &submodule(module, name.key()));
                 }
                 _ => {}
             }
@@ -117,7 +118,7 @@ impl TypeDecls {
                         generics: decl.generics,
                         is_open: true,
                         shapes: kept
-                            .map(|variant| (Some(variant.ident.to_string()), variant.fields))
+                            .map(|variant| (Some(Word::of(&variant.ident)), variant.fields))
                             .collect(),
                         is_public: is_public(&decl.vis),
                         is_port,
@@ -126,13 +127,13 @@ impl TypeDecls {
                     (decl.ident, declared)
                 }
                 syn::Item::Type(decl) => {
-                    let key = (module.to_string(), decl.ident.to_string());
+                    let key = (module.to_string(), Word::of(&decl.ident));
                     self.alias(key, decl, has_place);
                     continue;
                 }
                 _ => continue,
             };
-            let key = (module.to_string(), name.to_string());
+            let key = (module.to_string(), Word::of(&name));
             if self.types.insert(key.clone(), declared).is_some() {
                 self.duplicates.insert(key);
             }
@@ -142,13 +143,15 @@ impl TypeDecls {
     fn alias(&mut self, key: Key, decl: syn::ItemType, has_place: bool) {
         let defaults = decl.generics.type_params().filter_map(|param| {
             let default = param.default.clone()?;
-            Some((param.ident.to_string(), default))
+            Some((Word::of(&param.ident), default))
         });
         let defaults = defaults.collect();
         let params = decl.generics.params.iter().map(|param| match param {
-            syn::GenericParam::Lifetime(param) => param.lifetime.to_token_stream().to_string(),
-            syn::GenericParam::Type(param) => param.ident.to_string(),
-            syn::GenericParam::Const(param) => param.ident.to_string(),
+            syn::GenericParam::Lifetime(param) => {
+                Word::from_source(&param.lifetime.to_token_stream().to_string())
+            }
+            syn::GenericParam::Type(param) => Word::of(&param.ident),
+            syn::GenericParam::Const(param) => Word::of(&param.ident),
         });
         let alias = Alias {
             params: params.collect(),
@@ -205,7 +208,7 @@ impl TypeDecls {
             _ => return Head::Other,
         };
         if let Some(name) = path.get_ident()
-            && let Some(arg) = of.args.get(&name.to_string())
+            && let Some(arg) = of.args.get(&Word::of(name))
         {
             return self.head(symbols, arg.clone(), written, steps + 1);
         }
@@ -237,8 +240,11 @@ impl TypeDecls {
             let Some(alias) = self.aliases.get(&key) else {
                 continue;
             };
-            let mut args: HashMap<String, Scoped<'t>> = HashMap::new();
-            let params = alias.params.iter().filter(|name| !name.starts_with('\''));
+            let mut args: HashMap<Word, Scoped<'t>> = HashMap::new();
+            let params = alias
+                .params
+                .iter()
+                .filter(|name| !name.key().starts_with('\''));
             for (at, param) in params.enumerate() {
                 let arg = match given.get(at) {
                     Some(arg) => scoped(arg),
@@ -270,7 +276,7 @@ impl TypeDecls {
         // A type of another crate is known by its name only: `anyhow::Result<T>` is a `Result`.
         let last = paths().next().unwrap_or(&names).last();
         let value = given.first().and_then(|arg| scoped(arg));
-        match (last.map(String::as_str), value) {
+        match (last.map(Word::key), value) {
             (Some("Option"), Some(value)) => Head::Option(value),
             (Some("Result"), value) => Head::Result(value),
             _ => Head::Other,
@@ -279,17 +285,15 @@ impl TypeDecls {
 }
 
 /// The primitive type that a path names: `bool`, or `core::primitive::bool`.
-fn primitive(path: &[String]) -> Option<&'static str> {
+fn primitive(path: &[Word]) -> Option<&'static str> {
     let name = match path {
         [name] => name,
-        [root, module, name]
-            if ["std", "core"].contains(&root.as_str()) && module == "primitive" =>
-        {
+        [root, module, name] if ["std", "core"].contains(&root.key()) && module == "primitive" => {
             name
         }
         _ => return None,
     };
-    PRIMITIVES.into_iter().find(|one| one == name)
+    PRIMITIVES.into_iter().find(|one| *one == name.key())
 }
 
 /// A module whose types are resolved.
@@ -329,7 +333,7 @@ pub struct Scoped<'t> {
     pub ty: &'t syn::Type,
     pub module: String,
     /// The types that the parameters of the enclosing `type` stand for.
-    pub args: Rc<HashMap<String, Scoped<'t>>>,
+    pub args: Rc<HashMap<Word, Scoped<'t>>>,
     /// The signature of the function contains it, and not a `type`.
     pub in_signature: bool,
 }
@@ -341,7 +345,7 @@ impl Scoped<'_> {
             syn::Type::Path(path) if path.qself.is_none() => path.path.get_ident(),
             _ => None,
         };
-        match name.and_then(|name| self.args.get(&name.to_string())) {
+        match name.and_then(|name| self.args.get(&Word::of(name))) {
             Some(arg) => arg.clone().argument(),
             None => self,
         }
@@ -376,7 +380,7 @@ pub fn is_lifetime_arg(arg: &syn::GenericArgument) -> bool {
 }
 
 /// The submodule `name` of a module written in the source, if it is written there, too.
-pub fn written_module<'a>(written: &'a Program, name: &str) -> Option<&'a Program> {
+pub fn written_module<'a>(written: &'a Program, name: &Word) -> Option<&'a Program> {
     written.items.iter().find_map(|item| match item {
         Item::ModInline {
             name: of, program, ..

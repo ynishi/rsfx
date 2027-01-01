@@ -347,7 +347,7 @@ impl Merge<'_> {
         let mut out: Vec<Diagnostic> = Vec::new();
         let mut seen: Vec<&Diagnostic> = Vec::new();
         for one in self.checked.iter().flat_map(|config| &config.diagnostics) {
-            if !seen.contains(&one) {
+            if !seen.iter().any(|other| other.is_same(one)) {
                 seen.push(one);
                 out.extend(self.merge_diagnostic(one));
             }
@@ -363,7 +363,7 @@ impl Merge<'_> {
             .iter()
             .filter(|config| !config.removed.contains(one));
         let (these, those): (Vec<&Checked>, Vec<&Checked>) =
-            present.partition(|config| config.diagnostics.contains(one));
+            present.partition(|config| config.diagnostics.iter().any(|other| other.is_same(one)));
         let condition = Self::condition(&these, &those);
         let mut one = one.clone();
         match one.about {
@@ -411,7 +411,7 @@ impl Merge<'_> {
         let expanded = self.gated.iter().filter(|code| self.is_unreachable(code));
         let expanded = expanded.map(|code| {
             let mut warning = Diagnostic::new(RsfxCode::W0406, message, code.line);
-            warning.name_macro(Some(&code.expanded_from));
+            warning.name_macro(Some(code.expanded_from.written()));
             warning.in_file(code.file.as_deref())
         });
         let mut out: Vec<Diagnostic> = Vec::new();

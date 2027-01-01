@@ -63,7 +63,8 @@ use crate::domain::body::parse_body;
 use crate::domain::code::RsfxCode;
 use crate::domain::macro_args::{Matches, macro_args, matches_args};
 use crate::domain::macros::is_quote;
-use crate::domain::symbols::{Imports, Last, Reach, Symbols, bare, foreign_item, submodule};
+use crate::domain::symbols::{Imports, Last, Reach, Symbols, foreign_item, submodule};
+use crate::domain::word::Word;
 
 /// Enforce `#[deps(..)]` across the program.
 pub fn check_deps(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
@@ -74,7 +75,7 @@ pub fn check_deps(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<Di
 #[derive(Clone, Copy)]
 struct Deps<'a> {
     home: &'a str,
-    listed: &'a BTreeSet<String>,
+    listed: &'a BTreeSet<Word>,
 }
 
 fn check_module(
@@ -111,7 +112,7 @@ fn check_module(
             ..
         } = item
         {
-            let child = submodule(module, name);
+            let child = submodule(module, name.key());
             let mut child_lists = lists.to_vec();
             child_lists.extend(contract.allowed_deps.as_ref().map(|listed| Deps {
                 home: &child,
@@ -123,22 +124,16 @@ fn check_module(
 }
 
 /// Whether `#[deps(..)]` lists the module: by its last name.
-fn is_listed(module: &str, listed: &BTreeSet<String>) -> bool {
-    let name = bare(last_name(module));
-    listed.iter().any(|one| bare(one) == name)
+fn is_listed(module: &str, listed: &BTreeSet<Word>) -> bool {
+    listed.contains(&Word::from_source(last_name(module)))
 }
 
 fn last_name(module: &str) -> &str {
     module.rsplit("::").next().unwrap_or(module)
 }
 
-/// Returns the name as this check compares it ([`bare`]).
-fn name_of(ident: &syn::Ident) -> String {
-    bare(&ident.to_string()).to_string()
-}
-
 /// A segment of a path, with its line in the file.
-type Name = (String, usize);
+type Name = (Word, usize);
 
 /// Traverses the code of one module to check it against one of the lists that apply to it.
 struct Walk<'a> {
@@ -152,12 +147,12 @@ struct Walk<'a> {
     line: usize,
     /// The names that shadow a module at the start of a path here: type parameters, and the items
     /// declared in the enclosing blocks, except [`Self::values`].
-    declared: Vec<String>,
+    declared: Vec<Word>,
     /// The functions, constants and `static`s declared in the enclosing blocks: they shadow a name
     /// in value position, and cannot start a longer path.
-    values: Vec<String>,
+    values: Vec<Word>,
     /// The names of the local bindings.
-    bound: Vec<String>,
+    bound: Vec<Word>,
     /// The position of each `let` of the body that is a `using`.
     usings: BTreeSet<usize>,
     /// The diagnostics reported so far, by line and message, to report each once per line. The
@@ -264,7 +259,7 @@ impl Walk<'_> {
             }
         }
         // A contract may refer to `result`.
-        self.bound.push("result".to_string());
+        self.bound.push(Word::from_source("result"));
         for contract in &func.contracts {
             self.line = contract.span.line;
             if let Ok(expr) = syn::parse_str::<syn::Expr>(&contract.expr_without_old()) {
@@ -286,9 +281,9 @@ impl Walk<'_> {
     /// Records the name that an item in a block declares, or the names that its `use` imports.
     fn declare_item(&mut self, item: &syn::Item) {
         let name = match item {
-            syn::Item::Const(item) => return self.values.push(name_of(&item.ident)),
-            syn::Item::Fn(item) => return self.values.push(name_of(&item.sig.ident)),
-            syn::Item::Static(item) => return self.values.push(name_of(&item.ident)),
+            syn::Item::Const(item) => return self.values.push(Word::of(&item.ident)),
+            syn::Item::Fn(item) => return self.values.push(Word::of(&item.sig.ident)),
+            syn::Item::Static(item) => return self.values.push(Word::of(&item.ident)),
             // `use ::name;` refers to another crate.
             syn::Item::Use(item) if item.leading_colon.is_none() => {
                 return self.uses.add(&item.tree, &mut Vec::new());
@@ -302,13 +297,13 @@ impl Walk<'_> {
             syn::Item::Union(item) => &item.ident,
             _ => return,
         };
-        self.declared.push(name_of(name));
+        self.declared.push(Word::of(name));
     }
 
     /// Records the type and const parameters of some generics, which shadow modules.
     fn declare_params(&mut self, generics: &syn::Generics) {
-        let types = generics.type_params().map(|param| name_of(&param.ident));
-        let consts = generics.const_params().map(|param| name_of(&param.ident));
+        let types = generics.type_params().map(|param| Word::of(&param.ident));
+        let consts = generics.const_params().map(|param| Word::of(&param.ident));
         self.declared.extend(types.chain(consts));
     }
 
@@ -327,7 +322,9 @@ impl Walk<'_> {
             let path = std::iter::once("crate")
                 .chain(module)
                 .chain([last_name(&one.written)]);
-            let names: Vec<Name> = path.map(|name| (name.to_string(), self.line)).collect();
+            let names: Vec<Name> = path
+                .map(|name| (Word::from_source(name), self.line))
+                .collect();
             self.references(&names);
         }
     }
@@ -353,7 +350,7 @@ impl Walk<'_> {
     /// Returns the unlisted module that a path resolves into, and whether it gets there through a
     /// `use`.
     fn forbidden(&self, names: &[Name], last: Last) -> Option<(String, bool)> {
-        let path: Vec<String> = names.iter().map(|(name, _)| name.clone()).collect();
+        let path: Vec<Word> = names.iter().map(|(name, _)| name.clone()).collect();
         let home = self.deps.home;
         match self
             .symbols
@@ -372,7 +369,7 @@ impl Walk<'_> {
         let here = last_name(self.module);
         let short = last_name(module);
         let via = if by_use {
-            let written: Vec<&str> = names.iter().map(|(name, _)| name.as_str()).collect();
+            let written: Vec<&str> = names.iter().map(|(name, _)| name.written()).collect();
             format!(", which `{}` resolves to", written.join("::"))
         } else {
             String::new()
@@ -391,7 +388,7 @@ impl Walk<'_> {
         let message = format!(
             "module `{here}` {verb} forbidden module `{module}`{via} (not listed in `#[deps(...)]`{owner}{list})"
         );
-        let segment = names.iter().find(|(name, _)| name == bare(short));
+        let segment = names.iter().find(|(name, _)| name == short);
         let line = segment
             .or_else(|| names.first())
             .map_or(self.line, |(_, line)| *line);
@@ -416,7 +413,7 @@ impl Walk<'_> {
             .iter()
             .map(|segment| {
                 let ident = &segment.ident;
-                (name_of(ident), self.line_of(ident.span()))
+                (Word::of(ident), self.line_of(ident.span()))
             })
             .collect();
         let Some((first, _)) = names.first() else {
@@ -460,7 +457,7 @@ impl Walk<'_> {
         for leaf in leaves {
             let names: Vec<Name> = leaf
                 .iter()
-                .map(|ident| (name_of(ident), self.line_of(ident.span())))
+                .map(|ident| (Word::of(ident), self.line_of(ident.span())))
                 .collect();
             if names
                 .first()
@@ -500,7 +497,7 @@ impl Walk<'_> {
                 }
                 TokenTree::Ident(word) if word == "use" => at += self.use_in_tokens(&tokens[at..]),
                 TokenTree::Ident(word)
-                    if is_quote(&word.to_string()) && is_punct(tokens.get(at), '!') =>
+                    if is_quote(Word::of(word).key()) && is_punct(tokens.get(at), '!') =>
                 {
                     at += 2;
                 }
@@ -545,7 +542,7 @@ impl Walk<'_> {
         let mut names: Vec<Name> = Vec::new();
         let mut at = start;
         while let Some(TokenTree::Ident(name)) = tokens.get(at) {
-            names.push((name_of(name), self.line_of(name.span())));
+            names.push((Word::of(name), self.line_of(name.span())));
             at += 1;
             if !is_separator(tokens, at) || !matches!(tokens.get(at + 2), Some(TokenTree::Ident(_)))
             {
@@ -672,9 +669,9 @@ impl<'ast> Visit<'ast> for Walk<'_> {
     }
 
     fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
-        let name = name_of(&pat.ident);
+        let name = Word::of(&pat.ident);
         // A constant or a unit struct, as `verus_lower` treats it, not a new binding.
-        if name.starts_with(char::is_uppercase) {
+        if name.key().starts_with(char::is_uppercase) {
             if !self.declared.contains(&name) && !self.values.contains(&name) {
                 let line = self.line_of(pat.ident.span());
                 self.references(&[(name, line)]);
@@ -844,12 +841,12 @@ impl<'ast> Visit<'ast> for Walk<'_> {
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
         let name = mac.path.segments.last();
-        let name = name.map(|last| last.ident.to_string()).unwrap_or_default();
+        let name = name.map(|last| Word::of(&last.ident)).unwrap_or_default();
         // A single-segment name may be a macro of any crate.
         if mac.path.segments.len() > 1 {
             self.check_path(&mac.path, false);
         }
-        if is_quote(&name) {
+        if is_quote(name.key()) {
             return;
         }
         if name == "macro_rules" {
@@ -868,7 +865,7 @@ impl<'ast> Visit<'ast> for Walk<'_> {
             self.bound.truncate(mark);
             return;
         }
-        match macro_args(&name, mac) {
+        match macro_args(name.key(), mac) {
             Some(args) => args.iter().for_each(|arg| self.visit_expr(arg)),
             None => self.tokens(mac.tokens.clone()),
         }

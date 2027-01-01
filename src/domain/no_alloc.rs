@@ -49,10 +49,11 @@ use crate::domain::names::{self, Context, Name};
 use crate::domain::rule_scope::RuleScope;
 use crate::domain::scopes::{LocalItem, Resolved};
 use crate::domain::symbols::{
-    ARRAY, Found, Home, Imports, Placed, Receiver, SLICE, Symbols, Ty, contracts_with_args,
-    params_of,
+    ARRAY, FieldsOf, Found, Home, Imports, Placed, Receiver, SLICE, Symbols, Ty,
+    contracts_with_args, params_of,
 };
 use crate::domain::types::{Around, ReturnTypes, infer_expanded};
+use crate::domain::word::{Word, joined};
 
 /// Checks an expanded program.
 pub fn check_no_alloc(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
@@ -122,25 +123,25 @@ impl<'a> ProgramReturns<'a> {
     pub(crate) fn functions(
         &self,
         found: &[Found],
-        owner: Option<&str>,
-        bounds: &HashMap<String, Ty>,
+        owner: Option<&Word>,
+        bounds: &HashMap<Word, Ty>,
     ) -> Vec<usize> {
         for place in found {
             let Some((name, qualifiers)) = place.path.split_last() else {
                 continue;
             };
-            let owners: Option<Vec<String>> = qualifiers.last().map(|qualifier| {
-                let ty = match (qualifier.as_str(), owner) {
-                    ("Self", Some(owner)) => Ty::named(owner),
+            let owners: Option<Vec<Word>> = qualifiers.last().map(|qualifier| {
+                let ty = match (qualifier.key(), owner) {
+                    ("Self", Some(owner)) => Ty::named(owner.written()),
                     _ => bounds
                         .get(qualifier)
                         .cloned()
-                        .unwrap_or_else(|| Ty::named(qualifier)),
+                        .unwrap_or_else(|| Ty::named(qualifier.written())),
                 };
                 let ty = self.symbols.resolve_type(ty, &place.module);
                 std::iter::once(ty.name).chain(ty.also).collect()
             });
-            let all = self.named(name, |entry| match &owners {
+            let all = self.named(name.key(), |entry| match &owners {
                 None => entry.placed.owner.is_none() && entry.placed.module == place.module,
                 Some(owners) => owners.iter().any(|owner| of_placed(&entry.placed, owner)),
             });
@@ -164,9 +165,9 @@ impl<'a> ProgramReturns<'a> {
         })
     }
 
-    pub(crate) fn own_methods(&self, name: &str, owner: &str) -> Vec<usize> {
+    pub(crate) fn own_methods(&self, name: &str, owner: &Word) -> Vec<usize> {
         self.named(name, |entry| {
-            entry.is_method && entry.placed.owner.as_deref() == Some(owner)
+            entry.is_method && entry.placed.owner.as_ref() == Some(owner)
         })
     }
 
@@ -226,14 +227,14 @@ impl ReturnTypes for ProgramReturns<'_> {
     fn of_path(
         &self,
         found: &[Found],
-        owner: Option<&str>,
-        bounds: &HashMap<String, Ty>,
+        owner: Option<&Word>,
+        bounds: &HashMap<Word, Ty>,
     ) -> Option<Ty> {
         self.common_return_type(&self.functions(found, owner, bounds), None)
     }
 
-    fn of_method(&self, on: &Ty, name: &str) -> Option<Ty> {
-        self.common_return_type(&self.methods(Some(on), name), Some(on))
+    fn of_method(&self, on: &Ty, name: &Word) -> Option<Ty> {
+        self.common_return_type(&self.methods(Some(on), name.key()), Some(on))
     }
 }
 
@@ -266,8 +267,8 @@ impl Bodies<'_> {
     fn name(&self, at: usize) -> String {
         let placed = self.returns.placed(at);
         match &placed.owner {
-            Some(owner) => format!("{owner}::{}", placed.func.name),
-            None => placed.func.name.clone(),
+            Some(owner) => format!("{}::{}", owner.written(), placed.func.name.written()),
+            None => placed.func.name.written().to_string(),
         }
     }
 
@@ -276,13 +277,16 @@ impl Bodies<'_> {
         let func = &*placed.func;
         let file = self.symbols.file_of(&placed.module);
         let mut report = |problem: String, line: usize, macro_name: Option<&str>| {
-            let message = format!("function `{}` is marked `#[no_alloc]` {problem}", func.name);
+            let message = format!(
+                "function `{}` is marked `#[no_alloc]` {problem}",
+                func.name.written()
+            );
             let mut diagnostic = Diagnostic::new(RsfxCode::E0404, message, line).in_file(file);
             diagnostic.name_macro(macro_name);
             diagnostics.push(diagnostic);
         };
         if let Some(alloc) = self.declared_alloc(placed) {
-            let expanded_from = placed.expanded_from.as_deref();
+            let expanded_from = placed.expanded_from.as_ref().map(Word::written);
             let problem = format!("but declares `{alloc}` effect");
             report(problem, func.span.line, expanded_from);
         }
@@ -420,8 +424,8 @@ impl Bodies<'_> {
     fn functions(
         &self,
         found: &[Found],
-        owner: Option<&str>,
-        bounds: &HashMap<String, Ty>,
+        owner: Option<&Word>,
+        bounds: &HashMap<Word, Ty>,
     ) -> Vec<usize> {
         self.returns.functions(found, owner, bounds)
     }
@@ -445,8 +449,8 @@ impl Bodies<'_> {
         if ty.by_ref {
             return None;
         }
-        let name = ty.name.as_str();
-        if !ty.is_local() && !self.symbols.types.contains(name) {
+        let name = ty.name.key();
+        if !ty.is_local() && !self.symbols.types.contains(&ty.name) {
             return if ty.is_wrapper() || ty.is_tuple() || name == ARRAY {
                 ty.args
                     .iter()
@@ -481,7 +485,7 @@ impl Bodies<'_> {
     /// derives it, or has none).
     fn written_clone(&self, ty: &Ty, members: &Members) -> Member<Vec<usize>> {
         // Its code is analyzed where it is written.
-        if members.declares_method(&ty.home, "clone") {
+        if members.declares_method(&ty.home, &Word::from_source("clone")) {
             return Member::InBody;
         }
         if !ty.is_local() {
@@ -492,7 +496,10 @@ impl Bodies<'_> {
             };
         }
         match ty.home {
-            Home::Body { .. } => self.returns.member(members, ty, "clone", true),
+            Home::Body { .. } => {
+                let clone = Word::from_source("clone");
+                self.returns.member(members, ty, &clone, true)
+            }
             // It is not known which type of the body it is.
             _ => Member::Unknown,
         }
@@ -504,12 +511,20 @@ impl Bodies<'_> {
         let name = &ty.name;
         let variants = self.symbols.variants_with_linearity(ty);
         let variants = variants.into_iter().flatten();
-        let variants = variants.map(|(variant, _)| format!("{name}::{variant}"));
+        let variants = variants.map(|(variant, _)| FieldsOf::of_variant(name, &variant));
         let mut all = Vec::new();
-        for owner in std::iter::once(name.clone()).chain(variants) {
+        for owner in std::iter::once(FieldsOf::of_struct(name)).chain(variants) {
             for field in self.symbols.fields_of(&owner) {
                 let ty = self.symbols.full_field(&owner, field, Some(ty));
-                all.extend(ty.map(|ty| (format!("{owner}.{field}"), ty)));
+                let shown = || {
+                    let variant = owner
+                        .variant
+                        .iter()
+                        .map(|one| format!("::{}", one.written()));
+                    let variant: String = variant.collect();
+                    format!("{}{variant}.{}", owner.of.written(), field.written())
+                };
+                all.extend(ty.map(|ty| (shown(), ty)));
             }
         }
         all
@@ -565,9 +580,9 @@ fn is_to_read(seen: &[Ty], ty: &Ty) -> bool {
 
 /// Whether it is a function of this type, or of an `impl` of this trait. The handlers of an effect
 /// are not included: which handler an effect uses is determined elsewhere.
-fn of_placed(placed: &Placed<'_>, owner: &str) -> bool {
-    placed.owner.as_deref() == Some(owner)
-        || (placed.handles.is_none() && placed.trait_name.as_deref() == Some(owner))
+fn of_placed(placed: &Placed<'_>, owner: &Word) -> bool {
+    placed.owner.as_ref() == Some(owner)
+        || (placed.handles.is_none() && placed.trait_name.as_ref() == Some(owner))
 }
 
 /// Whether it is in the declaration of this trait, which a body names.
@@ -583,7 +598,7 @@ impl ProgramReturns<'_> {
         &self,
         members: &Members,
         ty: &Ty,
-        name: &str,
+        name: &Word,
         takes_self: bool,
     ) -> Member<Vec<usize>> {
         let any = |all: Vec<usize>| (!all.is_empty()).then_some(all);
@@ -591,13 +606,13 @@ impl ProgramReturns<'_> {
             if members.names.contains(name) {
                 return Member::InBody;
             }
-            return any(self.provided(name)).map_or(Member::Unknown, Member::Provided);
+            return any(self.provided(name.key())).map_or(Member::Unknown, Member::Provided);
         }
         members.find(&ty.home, name, takes_self, |traits, is_trait| {
             // `Self` in a trait is any type that implements it, and so its supertraits.
-            let of_supertraits = is_trait.then(|| self.of_traits(traits, name));
+            let of_supertraits = is_trait.then(|| self.of_traits(traits, name.key()));
             let of_supertraits = of_supertraits.and_then(any);
-            of_supertraits.or_else(|| any(self.provided_by(traits, name)))
+            of_supertraits.or_else(|| any(self.provided_by(traits, name.key())))
         })
     }
 }
@@ -629,7 +644,7 @@ impl Allocations<'_> {
     /// Adds a path that may be called.
     fn path(
         &mut self,
-        path: &[String],
+        path: &[Word],
         resolved: Resolved,
         context: &Context<'_, '_>,
         site: Location,
@@ -637,9 +652,9 @@ impl Allocations<'_> {
         let Some(last) = path.last() else {
             return;
         };
-        let shown = path.join("::");
+        let shown = joined(path);
         let (found, local) = resolved.parts();
-        let owner = context.owner.map(|owner| owner.name.as_str());
+        let owner = context.owner.map(|owner| &owner.name);
         let is_of_self = matches!(path, [first, _, ..] if first == "Self");
         let is_local_self = is_of_self && context.owner.is_some_and(Ty::is_local);
         if local.is_some() || is_local_self {
@@ -665,7 +680,7 @@ impl Allocations<'_> {
                 Member::Unknown if last == "clone" => {
                     self.clone_of(&ty, context.members, shown, site);
                 }
-                Member::Unknown if method_allocates(last) => {
+                Member::Unknown if method_allocates(last.key()) => {
                     self.record_allocation(shown, site);
                 }
                 Member::Unknown => {}
@@ -685,7 +700,7 @@ impl Allocations<'_> {
                 is_receiver_known: true,
             });
         } else if let Some((ty, of)) = of_type {
-            let ty = Ty::named(ty).at(Home::Written(of.to_vec()));
+            let ty = Ty::named(ty.written()).at(Home::Written(of.to_vec()));
             let ty = context.scopes.resolve_type(ty, context.owner);
             self.clone_of(&ty, context.members, shown, site);
         } else if found.iter().any(|found| self.allocates(found)) {
@@ -693,9 +708,9 @@ impl Allocations<'_> {
         }
     }
 
-    fn method(&mut self, name: &str, ty: Option<Ty>, members: &Members, site: Location) {
+    fn method(&mut self, name: &Word, ty: Option<Ty>, members: &Members, site: Location) {
         let mut ty = ty.filter(Ty::is_known);
-        let shown = format!(".{name}()");
+        let shown = format!(".{}()", name.written());
         if let Some(known) = &ty {
             // `Option::cloned` clones the referent of its payload.
             let inside = known.payload().filter(|_| name == "cloned");
@@ -721,7 +736,7 @@ impl Allocations<'_> {
         }
         let ty = ty.as_ref().map(Ty::pointee);
         let candidates = if provided.is_empty() {
-            self.bodies.methods(ty, name)
+            self.bodies.methods(ty, name.key())
         } else {
             provided
         };
@@ -734,17 +749,17 @@ impl Allocations<'_> {
         };
         if is_receiver_known && !call.candidates.is_empty() {
             self.record_call(call);
-        } else if method_allocates(name)
-            || ty.is_some_and(|ty| method_of_std_allocates(&ty.name, name))
+        } else if method_allocates(name.key())
+            || ty.is_some_and(|ty| method_of_std_allocates(ty.name.key(), name.key()))
         {
             self.record_allocation(call.shown, call.site);
-        } else if !call.candidates.is_empty() && !is_std_method_name(name) {
+        } else if !call.candidates.is_empty() && !is_std_method_name(name.key()) {
             self.record_call(call);
         }
     }
 
-    fn unknown_macro(&mut self, path: &[String], site: Location) {
-        if let Some(name @ ("vec" | "format")) = path.last().map(String::as_str) {
+    fn unknown_macro(&mut self, path: &[Word], site: Location) {
+        if let Some(name @ ("vec" | "format")) = path.last().map(Word::key) {
             self.record_allocation(format!("{name}!"), site);
         }
     }
@@ -793,10 +808,10 @@ impl Allocations<'_> {
         let ty = self
             .bodies
             .symbols
-            .resolve_type(Ty::named(ty), &found.module)
+            .resolve_type(Ty::named(ty.written()), &found.module)
             .name;
         matches!(
-            (ty.as_str(), name.as_str()),
+            (ty.key(), name.key()),
             ("Box", "new" | "pin")
                 | ("Vec" | "String", "new" | "with_capacity" | "from")
                 | (
@@ -804,8 +819,8 @@ impl Allocations<'_> {
                     "new" | "with_capacity"
                 )
                 | ("Rc" | "Arc", "new")
-        ) || method_allocates(name)
-            || method_of_std_allocates(&ty, name)
+        ) || method_allocates(name.key())
+            || method_of_std_allocates(ty.key(), name.key())
     }
 }
 
@@ -939,7 +954,7 @@ fn is_std_method_name(name: &str) -> bool {
 }
 
 /// Collects the `use`s of a body, and the names that its `let`s, loops and closures bind.
-pub fn uses_and_names(tokens: TokenStream, uses: &mut Imports, names: &mut BTreeSet<String>) {
+pub fn uses_and_names(tokens: TokenStream, uses: &mut Imports, names: &mut BTreeSet<Word>) {
     let tokens: Vec<TokenTree> = tokens.into_iter().collect();
     let mut at = 0;
     while at < tokens.len() {
@@ -979,12 +994,12 @@ pub fn uses_and_names(tokens: TokenStream, uses: &mut Imports, names: &mut BTree
 }
 
 /// Collects every identifier in the tokens of a pattern, including those of types and constants.
-fn pattern_names(tokens: TokenStream, names: &mut BTreeSet<String>) {
+fn pattern_names(tokens: TokenStream, names: &mut BTreeSet<Word>) {
     for token in tokens {
         match token {
             TokenTree::Group(group) => pattern_names(group.stream(), names),
             TokenTree::Ident(ident) => {
-                names.insert(ident.to_string());
+                names.insert(Word::of(&ident));
             }
             _ => {}
         }

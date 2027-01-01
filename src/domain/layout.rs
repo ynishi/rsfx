@@ -38,9 +38,9 @@ use proc_macro2::{TokenStream, TokenTree};
 
 use crate::domain::ast::ContractKind;
 use crate::domain::parser::{
-    Clause, Clauses, KEYWORDS, Row, RowAttr, RowAttrKind, Syntax, comments, is_ident_continue,
-    read_syntax,
+    Clause, Clauses, Row, RowAttr, RowAttrKind, Syntax, comments, is_ident_continue, read_syntax,
 };
+use crate::domain::word::KEYWORDS;
 
 /// The options of the formatter of the Rust that also apply to the syntax of rsfx.
 #[derive(Debug, Clone)]

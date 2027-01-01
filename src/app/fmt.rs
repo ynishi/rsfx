@@ -92,7 +92,11 @@ fn collect_files(
                 span,
                 ..
             } => {
-                let line = format!("{file}:{}: `mod {name}` is not formatted: {why}", span.line);
+                let line = format!(
+                    "{file}:{}: `mod {}` is not formatted: {why}",
+                    span.line,
+                    name.written()
+                );
                 if !missing.contains(&line) {
                     missing.push(line);
                 }

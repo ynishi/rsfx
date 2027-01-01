@@ -21,12 +21,13 @@ use syn::punctuated::Punctuated;
 use syn::{Pat, Token};
 
 use crate::domain::pattern::{field_at, is_rest};
+use crate::domain::word::Word;
 
 /// A step of a path into a value.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Step {
     /// The field, by name or index, or the variant.
-    pub name: String,
+    pub name: Word,
     /// The arity of the tuple, tuple struct, variant or array that the step enters, used to count
     /// the positions after a `..`; `0` for a step by name.
     pub arity: usize,
@@ -48,7 +49,7 @@ pub enum Use<'a> {
     /// The whole value.
     Whole,
     /// All fields except these: `S { a, ..place }`.
-    Without(&'a [String]),
+    Without(&'a [Word]),
     /// The parts that matching against this pattern reads or moves.
     By(&'a Pat),
     /// The parts that an already matched pattern accesses where the guard of its arm is true: it
@@ -66,7 +67,7 @@ impl Destructured {
     /// accesses the destructured struct.
     pub fn is_accessed(
         &self,
-        place: &[String],
+        place: &[Word],
         how: &Use<'_>,
         other_variants: &OtherVariants<'_>,
     ) -> bool {
@@ -92,7 +93,7 @@ impl Destructured {
     }
 
     /// Whether a new value at `place` replaces the whole destructured struct.
-    pub fn is_replaced_by(&self, place: &[String]) -> bool {
+    pub fn is_replaced_by(&self, place: &[Word]) -> bool {
         self.at.len() >= place.len()
             && self
                 .at
@@ -155,7 +156,7 @@ fn part_accessed(
     let Some((step, inside)) = at.split_first() else {
         return true;
     };
-    let Ok(field) = step.name.parse::<usize>() else {
+    let Ok(field) = step.name.key().parse::<usize>() else {
         return true;
     };
     let rest = parts.iter().position(is_rest);
@@ -175,7 +176,7 @@ fn part_accessed(
 fn after_path<'s>(path: &syn::Path, at: &'s [Step]) -> &'s [Step] {
     let is_step = |step: &Step| {
         let segment = path.segments.last();
-        segment.is_some_and(|segment| segment.ident == step.name)
+        segment.is_some_and(|segment| Word::of(&segment.ident) == step.name)
     };
     match at.split_first() {
         Some((step, inside)) if is_step(step) => inside,
@@ -183,15 +184,16 @@ fn after_path<'s>(path: &syn::Path, at: &'s [Step]) -> &'s [Step] {
     }
 }
 
-fn is_member(member: &syn::Member, field: &str) -> bool {
+fn is_member(member: &syn::Member, field: &Word) -> bool {
     match member {
-        syn::Member::Named(name) => name == field,
-        syn::Member::Unnamed(idx) => idx.index.to_string() == field,
+        syn::Member::Named(name) => Word::of(name) == *field,
+        syn::Member::Unnamed(idx) => field == idx.index.to_string().as_str(),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::domain::word::Word;
     use syn::Pat;
     use syn::parse::Parser;
 
@@ -200,7 +202,7 @@ mod tests {
     /// A struct destructured at these steps, each with the arity there.
     fn taken(at: &[(&str, usize)]) -> Destructured {
         let step = |(name, arity): &(&str, usize)| Step {
-            name: name.to_string(),
+            name: Word::from_source(name),
             arity: *arity,
         };
         Destructured {
@@ -210,8 +212,8 @@ mod tests {
         }
     }
 
-    fn place(steps: &[&str]) -> Vec<String> {
-        steps.iter().map(ToString::to_string).collect()
+    fn place(steps: &[&str]) -> Vec<Word> {
+        steps.iter().map(|step| Word::from_source(step)).collect()
     }
 
     /// `Some` is one of two variants; every other path names a struct, or the only variant.

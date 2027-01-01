@@ -32,6 +32,7 @@ use crate::domain::symbols::{
     Callee, Found, Imports, Open, Placed, Receiver, Symbols, is_std, params_of, submodule,
 };
 use crate::domain::types::BodyTypes;
+use crate::domain::word::{Word, is_name, joined};
 
 /// Generated Verus verification source.
 #[derive(Debug, Clone)]
@@ -178,8 +179,8 @@ pub fn lower_to_verus(configured: &Configured<'_>, refused: &Refused) -> Lowered
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Key {
     module: String,
-    owner: Option<String>,
-    name: String,
+    owner: Option<Word>,
+    name: Word,
 }
 
 impl Key {
@@ -192,8 +193,8 @@ impl std::fmt::Display for Key {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let parts = [
             &*self.module,
-            self.owner.as_deref().unwrap_or_default(),
-            &self.name,
+            self.owner.as_ref().map_or("", Word::written),
+            self.name.written(),
         ];
         let parts: Vec<&str> = parts.into_iter().filter(|part| !part.is_empty()).collect();
         f.write_str(&parts.join("::"))
@@ -248,7 +249,11 @@ fn functions_of<'a>(program: &'a Program, module: &str, symbols: &Symbols) -> Ve
                 }));
             }
             Item::ModInline { name, program, .. } => {
-                all.extend(functions_of(program, &submodule(module, name), symbols));
+                all.extend(functions_of(
+                    program,
+                    &submodule(module, name.key()),
+                    symbols,
+                ));
             }
             _ => {}
         }
@@ -274,13 +279,13 @@ enum Kind {
 
 struct Scope<'a> {
     symbols: &'a Symbols,
-    items: HashMap<(String, String), Kind>,
+    items: HashMap<(String, Word), Kind>,
     /// Every function of the program.
     functions: BTreeSet<Key>,
     /// The functions without a contract, whose signature Verus may be given.
     uncontracted: BTreeMap<Key, Candidate<'a>>,
     /// The names of all methods of the program.
-    methods: BTreeSet<String>,
+    methods: BTreeSet<Word>,
     refused: &'a Refused,
 }
 
@@ -290,7 +295,7 @@ struct Needs {
     calls: BTreeSet<Key>,
     /// The functions without a contract that it calls.
     external_body: BTreeSet<Key>,
-    items: BTreeSet<(String, String)>,
+    items: BTreeSet<(String, Word)>,
     /// The modules that its paths go through.
     modules: BTreeSet<String>,
 }
@@ -298,9 +303,9 @@ struct Needs {
 /// The context of a piece of code, and the names in it that do not refer to items.
 struct Context<'n> {
     module: &'n str,
-    owner: Option<&'n str>,
+    owner: Option<&'n Word>,
     uses: &'n Imports,
-    own: &'n BTreeSet<String>,
+    own: &'n BTreeSet<Word>,
 }
 
 impl Scope<'_> {
@@ -314,7 +319,7 @@ impl Scope<'_> {
                 }
                 Item::EffectTrait(decl) => self.add(module, &decl.name, Kind::Other("trait")),
                 Item::ModInline { name, program, .. } => {
-                    self.collect(program, &submodule(module, name))
+                    self.collect(program, &submodule(module, name.key()))
                 }
                 _ => {}
             }
@@ -330,9 +335,8 @@ impl Scope<'_> {
         }
     }
 
-    fn add(&mut self, module: &str, name: &str, kind: Kind) {
-        self.items
-            .insert((module.to_string(), name.to_string()), kind);
+    fn add(&mut self, module: &str, name: &Word, kind: Kind) {
+        self.items.insert((module.to_string(), name.clone()), kind);
     }
 
     fn collect_raw(&mut self, text: &str, module: &str) {
@@ -351,7 +355,7 @@ impl Scope<'_> {
                         .attrs
                         .iter()
                         .chain(item.fields.iter().flat_map(|field| &field.attrs));
-                    self.add(module, &item.ident.to_string(), item_kind(attrs.collect()));
+                    self.add(module, &Word::of(&item.ident), item_kind(attrs.collect()));
                 }
                 syn::Item::Enum(item) => {
                     let inner = item.variants.iter().flat_map(|variant| {
@@ -362,7 +366,7 @@ impl Scope<'_> {
                     });
                     self.add(
                         module,
-                        &item.ident.to_string(),
+                        &Word::of(&item.ident),
                         item_kind(item.attrs.iter().chain(inner).collect()),
                     );
                 }
@@ -370,25 +374,25 @@ impl Scope<'_> {
                     let text = strip_attrs(source, base, &item.attrs.iter().collect::<Vec<_>>());
                     self.add(
                         module,
-                        &item.ident.to_string(),
+                        &Word::of(&item.ident),
                         Kind::Item(make_pub(with_static(text))),
                     );
                 }
                 syn::Item::Type(item) => {
                     self.add(
                         module,
-                        &item.ident.to_string(),
+                        &Word::of(&item.ident),
                         item_kind(item.attrs.iter().collect()),
                     );
                 }
                 syn::Item::Static(item) => {
-                    self.add(module, &item.ident.to_string(), Kind::Other("static"))
+                    self.add(module, &Word::of(&item.ident), Kind::Other("static"))
                 }
                 syn::Item::Union(item) => {
-                    self.add(module, &item.ident.to_string(), Kind::Other("union"))
+                    self.add(module, &Word::of(&item.ident), Kind::Other("union"))
                 }
                 syn::Item::Trait(item) => {
-                    self.add(module, &item.ident.to_string(), Kind::Other("trait"))
+                    self.add(module, &Word::of(&item.ident), Kind::Other("trait"))
                 }
                 _ => {}
             }
@@ -410,7 +414,7 @@ impl Scope<'_> {
         PatternNames(&mut own).visit_block(&body.block);
         let context = Context {
             module: &placed.module,
-            owner: placed.owner.as_deref(),
+            owner: placed.owner.as_ref(),
             uses: &uses,
             own: &own,
         };
@@ -477,7 +481,7 @@ impl Scope<'_> {
     /// Adds the items that the signature of a function depends on.
     fn scan_signature(&self, candidate: &Candidate<'_>, needs: &mut Needs) -> Result<(), String> {
         let (placed, own) = (&candidate.placed, own_names(candidate)?);
-        let (uses, owner) = (&Imports::default(), placed.owner.as_deref());
+        let (uses, owner) = (&Imports::default(), placed.owner.as_ref());
         let context = Context {
             module: &placed.module,
             owner,
@@ -519,13 +523,13 @@ impl Scope<'_> {
                 }
             };
             let after_dot = at > 0 && punct(at - 1, '.') && !(at > 1 && punct(at - 2, '.'));
-            let mut path = vec![first.to_string()];
+            let mut path = vec![Word::of(first)];
             at += 1;
             while punct(at, ':') && punct(at + 1, ':') {
                 let Some(TokenTree::Ident(next)) = tokens.get(at + 2) else {
                     break;
                 };
-                path.push(next.to_string());
+                path.push(Word::of(next));
                 at += 3;
             }
             if after_dot {
@@ -535,12 +539,12 @@ impl Scope<'_> {
                 }
             } else if punct(at, '=')
                 && !punct(at + 1, '=')
-                && path[0].starts_with(char::is_uppercase)
+                && path[0].key().starts_with(char::is_uppercase)
             {
                 // `Iterator<Item = T>`
-            } else if punct(at, '!') && !punct(at + 1, '=') && !is_keyword(&path[0]) {
+            } else if punct(at, '!') && !punct(at + 1, '=') && !is_keyword(path[0].key()) {
                 if path.last().is_none_or(|name| name != "vec") {
-                    return Err(format!("it uses `{}!`", path.join("::")));
+                    return Err(format!("it uses `{}!`", joined(&path)));
                 }
             } else if !(punct(at, ':')
                 && !punct(at + 1, ':')
@@ -561,11 +565,12 @@ impl Scope<'_> {
         reading: &BodyTypes,
         needs: &mut Needs,
     ) -> Result<(), String> {
-        let called = name.to_string();
+        let called = Word::of(name);
         let Some(on) = reading.receivers.get(&name.span().byte_range().start) else {
             return if self.methods.contains(&called) {
                 Err(format!(
-                    "it calls `{called}` on a value whose type rsfx cannot infer"
+                    "it calls `{}` on a value whose type rsfx cannot infer",
+                    called.written()
                 ))
             } else {
                 Ok(())
@@ -581,19 +586,21 @@ impl Scope<'_> {
                 needs,
             ),
             Callee::Ambiguous => Err(format!(
-                "it calls `{called}`, which has more than one definition"
+                "it calls `{}`, which has more than one definition",
+                called.written()
             )),
             Callee::Std(effect) => {
                 // The caller has no `with`, so no type parameter appears in one.
                 let effect = self.symbols.shown(&effect, &Open::new());
                 Err(format!(
-                    "it calls `{called}`, which has the effect `{effect}`"
+                    "it calls `{}`, which has the effect `{effect}`",
+                    called.written()
                 ))
             }
             Callee::Unknown => {
                 let on = on.pointee();
                 let derived = matches!(
-                    called.as_str(),
+                    called.key(),
                     "clone"
                         | "eq"
                         | "ne"
@@ -606,8 +613,9 @@ impl Scope<'_> {
                 );
                 if self.symbols.types.contains(&on.name) && !derived {
                     return Err(format!(
-                        "it calls `{called}` on `{}`, a method that comes from a trait",
-                        on.name
+                        "it calls `{}` on `{}`, a method that comes from a trait",
+                        called.written(),
+                        on.name.written()
                     ));
                 }
                 Ok(())
@@ -626,8 +634,12 @@ impl Scope<'_> {
             .clone();
         let mut from = self.functions.iter();
         let from = from.any(|key| key.owner.as_ref() == Some(&error) && key.name == "from");
-        (from && has_question(body))
-            .then(|| format!("its `?` may convert an error into `{error}` through `From`"))
+        (from && has_question(body)).then(|| {
+            format!(
+                "its `?` may convert an error into `{}` through `From`",
+                error.written()
+            )
+        })
     }
 
     fn call(&self, key: Key, needs: &mut Needs) -> Result<(), String> {
@@ -648,14 +660,14 @@ impl Scope<'_> {
 
     fn path(
         &self,
-        mut path: Vec<String>,
+        mut path: Vec<Word>,
         is_call: bool,
         context: &Context<'_>,
         needs: &mut Needs,
     ) -> Result<(), String> {
         if path[0] == "Self" {
             match context.owner {
-                Some(owner) => path[0] = owner.to_string(),
+                Some(owner) => path[0] = owner.clone(),
                 None => return Ok(()),
             }
         } else if context.own.contains(&path[0]) {
@@ -677,7 +689,7 @@ impl Scope<'_> {
             };
         }
         // A field or a Rust keyword, a name of a body's own `use`, or one of its functions.
-        let is_type = path[0].starts_with(|ch: char| ch.is_uppercase());
+        let is_type = path[0].key().starts_with(|ch: char| ch.is_uppercase());
         self.add_modules(&path, context.module, needs);
         // An alias is written out too, along with its target.
         for Found { module, path, .. } in self.symbols.expand_to_alias(&path, context.module) {
@@ -717,7 +729,7 @@ impl Scope<'_> {
                     Some(key) => self.call(key.clone(), needs),
                     None => Err(format!(
                         "it uses `{}`, which comes from a trait or is an associated item of an `impl`",
-                        path.join("::")
+                        joined(&path)
                     )),
                 };
             }
@@ -735,21 +747,21 @@ impl Scope<'_> {
             .map(|found| &found.path)
             .find(|path| path.len() > 1);
         match outside {
-            Some(path) if !is_std(&path[0]) && is_crate(&path[0]) => Err(format!(
+            Some(path) if !is_std(path[0].key()) && is_crate(path[0].key()) => Err(format!(
                 "it uses `{}`, which is from another crate",
-                path.join("::")
+                joined(path)
             )),
             // It may come from a macro expansion.
-            None if (is_type && !is_prelude(&path[0]))
+            None if (is_type && !is_prelude(path[0].key()))
                 || (is_call
                     && !is_type
                     && path.len() == 1
-                    && !is_keyword(&path[0])
+                    && !is_keyword(path[0].key())
                     && path[0] != "drop") =>
             {
                 Err(format!(
                     "it uses `{}`, which rsfx cannot resolve",
-                    path.join("::")
+                    joined(&path)
                 ))
             }
             _ => Ok(()),
@@ -757,13 +769,16 @@ impl Scope<'_> {
     }
 
     /// Adds an item, and what it depends on itself.
-    fn item(&self, key: (String, String), kind: &Kind, needs: &mut Needs) -> Result<(), String> {
+    fn item(&self, key: (String, Word), kind: &Kind, needs: &mut Needs) -> Result<(), String> {
         let text = match kind {
             Kind::Item(text) => text,
-            Kind::Other(kind) => return Err(format!("it uses the {kind} `{}`", key.1)),
+            Kind::Other(kind) => {
+                return Err(format!("it uses the {kind} `{}`", key.1.written()));
+            }
         };
         if let Some(why) = self.refused.rejected.get(&Part::Item(key.clone())) {
-            return Err(format!("in `{}`, which it depends on: {why}", key.1));
+            let name = key.1.written();
+            return Err(format!("in `{name}`, which it depends on: {why}"));
         }
         if !needs.items.insert(key.clone()) {
             return Ok(());
@@ -790,22 +805,24 @@ impl Scope<'_> {
             }
             Err(_) => without_attr_tokens(tokens),
         };
-        self.scan(tokens, &context, None, needs)
-            .map_err(|reason| format!("in `{}`, which it depends on: {reason}", key.1))
+        self.scan(tokens, &context, None, needs).map_err(|reason| {
+            let name = key.1.written();
+            format!("in `{name}`, which it depends on: {reason}")
+        })
     }
 
     /// Adds the modules that a path goes through.
-    fn add_modules(&self, path: &[String], module: &str, needs: &mut Needs) {
+    fn add_modules(&self, path: &[Word], module: &str, needs: &mut Needs) {
         for end in 1..path.len() {
             needs.modules.extend(self.module_at(&path[..end], module));
         }
     }
 
     /// The module of the program that a path names.
-    fn module_at(&self, path: &[String], module: &str) -> Option<String> {
+    fn module_at(&self, path: &[Word], module: &str) -> Option<String> {
         const INSIDE: &str = "{inside}";
         let mut path = path.to_vec();
-        path.push(INSIDE.to_string());
+        path.push(Word::from_source(INSIDE));
         let found = self.symbols.expand(&path, module);
         found
             .into_iter()
@@ -818,7 +835,7 @@ impl Scope<'_> {
 struct Output<'a> {
     scope: &'a Scope<'a>,
     functions: BTreeSet<Key>,
-    items: BTreeSet<(String, String)>,
+    items: BTreeSet<(String, Word)>,
     modules: BTreeSet<String>,
 }
 
@@ -857,7 +874,7 @@ impl Output<'_> {
                     }
                 }
                 Item::ModInline { name, program, .. } => {
-                    self.used(program, &submodule(module, name), all)
+                    self.used(program, &submodule(module, name.key()), all)
                 }
                 _ => {}
             }
@@ -867,7 +884,7 @@ impl Output<'_> {
     /// Whether a `use` imports something that is written, or something from the standard library.
     fn is_used(&self, one: &Use, module: &str) -> bool {
         let path = one.import.path();
-        if path.first().is_some_and(|root| is_std(root)) {
+        if path.first().is_some_and(|root| is_std(root.key())) {
             return self.functions.iter().any(|key| key.module == module)
                 || self.items.iter().any(|(of, _)| of == module);
         }
@@ -894,7 +911,7 @@ impl Output<'_> {
         }
     }
 
-    fn found(&self, path: &[String], module: &str) -> Vec<Found> {
+    fn found(&self, path: &[Word], module: &str) -> Vec<Found> {
         let symbols = self.scope.symbols;
         let mut found = symbols.expand_to_alias(path, module);
         found.extend(symbols.expand(path, module));
@@ -945,13 +962,14 @@ impl Output<'_> {
                     program,
                     ..
                 } => {
-                    let inner = submodule(module, name);
+                    let inner = submodule(module, name.key());
                     if self.modules.contains(&inner) {
                         out.push(&format!(
-                            "{visibility}mod {name} {{\n\nuse vstd::prelude::*;\n\n"
+                            "{visibility}mod {} {{\n\nuse vstd::prelude::*;\n\n",
+                            name.written()
                         ));
                         self.module(program, &inner, out);
-                        out.push(&format!("}} // mod {name}\n\n"));
+                        out.push(&format!("}} // mod {}\n\n", name.written()));
                     }
                 }
                 _ => {}
@@ -959,8 +977,8 @@ impl Output<'_> {
         }
     }
 
-    fn item(&self, module: &str, name: &str, out: &mut Text) {
-        let key = (module.to_string(), name.to_string());
+    fn item(&self, module: &str, name: &Word, out: &mut Text) {
+        let key = (module.to_string(), name.clone());
         if self.items.contains(&key)
             && let Some(Kind::Item(text)) = self.scope.items.get(&key)
         {
@@ -974,9 +992,9 @@ impl Output<'_> {
 #[derive(Default)]
 struct MutParams {
     /// The parameters that are a `&mut` reference.
-    whole: BTreeSet<String>,
+    whole: BTreeSet<Word>,
     /// Those with a `&mut` somewhere in their type (`Option<&mut T>`).
-    within: BTreeSet<String>,
+    within: BTreeSet<Word>,
 }
 
 impl MutParams {
@@ -984,14 +1002,14 @@ impl MutParams {
         let params = params_of(func);
         let mut muts = Self::default();
         if params.changes_self {
-            muts.whole.insert("self".to_string());
+            muts.whole.insert(Word::from_source("self"));
         }
         for param in &params.typed {
             let is_whole =
                 matches!(&*param.ty, syn::Type::Reference(ty) if ty.mutability.is_some());
             match &*param.pat {
                 syn::Pat::Ident(pat) if is_whole && pat.subpat.is_none() => {
-                    muts.whole.insert(pat.ident.to_string());
+                    muts.whole.insert(Word::of(&pat.ident));
                 }
                 pat if contains_mut_ref(&param.ty) => PatternNames(&mut muts.within).visit_pat(pat),
                 _ => {}
@@ -1024,7 +1042,7 @@ struct Place {
 }
 
 /// Returns the places where `expr` names one of the arguments `of`, or why they cannot be found.
-fn names_at(expr: &str, of: &BTreeSet<String>) -> Result<Vec<Place>, String> {
+fn names_at(expr: &str, of: &BTreeSet<Word>) -> Result<Vec<Place>, String> {
     if !of.iter().any(|name| names(expr, name)) {
         return Ok(Vec::new());
     }
@@ -1039,10 +1057,12 @@ fn names_at(expr: &str, of: &BTreeSet<String>) -> Result<Vec<Place>, String> {
     finder.visit_expr(&expr);
     if let Some(name) = finder.in_pattern {
         return Err(format!(
-            "a pattern in its contract binds the name of its argument `{name}`"
+            "a pattern in its contract binds the name of its argument `{}`",
+            name.written()
         ));
     }
     if let Some(name) = finder.in_macro {
+        let name = name.written();
         return Err(format!("its contract uses `{name}` inside a macro"));
     }
     finder.places.sort_by_key(|place| place.at.start);
@@ -1051,19 +1071,19 @@ fn names_at(expr: &str, of: &BTreeSet<String>) -> Result<Vec<Place>, String> {
 
 /// The visitor of [`names_at`].
 struct ArgumentFinder<'n> {
-    of: &'n BTreeSet<String>,
+    of: &'n BTreeSet<Word>,
     places: Vec<Place>,
     /// An argument whose name a pattern binds to something else.
-    in_pattern: Option<String>,
+    in_pattern: Option<Word>,
     /// An argument among the tokens of a macro call, which cannot be analyzed.
-    in_macro: Option<String>,
+    in_macro: Option<Word>,
 }
 
 impl ArgumentFinder<'_> {
     /// The range of the name, if the expression is exactly the name of an argument.
     fn argument(&self, expr: &syn::ExprPath) -> Option<Range<usize>> {
         let name = expr.path.get_ident()?;
-        (expr.qself.is_none() && self.of.contains(&name.to_string()))
+        (expr.qself.is_none() && self.of.contains(&Word::of(name)))
             .then(|| name.span().byte_range())
     }
 }
@@ -1094,7 +1114,7 @@ impl<'ast> Visit<'ast> for ArgumentFinder<'_> {
     }
 
     fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
-        let name = pat.ident.to_string();
+        let name = Word::of(&pat.ident);
         if self.of.contains(&name) {
             self.in_pattern.get_or_insert(name);
         }
@@ -1172,7 +1192,11 @@ fn emit_fn(func: &FnDecl, file: Option<&str>, out: &mut Text) {
     });
     let ret = match returns {
         // The return value is named only when a contract refers to it.
-        Some(ty) if ensures.iter().any(|one| names(&one.expr, "result")) => {
+        Some(ty)
+            if ensures
+                .iter()
+                .any(|one| names(&one.expr, &Word::from_source("result"))) =>
+        {
             format!(" -> (result: {ty})")
         }
         Some(ty) => format!(" -> {ty}"),
@@ -1201,7 +1225,8 @@ fn emit_fn(func: &FnDecl, file: Option<&str>, out: &mut Text) {
     out.from(
         &format!(
             "{visibility}{qualifiers}fn {}{}{params}{ret}\n",
-            func.name, func.generics
+            func.name.written(),
+            func.generics
         ),
         at(head, false),
     );
@@ -1281,7 +1306,7 @@ impl Text {
 enum Part {
     Function(Key),
     /// By module and name.
-    Item((String, String)),
+    Item((String, Word)),
 }
 
 /// The parts that are left out in any case, with the reasons.
@@ -1341,16 +1366,13 @@ struct Use {
 
 enum Import {
     /// A name, with its alias when `as` renames it.
-    Named {
-        path: Vec<String>,
-        here: Option<String>,
-    },
+    Named { path: Vec<Word>, here: Option<Word> },
     /// A glob import (`::*`).
-    Glob { path: Vec<String> },
+    Glob { path: Vec<Word> },
 }
 
 impl Import {
-    fn path(&self) -> &[String] {
+    fn path(&self) -> &[Word] {
         match self {
             Self::Named { path, .. } | Self::Glob { path } => path,
         }
@@ -1359,13 +1381,13 @@ impl Import {
 
 impl std::fmt::Display for Use {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let path = self.import.path().join("::");
+        let path = joined(self.import.path());
         write!(f, "{}use {path}", self.visibility)?;
         match &self.import {
             Import::Glob { .. } => f.write_str("::*;"),
             Import::Named {
                 here: Some(here), ..
-            } => write!(f, " as {here};"),
+            } => write!(f, " as {};", here.written()),
             Import::Named { here: None, .. } => f.write_str(";"),
         }
     }
@@ -1405,12 +1427,12 @@ fn uses_in(text: &str) -> Vec<Use> {
     all
 }
 
-fn name_of(item: &syn::Item) -> Option<String> {
+fn name_of(item: &syn::Item) -> Option<Word> {
     match item {
-        syn::Item::Struct(item) => Some(item.ident.to_string()),
-        syn::Item::Enum(item) => Some(item.ident.to_string()),
-        syn::Item::Const(item) => Some(item.ident.to_string()),
-        syn::Item::Type(item) => Some(item.ident.to_string()),
+        syn::Item::Struct(item) => Some(Word::of(&item.ident)),
+        syn::Item::Enum(item) => Some(Word::of(&item.ident)),
+        syn::Item::Const(item) => Some(Word::of(&item.ident)),
+        syn::Item::Type(item) => Some(Word::of(&item.ident)),
         _ => None,
     }
 }
@@ -1422,7 +1444,7 @@ fn tokens_of(text: &str) -> Result<TokenStream, String> {
 
 /// Collects the type parameters that follow the name of an item, or that start the tokens: they do
 /// not refer to items.
-fn generic_names(tokens: &TokenStream, names: &mut BTreeSet<String>) {
+fn generic_names(tokens: &TokenStream, names: &mut BTreeSet<Word>) {
     let mut depth = 0usize;
     let mut starts = false;
     for token in tokens.clone() {
@@ -1444,7 +1466,7 @@ fn generic_names(tokens: &TokenStream, names: &mut BTreeSet<String>) {
                 _ => starts = false,
             },
             TokenTree::Ident(name) if starts && name != "const" => {
-                names.insert(name.to_string());
+                names.insert(Word::of(&name));
                 starts = false;
             }
             TokenTree::Group(body) if depth == 0 && body.delimiter() == Delimiter::Brace => return,
@@ -1454,13 +1476,13 @@ fn generic_names(tokens: &TokenStream, names: &mut BTreeSet<String>) {
 }
 
 /// Collects the names that patterns bind.
-struct PatternNames<'n>(&'n mut BTreeSet<String>);
+struct PatternNames<'n>(&'n mut BTreeSet<Word>);
 
 impl<'ast> Visit<'ast> for PatternNames<'_> {
     fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
-        let name = pat.ident.to_string();
+        let name = Word::of(&pat.ident);
         // `None` and `MOST` in a pattern bind no new names.
-        if name.starts_with(|ch: char| !ch.is_uppercase()) {
+        if name.key().starts_with(|ch: char| !ch.is_uppercase()) {
             self.0.insert(name);
         }
         syn::visit::visit_pat_ident(self, pat);
@@ -1469,7 +1491,7 @@ impl<'ast> Visit<'ast> for PatternNames<'_> {
     /// The names of the items declared in a body are local to it.
     fn visit_item(&mut self, item: &'ast syn::Item) {
         let function = match item {
-            syn::Item::Fn(item) => Some(item.sig.ident.to_string()),
+            syn::Item::Fn(item) => Some(Word::of(&item.sig.ident)),
             _ => None,
         };
         self.0.extend(function.or_else(|| name_of(item)));
@@ -1478,8 +1500,8 @@ impl<'ast> Visit<'ast> for PatternNames<'_> {
 }
 
 /// The names that a signature declares: its type parameters and its parameters.
-fn own_names(candidate: &Candidate<'_>) -> Result<BTreeSet<String>, String> {
-    let mut own = BTreeSet::from(["result".to_string()]);
+fn own_names(candidate: &Candidate<'_>) -> Result<BTreeSet<Word>, String> {
+    let mut own = BTreeSet::from([Word::from_source("result")]);
     let header = candidate.header.as_deref().unwrap_or_default();
     if let Some(generics) = header
         .strip_prefix("impl")
@@ -1514,11 +1536,11 @@ pub fn where_at(text: &str) -> Option<usize> {
 }
 
 /// Whether an expression contains this identifier.
-pub fn names(expr: &str, name: &str) -> bool {
-    fn within(tokens: TokenStream, name: &str) -> bool {
+pub fn names(expr: &str, name: &Word) -> bool {
+    fn within(tokens: TokenStream, name: &Word) -> bool {
         tokens.into_iter().any(|token| match token {
             TokenTree::Group(group) => within(group.stream(), name),
-            TokenTree::Ident(word) => word == name,
+            TokenTree::Ident(word) => Word::of(&word) == *name,
             _ => false,
         })
     }
@@ -1614,13 +1636,14 @@ fn strip_attrs(text: &str, base: usize, attrs: &[&syn::Attribute]) -> String {
         let place = attr.span().byte_range();
         out.push_str(&text[done..place.start - base]);
         done = place.end - base;
-        if attr.path().is_ident("default") {
+        if is_name(attr.path(), "default") {
             out.push_str("#[default]");
-        } else if attr.path().is_ident("derive") {
+        } else if is_name(attr.path(), "derive") {
             let mut kept = Vec::new();
             let _ = attr.parse_nested_meta(|meta| {
-                let name = meta.path.segments.last().map(|last| last.ident.to_string());
-                kept.extend(name.filter(|name| DERIVES.contains(&name.as_str())));
+                let name = meta.path.segments.last().map(|last| Word::of(&last.ident));
+                let name = name.filter(|name| DERIVES.contains(&name.key()));
+                kept.extend(name.map(|name| name.written().to_string()));
                 Ok(())
             });
             if !kept.is_empty() {

@@ -11,12 +11,14 @@ use std::ops::Range;
 use anyhow::{Result, anyhow};
 use proc_macro2::{Delimiter, Group, Ident, Span, TokenStream, TokenTree};
 
+use crate::domain::word::Word;
+
 /// `using [mut] Effect = expr;`
 #[derive(Debug, Clone)]
 pub struct Using {
     /// The name as written. [`Symbols::used_as`](crate::domain::symbols::Symbols::used_as)
     /// returns its effect.
-    pub name: String,
+    pub name: Word,
     pub name_at: usize,
     pub is_mut: bool,
     /// From `using` to `=`, both included.
@@ -217,7 +219,7 @@ impl AsRust {
         if is_using {
             let start = tokens[at].span().byte_range().start;
             let using = Using {
-                name: name.to_string(),
+                name: Word::of(name),
                 name_at: name.span().byte_range().start,
                 is_mut,
                 header: start..eq.span().byte_range().end,

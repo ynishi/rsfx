@@ -14,6 +14,7 @@ use crate::domain::ast::{About, Attr, Diagnostic, FnDecl, Item, Program, Span};
 use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::{ReasonAttr, parse_reason_attr, passed_functions};
 use crate::domain::symbols::{Symbols, macro_at, submodule};
+use crate::domain::word::Word;
 
 /// The opt-out attribute of one rule, with the diagnostic codes for it.
 pub struct OptOutRule {
@@ -122,7 +123,7 @@ fn check_module_declarations(
             } => (text, span.line, members_from),
             Item::EffectTrait(decl) => (&decl.raw_trait, decl.span.line, &decl.members_from),
             Item::ModInline { name, program, .. } => {
-                let path = submodule(module, name);
+                let path = submodule(module, name.key());
                 check_module_declarations(program, &path, symbols, rule, unneeded, diagnostics);
                 continue;
             }
@@ -147,7 +148,10 @@ fn check_module_declarations(
                     is_inner: false,
                 })
                 .collect();
-            let (name, file) = (func.name.to_string(), symbols.file_of(module));
+            let (name, file) = (
+                Word::of(&func.name).written().to_string(),
+                symbols.file_of(module),
+            );
             check(&name, &attrs, file, rule, Some(unneeded), diagnostics);
         }
     }

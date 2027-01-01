@@ -29,20 +29,21 @@ use crate::domain::symbols::{
     Callee, Imports, Placed, ProgramNames, Symbols, Ty, foreign_item, is_std, names_of, submodule,
 };
 use crate::domain::types;
+use crate::domain::word::{Word, is_name, joined};
 
 /// The names of a program in all its configurations.
 pub struct AllNames {
     symbols: Symbols,
     defined: ProgramNames,
     /// The local names of each function, by its module, line, and name.
-    locals: BTreeMap<(String, usize, String), BTreeSet<String>>,
+    locals: BTreeMap<(String, usize, Word), BTreeSet<Word>>,
 }
 
 impl AllNames {
     /// `whole` is the program without a configuration.
     pub fn of(whole: &Configured<'_>) -> Self {
         let symbols = Symbols::of(whole);
-        let mut locals: BTreeMap<_, BTreeSet<String>> = BTreeMap::new();
+        let mut locals: BTreeMap<_, BTreeSet<Word>> = BTreeMap::new();
         for placed in symbols.code_of(&whole.expanded).0 {
             let names = locals.entry(key_of(&placed)).or_default();
             if let Ok(body) = parse_body(&placed.func.body, 1) {
@@ -60,7 +61,7 @@ impl AllNames {
     }
 }
 
-fn key_of(placed: &Placed<'_>) -> (String, usize, String) {
+fn key_of(placed: &Placed<'_>) -> (String, usize, Word) {
     let func = &placed.func;
     (placed.module.clone(), func.span.line, func.name.clone())
 }
@@ -102,7 +103,7 @@ impl Resolver<'_> {
     /// Whether this path is unresolved.
     fn is_unresolved(
         &self,
-        path: &[String],
+        path: &[Word],
         module: &str,
         uses: &Imports,
         names: &UsedNames,
@@ -110,7 +111,7 @@ impl Resolver<'_> {
         let Some(first) = path.first() else {
             return false;
         };
-        if names.locals.contains(first) || is_prelude(first) {
+        if names.locals.contains(first) || is_prelude(first.key()) {
             return false;
         }
         let here = (module.to_string(), first.clone());
@@ -130,10 +131,10 @@ impl Resolver<'_> {
                     Some(inner) if self.type_lacks(name, inner) => unresolved = true,
                     _ => return false,
                 }
-            } else if is_std(name) || (!rest.is_empty() && self.is_crate(name)) {
+            } else if is_std(name.key()) || (!rest.is_empty() && self.is_crate(name.key())) {
                 return false;
             } else if self.all_names.defined.of_modules.contains(&key) {
-                if self.macros.may_generate(&one.module, name) {
+                if self.macros.may_generate(&one.module, name.stem()) {
                     return false;
                 }
                 unresolved = true;
@@ -147,12 +148,12 @@ impl Resolver<'_> {
 
     /// Whether a glob import that is active in another configuration imports it from another
     /// module.
-    fn is_glob_imported_elsewhere(&self, path: &[String], module: &str, uses: &Imports) -> bool {
+    fn is_glob_imported_elsewhere(&self, path: &[Word], module: &str, uses: &Imports) -> bool {
         let found = self.all_names.symbols.expand_with(path, module, uses);
         let mut keys = found
             .into_iter()
             .filter_map(|one| Some((one.module, one.path.into_iter().next()?)));
-        !self.macros.may_generate(module, &path[0])
+        !self.macros.may_generate(module, path[0].stem())
             && keys.any(|key| self.all_names.defined.of_modules.contains(&key))
     }
 
@@ -161,24 +162,24 @@ impl Resolver<'_> {
     }
 
     /// Whether a type lacks an associated function or variant that it has in another configuration.
-    fn type_lacks(&self, ty: &str, name: &str) -> bool {
-        let key = (ty.to_string(), name.to_string());
+    fn type_lacks(&self, ty: &Word, name: &Word) -> bool {
+        let key = (ty.clone(), name.clone());
         self.all_names.defined.of_types.contains(&key)
             && !self.defined.of_types.contains(&key)
             && !self.trait_may_provide(ty, name)
     }
 
     /// Whether a trait may provide an item that the type does not declare itself.
-    fn trait_may_provide(&self, ty: &str, name: &str) -> bool {
+    fn trait_may_provide(&self, ty: &Word, name: &Word) -> bool {
         // Every type has these.
         let is_common = matches!(
-            name,
+            name.key(),
             "into" | "try_into" | "from" | "try_from" | "borrow" | "borrow_mut" | "type_id"
         );
         let given = self.macros.traits.get(ty).into_iter().flatten();
-        let by_trait = |of: &String| {
-            let key = (of.clone(), name.to_string());
-            self.defined.of_types.contains(&key) || may_provide_method(of, name)
+        let by_trait = |of: &Word| {
+            let key = (of.clone(), name.clone());
+            self.defined.of_types.contains(&key) || may_provide_method(of.key(), name.key())
         };
         is_common || !self.macros.modules.is_empty() || given.into_iter().any(by_trait)
     }
@@ -202,7 +203,7 @@ impl Resolver<'_> {
     ) -> Option<SuspectedError> {
         let mut paths = names.paths.iter();
         let (path, line) = paths.find(|(path, _)| self.is_unresolved(path, module, uses, names))?;
-        Some(unresolved_doubt(path.join("::"), file, first + line - 1))
+        Some(unresolved_doubt(joined(path), file, first + line - 1))
     }
 
     /// Checks the paths outside function bodies.
@@ -234,7 +235,7 @@ impl Resolver<'_> {
             Item::RawRust { text, span, .. } => of(text, span.line),
             Item::ImplBlock(block) => of(&format!("{} {{}}", block.header), block.span.line),
             Item::ModInline { name, program, .. } => {
-                self.check_signatures(program, &submodule(module, name), file)
+                self.check_signatures(program, &submodule(module, name.key()), file)
             }
             _ => None,
         })
@@ -292,14 +293,23 @@ impl Resolver<'_> {
         let mut calls = reading.receivers.iter();
         calls.find_map(|(at, ty)| {
             let is_word = |ch: &char| ch.is_alphanumeric() || *ch == '_';
-            let name: String = func.body.get(*at..)?.chars().take_while(is_word).collect();
+            let text = func.body.get(*at..)?;
+            let (raw, text) = match text.strip_prefix("r#") {
+                Some(text) => ("r#", text),
+                None => ("", text),
+            };
+            let name: String = text.chars().take_while(is_word).collect();
+            let name = Word::from_source(&format!("{raw}{name}"));
             let ty = ty.pointee();
             let unresolved = self.is_unresolved_method(ty, &name);
-            unresolved.then(|| unresolved_doubt(format!("{}::{name}", ty.name), file, line(*at)))
+            unresolved.then(|| {
+                let shown = format!("{}::{}", ty.name.written(), name.written());
+                unresolved_doubt(shown, file, line(*at))
+            })
         })
     }
 
-    fn is_unresolved_method(&self, ty: &Ty, name: &str) -> bool {
+    fn is_unresolved_method(&self, ty: &Ty, name: &Word) -> bool {
         ty.is_known()
             && matches!(self.symbols.method(Some(ty), name), Callee::Unknown)
             && self.type_lacks(&ty.name, name)
@@ -339,16 +349,16 @@ struct MacroSources {
     /// The modules with a macro invocation that may expand to any item.
     modules: BTreeSet<String>,
     /// The traits implemented or derived for each type, by the last segment of their paths.
-    traits: BTreeMap<String, BTreeSet<String>>,
+    traits: BTreeMap<Word, BTreeSet<Word>>,
     /// The items with a `derive` or attribute macro of another crate, by module. The macro may
     /// generate an item named after them: `ConfigBuilder`.
-    items_with_macros: BTreeSet<(String, String)>,
+    items_with_macros: BTreeSet<(String, Word)>,
 }
 
 impl MacroSources {
     /// Whether a macro may generate an item of this name in a module.
     fn may_generate(&self, module: &str, name: &str) -> bool {
-        let is_after = |(of, item): &(String, String)| of == module && name.contains(item);
+        let is_after = |(of, item): &(String, Word)| of == module && name.contains(item.stem());
         self.modules.contains(module) || self.items_with_macros.iter().any(is_after)
     }
 
@@ -359,7 +369,7 @@ impl MacroSources {
                 Item::LinearStruct(decl, _) | Item::EffectStruct(decl) => decl.raw_struct.clone(),
                 Item::ImplBlock(block) => format!("{} {{}}", block.header),
                 Item::ModInline { name, program, .. } => {
-                    self.read(program, &submodule(module, name));
+                    self.read(program, &submodule(module, name.key()));
                     continue;
                 }
                 _ => continue,
@@ -405,7 +415,7 @@ fn is_builtin_attr(attr: &syn::Attribute) -> bool {
         "warn",
     ];
     let first = attr.path().segments.first();
-    first.is_some_and(|first| KNOWN.contains(&first.ident.to_string().as_str()))
+    first.is_some_and(|first| KNOWN.contains(&Word::of(&first.ident).key()))
 }
 
 struct MacroCollector<'a> {
@@ -415,18 +425,18 @@ struct MacroCollector<'a> {
 
 impl MacroCollector<'_> {
     fn derives(&mut self, name: &syn::Ident, attrs: &[syn::Attribute]) {
-        for attr in attrs.iter().filter(|attr| attr.path().is_ident("derive")) {
+        for attr in attrs.iter().filter(|attr| is_name(attr.path(), "derive")) {
             let read = attr.parse_args_with(
                 syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
             );
             let traits = read.into_iter().flatten();
             let traits = traits.filter_map(|path| names_of(&path).pop());
-            let traits: Vec<String> = traits.collect();
+            let traits: Vec<Word> = traits.collect();
             // A derive macro of another crate may generate anything.
-            if traits.iter().any(|of| may_provide_method(of, "")) {
+            if traits.iter().any(|of| may_provide_method(of.key(), "")) {
                 self.add_item_with_macro(name);
             }
-            let known = self.macros.traits.entry(name.to_string()).or_default();
+            let known = self.macros.traits.entry(Word::of(name)).or_default();
             known.extend(traits);
         }
         if attrs.iter().any(|attr| !is_builtin_attr(attr)) {
@@ -435,14 +445,17 @@ impl MacroCollector<'_> {
     }
 
     fn add_item_with_macro(&mut self, name: &syn::Ident) {
-        let item = (self.module.to_string(), name.to_string());
+        let item = (self.module.to_string(), Word::of(name));
         self.macros.items_with_macros.insert(item);
     }
 }
 
 impl<'ast> Visit<'ast> for MacroCollector<'_> {
     fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
-        let is_known = ["compile_error", "thread_local"].map(|name| item.mac.path.is_ident(name));
+        let is_known = ["compile_error", "thread_local"].map(|name| {
+            let path = item.mac.path.get_ident().map(Word::of);
+            path.is_some_and(|path| path == name)
+        });
         if item.ident.is_none() && !is_known.contains(&true) {
             self.macros.modules.insert(self.module.to_string());
         }
@@ -471,17 +484,17 @@ impl<'ast> Visit<'ast> for MacroCollector<'_> {
 #[derive(Default)]
 struct UsedNames {
     /// The paths that are used, each with its first line.
-    paths: BTreeMap<Vec<String>, usize>,
+    paths: BTreeMap<Vec<Word>, usize>,
     /// The names that the code declares: variables, type parameters, items.
-    locals: BTreeSet<String>,
+    locals: BTreeSet<Word>,
     /// The names that the function declares in other configurations.
-    declared_elsewhere: BTreeSet<String>,
+    declared_elsewhere: BTreeSet<Word>,
     skips_bodies: bool,
 }
 
 impl UsedNames {
     fn declare(&mut self, name: &syn::Ident) {
-        self.locals.insert(name.to_string());
+        self.locals.insert(Word::of(name));
     }
 }
 

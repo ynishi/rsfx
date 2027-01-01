@@ -36,6 +36,7 @@ use crate::domain::cfg::{CfgSet, KnownCfg, Pred, attrs_of};
 use crate::domain::cfg_args;
 use crate::domain::macros::{Configured, Macros};
 use crate::domain::symbols::{foreign_item, submodule};
+use crate::domain::word::is_name;
 
 /// The ranges of a text that have a `#[cfg(..)]`, each with its predicate.
 pub type CfgRanges = Vec<(Range<usize>, Pred)>;
@@ -472,7 +473,7 @@ pub fn without_cfgs(mut stripped: Program, cfg: &KnownCfg) -> Program {
                     name,
                     program: inner,
                     ..
-                } => program(inner, &submodule(module, name), in_args),
+                } => program(inner, &submodule(module, name.key()), in_args),
                 Item::Function(func) => function(func, module, in_args),
                 Item::ImplBlock(block) => {
                     let methods = block.methods.iter_mut();
@@ -546,7 +547,7 @@ pub struct CfgSpans(Vec<Range<usize>>);
 
 impl<'ast> Visit<'ast> for CfgSpans {
     fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
-        if attr.path().is_ident("cfg") {
+        if is_name(attr.path(), "cfg") {
             self.0.push(attr.span().byte_range());
         }
     }
@@ -555,12 +556,12 @@ impl<'ast> Visit<'ast> for CfgSpans {
 /// The name of an item, or its header or text if it has no name.
 fn name_of(item: &Item) -> &str {
     match item {
-        Item::Function(func) => &func.name,
-        Item::ModInline { name, .. } | Item::ModDecl { name, .. } => name,
-        Item::LinearStruct(decl, _) | Item::EffectStruct(decl) => &decl.name,
-        Item::EffectTrait(decl) => &decl.name,
+        Item::Function(func) => func.name.written(),
+        Item::ModInline { name, .. } | Item::ModDecl { name, .. } => name.written(),
+        Item::LinearStruct(decl, _) | Item::EffectStruct(decl) => decl.name.written(),
+        Item::EffectTrait(decl) => decl.name.written(),
         Item::ImplBlock(block) => &block.header,
-        Item::EffectAlias(decl) => &decl.name,
+        Item::EffectAlias(decl) => decl.name.written(),
         Item::RawRust { text, .. } => text,
     }
 }
@@ -677,7 +678,11 @@ impl Stripper<'_> {
                             let from = self.removed.0.len();
                             self.removed.add_function(file, method);
                             let pred = Pred::of_text(&method.attr_text());
-                            self.removed.set_own_cfg(from, &pred, method.name.clone());
+                            self.removed.set_own_cfg(
+                                from,
+                                &pred,
+                                method.name.written().to_string(),
+                            );
                         }
                     }
                     is_present
@@ -724,17 +729,22 @@ mod tests {
             for item in &program.items {
                 match item {
                     Item::Function(func) => {
-                        out.push_str(&format!("fn {}{}{}", func.name, func.params, func.body));
+                        out.push_str(&format!(
+                            "fn {}{}{}",
+                            func.name.written(),
+                            func.params,
+                            func.body
+                        ));
                     }
                     Item::ModInline { name, program, .. } => {
-                        out.push_str(&format!("mod {name} {{"));
+                        out.push_str(&format!("mod {} {{", name.written()));
                         write(program, out);
                         out.push('}');
                     }
                     Item::ImplBlock(block) => {
                         out.push_str(&format!("{} {{", block.header));
                         for method in &block.methods {
-                            out.push_str(&format!("fn {}{}", method.name, method.body));
+                            out.push_str(&format!("fn {}{}", method.name.written(), method.body));
                         }
                         block
                             .raw_items

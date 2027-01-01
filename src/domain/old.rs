@@ -47,6 +47,7 @@ use crate::domain::macro_args::{Matches, macro_args, matches_args};
 use crate::domain::macros::Configured;
 use crate::domain::symbols::{Symbols, foreign_item, params_of, submodule};
 use crate::domain::verus_lower::names;
+use crate::domain::word::{Word, is_name};
 
 /// Resolves the `old(..)`s of every contract. Runs once, on the whole program, after the names of
 /// its effects are resolved.
@@ -62,7 +63,7 @@ pub fn resolve(program: &mut Program) {
 fn mentions_old(program: &Program) -> bool {
     let has = |func: &FnDecl| {
         let mut contracts = func.contracts.iter();
-        contracts.any(|contract| names(&contract.expr, Old::WORD))
+        contracts.any(|contract| names(&contract.expr, &Word::from_source(Old::WORD)))
     };
     program.items.iter().any(|item| match item {
         Item::Function(func) => has(func),
@@ -73,11 +74,11 @@ fn mentions_old(program: &Program) -> bool {
 }
 
 fn resolve_in(program: &mut Program, module: &str, symbols: &Symbols) {
-    let is_of_program = symbols.is_called(Old::WORD, module);
+    let is_of_program = symbols.is_called(&Word::from_source(Old::WORD), module);
     for item in &mut program.items {
         match item {
             Item::ModInline { name, program, .. } => {
-                resolve_in(program, &submodule(module, name), symbols);
+                resolve_in(program, &submodule(module, name.key()), symbols);
             }
             Item::Function(func) if !is_of_program => resolve_function(func),
             Item::ImplBlock(block) if !is_of_program => {
@@ -94,7 +95,7 @@ fn resolve_function(func: &mut FnDecl) {
         args.visit_pat(&param.pat);
     }
     let args = args.names;
-    if args.contains(Old::WORD) {
+    if args.contains(&Word::from_source(Old::WORD)) {
         return;
     }
     for contract in &mut func.contracts {
@@ -103,8 +104,8 @@ fn resolve_function(func: &mut FnDecl) {
 }
 
 /// Resolves the `old(..)`s of a contract, when nothing outside of it defines `old`.
-fn olds_of(kind: ContractKind, expr: &str, args: &BTreeSet<String>) -> Olds {
-    if !names(expr, Old::WORD) {
+fn olds_of(kind: ContractKind, expr: &str, args: &BTreeSet<Word>) -> Olds {
+    if !names(expr, &Word::from_source(Old::WORD)) {
         return Olds::default();
     }
     // An expression that does not parse is reported where it is parsed as code.
@@ -113,12 +114,15 @@ fn olds_of(kind: ContractKind, expr: &str, args: &BTreeSet<String>) -> Olds {
     };
     let mut bound = Bound::default();
     bound.visit_expr(&expr);
-    if bound.has_glob || bound.names.contains(Old::WORD) || bound.items.contains(Old::WORD) {
+    if bound.has_glob
+        || bound.names.contains(&Word::from_source(Old::WORD))
+        || bound.items.contains(&Word::from_source(Old::WORD))
+    {
         return Olds::default();
     }
     // A pattern that names a constant does not bind it. If a capitalized name is no constant, rustc
     // reports it as unresolved before the call, unless it is an argument.
-    let is_capital = |name: &String| name.starts_with(|ch: char| ch.is_uppercase());
+    let is_capital = |name: &Word| name.key().starts_with(|ch: char| ch.is_uppercase());
     bound
         .names
         .retain(|name| !is_capital(name) || args.contains(name));
@@ -156,18 +160,18 @@ impl Args {
                 pat: Some(pat),
             });
         }
-        macro_args(&name, mac).map(|exprs| Self { exprs, pat: None })
+        macro_args(name.key(), mac).map(|exprs| Self { exprs, pat: None })
     }
 }
 
-fn name_of(mac: &syn::Macro) -> String {
+fn name_of(mac: &syn::Macro) -> Word {
     let last = mac.path.segments.last();
-    last.map_or_else(String::new, |last| last.ident.to_string())
+    last.map_or_else(Word::default, |last| Word::of(&last.ident))
 }
 
 fn is_old(call: &syn::ExprCall) -> bool {
     matches!(&*call.func, syn::Expr::Path(path)
-        if path.qself.is_none() && path.path.is_ident(Old::WORD))
+        if path.qself.is_none() && is_name(&path.path, Old::WORD))
 }
 
 /// The names that an expression binds, except inside an `old(..)`: those are not visible outside of
@@ -175,16 +179,16 @@ fn is_old(call: &syn::ExprCall) -> bool {
 #[derive(Default)]
 struct Bound {
     /// Those of patterns. One that starts with a capital may be a constant.
-    names: BTreeSet<String>,
+    names: BTreeSet<Word>,
     /// Those of the functions and values in a block, and the names imported by a `use` there.
-    items: BTreeSet<String>,
+    items: BTreeSet<Word>,
     /// Whether it has a `use ..::*`.
     has_glob: bool,
 }
 
 impl<'ast> Visit<'ast> for Bound {
     fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
-        self.names.insert(pat.ident.to_string());
+        self.names.insert(Word::of(&pat.ident));
         syn::visit::visit_pat_ident(self, pat);
     }
 
@@ -196,12 +200,12 @@ impl<'ast> Visit<'ast> for Bound {
             syn::Item::Struct(item) => Some(&item.ident),
             _ => None,
         };
-        self.items.extend(name.map(|name| name.to_string()));
+        self.items.extend(name.map(Word::of));
         syn::visit::visit_item(self, item);
     }
 
     fn visit_foreign_item_fn(&mut self, item: &'ast syn::ForeignItemFn) {
-        self.items.insert(item.sig.ident.to_string());
+        self.items.insert(Word::of(&item.sig.ident));
     }
 
     fn visit_foreign_item(&mut self, item: &'ast syn::ForeignItem) {
@@ -209,15 +213,15 @@ impl<'ast> Visit<'ast> for Bound {
     }
 
     fn visit_foreign_item_static(&mut self, item: &'ast syn::ForeignItemStatic) {
-        self.items.insert(item.ident.to_string());
+        self.items.insert(Word::of(&item.ident));
     }
 
     fn visit_use_name(&mut self, name: &'ast syn::UseName) {
-        self.items.insert(name.ident.to_string());
+        self.items.insert(Word::of(&name.ident));
     }
 
     fn visit_use_rename(&mut self, name: &'ast syn::UseRename) {
-        self.items.insert(name.rename.to_string());
+        self.items.insert(Word::of(&name.rename));
     }
 
     fn visit_use_glob(&mut self, _: &'ast syn::UseGlob) {
@@ -245,11 +249,11 @@ impl<'ast> Visit<'ast> for Bound {
 struct Finder<'n> {
     kind: ContractKind,
     /// The names of the arguments of the function.
-    args: &'n BTreeSet<String>,
+    args: &'n BTreeSet<Word>,
     /// The names that the contract binds outside of an `old(..)`.
-    bound: &'n BTreeSet<String>,
+    bound: &'n BTreeSet<Word>,
     /// Those that are bound inside the `old(..)` being visited.
-    own: BTreeSet<String>,
+    own: BTreeSet<Word>,
     /// Whether the visitor is inside an `old(..)`.
     is_inside: bool,
     before: Vec<Old>,
@@ -287,7 +291,7 @@ impl Finder<'_> {
     }
 
     /// A name in an `old(..)`.
-    fn name(&mut self, name: &str) {
+    fn name(&mut self, name: &Word) {
         let is_arg = self.args.contains(name);
         if self.own.contains(name) && !is_arg {
             // If it does not refer to the inner binding, rustc reports it as unresolved.
@@ -296,7 +300,7 @@ impl Finder<'_> {
         if name == "result" && !is_arg {
             self.misuse(Misused::OfResult);
         } else if self.bound.contains(name) {
-            self.misuse(Misused::OfBound(name.to_string()));
+            self.misuse(Misused::OfBound(name.written().to_string()));
         }
     }
 }
@@ -315,7 +319,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             && path.qself.is_none()
             && let Some(name) = path.path.get_ident()
         {
-            self.name(&name.to_string());
+            self.name(&Word::of(name));
         }
         syn::visit::visit_expr_path(self, path);
     }
@@ -326,11 +330,14 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             if calls_old(mac.tokens.clone()) {
                 self.misuse(match self.kind {
                     ContractKind::Requires => Misused::InRequires,
-                    ContractKind::Ensures | ContractKind::Covers => Misused::InMacro(name_of(mac)),
+                    ContractKind::Ensures | ContractKind::Covers => {
+                        Misused::InMacro(name_of(mac).written().to_string())
+                    }
                 });
             } else if self.is_inside {
                 let bound = self.bound;
-                let all = std::iter::once("result").chain(bound.iter().map(String::as_str));
+                let result = Word::from_source("result");
+                let all = std::iter::once(&result).chain(bound.iter());
                 for name in all.filter(|name| names(&tokens, name)) {
                     self.name(name);
                 }
@@ -361,7 +368,7 @@ fn calls_old(tokens: TokenStream) -> bool {
     };
     tokens.iter().enumerate().any(|(at, token)| match token {
         TokenTree::Group(group) => calls_old(group.stream()),
-        TokenTree::Ident(word) if word == Old::WORD => {
+        TokenTree::Ident(word) if Word::of(word) == Old::WORD => {
             let (one, two) = (at.checked_sub(1), at.checked_sub(2));
             // `x.old(..)`, and not `0..old(..)`.
             let is_method = punct(one, '.') && !punct(two, '.');
