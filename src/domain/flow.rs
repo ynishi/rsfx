@@ -6783,6 +6783,10 @@ impl Walk<'_> {
         if name == "clone" && clone_copies_reference(self.symbols, wrapped) {
             return wrapped.clone();
         }
+        // A reference in it is copied.
+        if name == "clone" {
+            return wrapped.clone().owned();
+        }
         Ty {
             args: wrapped.args.iter().cloned().map(Ty::owned).collect(),
             ..wrapped.clone().owned()
