@@ -225,6 +225,17 @@ impl Ty {
         self
     }
 
+    /// The type with the unknown type in the place of each type parameter in it ([`Self::param`])
+    /// other than `kept`.
+    pub fn keep_param(mut self, kept: &Self) -> Self {
+        if self.param_name().is_some() && self.name != kept.name {
+            return Self::unknown();
+        }
+        let args = self.args.into_iter();
+        self.args = args.map(|arg| arg.keep_param(kept)).collect();
+        self
+    }
+
     /// The number of types that it is written with.
     pub fn parts(&self) -> usize {
         1 + self.args.iter().map(Self::parts).sum::<usize>()

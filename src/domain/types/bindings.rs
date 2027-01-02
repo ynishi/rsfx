@@ -7,12 +7,12 @@ use syn::spanned::Spanned;
 use crate::domain::macros::{Origin, Written};
 use crate::domain::pattern::is_plain;
 use crate::domain::scopes::{Namespace, Scopes};
-use crate::domain::symbols::{SLICE, Ty, names_of};
+use crate::domain::symbols::{FieldsOf, SLICE, Ty, names_of};
 use crate::domain::word::Word;
 
 use super::merge::{fill_unknown, known};
 use super::std_methods::element_type;
-use super::{Binding, Certainty, Inferrer, NameUse, Var, arg, is_sequence};
+use super::{Binding, Certainty, Inferrer, NameUse, Returns, Var, arg, is_sequence};
 
 impl Binding {
     /// What binds the variable that this token declares, in the text of these scopes.
@@ -213,6 +213,11 @@ impl Inferrer<'_> {
                 let names = names_of(&parts.path);
                 let last = names.last().map(Word::key);
                 if matches!(last, Some("Ok" | "Some" | "Err")) {
+                    if let Some(fields) = self.fields_of_own(ty.as_ref(), names.last()) {
+                        let of = |at: usize| fields.get(at).cloned().flatten();
+                        self.bind_elements(parts.elems.iter().collect(), fields.len(), of);
+                        return;
+                    }
                     let whole = ty.filter(Ty::is_wrapper);
                     let at = usize::from(last == Some("Err"));
                     let part = whole.and_then(|ty| {
@@ -281,6 +286,28 @@ impl Inferrer<'_> {
 /// Not inlined, as it is called in the recursion over a body: [`expressions`](super::expressions)
 /// tells why.
 impl Inferrer<'_> {
+    /// The types of the fields of `variant` in a value of the type `ty`, if that is an `enum` of
+    /// the program with a variant of this name: a pattern by a name of `Option` or `Result` may be
+    /// one of it (`use Event::*`). A table of return types takes each call of such a name for one
+    /// that makes an `Option` or a `Result`, and so a pattern.
+    #[inline(never)]
+    fn fields_of_own(&self, ty: Option<&Ty>, variant: Option<&Word>) -> Option<Vec<Option<Ty>>> {
+        let (Returns::Callees(_), Some(ty), Some(variant)) = (self.returns, ty, variant) else {
+            return None;
+        };
+        if ty.is_local() {
+            return self.members().facts.fields_of_variant(ty, variant);
+        }
+        let of = ty.type_ref();
+        if ty.is_wrapper() || !self.symbols.has_variant(&of, variant) {
+            return None;
+        }
+        let of = FieldsOf::of_variant(&of, variant);
+        let names = self.symbols.fields_of(&of).iter();
+        let types = names.map(|name| self.symbols.full_field(&of, name, Some(ty)));
+        Some(types.collect())
+    }
+
     #[inline(never)]
     pub(super) fn bind_local(&mut self, local: &syn::Local, ty: Option<Ty>) {
         let base = self.vars.len();

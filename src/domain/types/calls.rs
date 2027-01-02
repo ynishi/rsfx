@@ -111,15 +111,24 @@ impl Inferrer<'_> {
         (is_constructor(name) && is_constructible(&ty)).then_some(ty)
     }
 
+    /// It is recursive through the arguments, as [`Self::method_call`] is through the receiver as
+    /// well, and a body may have a long chain of them. What is kept to find the type of one call is
+    /// in functions that are not recursive, whoever is asked what the call returns.
     pub(super) fn call(&mut self, call: &syn::ExprCall) -> Option<Ty> {
-        if let Returns::Callees(asking) = self.returns {
-            return self.call_of_callees(call, asking);
-        }
         let given = self.all(&call.args);
         let Expr::Path(path) = &*call.func else {
             self.expr(&call.func);
             return None;
         };
+        self.path_called(path, given)
+    }
+
+    /// The type of a call of this path with arguments of these types.
+    #[inline(never)]
+    fn path_called(&mut self, path: &syn::ExprPath, given: Vec<Option<Ty>>) -> Option<Ty> {
+        if let Returns::Callees(asking) = self.returns {
+            return self.path_of_callees(path, given, asking);
+        }
         let names = names_of_expr(path);
         if let Some(name) = path.path.get_ident()
             && let Some(var) = self.var_named(name)
@@ -134,7 +143,6 @@ impl Inferrer<'_> {
     /// The type of a call of this path with arguments of these types, where it is one of the
     /// standard library or one that the path alone tells. `names` and `written` as in
     /// [`Self::standard_passed`].
-    #[inline(always)]
     fn standard_call(
         &mut self,
         names: &[Word],
@@ -166,39 +174,61 @@ impl Inferrer<'_> {
     }
 
     pub(super) fn method_call(&mut self, call: &syn::ExprMethodCall) -> Option<Ty> {
-        let table = match self.returns {
-            Returns::Callees(asking) => return self.method_of_callees(call, asking),
-            Returns::Before(table) => table,
+        let ty = self.expr(&call.receiver);
+        match self.method_on(call, ty) {
+            Method::Gives(ty) => {
+                self.all(&call.args);
+                ty
+            }
+            Method::OfStandard(on) => self.standard_method(call, on),
+        }
+    }
+
+    /// What is known of a method call on a value of the type `ty` without its arguments.
+    #[inline(never)]
+    fn method_on(&mut self, call: &syn::ExprMethodCall, ty: Option<Ty>) -> Method {
+        let (name, ty) = (Word::of(&call.method), known(ty));
+        let at = call.method.span().byte_range().start;
+        let returned = match self.returns {
+            Returns::Callees(asking) => {
+                let target = self.ask_method(asking.callees, ty.as_ref(), &name);
+                let returned = Self::returned(asking, &target, &[]);
+                self.keep(Some(at), target);
+                returned
+            }
+            Returns::Before(_) => Returned::Standard,
         };
-        let name = Word::of(&call.method);
-        let ty = known(self.expr(&call.receiver));
         let Some(ty) = ty else {
-            self.all(&call.args);
-            return self.by_method_name(&name, None);
+            return Method::Gives(self.by_method_name(&name, None));
         };
-        self.reading
-            .receivers
-            .insert(call.method.span().byte_range().start, ty.clone());
-        if self.is_clone_of_reference(&name, &ty) {
-            return self.same_reference(call, &ty);
+        self.reading.receivers.insert(at, ty.clone());
+        if matches!(name.key(), "clone" | "to_owned") && clone_copies_reference(self.symbols, &ty) {
+            return Method::Gives(Some(ty));
+        }
+        match returned {
+            Returned::Type(ty) => return Method::Gives(known(Some(self.bounded(ty)))),
+            Returned::NotKnown => return Method::Gives(None),
+            Returned::Standard => {}
         }
         // `clone` on an `Rc` clones the `Rc`, not its pointee.
         let on = if name == "clone" { &ty } else { ty.pointee() };
         if self.symbols.is_program_type(on) || !is_std(on.std_key()) {
-            let on = on.clone();
-            self.all(&call.args);
-            let ty = table.of_method(&on, &name);
-            return known(ty.map(|ty| self.bounded(ty)))
-                .or_else(|| self.by_method_name(&name, Some(&on)));
+            let of_table = match self.returns {
+                Returns::Before(table) => table.of_method(on, &name),
+                Returns::Callees(_) => None,
+            };
+            let of_table = known(of_table.map(|ty| self.bounded(ty)));
+            return Method::Gives(of_table.or_else(|| self.by_method_name(&name, Some(on))));
         }
         let mut on = on.clone();
         on.by_ref |= ty.by_ref;
-        self.standard_method(call, &name, on)
+        Method::OfStandard(on)
     }
 
     /// The type of a method call on a value of a type of the standard library.
     #[inline(always)]
-    fn standard_method(&mut self, call: &syn::ExprMethodCall, name: &Word, on: Ty) -> Option<Ty> {
+    fn standard_method(&mut self, call: &syn::ExprMethodCall, on: Ty) -> Option<Ty> {
+        let name = Word::of(&call.method);
         let given = match on.std_key() {
             "Option" | "Result" => self.on_wrapper(call, name.key(), &on),
             ITERATOR | "Iterator" | RANGE => self.on_iterator(call, name.key(), &on),
@@ -207,76 +237,21 @@ impl Inferrer<'_> {
         };
         given.unwrap_or_else(|| {
             self.all(&call.args);
-            self.by_method_name(name, Some(&on))
+            self.by_method_name(&name, Some(&on))
         })
     }
+}
 
-    /// Whether the call only copies a reference. It and [`Self::same_reference`] are apart from
-    /// [`Self::method_call`], which is recursive, to keep its frame small.
-    fn is_clone_of_reference(&self, name: &Word, ty: &Ty) -> bool {
-        matches!(name.key(), "clone" | "to_owned") && clone_copies_reference(self.symbols, ty)
-    }
-
-    fn same_reference(&mut self, call: &syn::ExprMethodCall, ty: &Ty) -> Option<Ty> {
-        self.all(&call.args);
-        Some(ty.clone())
-    }
+/// What the receiver of a method call and the name of the method tell of the call.
+enum Method {
+    /// The type that it gives, which does not depend on the arguments.
+    Gives(Option<Ty>),
+    /// It is a method of this type of the standard library, whose type may depend on them.
+    OfStandard(Ty),
 }
 
 /// The calls that are asked about ([`Returns::Callees`]).
 impl<'a> Inferrer<'a> {
-    /// [`Self::call`]. It is recursive through the arguments: what is kept for one call is in
-    /// [`Self::path_of_callees`].
-    fn call_of_callees(&mut self, call: &syn::ExprCall, asking: Asking<'_>) -> Option<Ty> {
-        let given = self.all(&call.args);
-        let Expr::Path(path) = &*call.func else {
-            self.expr(&call.func);
-            return None;
-        };
-        self.path_of_callees(path, given, asking)
-    }
-
-    /// [`Self::method_call`].
-    fn method_of_callees(&mut self, call: &syn::ExprMethodCall, asking: Asking<'_>) -> Option<Ty> {
-        let name = Word::of(&call.method);
-        let ty = known(self.expr(&call.receiver));
-        let at = call.method.span().byte_range().start;
-        let target = self.ask_method(asking.callees, ty.as_ref(), &name);
-        self.keep(Some(at), Rc::clone(&target));
-        let Some(ty) = ty else {
-            self.all(&call.args);
-            return self.by_method_name(&name, None);
-        };
-        self.reading.receivers.insert(at, ty.clone());
-        if self.is_clone_of_reference(&name, &ty) {
-            return self.same_reference(call, &ty);
-        }
-        // `clone` on an `Rc` clones the `Rc`, not its pointee.
-        let on = if name == "clone" { &ty } else { ty.pointee() };
-        let returned = Self::returned(asking, &target, &[]);
-        if returned != Returned::Standard {
-            self.all(&call.args);
-            return self.returned_by_method(returned);
-        }
-        if self.symbols.is_program_type(on) || !is_std(on.std_key()) {
-            let on = on.clone();
-            self.all(&call.args);
-            return self.by_method_name(&name, Some(&on));
-        }
-        let mut on = on.clone();
-        on.by_ref |= ty.by_ref;
-        self.standard_method(call, &name, on)
-    }
-
-    /// The type of a method call whose target gives `returned`.
-    #[inline(never)]
-    fn returned_by_method(&self, returned: Returned) -> Option<Ty> {
-        match returned {
-            Returned::Type(ty) => known(Some(self.bounded(ty))),
-            Returned::NotKnown | Returned::Standard => None,
-        }
-    }
-
     /// The type of a call of a path: its target is asked for, and kept.
     #[inline(never)]
     fn path_of_callees(
@@ -464,7 +439,8 @@ impl<'a> Inferrer<'a> {
         }
     }
 
-    fn members(&self) -> &Members {
+    /// What [`Declares`] holds.
+    pub(super) fn members(&self) -> &Members {
         match &self.declares {
             Declares::Body { block, members } => members.get_or_init(|| {
                 let text = self.scopes.text().clone();

@@ -781,6 +781,14 @@ fn fits_arg(of: &str, name: &str, arg: Option<&Ty>) -> bool {
     }
 }
 
+/// Whether the `impl` with the function `name` of this type of the standard library is for some type
+/// arguments only, as that of `Option::flatten` is.
+pub fn is_for_some_args(of: &Ty, name: &str) -> bool {
+    // None of these `impl`s is for it.
+    let other = Ty::std("bool", Vec::new());
+    !fits_arg(of.std_key(), name, Some(&other))
+}
+
 /// The method `name` that a value of this type of the standard library has without a trait. A bound
 /// on a type argument, such as the `T: Clone` of `Vec::resize`, is taken to be met.
 pub fn own_method(of: &Ty, name: &str) -> Option<OwnMethod> {

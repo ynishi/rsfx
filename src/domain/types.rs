@@ -74,7 +74,6 @@ pub(crate) enum Returns<'a> {
     Before(&'a dyn ReturnTypes),
     /// [`callees`](crate::domain::callees): what each call leads to is kept
     /// ([`BodyTypes::targets`]).
-    #[cfg_attr(not(test), allow(dead_code))]
     Callees(Asking<'a>),
 }
 
@@ -89,7 +88,6 @@ pub(crate) struct Asking<'a> {
     around: Option<(&'a Members, &'a Open)>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl<'a> Asking<'a> {
     pub(crate) fn new(callees: &'a Callees<'a>, wanted: Known) -> Self {
         Self {
@@ -99,6 +97,7 @@ impl<'a> Asking<'a> {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn within(self, members: &'a Members, open: &'a Open) -> Self {
         Self {
             around: Some((members, open)),
@@ -376,6 +375,12 @@ fn infer_in<'a>(
         var.binding = Some(Binding::Param(var.name.clone()));
     }
     inferrer.map = map;
+    // The innermost call is the first to ask for these, which are read by recursion too: here, more
+    // of the stack is left.
+    if let Returns::Callees(asking) = returns {
+        asking.callees.read_modules();
+        inferrer.members();
+    }
     inferrer.block(&body.block);
     inferrer.reading
 }
@@ -399,6 +404,7 @@ pub(crate) fn infer_call<'a>(
     // What is declared around the call, and in the text, such as a type in the code of the call.
     let (members, open) = match returns {
         Returns::Callees(asking) => {
+            asking.callees.read_modules();
             let (members, open) = asking.around.unzip();
             let mut members = members.cloned().unwrap_or_default();
             members.add_code(&code.root(), &mut scopes.clone());
@@ -521,7 +527,7 @@ struct Var {
 /// What the text that is read declares, which [`callees`](crate::domain::callees) asks for. It is
 /// read only for [`Returns::Callees`].
 enum Declares<'a> {
-    /// A body: read from it when it is first asked for.
+    /// A body: read from it before its first expression.
     Body {
         block: &'a syn::Block,
         members: OnceCell<Members>,
@@ -762,10 +768,30 @@ mod tests {
                 "fn probe() { fn made() -> u8 { 1 } made().seen(); }",
                 Some("u8"),
             ),
-            // It is not known what `Self` is.
+            // It is not known what `Self` is: the type that every `impl` of the trait gives.
             (
                 "trait Tr { fn make() -> u8 { 1 } } struct A; impl Tr for A {} \
                  fn probe() { Tr::make().seen(); }",
+                Some("u8"),
+            ),
+            // The types differ.
+            (
+                "trait Tr { fn make() -> Self; } struct A; struct B; \
+                 impl Tr for A { fn make() -> Self { A } } \
+                 impl Tr for B { fn make() -> Self { B } } \
+                 fn probe() { Tr::make().seen(); }",
+                None,
+            ),
+            // The one `impl` of the program for a trait of the standard library.
+            (
+                "struct A; impl Default for A { fn default() -> Self { A } } \
+                 fn probe() { Default::default().seen(); }",
+                Some("A"),
+            ),
+            // What is cloned tells the type.
+            (
+                "struct A; impl Clone for A { fn clone(&self) -> Self { A } } \
+                 fn probe() { let x = lost(); Clone::clone(&x).seen(); }",
                 None,
             ),
             // Only the name fits: nothing is known of the receiver, or of what is in it.
@@ -992,6 +1018,76 @@ mod tests {
     }
 
     #[test]
+    fn what_a_trait_provides_returns_the_type_that_it_is_called_on() {
+        let same = "trait Tr: Sized { fn same(self) -> Self { self } } struct A; impl Tr for A {}";
+        let any = "trait Tr: Sized { fn same(self) -> Self; } struct A; \
+                   impl<T> Tr for T { fn same(self) -> T { self } }";
+        let of_reference = "trait Tr: Sized { fn same(self) -> Self; } struct A; \
+                            impl<'a, T> Tr for &'a T { fn same(self) -> Self { self } }";
+        let none = "trait Tr<K> { type Out; fn out(&self) -> Self::Out { loop {} } \
+                    fn arg(&self) -> K { loop {} } fn some(&self) -> Option<K> { loop {} } \
+                    fn both(&self) -> Option<&Self> { None } } \
+                    struct A; impl Tr<u8> for A { type Out = u8; }";
+        for (items, probe, expected) in [
+            (same, "fn probe(a: A) { a.same().seen(); }", Some("A")),
+            (same, "fn probe(a: &A) { a.same().seen(); }", Some("A")),
+            (same, "fn probe(a: A) { Tr::same(a).seen(); }", Some("A")),
+            (same, "fn probe(a: A) { A::same(a).seen(); }", Some("A")),
+            // The bound, and the trait of a path, are what is known of the value.
+            (
+                same,
+                "fn probe<T: Tr>(a: T) { a.same().seen(); }",
+                Some("Tr"),
+            ),
+            (same, "fn probe() { Tr::same(lost()).seen(); }", Some("Tr")),
+            (any, "fn probe(a: A) { a.same().seen(); }", Some("A")),
+            (any, "fn probe(a: A) { Tr::same(a).seen(); }", Some("A")),
+            (
+                of_reference,
+                "fn probe(a: A) { a.same().seen(); }",
+                Some("A"),
+            ),
+            // What only the `impl` tells.
+            (none, "fn probe(a: A) { a.out().seen(); }", None),
+            (none, "fn probe(a: A) { a.arg().seen(); }", None),
+            (
+                none,
+                "fn probe(a: A) { a.some().seen(); }",
+                Some("Option<_>"),
+            ),
+            (
+                none,
+                "fn probe(a: A) { a.both().seen(); }",
+                Some("Option<A>"),
+            ),
+        ] {
+            let source = format!("{items} {probe}");
+            assert_eq!(receiver(&source).as_deref(), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_by_a_name_of_result_may_be_a_variant_of_the_program() {
+        let of = |before: &str, within: &str| {
+            format!(
+                "struct A; {before} fn probe() {{ {within} let x = Ok(A); \
+                 match x {{ Ok(a) => {{ a.seen(); }} _ => {{}} }} }}"
+            )
+        };
+        let own = "enum Ev { Ok(A), No } use Ev::*;";
+        for source in [of("", ""), of(own, ""), of("", own)] {
+            assert_eq!(receiver(&source).as_deref(), Some("A"), "{source}");
+            let by_table = receiver_by(None, &source);
+            assert_eq!(by_table.as_deref(), Some("A"), "{source}");
+        }
+        // The table takes the pattern for one of `Result`.
+        let probe = "fn probe(x: Ev) { if let Ok(a) = x { a.seen(); } }";
+        let given = format!("struct A; {own} {probe}");
+        assert_eq!(receiver(&given).as_deref(), Some("A"));
+        assert_eq!(receiver_by(None, &given), None);
+    }
+
+    #[test]
     fn the_annotation_of_a_let_tells_what_self_is() {
         let items = "trait Build { fn build() -> Self; } \
                      struct Made; impl Build for Made { fn build() -> Self { Made } } \
@@ -1081,7 +1177,8 @@ mod tests {
         assert!(types.targets.is_some_and(|targets| targets.at(0).is_none()));
     }
 
-    /// Infers every function of the program by asking `callees`, on the default stack of a thread.
+    /// Infers every function of the program by the table of effects, and by asking `callees`, on
+    /// the default stack of a thread.
     fn infer_on_a_small_stack(source: String) {
         let infer = move || {
             let parsed = parse_program(&source).expect("it parses");
@@ -1091,6 +1188,7 @@ mod tests {
             let (code, _) = symbols.code_of(&configured.expanded);
             for placed in &code {
                 if let Some(body) = symbols.expanded_body(placed) {
+                    infer_expanded(&body, placed, &symbols, &symbols);
                     let returns = Returns::Callees(Asking::new(&callees, Known::All));
                     infer_expanded(&body, placed, &symbols, returns);
                 }
@@ -1122,6 +1220,34 @@ mod tests {
                     "a ".repeat(levels)
                 ));
             }
+        }
+    }
+
+    /// Code that is written in the body may be nested deeper than that of a macro, which has a text
+    /// of its own from some depth on. Each level is a call, in the receiver or in the arguments of
+    /// another one: these are read in other functions than the rest of the expressions.
+    #[test]
+    fn a_long_chain_of_calls_does_not_overflow_the_stack() {
+        for (before, after, levels) in [
+            ("", ".min(1)", 120),
+            ("", ".clone()", 120),
+            ("", ".same()", 120),
+            ("", ".checked_add(1).unwrap_or(0)", 50),
+            ("Wrap { inner: ", " }.inner", 50),
+            ("Some(", ").unwrap_or(0)", 50),
+            ("Some(", ")", 50),
+            ("1u64.max(", ")", 100),
+            ("id(", ")", 90),
+        ] {
+            infer_on_a_small_stack(format!(
+                "struct Wrap<T> {{ inner: T }}\n\
+                 trait Same: Sized {{ fn same(self) -> Self {{ self }} }}\n\
+                 impl Same for u64 {{}}\n\
+                 fn id(n: u64) -> u64 {{ n }}\n\
+                 fn f() {{ let _ = {}1u64{}; }}\n",
+                before.repeat(levels),
+                after.repeat(levels)
+            ));
         }
     }
 

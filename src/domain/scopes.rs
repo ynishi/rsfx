@@ -615,8 +615,10 @@ impl BlockScope {
             put(&mut self.types, name, declared);
         }
         self.uses.names.extend(other.uses.names);
+        self.uses.unnamed.extend(other.uses.unnamed);
         self.uses.globs.extend(other.uses.globs);
         self.public_uses.names.extend(other.public_uses.names);
+        self.public_uses.unnamed.extend(other.public_uses.unnamed);
         self.public_uses.globs.extend(other.public_uses.globs);
         self.aliases.extend(other.aliases);
         for (name, calls) in other.generated {
@@ -739,6 +741,20 @@ impl BlockItems {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+}
+
+/// The types and the traits that the `use`s of the blocks around a place bring into scope, whatever
+/// name each gets ([`Scopes::imported`]).
+#[derive(Default)]
+pub struct ImportedInBody {
+    pub types: Vec<Ty>,
+    /// Each `use ..::*` that leads out of the body, as seen from the module of the function.
+    pub globs: Vec<Vec<Word>>,
+    /// Whether a macro call that cannot be expanded may bring others.
+    pub from_unknown: bool,
+    /// Whether the place is in a `mod` of the body: nothing of the module of the function is in
+    /// scope there.
+    pub is_in_mod: bool,
 }
 
 /// The scopes around a place, for code that is read later as if it were there
@@ -1523,6 +1539,61 @@ impl<'a> Scopes<'a> {
                 is_declared: presence == Presence::Declared,
                 ..Named::default()
             },
+        }
+    }
+
+    /// What the `use`s of the blocks around the current place bring into scope as a type or a
+    /// trait.
+    pub fn imported(&self) -> ImportedInBody {
+        let chain = self.chain();
+        let mut all = ImportedInBody::default();
+        for at in (0..chain.len()).rev() {
+            self.add_imported(&chain[..=at], false, &mut Vec::new(), &mut all);
+            if chain[at].is_module {
+                all.is_in_mod = true;
+                break;
+            }
+        }
+        all
+    }
+
+    /// Adds what the last scope of `chain` itself imports. `public_only` as in [`Self::named`];
+    /// `read` are the scopes that were read, by their address.
+    fn add_imported(
+        &self,
+        chain: &[Rc<BlockScope>],
+        public_only: bool,
+        read: &mut Vec<usize>,
+        all: &mut ImportedInBody,
+    ) {
+        let Some(scope) = chain.last() else {
+            return;
+        };
+        let address = Rc::as_ptr(scope).addr();
+        if read.contains(&address) {
+            return;
+        }
+        read.push(address);
+        all.from_unknown |= !scope.unexpanded.is_empty();
+        let uses = match public_only {
+            true => &scope.public_uses,
+            false => &scope.uses,
+        };
+        for target in uses.targets() {
+            let ty = self.type_within(chain, Ty::written(target.clone()), None);
+            all.types.push(ty);
+        }
+        for glob in &uses.globs {
+            let walked = self.walk(chain, glob, Namespace::Type, &mut Lookup::default());
+            match walked.end {
+                End::Local(Decl::Module(inside), within) => {
+                    self.add_imported(&entered(&within, &inside), true, read, all);
+                }
+                End::Local(..) => {}
+                End::Nothing => all.from_unknown = true,
+                End::Written(glob) => all.globs.push(glob),
+                End::Imported(one) => all.globs.push([one.glob, one.path].concat()),
+            }
         }
     }
 

@@ -218,6 +218,84 @@ impl std::fmt::Display for Coat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { Ok(()) }
 }
 
+struct Logger;
+
+impl Logger {
+    fn level(&self) -> u32 { 1 }
+    fn count(&self) -> u32 { 1 }
+    fn seal(&self) -> u32 { 1 }
+    fn sign(&self) -> u32 { 1 }
+    fn stamp(&self) -> u32 { 1 }
+    fn near(&self) -> u32 { 1 }
+    fn pinned(&self) -> u32 { 1 } //@pinned
+    fn hidden(&self) -> u32 { 1 } //@hidden
+}
+
+struct Logged(Logger);
+
+impl Deref for Logged {
+    type Target = Logger;
+    fn deref(&self) -> &Logger { &self.0 }
+}
+
+impl Iterator for Logged { type Item = u8; fn next(&mut self) -> Option<u8> { None } } //@next_logged
+
+trait Levels { fn level(&self) -> u8; }
+
+impl<T: Send> Levels for T { fn level(&self) -> u8 { 2 } }
+
+mod sealed {
+    pub trait Seals { fn seal(&self) -> u8 { 2 } } //@seals
+    pub trait Hides { fn hidden(&self) -> u8 { 2 } }
+    impl Hides for super::Logged {}
+}
+
+use sealed::Seals as _;
+
+impl sealed::Seals for Logged {}
+
+trait Signs { fn sign(&self) -> u8 { 2 } } //@signs
+
+const _: () = { impl Signs for Logged {} };
+
+trait Stamps { fn stamp(&self) -> u8; }
+
+const _: () = { impl Stamps for Logged { fn stamp(&self) -> u8 { 2 } } };
+
+trait Pins {}
+
+trait Pinned { fn pinned(&self) -> u8; }
+
+impl<T: Pins> Pinned for T { fn pinned(&self) -> u8 { 2 } }
+
+trait Flat { fn flatten(self) -> u32; }
+
+impl Flat for Option<u8> { fn flatten(self) -> u32 { 2 } } //@flat
+
+fn probe_unsure_bound(x: &Logged) { x.level(); }
+fn probe_default_of_std(x: Logged) { x.count(); }
+fn probe_unnamed_trait(x: &Logged) { x.seal(); }
+fn probe_trait_out_of_scope(x: &Logged) { x.hidden(); }
+fn probe_default_by_impl_in_const(x: &Logged) { x.sign(); }
+fn probe_written_in_const(x: &Logged) { x.stamp(); }
+fn probe_impl_at_hand(x: &Logged) {
+    trait Near { fn near(&self) -> u8 { 2 } }
+    impl Near for Logged {}
+    x.near();
+}
+fn probe_body_unmet_bound() {
+    struct Tent { held: Logger }
+    impl Deref for Tent {
+        type Target = Logger;
+        fn deref(&self) -> &Logger { &self.held }
+    }
+    let x = Tent { held: Logger };
+    x.pinned();
+}
+fn probe_boxed_method(mut x: Box<Logged>) { x.next(); }
+fn probe_boxed_path(mut x: Box<Logged>) { Iterator::next(&mut x); }
+fn probe_own_for_other_args(x: Option<u8>) { Option::<u8>::flatten(x); }
+
 fn probe_trait_by_value(x: Option<Mark>) { x.take(); }
 fn probe_own_by_mut(x: &mut Option<Mark>) { x.take(); }
 fn probe_trait_shared(x: &Option<Mark>) { x.insert(); }
@@ -349,6 +427,8 @@ enum Expect {
     Outside(&'static str),
     OfBody,
     Foreign,
+    /// That it is not known: the function that `rustc` calls is not one that rsfx can tell.
+    Unknown,
 }
 
 struct Probe {
@@ -646,6 +726,63 @@ const PROBES: &[Probe] = &[
         &["<Coat as ToOwned>::to_owned"],
         Expect::Outside("ToOwned::to_owned"),
     ),
+    // A type that dereferences to one with a method of the name has the method of a trait, too.
+    call(
+        "probe_unsure_bound",
+        &["<Logged as Levels>::level"],
+        Expect::Unknown,
+    ),
+    call(
+        "probe_default_of_std",
+        &["<Logged as Iterator>::count"],
+        Expect::Outside("Iterator::count"),
+    ),
+    call(
+        "probe_unnamed_trait",
+        &["<Logged as Seals>::seal"],
+        Expect::Decl("seals"),
+    ),
+    call(
+        "probe_trait_out_of_scope",
+        &["<Logged as Deref>::deref", "Logger::hidden"],
+        Expect::Decl("hidden"),
+    ),
+    call(
+        "probe_default_by_impl_in_const",
+        &["<Logged as Signs>::sign"],
+        Expect::Decl("signs"),
+    ),
+    call(
+        "probe_written_in_const",
+        &["<Logged as Stamps>::stamp"],
+        Expect::Unknown,
+    ),
+    call(
+        "probe_impl_at_hand",
+        &["<Logged as Near>::near"],
+        Expect::OfBody,
+    ),
+    call(
+        "probe_body_unmet_bound",
+        &["<Tent as Deref>::deref", "Logger::pinned"],
+        Expect::Decl("pinned"),
+    ),
+    // That of the `Box` calls the one of what it holds.
+    call(
+        "probe_boxed_method",
+        &["<Box<Logged> as Iterator>::next"],
+        Expect::Decl("next_logged"),
+    ),
+    call(
+        "probe_boxed_path",
+        &["<Box<Logged> as Iterator>::next"],
+        Expect::Decl("next_logged"),
+    ),
+    call(
+        "probe_own_for_other_args",
+        &["<Option<u8> as Flat>::flatten"],
+        Expect::Decl("flat"),
+    ),
 ];
 
 /// The calls in each `fn probe_..` of a MIR text, in order: the callee, and after it each argument
@@ -863,7 +1000,7 @@ fn each_call_leads_where_rustc_resolves_it_to() -> Result<()> {
             },
             (Target::DerivedClone(ty), Expect::Derived(name)) => declared_name(ty) == name,
             (Target::Outside { path, .. }, Expect::Outside(expected)) => joined(path) == expected,
-            (Target::OfBody { .. }, Expect::OfBody) => true,
+            (Target::OfBody { .. }, Expect::OfBody) | (Target::Unknown, Expect::Unknown) => true,
             _ => false,
         };
         if !holds {
@@ -1119,6 +1256,106 @@ fn a_receiver_that_only_callees_knows_is_a_difference() -> Result<()> {
     two `probe` 1: `x . made ()`: program ?, callees u8
     two `probe` 1: the receiver of `seen`: symbols ?, callees as before u8
     two `probe` 1: `x . made ()`: symbols ?, callees as before u8
+    ");
+    Ok(())
+}
+
+/// Programs with the forms of a call of which a table gives the type, or that of a value that it is
+/// joined with, and `callees` has to find another function than the table, or none.
+const FORMS: &[(&str, &str)] = &[
+    (
+        "default",
+        "enum Kind { A } trait State: Sized { fn same(self) -> Self { self } } \
+         impl State for Kind {} \
+         fn probe(c: bool, k: Kind) { if c { k.same() } else { k }; }",
+    ),
+    (
+        "any",
+        "enum Kind { A } trait Same: Sized { fn same(self) -> Self; } \
+         impl<T> Same for T { fn same(self) -> T { self } } \
+         fn probe(c: bool, k: Kind) { if c { k.same() } else { k }; }",
+    ),
+    (
+        "associated",
+        "enum Kind { A } struct X; trait Out { type Out; fn made(&self) -> Self::Out { loop {} } } \
+         impl Out for X { type Out = Kind; } \
+         fn probe(c: bool, x: X, k: Kind) { if c { x.made() } else { k }; }",
+    ),
+    (
+        "parameter",
+        "enum Kind { A } struct X; trait Gives<K> { fn given(&self) -> K { loop {} } } \
+         impl Gives<Kind> for X {} \
+         fn probe(c: bool, x: X, k: Kind) { if c { x.given() } else { k }; }",
+    ),
+    (
+        "bound",
+        "trait State: Sized { fn same(self) -> Self { self } } \
+         fn probe<T: State>(x: T) { x.same(); }",
+    ),
+    (
+        "unknown",
+        "trait State: Sized { fn same(self) -> Self { self } } \
+         fn probe() { State::same(lost()); }",
+    ),
+    (
+        "variant",
+        "enum Kind { A } enum Ev { Ok(Kind), No } use Ev::*; \
+         fn probe(k: Kind) { let x = Ok(k); match x { Ok(t) => t, _ => Kind::A }; }",
+    ),
+    (
+        "pointer",
+        "enum Kind { A } struct Lexer; \
+         impl Iterator for Lexer { type Item = Kind; fn next(&mut self) -> Option<Kind> { None } } \
+         fn probe(mut b: Box<Lexer>) { b.next(); Iterator::next(&mut b); }",
+    ),
+    (
+        "iterator",
+        "enum Kind { A } struct Lexer; \
+         impl Iterator for Lexer { type Item = Kind; fn next(&mut self) -> Option<Kind> { None } } \
+         fn probe(mut it: impl Iterator<Item = char>) { it.next(); }",
+    ),
+    (
+        "arguments",
+        "enum Kind { A } trait Flat { fn flatten(self) -> Kind; } \
+         impl Flat for Option<u8> { fn flatten(self) -> Kind { Kind::A } } \
+         fn probe(x: Option<u8>) { Option::<u8>::flatten(x); }",
+    ),
+    (
+        "deref",
+        "struct In; impl In { fn code(&self) -> u8 { 1 } fn tick(&self) -> u8 { 1 } } \
+         struct Out(In); \
+         impl std::ops::Deref for Out { type Target = In; fn deref(&self) -> &In { &self.0 } } \
+         trait Code { fn code(&self) -> u16; } \
+         impl<T: Send> Code for T { fn code(&self) -> u16 { 1 } } \
+         fn probe(x: Out) { x.code(); x.tick(); }",
+    ),
+];
+
+/// A rule that asks `callees` in the place of a table loses no type: where the two differ,
+/// `callees` gives a type.
+#[test]
+fn no_type_of_a_table_is_lost() -> Result<()> {
+    let mut all = Vec::new();
+    for (name, source) in FORMS {
+        all.extend(differences(name, source)?);
+    }
+    let is_lost = |line: &&String| line.ends_with(", callees ?");
+    let lost: Vec<&String> = all.iter().filter(is_lost).collect();
+    assert!(lost.is_empty(), "{lost:#?}");
+    insta::assert_snapshot!(all.join("\n"), @r"
+    default `probe` 1: `k . same ()`: symbols ?, callees Kind
+    default `probe` 1: `k . same ()`: program ?, callees Kind
+    any `probe` 1: `k . same ()`: symbols ?, callees Kind
+    any `probe` 1: `k . same ()`: program ?, callees Kind
+    variant `probe` 1: `Ok (k)`: symbols Result<Kind, _>, callees Ev
+    variant `probe` 1: `x`: symbols Result<Kind, _>, callees Ev
+    variant `probe` 1: `Ok (k)`: program Result<Kind, _>, callees Ev
+    variant `probe` 1: `x`: program Result<Kind, _>, callees Ev
+    variant `probe` 1: `Ok (k)`: symbols Result<Kind, _>, callees as before Ev
+    variant `probe` 1: `x`: symbols Result<Kind, _>, callees as before Ev
+    pointer `probe` 1: `Iterator :: next (& mut b)`: symbols ?, callees Option<Kind>
+    deref `probe` 1: `x . tick ()`: symbols ?, callees u8
+    deref `probe` 1: `x . tick ()`: program ?, callees u8
     ");
     Ok(())
 }

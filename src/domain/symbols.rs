@@ -361,6 +361,8 @@ pub struct Symbols {
     takes_mut_self: BTreeSet<FnId>,
     /// [`Placed::built_in_owner`] of those that have one.
     built_in_owners: BTreeMap<FnId, Ty>,
+    /// [`Symbols::provided_return`] of those that have one.
+    provided_returns: BTreeMap<FnId, Ty>,
     /// The structs and enums, and the names that each has.
     infos: BTreeMap<TypeKey, TypeInfo>,
     by_name: HashMap<Word, Vec<TypeKey>>,
@@ -476,6 +478,8 @@ struct Use {
 struct ModuleImports {
     /// By the name in that module.
     names: HashMap<Word, Use>,
+    /// [`Imports::unnamed`]
+    unnamed: Vec<Use>,
     globs: Vec<Use>,
 }
 
@@ -484,7 +488,21 @@ struct ModuleImports {
 pub struct Imports {
     /// By the local name.
     pub names: HashMap<Word, Vec<Word>>,
+    /// Each `use .. as _;`, of which [`Self::names`] has only the last one: a trait is in scope
+    /// without a name.
+    pub unnamed: Vec<Vec<Word>>,
     pub globs: Vec<Vec<Word>>,
+}
+
+/// The types and the traits that the `use`s of a module bring into scope, whatever name each gets.
+#[derive(Debug, Default)]
+pub struct Imported {
+    /// Each under its name there, `_` if it has none.
+    pub types: Vec<(Word, Ty)>,
+    /// Whether a `use ..::*` of the standard library may bring others.
+    pub from_std: bool,
+    /// Whether a `use ..::*` may bring others of which it is not known where it leads.
+    pub from_unknown: bool,
 }
 
 /// A path resolved through the `use`s to its target: a path as seen from `module`.

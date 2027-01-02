@@ -39,8 +39,8 @@ pub(crate) struct TypeFacts {
     pub(crate) of_any: Declared,
     /// The `impl<T> Trait for T`, each with what `T` must be.
     pub(crate) blankets: Vec<Blanket>,
-    /// Whether a macro call among the items of the modules was not expanded: it may give a type an
-    /// `impl` that is not known.
+    /// Whether a macro call among the items of the modules, or for the facts of bodies in one of
+    /// them, was not expanded: it may give a type an `impl` that is not known.
     pub(crate) has_unexpanded: bool,
 }
 
@@ -50,6 +50,9 @@ pub(crate) struct Blanket {
     pub(crate) of_trait: Ty,
     /// The traits that bound `T`.
     pub(crate) bounds: Vec<Ty>,
+    /// Whether these are all that it asks for: not if a bound has arguments, or is one of another
+    /// type.
+    pub(crate) is_whole: bool,
 }
 
 #[derive(Clone, Default)]
@@ -58,6 +61,8 @@ pub(crate) struct Declared {
     pub(crate) functions: BTreeMap<Word, bool>,
     /// The traits that the type implements, or the supertraits of the trait.
     pub(crate) traits: Vec<Ty>,
+    /// Those of them that it implements whatever its type arguments are.
+    pub(crate) traits_of_each: Vec<Ty>,
     /// What it dereferences to: several, if it depends on the type arguments or on `#[cfg(..)]`.
     pub(crate) targets: Vec<Parametric>,
     pub(crate) is_trait: bool,
@@ -191,6 +196,26 @@ impl TypeFacts {
         }
     }
 
+    /// Adds what a body declares for the types of the modules: the functions of its `impl`s for them,
+    /// and the traits of the modules, or of another crate, that they implement there.
+    pub(crate) fn add_from_body(&mut self, body: &Self) {
+        let is_outside = |of: &&Ty| !matches!(of.home, Home::Body { .. });
+        for (home, added) in &body.of {
+            if !matches!(home, Home::Own { .. }) {
+                continue;
+            }
+            let declared = self.of.entry(home.clone()).or_default();
+            declared.add_functions(added.functions.clone());
+            let traits = added.traits.iter().filter(is_outside);
+            declared.traits.extend(traits.cloned());
+            let of_each = added.traits_of_each.iter().filter(is_outside);
+            declared.traits_of_each.extend(of_each.cloned());
+        }
+        let blankets = body.blankets.iter();
+        let blankets = blankets.filter(|one| is_outside(&&one.of_trait));
+        self.blankets.extend(blankets.cloned());
+    }
+
     /// What the type or the trait of the body that is declared at `of` has by a name. If
     /// `takes_self`, only methods count. `provided` returns what the modules provide by the name for
     /// a type that implements these traits of theirs, or for a trait with these supertraits (then
@@ -224,6 +249,25 @@ impl TypeFacts {
         fields
             .map(|field| (field.shown.clone(), field.ty.for_value(ty)))
             .collect()
+    }
+
+    /// The types of the fields of a tuple variant in a value of this type of the body (`None`: it
+    /// is no `enum` that has such a variant with fields).
+    pub(crate) fn fields_of_variant(&self, ty: &Ty, variant: &Word) -> Option<Vec<Option<Ty>>> {
+        let Home::Body { name, .. } = &ty.home else {
+            return None;
+        };
+        let fields = &self.of.get(&ty.home)?.fields;
+        let owner = format!("{}::{}.", name.written(), variant.written());
+        let fields = fields
+            .iter()
+            .filter(|field| field.shown.starts_with(&owner));
+        let fields = fields.map(|field| {
+            let of = field.ty.for_value(ty);
+            Some(if ty.by_ref { of.referenced() } else { of })
+        });
+        let fields: Vec<Option<Ty>> = fields.collect();
+        (!fields.is_empty()).then_some(fields)
     }
 
     /// Whether the attributes of this type of the body may give it an `impl Clone`.
@@ -338,6 +382,23 @@ impl Parametric {
     fn is_same(&self, other: &Self) -> bool {
         self.params == other.params && is_same_type(&self.ty, &other.ty)
     }
+}
+
+/// Whether an `impl` for the type `of`, as [`Scopes::owner_in_impl`] has it, is for each value of the
+/// type: no bound and no type argument narrows it.
+fn is_for_each_value(item: &syn::ItemImpl, of: &Ty) -> bool {
+    let asks_nothing = |bound: &syn::TypeParamBound| match bound {
+        syn::TypeParamBound::Trait(bound) => {
+            matches!(bound.modifier, syn::TraitBoundModifier::Maybe(_))
+        }
+        _ => true,
+    };
+    let mut params = item.generics.type_params();
+    let given = of.args.iter().filter(|arg| arg.param_name().is_some());
+    let given: BTreeSet<&Word> = given.map(|arg| &arg.name).collect();
+    item.generics.where_clause.is_none()
+        && params.all(|param| param.bounds.iter().all(asks_nothing))
+        && given.len() == of.args.len()
 }
 
 /// The name of a function, with whether it takes `self`.
@@ -459,12 +520,15 @@ impl Collector<'_, '_> {
         if is_for_any_type(item)
             && let Some(of_trait) = &of_trait
         {
+            let (bounds, is_whole) = self.bounds_of_param(item, &of);
             let blanket = Blanket {
                 of_trait: of_trait.clone(),
-                bounds: self.bounds_of_param(item, &of),
+                bounds,
+                is_whole,
             };
             self.facts.blankets.push(blanket);
         }
+        let is_of_each = is_for_each_value(item, &of);
         let deref = item.trait_.as_ref();
         let deref = deref.filter(|(_, path, _)| self.is_std_deref(path));
         let target = deref.map(|_| {
@@ -483,6 +547,9 @@ impl Collector<'_, '_> {
         };
         if let Some(declared) = declared {
             declared.add_functions(functions);
+            if is_of_each {
+                declared.traits_of_each.extend(of_trait.clone());
+            }
             declared.traits.extend(of_trait);
             if let Some(target) = target {
                 declared.add_target(target);
@@ -524,32 +591,49 @@ impl Collector<'_, '_> {
                 declared.signatures.insert(name, SelfIn::of(&item.sig));
             }
         }
+        declared.traits_of_each.extend(supertraits.iter().cloned());
         declared.traits.extend(supertraits);
         if is_deref {
             declared.add_target(Parametric::unknown());
         }
     }
 
-    /// The traits that bound the type parameter that an `impl<T> Trait for T` is for.
-    fn bounds_of_param(&self, item: &syn::ItemImpl, of: &Ty) -> Vec<Ty> {
+    /// The traits that bound the type parameter that an `impl<T> Trait for T` is for, and
+    /// [`Blanket::is_whole`].
+    fn bounds_of_param(&self, item: &syn::ItemImpl, of: &Ty) -> (Vec<Ty>, bool) {
         let param = of.param_name().unwrap_or(of.name.key());
+        // Each list of bounds, with whether it is one of the parameter.
         let inline = item.generics.type_params();
-        let inline = inline.filter(|one| Word::of(&one.ident) == param);
-        let inline = inline.flat_map(|one| &one.bounds);
+        let inline = inline.map(|one| (Word::of(&one.ident).key() == param, &one.bounds));
         let clauses = item.generics.where_clause.iter();
         let clauses = clauses.flat_map(|clause| &clause.predicates);
         let clauses = clauses.filter_map(|predicate| match predicate {
-            syn::WherePredicate::Type(one) if Ty::of(&one.bounded_ty).name == param => {
-                Some(&one.bounds)
+            syn::WherePredicate::Type(one) => {
+                let of = Ty::of(&one.bounded_ty);
+                Some((of.name.key() == param && !of.by_ref, &one.bounds))
             }
             _ => None,
         });
-        let all = inline.chain(clauses.flatten());
-        all.filter_map(|bound| match bound {
-            syn::TypeParamBound::Trait(bound) => Some(self.resolved(&bound.path)),
-            _ => None,
-        })
-        .collect()
+        let (mut bounds, mut is_whole) = (Vec::new(), true);
+        for (is_of_param, all) in inline.chain(clauses) {
+            if !is_of_param {
+                is_whole &= all.is_empty();
+                continue;
+            }
+            for bound in all {
+                let syn::TypeParamBound::Trait(bound) = bound else {
+                    continue;
+                };
+                // `?Sized` asks for nothing.
+                if matches!(bound.modifier, syn::TraitBoundModifier::Maybe(_)) {
+                    continue;
+                }
+                let last = bound.path.segments.last();
+                is_whole &= last.is_none_or(|last| last.arguments.is_none());
+                bounds.push(self.resolved(&bound.path));
+            }
+        }
+        (bounds, is_whole)
     }
 
     /// The trait that a path names.

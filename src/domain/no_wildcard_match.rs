@@ -66,10 +66,10 @@ use syn::Pat;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 
-use crate::domain::ast::{Attr, Diagnostic, Program};
+use crate::domain::ast::{Attr, Diagnostic};
+use crate::domain::callees::{Callees, Known};
 use crate::domain::code::RsfxCode;
 use crate::domain::expanded_body::{CodeOfFn, Location, TextKind, warn_unread};
-use crate::domain::no_alloc::ProgramReturns;
 use crate::domain::opt_out::{self, ALLOW_WILDCARD_MATCH, OptOut};
 use crate::domain::pattern::{is_irrefutable, is_plain};
 use crate::domain::rule_scope::RuleScope;
@@ -77,7 +77,7 @@ use crate::domain::scopes::{Namespace, Scopes};
 use crate::domain::symbols::{
     Declaration, Home, Placed, Shape, Symbols, Ty, names_of, names_of_expr,
 };
-use crate::domain::types::{self, BodyTypes, ReturnTypes};
+use crate::domain::types::{self, Asking, BodyTypes, Returns};
 use crate::domain::word::Word;
 
 /// A `match` that hides variants behind a catch-all arm.
@@ -90,12 +90,9 @@ struct Hit {
 
 /// Enforce `#[no_wildcard_match]` ([`E0410`](crate::domain::code::RsfxCode::E0410)) and validate
 /// `#[allow_wildcard_match]` ([`E0411`](crate::domain::code::RsfxCode::E0411),
-/// [`W0404`](crate::domain::code::RsfxCode::W0404)) across the program, which is given expanded.
-pub fn check_no_wildcard_match(
-    program: &Program,
-    symbols: &Symbols,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
+/// [`W0404`](crate::domain::code::RsfxCode::W0404)) across the program of `callees`.
+pub(crate) fn check_no_wildcard_match(callees: &Callees<'_>, diagnostics: &mut Vec<Diagnostic>) {
+    let (program, symbols) = (callees.program(), callees.symbols());
     let scope = RuleScope::of(
         program,
         |module| module.no_wildcard_match,
@@ -105,12 +102,11 @@ pub fn check_no_wildcard_match(
         return;
     }
     let (code, _) = symbols.code_of(program);
-    let returns = ProgramReturns::new(code, symbols);
-    for placed in returns.iter_placed() {
+    for placed in code.iter().filter(|placed| !placed.nameless) {
         if placed.is_contract {
             continue;
         }
-        check_fn(placed, scope.covers(placed), symbols, &returns, diagnostics);
+        check_fn(placed, scope.covers(placed), callees, diagnostics);
     }
     let unneeded = "not subject to `#[no_wildcard_match]`";
     opt_out::check_declarations(
@@ -125,15 +121,15 @@ pub fn check_no_wildcard_match(
 fn check_fn(
     placed: &Placed<'_>,
     in_scope: bool,
-    symbols: &Symbols,
-    returns: &dyn ReturnTypes,
+    callees: &Callees<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    let symbols = callees.symbols();
     let func = &*placed.func;
     let file = symbols.file_of(&placed.module);
 
     // `None` out of scope, where the body is not read.
-    let hits = in_scope.then(|| scan_matches(placed, symbols, returns));
+    let hits = in_scope.then(|| scan_matches(placed, callees));
     let unneeded = match &hits {
         None => Some("not in a `#[no_wildcard_match]` scope"),
         Some(hits) if hits.is_empty() => {
@@ -168,11 +164,13 @@ fn check_fn(
 }
 
 /// The `match`es of a function or method body that hide variants behind a catch-all arm.
-fn scan_matches(placed: &Placed<'_>, symbols: &Symbols, returns: &dyn ReturnTypes) -> Vec<Hit> {
+fn scan_matches(placed: &Placed<'_>, callees: &Callees<'_>) -> Vec<Hit> {
+    let symbols = callees.symbols();
     // A body that cannot be parsed is reported elsewhere.
     let Some(code) = symbols.expanded_body(placed) else {
         return Vec::new();
     };
+    let returns = Returns::Callees(Asking::new(callees, Known::All));
     let mut scanner = MatchScanner {
         code: CodeOfFn::new(placed, Rc::clone(&code), TextKind::Body),
         symbols,

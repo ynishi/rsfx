@@ -2,6 +2,7 @@
 //! program, and with which effect. An item that is not listed here is assumed to be pure.
 
 mod own;
+mod traits;
 
 use crate::domain::ast::{Effect, ImplicitEffect};
 use crate::domain::scopes::Namespace;
@@ -11,7 +12,11 @@ use crate::domain::word::Word;
 
 #[cfg(test)]
 pub(crate) use own::all_own;
-pub use own::{OwnMethod, Takes, is_own_function, own_method};
+pub use own::{OwnMethod, Takes, is_for_some_args, is_own_function, own_method};
+pub use traits::{
+    OF_EVERY_TYPE as TRAITS_OF_EVERY_TYPE, is_always_of_pointer, is_by_impl_only, is_of_pointers,
+    is_passed_on, std_trait_methods,
+};
 
 /// The effect of a path to a function (or an associated function) of the standard library, with
 /// its `use`s resolved: `std::fs::write`, `std::time::Instant::now`.
