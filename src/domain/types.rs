@@ -83,6 +83,10 @@ pub(crate) struct Asking<'a> {
     callees: &'a Callees<'a>,
     /// Which of the calls give a type.
     wanted: Known,
+    /// [`Self::with_aliases`]
+    takes_aliases: bool,
+    /// [`Site::std_traits_by_path`](crate::domain::callees::Site::std_traits_by_path)
+    std_traits_by_path: bool,
     /// For the text of a call ([`infer_call`]): what the body around it declares, and which type
     /// parameters are effects there. A body has its own.
     around: Option<(&'a Members, &'a Open)>,
@@ -93,7 +97,29 @@ impl<'a> Asking<'a> {
         Self {
             callees,
             wanted,
+            takes_aliases: false,
+            std_traits_by_path: false,
             around: None,
+        }
+    }
+
+    /// Takes a type of another crate for the one of the standard library with its name, where a
+    /// method call may lead to a method of that one or to one of the program
+    /// ([`Why::OrAlias`](crate::domain::callees::Why::OrAlias)). The call then gives the type that
+    /// the former returns.
+    pub(crate) fn with_aliases(self) -> Self {
+        Self {
+            takes_aliases: true,
+            ..self
+        }
+    }
+
+    /// Takes a trait for the one of the standard library with its name only if its path tells that
+    /// it is.
+    pub(crate) fn with_std_traits_by_path(self) -> Self {
+        Self {
+            std_traits_by_path: true,
+            ..self
         }
     }
 
@@ -233,7 +259,6 @@ pub struct BodyTypes {
     pub(crate) calls: BTreeMap<usize, Around>,
     /// What each call leads to, and each path that is passed on as a value. `None`: the types were
     /// inferred from a table of return types ([`Returns::Before`]), which does not tell it.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) targets: Option<Targets>,
     exprs: HashMap<(usize, usize), Ty>,
     pats: HashMap<(usize, usize), Ty>,
@@ -1157,7 +1182,7 @@ mod tests {
         let source = "fn probe() { lost(); }";
         probe(source, "lost", |types, at| {
             let targets = types.targets.as_ref().expect("targets are kept");
-            assert!(matches!(targets.at(at), Some(Leads::Unknown)));
+            assert!(matches!(targets.at(at), Some(Leads::Unknown(_))));
             assert!(targets.at(at + 1).is_none());
         });
         let parsed = parse_program(source).expect("it parses");

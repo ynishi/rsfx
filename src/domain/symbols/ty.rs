@@ -589,12 +589,24 @@ pub fn names_of(path: &syn::Path) -> Vec<Word> {
     path.segments.iter().map(|s| Word::of(&s.ident)).collect()
 }
 
+/// The type without the parentheses around it, and the groups without a delimiter that the arguments
+/// of a macro are in.
+fn without_parens(mut ty: &syn::Type) -> &syn::Type {
+    loop {
+        match ty {
+            syn::Type::Paren(inner) => ty = &inner.elem,
+            syn::Type::Group(inner) => ty = &inner.elem,
+            _ => return ty,
+        }
+    }
+}
+
 /// The segments of a path in an expression: `<Type>::name` is `Type::name`.
 pub fn names_of_expr(path: &syn::ExprPath) -> Vec<Word> {
     let mut names = names_of(&path.path);
     if let Some(on) = &path.qself
         && on.position == 0
-        && let syn::Type::Path(ty) = &*on.ty
+        && let syn::Type::Path(ty) = without_parens(&on.ty)
     {
         names.splice(..0, names_of(&ty.path));
     }

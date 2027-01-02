@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use syn::Expr;
 
-use crate::domain::callees::{self, Callees, PathUse, Returned, Site, Target};
+use crate::domain::callees::{self, Callees, PathUse, Returned, Site, Target, Unsure, Why};
 use crate::domain::linear_parts::clone_copies_reference;
 use crate::domain::members::Members;
 use crate::domain::scopes::{Construction, LocalItem, Namespace, Resolved, Scopes};
@@ -192,7 +192,18 @@ impl Inferrer<'_> {
         let returned = match self.returns {
             Returns::Callees(asking) => {
                 let target = self.ask_method(asking.callees, ty.as_ref(), &name);
-                let returned = Self::returned(asking, &target, &[]);
+                let is_of_alias = asking.takes_aliases
+                    && matches!(
+                        *target,
+                        Target::Functions {
+                            why: Why::OrAlias,
+                            ..
+                        }
+                    );
+                let returned = match is_of_alias {
+                    true => Returned::Standard,
+                    false => Self::returned(asking, &target, &[]),
+                };
                 self.keep(Some(at), target);
                 returned
             }
@@ -266,7 +277,7 @@ impl<'a> Inferrer<'a> {
             && self.vars[var].certainty.is_variable(true)
         {
             self.variable(path);
-            self.keep(at, Rc::new(Target::Unknown));
+            self.keep(at, Rc::new(Target::Unknown(Unsure::Path)));
             return None;
         }
         let names = names_of_expr(path);
@@ -436,6 +447,10 @@ impl<'a> Inferrer<'a> {
             owner: self.owner.as_ref(),
             bounds: &self.bounds,
             open: &self.open,
+            std_traits_by_path: match self.returns {
+                Returns::Callees(asking) => asking.std_traits_by_path,
+                Returns::Before(_) => false,
+            },
         }
     }
 

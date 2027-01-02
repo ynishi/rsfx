@@ -2,6 +2,7 @@
 //! (`E0409` / `W0403`), including module inheritance across files, all 5 swallow patterns,
 //! `Option` non-false-positives, inner-attribute handling, and `emit-rust` attribute stripping.
 
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -974,4 +975,533 @@ fn f() {
                   mod n { #[allow(unused)] pub(crate) fn z() {} }\n\
                   imp!(crate::n::z);\n";
     assert_marked("macro_print_use", &format!("{import}{print}"));
+}
+
+/// A module with a function for each of the methods that discard an error and each way to write the
+/// call: as a method of `receiver`, and through each of `paths` with `first` as the argument that
+/// the receiver is there. With `is_marked`, each function is marked as one with an error.
+fn module_of_calls(
+    module: &str,
+    items: &str,
+    receiver: &str,
+    first: &str,
+    paths: &[&str],
+    is_marked: bool,
+) -> String {
+    let methods = [
+        ("ok", ""),
+        ("unwrap_or", "0"),
+        ("unwrap_or_default", ""),
+        ("unwrap_or_else", "|_| 0"),
+    ];
+    let mut text = format!("#[no_swallow]\nmod {module} {{\n{items}\n");
+    for (method, args) in methods {
+        let after = match args {
+            "" => String::new(),
+            args => format!(", {args}"),
+        };
+        let through = paths
+            .iter()
+            .map(|path| format!("{path}::{method}({first}{after})"));
+        let calls = std::iter::once(format!("{receiver}.{method}({args})")).chain(through);
+        for (at, call) in calls.enumerate() {
+            let name = format!("{module}_{method}_{at}");
+            let mark = match is_marked {
+                true => format!(" // HIT {name}"),
+                false => String::new(),
+            };
+            writeln!(text, "    pub fn {name}() {{ {call}; }}{mark}").unwrap();
+        }
+    }
+    text + "}\n"
+}
+
+/// The function that is called tells whether an error is discarded, however the call is written. A
+/// `Result` of another crate is taken for the one of the standard library, and one that the program
+/// declares is not.
+#[test]
+fn a_result_is_told_by_what_the_call_leads_to() {
+    let load = |of: &str| format!("    fn load() -> {of} {{ loop {{}} }}");
+    let of_std = module_of_calls(
+        "of_std",
+        &format!(
+            "    type Saved = std::result::Result<u32, u32>;\n    \
+             use std::result::Result as Renamed;\n{}",
+            load("Result<u32, u32>")
+        ),
+        "load()",
+        "load()",
+        &[
+            "Result",
+            "std::result::Result",
+            "core::result::Result",
+            "Saved",
+            "Renamed",
+            "<Result<u32, u32>>",
+            "<(Result<u32, u32>)>",
+            "<((std::result::Result<_, _>))>",
+            "<(Saved)>",
+        ],
+        true,
+    );
+    // Its path is one into a module whose functions have an effect.
+    let of_the_threads = module_of_calls(
+        "of_the_threads",
+        &format!(
+            "    use std::thread;\n    use std::thread::Result as Joined;\n    \
+             type Saved = std::thread::Result<u32>;\n{}",
+            load("std::thread::Result<u32>")
+        ),
+        "load()",
+        "load()",
+        &[
+            "std::thread::Result",
+            "thread::Result",
+            "Joined",
+            "Saved",
+            "Result",
+            "<std::thread::Result<u32>>",
+        ],
+        true,
+    );
+    let of_a_use_of_the_threads = module_of_calls(
+        "of_a_use_of_the_threads",
+        &format!(
+            "    use std::thread::Result;\n{}",
+            load("std::thread::Result<u32>")
+        ),
+        "load()",
+        "load()",
+        &["Result", "<Result<u32>>"],
+        true,
+    );
+    let of_a_glob_of_the_threads = module_of_calls(
+        "of_a_glob_of_the_threads",
+        &format!(
+            "    use std::thread::*;\n{}",
+            load("std::thread::Result<u32>")
+        ),
+        "load()",
+        "load()",
+        &["Result"],
+        true,
+    );
+    let of_an_alias = module_of_calls(
+        "of_an_alias",
+        &format!("    type Saved = Result<u32, u32>;\n{}", load("Saved")),
+        "load()",
+        "load()",
+        &["Saved", "Result", "std::result::Result", "<Saved>"],
+        true,
+    );
+    let of_another_crate = module_of_calls(
+        "of_another_crate",
+        &format!(
+            "    type Saved = anyhow::Result<u32>;\n{}",
+            load("anyhow::Result<u32>")
+        ),
+        "load()",
+        "load()",
+        &[
+            "anyhow::Result",
+            "Result",
+            "std::result::Result",
+            "Saved",
+            "<anyhow::Result<u32>>",
+            "<Result<u32, _>>",
+        ],
+        true,
+    );
+    let of_a_use = module_of_calls(
+        "of_a_use",
+        &format!(
+            "    use anyhow::Result;\n    use anyhow::Result as Renamed;\n{}",
+            load("Result<u32>")
+        ),
+        "load()",
+        "load()",
+        &[
+            "Result",
+            "anyhow::Result",
+            "std::result::Result",
+            "Renamed",
+            "<Result<u32>>",
+        ],
+        true,
+    );
+    let of_a_glob = module_of_calls(
+        "of_a_glob",
+        &format!("    use anyhow::*;\n{}", load("Result<u32>")),
+        "load()",
+        "load()",
+        &["Result", "std::result::Result", "<Result<u32>>"],
+        true,
+    );
+    let of_a_deref_target = module_of_calls(
+        "of_a_deref_target",
+        &format!(
+            "    pub struct Held(Result<u32, u32>);\n    \
+             impl std::ops::Deref for Held {{\n        \
+             type Target = Result<u32, u32>;\n        \
+             fn deref(&self) -> &Result<u32, u32> {{ &self.0 }}\n    \
+             }}\n{}",
+            load("Held")
+        ),
+        "load()",
+        "*load()",
+        &["Result", "std::result::Result", "<Result<u32, u32>>"],
+        true,
+    );
+    let of_the_program = module_of_calls(
+        "of_the_program",
+        "    pub struct Result;\n    \
+         impl Result {\n        \
+         pub fn ok(self) {}\n        \
+         pub fn unwrap_or(self, _other: u32) {}\n        \
+         pub fn unwrap_or_default(self) {}\n        \
+         pub fn unwrap_or_else(self, _other: fn(u32) -> u32) {}\n    \
+         }\n    \
+         type Saved = Result;\n    \
+         use self::Result as Renamed;\n    \
+         fn load() -> Result { Result }",
+        "load()",
+        "load()",
+        &["Result", "Saved", "Renamed", "<Result>"],
+        false,
+    );
+    let src = [
+        of_std,
+        of_the_threads,
+        of_a_use_of_the_threads,
+        of_a_glob_of_the_threads,
+        of_an_alias,
+        of_another_crate,
+        of_a_use,
+        of_a_glob,
+        of_a_deref_target,
+        of_the_program,
+    ]
+    .concat();
+    assert_marked("written_calls", &src);
+}
+
+/// A method of a trait of the program or of a `Deref` target gives the type that is discarded, and a
+/// method of the program that has the name of one of `Result` discards nothing.
+#[test]
+fn the_function_that_is_called_may_be_behind_a_trait_or_a_deref() {
+    let src = r#"
+type Saved = Result<u32, String>;
+
+pub struct Store;
+pub trait Saves { fn save(&self) -> Result<u32, String> { Ok(1) } }
+impl Saves for Store {}
+
+pub enum Outcome { Ok(u32), Err(u32) }
+pub trait Reports { fn report(&self) -> Outcome { Outcome::Ok(1) } }
+impl Reports for Store {}
+
+pub struct Disk;
+impl Disk { pub fn write(&self) -> Result<u32, String> { Ok(1) } }
+pub struct Cache(Disk);
+impl std::ops::Deref for Cache { type Target = Disk; fn deref(&self) -> &Disk { &self.0 } }
+
+// Only this `Result` has an `ok` of the program.
+pub trait Peek { fn ok(&self) -> u32; }
+impl Peek for Result<u8, u8> { fn ok(&self) -> u32 { 0 } }
+
+pub trait Lossy { fn lossy(self) -> Option<u32>; }
+
+pub struct Doc;
+impl other::Okay for Doc {}
+
+#[no_swallow]
+mod strict {
+    use super::{Cache, Doc, Lossy, Saved, Saves, Store};
+    use other::Okay;
+
+    impl Lossy for Result<u32, u32> {
+        fn lossy(self) -> Option<u32> { Self::ok(self) } // HIT lossy
+    }
+
+    pub fn through_an_alias() { Saved::ok(super::save()); } // HIT through_an_alias
+    pub fn default_let(s: Store) { let _ = s.save(); } // HIT default_let
+    pub fn default_match(s: Store) -> u32 { match s.save() { Ok(v) => v, _ => 0 } } // HIT default_match
+    pub fn default_ok(s: Store) { s.save().ok(); } // HIT default_ok
+    pub fn behind_let(c: Cache) { let _ = c.write(); } // HIT behind_let
+    pub fn behind_match(c: Cache) -> u32 { match c.write() { Ok(v) => v, _ => 0 } } // HIT behind_match
+    pub fn behind_ok(c: Cache) { c.write().ok(); } // HIT behind_ok
+
+    // The method of the `Result` comes before that of the trait.
+    pub fn of_the_value(r: Result<u8, u8>) { r.ok(); } // HIT of_the_value
+    // That of the trait is called.
+    pub fn of_the_reference(r: &Result<u8, u8>) -> u32 { r.ok() }
+    // It is not known whether the reference is a `&mut`.
+    pub fn of_either(all: Vec<Result<u8, u8>>) { for r in all.iter() { r.ok(); } } // HIT of_either
+
+    pub fn of_a_type_of_the_body() {
+        struct Page(Doc);
+        impl std::ops::Deref for Page { type Target = Doc; fn deref(&self) -> &Doc { &self.0 } }
+        Page(Doc).ok();
+    }
+
+    pub fn passed_to_an_iterator(all: Vec<Result<u32, u32>>) -> Vec<u32> {
+        all.into_iter().filter_map(Result::ok).collect()
+    }
+
+    // The value is of an `enum` of the program, whose variants have the names.
+    pub mod of_outcomes {
+        use super::super::Outcome::{Err, Ok};
+        use super::super::{Reports, Store};
+
+        pub fn not_a_result(s: Store) -> u32 { match s.report() { Ok(v) => v, Err(_) => 0 } }
+    }
+}
+"#;
+    assert_marked("behind_traits_and_deref", src);
+}
+
+/// The type may have a method of the name from a trait, which is not certain, so what it
+/// dereferences to is not looked at.
+#[test]
+fn a_method_that_a_trait_may_give_comes_before_the_deref_target() {
+    let src = r#"
+pub struct Outer(Result<u32, u32>);
+impl std::ops::Deref for Outer {
+    type Target = Result<u32, u32>;
+    fn deref(&self) -> &Result<u32, u32> { &self.0 }
+}
+
+pub trait ByBound { fn unwrap_or(&self, other: u32) -> u32 { other } }
+impl<T: Send> ByBound for T {}
+
+pub trait InConst { fn ok(&self) {} }
+const _: () = { impl InConst for Outer {} };
+
+pub trait InFn { fn unwrap_or_else(&self, _other: fn(u32) -> u32) {} }
+pub fn elsewhere() { impl InFn for Outer {} }
+
+pub mod hidden {
+    pub trait Unnamed { fn unwrap_or_default(&self) {} }
+    impl Unnamed for super::Outer {}
+}
+
+#[no_swallow]
+mod strict {
+    use super::hidden::Unnamed as _;
+    use super::{ByBound, InConst, InFn, Outer};
+
+    pub fn by_a_bound(x: Outer) { x.unwrap_or(0); }
+    pub fn by_an_impl_in_a_const(x: Outer) { x.ok(); }
+    pub fn by_an_impl_in_a_fn(x: Outer) { x.unwrap_or_else(|_| 0); }
+    pub fn by_a_use_without_a_name(x: Outer) { x.unwrap_or_default(); }
+
+    // Shows that the program is checked.
+    pub fn of_a_result() { super::save().ok(); } // HIT of_a_result
+}
+"#;
+    assert_marked("before_the_deref_target", src);
+}
+
+/// A trait of the program with methods of the names of those that discard an error. An `impl` of it
+/// takes `&self`, so it does not come before the methods of a `Result` that is a value.
+const SAME_NAMES: &str = "
+    pub trait Same {
+        fn ok(&self) -> u32;
+        fn unwrap_or(&self, other: u32) -> u32;
+        fn unwrap_or_default(&self) -> u32;
+        fn unwrap_or_else(&self, other: fn(u32) -> u32) -> u32;
+        fn map_err(&self, other: fn(u32) -> u32) -> u32;
+    }";
+
+/// The members of an `impl` of [`SAME_NAMES`].
+const OF_SAME_NAMES: &str = "{
+        fn ok(&self) -> u32 { 1 }
+        fn unwrap_or(&self, other: u32) -> u32 { other }
+        fn unwrap_or_default(&self) -> u32 { 1 }
+        fn unwrap_or_else(&self, other: fn(u32) -> u32) -> u32 { other(1) }
+        fn map_err(&self, other: fn(u32) -> u32) -> u32 { other(1) }
+    }";
+
+/// That a trait of the program has a method of the name does not tell that a `Result` of another
+/// crate has none: it is still taken for the one of the standard library.
+#[test]
+fn a_result_of_another_crate_has_its_own_methods_beside_those_of_a_trait() {
+    // The `impl` is for the type itself, or for the one of the standard library.
+    let modules = [
+        ("of_its_own", "impl<T> Same for Result<T>"),
+        ("of_std", "impl Same for std::result::Result<u32, u32>"),
+    ];
+    let src = modules.map(|(module, header)| {
+        let items = format!(
+            "    use anyhow::Result;\n{SAME_NAMES}\n    {header} {OF_SAME_NAMES}\n    \
+             fn load() -> Result<u32> {{ loop {{}} }}\n    \
+             pub fn {module}_chain() {{ load().map_err(|_| 0).ok(); }} // HIT {module}_chain"
+        );
+        let paths = ["Result", "anyhow::Result", "<Result<u32>>"];
+        module_of_calls(module, &items, "load()", "load()", &paths, true)
+    });
+    assert_marked("beside_a_trait", &src.concat());
+    // The `impl` for a reference comes first, and so does one that the path names.
+    let src = format!(
+        "#[no_swallow]\nmod strict {{\n    use anyhow::Result;\n{SAME_NAMES}\n    \
+         impl<T> Same for Result<T> {OF_SAME_NAMES}\n\
+         pub fn by_ref_ok(r: &Result<u32>) {{ r.ok(); }}\n\
+         pub fn by_ref_unwrap_or(r: &Result<u32>) {{ r.unwrap_or(0); }}\n\
+         pub fn by_ref_unwrap_or_default(r: &Result<u32>) {{ r.unwrap_or_default(); }}\n\
+         pub fn by_ref_unwrap_or_else(r: &Result<u32>) {{ r.unwrap_or_else(|_| 0); }}\n\
+         pub fn by_trait(r: &Result<u32>) {{ Same::ok(r); }}\n\
+         pub fn by_qualified_trait(r: &Result<u32>) {{ <Result<u32> as Same>::ok(r); }}\n\
+         pub fn by_value(r: Result<u32>) {{ r.ok(); }} // HIT by_value\n}}\n"
+    );
+    assert_marked("before_the_result", &src);
+}
+
+/// A macro that is not expanded declares the `Result`, and the program has a struct of this name in
+/// another module: it is not known which of the types it is.
+#[test]
+fn a_result_that_may_be_one_of_the_program_is_judged_as_one_of_std() {
+    let calls = |items: &str| {
+        let load = "    use super::made::Result;\n    fn load() -> Result<u32> { loop {} }";
+        let of_calls = module_of_calls(
+            "strict",
+            load,
+            "load()",
+            "load()",
+            &["Result", "super::made::Result"],
+            true,
+        );
+        format!(
+            "mod made {{ other::result! {{}} }}\n\
+             mod parse {{ pub struct Result; {items} }}\n{of_calls}"
+        )
+    };
+    let methods = "impl Result { pub fn ok(self) {} pub fn unwrap_or(self, _other: u32) {} }";
+    assert_marked("same_name_without_methods", &calls(""));
+    assert_marked("same_name_with_methods", &calls(methods));
+}
+
+/// Each configuration is one program, and the struct is in one of the two.
+#[test]
+fn a_result_of_the_program_in_another_configuration_is_not_called() {
+    let src = r#"
+#[cfg(not(unix))] pub struct Result;
+#[cfg(not(unix))] impl Result { pub fn ok(self) {} pub fn unwrap_or(self, _other: u32) {} }
+
+#[no_swallow] fn by_path() { Result::ok(save()); } // HIT by_path
+#[no_swallow] fn by_method() { save().unwrap_or(0); } // HIT by_method
+"#;
+    assert_marked("cfg_own_result", src);
+}
+
+/// Whether a type of a body has a method of the name from a trait of another crate is not known. What
+/// it dereferences to is still looked at, as long as that is declared in the body.
+#[test]
+fn a_type_of_a_body_that_may_have_the_method_is_judged_by_its_deref_target() {
+    let held = |name: &str, target: &str| {
+        format!(
+            "struct {name}({target}); impl std::ops::Deref for {name} {{ \
+             type Target = {target}; fn deref(&self) -> &{target} {{ &self.0 }} }}"
+        )
+    };
+    let fmt = "{ fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { Ok(()) } }";
+    let page = held("Page", "Result<u32, u8>");
+    let book = held("Book", "Page");
+    let src = format!(
+        r#"
+pub {module}
+impl std::fmt::LowerHex for Shown {fmt}
+pub {marked}
+impl other::Marker for Marked {{}}
+pub {named}
+impl other::LowerHex for Named {{}}
+pub {reading}
+impl other::Read for Reading {{}}
+#[derive(Debug)]
+pub {copied}
+impl Clone for Copied {{ fn clone(&self) -> Self {{ loop {{}} }} }}
+
+pub trait ByBound {{ fn unwrap_or_default(&self) {{}} }}
+impl<T: Into<u32>> ByBound for T {{}}
+
+#[no_swallow]
+mod strict {{
+    use super::{{ByBound, Copied, Marked, Named, Reading, Shown}};
+    use other::{{LowerHex, Mark, Marker, Read}};
+    use std::process::Termination;
+
+    pub fn by_a_trait() {{ {page} impl Marker for Page {{}} Page(Ok(1)).ok(); }} // HIT by_a_trait
+    pub fn by_a_derive() {{ #[derive(Mark)] {page} Page(Ok(1)).unwrap_or(0); }} // HIT by_a_derive
+    pub fn by_a_trait_of_std() {{ {page} impl Termination for Page {{ fn report(self) -> std::process::ExitCode {{ loop {{}} }} }} Page(Ok(1)).ok(); }} // HIT by_a_trait_of_std
+    pub fn by_a_trait_of_fmt() {{ {page} impl std::fmt::LowerHex for Page {fmt} Page(Ok(1)).unwrap_or_else(|_| 0); }} // HIT by_a_trait_of_fmt
+    pub fn by_a_bound() {{ {page} Page(Ok(1)).unwrap_or_default(); }} // HIT by_a_bound
+    pub fn twice() {{ {page} {book} impl Marker for Book {{}} Book(Page(Ok(1))).ok(); }} // HIT twice
+
+    // The trait is known to have no such method, or that is not known for a type of a module.
+    pub fn of_a_module(x: Shown) {{ x.ok(); }} // HIT of_a_module
+    pub fn of_a_module_marked(x: Marked) {{ x.ok(); }}
+    pub fn of_a_module_by_the_name_only(x: Named) {{ x.ok(); }}
+    pub fn of_a_module_by_a_common_name(x: Reading) {{ x.ok(); }}
+    pub fn of_a_module_by_the_prelude(x: Copied) {{ x.ok(); }} // HIT of_a_module_by_the_prelude
+    pub fn behind_a_type_of_a_module() {{ {behind} impl Marker for Cover {{}} Cover(super::shown()).ok(); }}
+}}
+pub fn shown() -> Shown {{ loop {{}} }}
+"#,
+        module = held("Shown", "Result<u32, u8>"),
+        marked = held("Marked", "Result<u32, u8>"),
+        named = held("Named", "Result<u32, u8>"),
+        reading = held("Reading", "Result<u32, u8>"),
+        copied = held("Copied", "Result<u32, u8>"),
+        behind = held("Cover", "Shown"),
+    );
+    assert_marked("unsure_types_of_a_body", &src);
+}
+
+/// Where the type of the receiver is not known, `.ok()` and an `.unwrap_or_else(..)` with a closure
+/// that takes the error are reported, whether or not the program has methods of these names. Where
+/// its outer part is known, nothing is.
+#[test]
+fn a_receiver_of_an_unknown_type_is_judged_by_what_is_written() {
+    let calls = r#"
+#[no_swallow]
+mod strict {
+    pub fn unknown_ok() { other::load().ok(); } // HIT unknown_ok
+    pub fn unknown_unwrap_or() { other::load().unwrap_or(0); }
+    pub fn unknown_unwrap_or_default() { other::load().unwrap_or_default(); }
+    pub fn unknown_unwrap_or_else() { other::load().unwrap_or_else(|_| 0); } // HIT unknown_unwrap_or_else
+    pub fn unknown_without_the_error() { other::load().unwrap_or_else(|| 0); }
+
+    // Of what a `Box` holds, nothing is known.
+    pub fn boxed_ok() { let held: Box<_> = other::load(); held.ok(); }
+    pub fn boxed_unwrap_or() { let held: Box<_> = other::load(); held.unwrap_or(0); }
+    pub fn boxed_unwrap_or_default() { let held: Box<_> = other::load(); held.unwrap_or_default(); }
+    pub fn boxed_unwrap_or_else() { let held: Box<_> = other::load(); held.unwrap_or_else(|_| 0); }
+
+    // What a derive of another crate makes a type dereference to is not known.
+    pub fn lost_ok() { #[derive(other::Wrapper)] struct Page; Page.ok(); } // HIT lost_ok
+    pub fn lost_unwrap_or() { #[derive(other::Wrapper)] struct Page; Page.unwrap_or(0); }
+    pub fn lost_unwrap_or_default() { #[derive(other::Wrapper)] struct Page; Page.unwrap_or_default(); }
+    pub fn lost_unwrap_or_else() { #[derive(other::Wrapper)] struct Page; Page.unwrap_or_else(|_| 0); } // HIT lost_unwrap_or_else
+
+    // The macro has the name of a trait that is in scope and may have the method.
+    pub mod in_scope {
+        use other::Wrapper;
+
+        pub fn seen_ok() { #[derive(Wrapper)] struct Page; Page.ok(); } // HIT seen_ok
+        pub fn seen_unwrap_or() { #[derive(Wrapper)] struct Page; Page.unwrap_or(0); }
+        pub fn seen_unwrap_or_default() { #[derive(Wrapper)] struct Page; Page.unwrap_or_default(); }
+        pub fn seen_unwrap_or_else() { #[derive(Wrapper)] struct Page; Page.unwrap_or_else(|_| 0); } // HIT seen_unwrap_or_else
+    }
+}
+"#;
+    assert_marked("unknown_receivers", calls);
+    let own = "
+pub struct Own;
+impl Own {
+    pub fn ok(&self) {}
+    pub fn unwrap_or(&self, _other: u32) {}
+    pub fn unwrap_or_default(&self) {}
+    pub fn unwrap_or_else(&self, _other: fn(u32) -> u32) {}
+}
+";
+    assert_marked("unknown_receivers_by_name", &format!("{own}{calls}"));
 }

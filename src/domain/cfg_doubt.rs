@@ -24,7 +24,7 @@ use crate::domain::body::parse_body;
 use crate::domain::cfg_ways::{SuspectedError, Why};
 use crate::domain::flow;
 use crate::domain::macros::Configured;
-use crate::domain::std_effects::is_prelude;
+use crate::domain::std_effects::{is_prelude, own_method};
 use crate::domain::symbols::{
     Callee, Imports, Placed, ProgramNames, Symbols, Ty, foreign_item, is_std, names_of, submodule,
 };
@@ -310,9 +310,12 @@ impl Resolver<'_> {
     }
 
     fn is_unresolved_method(&self, ty: &Ty, name: &Word) -> bool {
+        // Another configuration may declare a type with the name of one of the standard library.
+        let is_of_std = || ty.is_of_std() && own_method(ty, name.key()).is_some();
         ty.is_known()
             && matches!(self.symbols.method(Some(ty), name), Callee::Unknown)
             && self.type_lacks(&ty.name, name)
+            && !is_of_std()
     }
 }
 
@@ -676,6 +679,9 @@ mod tests {
             format!(
                 "{of_t}#[cfg(not(a))] impl std::fmt::Display for T {{}}\nfn f(t: &T) {{ t.to_string() }}"
             ),
+            // The type of the standard library has the method of its own.
+            "#[cfg(a)] struct Result;\n#[cfg(a)] impl Result { fn unwrap_or(self, n: u8) {} }\nfn f(r: Result<u8, u8>) { r.unwrap_or(0); }"
+                .to_string(),
         ] {
             assert_eq!(unresolved_without_a(&text), None, "{text}");
         }

@@ -11,7 +11,8 @@
 //!
 //! both hold              --> the type has the method
 //! one of them does not   --> it does not have it from this trait
-//! otherwise              --> not known: the call leads to `Target::Unknown`
+//! otherwise              --> not known: the call leads to `Target::Unknown`, or for a type of a
+//!                            body to `Target::MayHave`
 //! ```
 
 use std::rc::Rc;
@@ -19,13 +20,14 @@ use std::rc::Rc;
 use crate::domain::members::Member;
 use crate::domain::scopes::Scopes;
 use crate::domain::std_effects::{
-    TRAITS_OF_EVERY_TYPE, is_by_impl_only, is_of_pointers, is_prelude, std_trait_methods,
+    TRAITS_OF_EVERY_TYPE, is_by_impl_only, is_of_pointers, is_prelude, known_std_trait_methods,
+    std_trait_methods,
 };
 use crate::domain::symbols::{FnId, FnSig, Home, Receiver, Ty};
 use crate::domain::type_facts::{Blanket, Declared, written};
 use crate::domain::word::Word;
 
-use super::{Lookup, Target, Why};
+use super::{Lookup, Target, Unsure, Why};
 
 /// Whether something holds, as far as the program shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,7 +92,7 @@ impl Provided {
     ) -> Option<Target> {
         let Self { sure, unsure } = self;
         if sure.is_empty() {
-            return (!unsure.is_empty()).then_some(Target::Unknown);
+            return (!unsure.is_empty()).then_some(Target::Unknown(Unsure::HasMethod));
         }
         let all = [sure, unsure].concat();
         Some(Target::Functions {
@@ -414,17 +416,27 @@ impl Lookup<'_, '_> {
     pub(super) fn before_deref(&self, on: &Ty, name: &Word) -> Option<Target> {
         let declared = self.declared(on).filter(|declared| !declared.is_trait)?;
         if self.is_written_in_a_body(on, name) || self.may_have_more(on) {
-            return Some(Target::Unknown);
+            return Some(Target::Unknown(Unsure::HasMethod));
         }
         let all = || std::iter::once(declared).chain(self.added_in_bodies(on));
         let traits = all().flat_map(|one| &one.traits);
-        let traits = traits.filter(|one| is_outside(one)).map(|one| &one.name);
+        let traits = traits.filter(|one| is_outside(one));
+        // Each with its methods, if it is taken for one of the standard library.
+        let traits = traits.map(|one| {
+            let name = one.name.key();
+            let methods = match one.of_std == Some(true) {
+                true => std_trait_methods(name).or_else(|| known_std_trait_methods(name)),
+                false if self.std_traits_by_path => None,
+                false => std_trait_methods(name),
+            };
+            (name, methods)
+        });
         let derived = all().flat_map(|one| &one.derived_traits);
-        let mut names: Vec<&str> = traits.chain(derived).map(Word::key).collect();
-        names.extend(TRAITS_OF_EVERY_TYPE);
+        let others = derived.map(Word::key).chain(TRAITS_OF_EVERY_TYPE);
+        let others = others.map(|name| (name, std_trait_methods(name)));
         let mut is_unsure = false;
-        for of in names {
-            let has = match std_trait_methods(of) {
+        for (of, methods) in traits.chain(others) {
+            let has = match methods {
                 Some(methods) if !methods.contains(&name.key()) => continue,
                 Some(_) if TRAITS_OF_EVERY_TYPE.contains(&of) => Holds::Yes,
                 Some(_) => self.implements(on, &Ty::std(of, Vec::new())),
@@ -442,6 +454,6 @@ impl Lookup<'_, '_> {
                 Holds::No => {}
             }
         }
-        is_unsure.then_some(Target::Unknown)
+        is_unsure.then_some(Target::Unknown(Unsure::HasMethod))
     }
 }
