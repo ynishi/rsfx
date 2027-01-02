@@ -15,7 +15,7 @@ use crate::domain::word::Word;
 use super::code::params_of;
 use super::paths::{parent, seen_in, submodule};
 use super::{
-    Declaration, Fields, FieldsKey, FnId, FnSig, Home, Imports, OpSig, Open, PortStruct,
+    Declaration, Fields, FieldsKey, FnId, FnSig, Home, Imports, OpSig, Open, Placed, PortStruct,
     ProgramNames, Receiver, Source, Symbols, Ty, TypeAlias, TypeKey, TypeRef, Use, Written,
 };
 
@@ -39,6 +39,7 @@ impl Symbols {
         let (all_code, _) = symbols.code_of(program);
         let mut fns = Vec::new();
         let (mut takes_mut_self, mut built_in_owners) = (BTreeSet::new(), BTreeMap::new());
+        let mut provided_returns = BTreeMap::new();
         for placed in all_code.into_iter().filter(|placed| !placed.nameless) {
             let id = FnId(fns.len());
             if let Some(of) = &placed.built_in_owner {
@@ -60,6 +61,11 @@ impl Symbols {
             let returns = func.return_type.as_deref();
             let ret = returns.and_then(Ty::parse).map(resolved);
             let full_ret = returns.and_then(Ty::parse_full).map(resolved);
+            if placed.is_provided
+                && let Some(ty) = returns.and_then(Ty::parse_full)
+            {
+                provided_returns.insert(id, symbols.for_any_self(ty, &placed, &params));
+            }
             let params = params_of(func);
             if params.changes_self {
                 takes_mut_self.insert(id);
@@ -145,7 +151,29 @@ impl Symbols {
         symbols.fns = fns;
         symbols.takes_mut_self = takes_mut_self;
         symbols.built_in_owners = built_in_owners;
+        symbols.provided_returns = provided_returns;
         symbols
+    }
+
+    /// [`Self::provided_return`] of `placed`, which a trait provides, from its return type as it is
+    /// written. `params` are the type parameters in scope.
+    fn for_any_self(&self, written: Ty, placed: &Placed<'_>, params: &[Word]) -> Ty {
+        let this = Word::from_source("Self");
+        let params: Vec<Word> = params.iter().chain([&this]).cloned().collect();
+        // The `T` of an `impl<T> Trait for T`, or for `&T`, of which `Self` is the reference.
+        let of_impl = placed.owner.as_ref().filter(|_| placed.of_trait);
+        let names = [Some(&this), of_impl].into_iter().flatten().cloned();
+        let names = marked(&names.collect::<Vec<Word>>());
+        let this = Ty::param(this.key());
+        let whole = match placed.owner_by_ref {
+            true => this.clone().referenced(),
+            false => this.clone(),
+        };
+        let ty = written.mark_params(&params);
+        let ty = ty.with_args(&names, &[whole, this.clone()], false);
+        // An associated type that a path names in full (`<X as Trait>::Name`) is a parameter until
+        // it is resolved.
+        self.resolve_type(ty, &placed.module).keep_param(&this)
     }
 
     /// The signature of a function of an `extern` block: its body is unknown, so a call of it has
@@ -549,6 +577,7 @@ impl Symbols {
         imports
             .names
             .extend(names.map(|(here, path)| (here, of(path))));
+        imports.unnamed.extend(written.unnamed.into_iter().map(of));
         imports.globs.extend(written.globs.into_iter().map(of));
     }
 

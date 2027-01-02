@@ -106,7 +106,8 @@ fn macro_calls(c: &mut Criterion) {
     group.finish();
 }
 
-/// The same calls under the two rules that read the body with the code of the macros in it.
+/// Calls of macros, and of functions and methods, under the two rules that read the body with the
+/// code of the macros in it.
 fn expanded_body(c: &mut Criterion) {
     let mut group = c.benchmark_group("expanded_body");
     let rule = "#[no_swallow]\n#[no_wildcard_match]";
@@ -116,6 +117,13 @@ fn expanded_body(c: &mut Criterion) {
             let id = BenchmarkId::new(name, calls);
             group.bench_with_input(id, &source, |b, source| b.iter(|| check(black_box(source))));
         }
+    }
+    let items = "struct S;\nimpl S {\n    fn add(&self, a: u64) -> u64 { a }\n}\n\
+                 fn id(a: u64) -> u64 { a }";
+    for calls in [20, 200] {
+        let source = repeating(rule, items, calls, |at| format!("S.add(id({at}))"));
+        let id = BenchmarkId::new("calls", calls);
+        group.bench_with_input(id, &source, |b, source| b.iter(|| check(black_box(source))));
     }
     group.finish();
 }

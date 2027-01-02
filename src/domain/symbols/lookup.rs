@@ -46,6 +46,15 @@ impl Symbols {
         self.built_in_owners.get(&id)
     }
 
+    /// The return type of a function that a trait provides ([`FnSig::is_provided`]), for every type
+    /// that has it: [`Ty::param`] of `Self` is in the place of the type, without the reference that
+    /// an `impl<T> Trait for &T` is for. What only the `impl` of the trait tells is not known: an
+    /// associated type of `Self` or a type parameter of the trait, as well as one of the function.
+    /// `None`: no trait provides the function, or it has no return type.
+    pub fn provided_return(&self, id: FnId) -> Option<&Ty> {
+        self.provided_returns.get(&id)
+    }
+
     /// The function that a path names, from the candidates the path may resolve to. `owner` is
     /// the type that `Self` refers to there.
     pub fn function(&self, found: &[Found], owner: Option<&Ty>) -> Callee<'_> {

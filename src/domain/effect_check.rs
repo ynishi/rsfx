@@ -9,6 +9,7 @@ use crate::domain::ast::{
     MockOf, Olds, Program, StateTransition, StructDecl, UnresolvedEffect,
 };
 use crate::domain::body::parse_body;
+use crate::domain::callees::Callees;
 use crate::domain::cfg::KnownCfg;
 use crate::domain::code::RsfxCode;
 use crate::domain::contract_check::{ContractSubstance, VacuousReason, classify_contract};
@@ -81,7 +82,9 @@ pub fn check_with(configured: &Configured<'_>, symbols: &Symbols) -> Vec<Diagnos
     check_deps(configured.written, symbols, &mut diagnostics);
     check_no_alloc(program, symbols, &mut diagnostics);
     check_no_swallow(program, symbols, &mut diagnostics);
-    check_no_wildcard_match(program, symbols, &mut diagnostics);
+    // What the calls of the program lead to, for the rules that ask it.
+    let callees = Callees::new(program, symbols);
+    check_no_wildcard_match(&callees, &mut diagnostics);
     check_seal_fields(configured.written, symbols, &mut diagnostics);
     check_port_structs(program, None, symbols, &mut diagnostics);
     let (all_code, unreadable) = symbols.code_of(program);

@@ -8,9 +8,12 @@ use crate::domain::word::Word;
 
 use super::ty::names_of;
 use super::{
-    Found, GlobsOnPath, Home, Imports, Last, MAX_STEPS, Reach, Resolution, SeenIn, Symbols,
-    TypeRef, Use,
+    Found, GlobsOnPath, Home, Imported, Imports, Last, MAX_STEPS, Reach, Resolution, SeenIn,
+    Symbols, Ty, TypeRef, Use,
 };
+
+/// What a `use .. as _;` has in the place of a name.
+const UNNAMED: &str = "_";
 
 impl SeenIn {
     pub(super) fn add(&mut self, namespace: Namespace, seen_in: &str) {
@@ -68,7 +71,17 @@ impl Imports {
         // `use a::b::{self}` imports the name `b`.
         let last = (here == "self").then(|| path.last().cloned()).flatten();
         let here = last.unwrap_or_else(|| Word::of(here));
+        if here.key() == UNNAMED {
+            self.unnamed.push(path.clone());
+        }
         self.names.insert(here, path);
+    }
+
+    /// The path of each `use` of a name, also of those without one.
+    pub fn targets(&self) -> impl Iterator<Item = &Vec<Word>> {
+        let named = self.names.iter();
+        let named = named.filter(|(name, _)| name.key() != UNNAMED);
+        named.map(|(_, path)| path).chain(&self.unnamed)
     }
 
     /// Looks up an imported name, and returns it as its `use` has it.
@@ -218,6 +231,132 @@ impl Symbols {
             &mut reach,
         );
         found
+    }
+
+    /// What is in scope in a module as a type or a trait through its `use`s, or is declared there. A
+    /// trait is in scope under any name, so a path does not tell it.
+    pub fn imported(&self, module: &str) -> Imported {
+        let mut all = Imported::default();
+        self.add_imported(module, module, &mut BTreeSet::new(), &mut all);
+        all
+    }
+
+    /// The same for what `use glob::*;`, written in `module`, brings.
+    pub fn imported_by_glob(&self, glob: &[Word], module: &str) -> Imported {
+        let mut all = Imported::default();
+        self.add_from_glob(glob, module, module, &mut BTreeSet::new(), &mut all);
+        all
+    }
+
+    /// Adds what the module `of` has and `module` can see. `read` are the modules that were read.
+    fn add_imported(
+        &self,
+        of: &str,
+        module: &str,
+        read: &mut BTreeSet<String>,
+        all: &mut Imported,
+    ) {
+        if !read.insert(of.to_string()) {
+            return;
+        }
+        // These names shadow what a `use ..::*` brings, also where `module` does not see them.
+        let mut own: BTreeSet<&Word> = BTreeSet::new();
+        for key in self.declared.keys().filter(|(at, _)| at == of) {
+            let (at, name) = key;
+            own.insert(name);
+            let seen_in = self.seen_in.get(key);
+            if seen_in.is_some_and(|seen_in| is_within(module, seen_in)) {
+                let home = Home::Own {
+                    module: at.clone(),
+                    name: name.clone(),
+                };
+                let ty = Ty::placed(name.written(), Vec::new(), home);
+                all.types.push((name.clone(), ty));
+            }
+        }
+        let Some(imports) = self.imports.get(of) else {
+            return;
+        };
+        let mut add = |name: &Word, one: &Use| {
+            if is_within(module, &one.seen_in) {
+                let ty = self.resolve_type(Ty::written(one.path.clone()), of);
+                all.types.push((name.clone(), ty));
+            }
+        };
+        for (name, one) in &imports.names {
+            // The one that is here under `_` is among those without a name.
+            if name.key() != UNNAMED {
+                own.insert(name);
+                add(name, one);
+            }
+        }
+        let unnamed = Word::from_source(UNNAMED);
+        imports.unnamed.iter().for_each(|one| add(&unnamed, one));
+        for glob in &imports.globs {
+            if !is_within(module, &glob.seen_in) {
+                continue;
+            }
+            let mut through = Imported::default();
+            self.add_from_glob(&glob.path, of, module, read, &mut through);
+            through
+                .types
+                .retain(|(name, _)| name.key() == UNNAMED || !own.contains(name));
+            all.types.append(&mut through.types);
+            all.from_std |= through.from_std;
+            all.from_unknown |= through.from_unknown;
+        }
+    }
+
+    /// Adds what `use glob::*;`, written in the module `at`, brings that `module` can see.
+    fn add_from_glob(
+        &self,
+        glob: &[Word],
+        at: &str,
+        module: &str,
+        read: &mut BTreeSet<String>,
+        all: &mut Imported,
+    ) {
+        match self.module_of(glob, at) {
+            Ok(of) => self.add_imported(&of, module, read, all),
+            Err(path) if path.first().is_some_and(|first| is_std(first.key())) => {
+                all.from_std = true;
+            }
+            // The variants of an `enum` are no traits.
+            Err(_) => {
+                let of = self.resolve_type(Ty::written(glob.to_vec()), at);
+                all.from_unknown |= !matches!(of.home, Home::Own { .. });
+            }
+        }
+    }
+
+    /// The module of the program that a path written in `module` names, or what is left of the path
+    /// where it leads to none that is known. A name that comes through a `use ..::*` is not followed.
+    fn module_of(&self, path: &[Word], module: &str) -> Result<String, Vec<Word>> {
+        let (mut path, mut at) = (path.to_vec(), module.to_string());
+        let mut steps = 0;
+        while let Some((first, rest)) = path.split_first() {
+            let next = match first.key() {
+                "crate" => Some(String::new()),
+                "self" => Some(at.clone()),
+                "super" => Some(parent(&at).to_string()),
+                name => {
+                    Some(submodule(&at, name)).filter(|inside| self.modules.contains_key(inside))
+                }
+            };
+            if let Some(next) = next {
+                at = next;
+                path = rest.to_vec();
+                continue;
+            }
+            let imports = self.imports.get(&at);
+            let used = imports.and_then(|imports| imports.names.get(first));
+            let Some(used) = used.filter(|_| steps < MAX_STEPS) else {
+                return Err(path);
+            };
+            steps += 1;
+            path = used.path.iter().chain(rest).cloned().collect();
+        }
+        Ok(at)
     }
 
     /// The same as [`Self::expand`], in a body that has its own `use`s.
