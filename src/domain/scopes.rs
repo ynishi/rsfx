@@ -49,7 +49,7 @@ use crate::domain::generated_items::{
 use crate::domain::macros::MacroId;
 use crate::domain::symbols::{
     Callee, Declaration, Fields, FnSig, Form, Found, Home, Imports, Shape, Symbols, Ty,
-    foreign_item, is_console_macro, names_of, static_type, thread_locals, type_params,
+    foreign_item, is_console_macro, is_from_std, names_of, static_type, thread_locals, type_params,
 };
 use crate::domain::word::{Word, joined};
 
@@ -1664,6 +1664,7 @@ impl<'a> Scopes<'a> {
                 (first.path.last().cloned(), first.module.as_str())
             }
         };
+        ty.of_std = is_from_std(&found);
         // The name of a type of another crate means nothing in a module of the program.
         if name.is_some() && found.first().is_some_and(|one| one.path.len() > 1) {
             ty.home = match self.symbols.home_among(found.clone()) {

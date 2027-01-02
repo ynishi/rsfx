@@ -1,13 +1,23 @@
 //! A type or a shape resolved to the declaration that it names.
 
 use crate::domain::scopes::{Namespace, Presence};
-use crate::domain::std_effects::is_unimported_type;
+use crate::domain::std_effects::{is_prelude, is_std_type, is_unimported_type};
 use crate::domain::word::Word;
 
-use super::paths::is_within;
+use super::paths::{is_std, is_within};
 use super::{
     Declaration, Found, Home, Imports, MAX_STEPS, Placed, Shape, Symbols, Ty, TypeAlias, TypeAt,
 };
+
+impl Found {
+    /// Whether the path starts with the name of a crate. By convention, one starts in lower case
+    /// and a type parameter in upper case.
+    pub fn is_in_crate(&self) -> bool {
+        let first = self.path.first();
+        let first = first.and_then(|first| first.key().chars().next());
+        self.path.len() > 1 && first.is_some_and(|ch| ch.is_lowercase() || ch == '_')
+    }
+}
 
 impl TypeAlias {
     /// `ty`, a part of the target, with each parameter replaced by the argument that stands for it,
@@ -19,7 +29,7 @@ impl TypeAlias {
             let is_decided = !self.has_const_params && args.len() <= self.params.len();
             let arg = args.get(at).filter(|_| is_decided);
             let mut arg = arg.cloned().unwrap_or_else(Ty::unknown);
-            arg.by_ref |= ty.by_ref;
+            arg.by_ref_of(&ty);
             return arg;
         }
         let inner = ty.args.into_iter();
@@ -130,16 +140,8 @@ impl Symbols {
                 found = self.expand(path, &module);
                 continue;
             }
-            // By convention, a crate name starts in lower case and a type parameter in upper case.
-            let is_crate = |found: &Found| {
-                let first = found
-                    .path
-                    .first()
-                    .and_then(|first| first.key().chars().next());
-                found.path.len() > 1 && first.is_some_and(|ch| ch.is_lowercase() || ch == '_')
-            };
             return match found.first() {
-                Some(first) if is_crate(first) => Home::Outside,
+                Some(first) if first.is_in_crate() => Home::Outside,
                 _ => Home::Unknown,
             };
         }
@@ -284,8 +286,11 @@ impl Symbols {
         {
             let target = self.resolve_type_within(alias.target.clone(), &of, depth + 1);
             let mut target = alias.applied(target, &ty.args);
-            target.by_ref |= ty.by_ref;
+            target.by_ref_of(&ty);
             return target;
+        }
+        if let Home::Written(path) | Home::Bound(path) = &ty.home {
+            ty.of_std = is_from_std(&self.expand(path, module)).or(ty.of_std);
         }
         ty.home = self.resolve_home(ty.home, module, &Imports::default());
         for one in &mut ty.also {
@@ -381,6 +386,26 @@ impl Symbols {
         let args = whole.map_or(&[][..], |whole| &whole.args);
         Some(ty.with_args(&params.unwrap_or_default(), args, true))
     }
+}
+
+/// Whether the type or the trait that a path with these candidates names is of the standard library,
+/// if it is none of the program (`None`: it is not known which crate it is of). One that only a
+/// `use ..::*` may import is known by its name.
+pub fn is_from_std(found: &[Found]) -> Option<bool> {
+    let is_in_std = |one: &Found| {
+        let root = one.path.first().filter(|_| one.is_in_crate());
+        root.is_some_and(|root| is_std(root.key()))
+    };
+    let first = found.first()?;
+    if first.is_in_crate() {
+        return Some(is_in_std(first));
+    }
+    let is_of_prelude = matches!(first.path.as_slice(), [name] if is_prelude(name.key()));
+    let is_imported = found.iter().any(|one| {
+        let name = one.path.last().filter(|_| is_in_std(one));
+        name.is_some_and(|name| is_std_type(name.key()))
+    });
+    (is_of_prelude || is_imported).then_some(true)
 }
 
 /// Whether one of these candidates is `PhantomData` of the standard library, and every `use` that

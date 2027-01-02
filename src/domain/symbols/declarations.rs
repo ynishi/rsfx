@@ -10,8 +10,8 @@ use crate::domain::types::is_container;
 use crate::domain::word::Word;
 
 use super::{
-    Declaration, Fields, FieldsKey, FieldsOf, Form, Found, Home, Meant, Symbols, Ty, TypeKey,
-    TypeRef, Variant,
+    Declaration, Fields, FieldsKey, FieldsOf, Form, Found, Home, Meant, Reference, Symbols, Ty,
+    TypeKey, TypeRef, Variant,
 };
 
 impl<'a> Meant<'a> {
@@ -254,7 +254,13 @@ impl Symbols {
             let ty = fields.get(&(fields_key, field.clone()))?.clone();
             let params = &self.infos[key].params;
             let mut ty = ty.with_args(params, args, owner.variant.is_some());
-            ty.by_ref |= whole.is_some_and(|whole| whole.by_ref);
+            if !ty.by_ref && whole.is_some_and(|whole| whole.by_ref) {
+                ty = ty.referenced();
+                // Only a pattern names a field of a variant.
+                if owner.variant.is_none() {
+                    ty.reference = Reference::Field;
+                }
+            }
             all = Some(match all {
                 None => ty,
                 Some(held) if held.same_shape(&ty) => held.common(&ty),

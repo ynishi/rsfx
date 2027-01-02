@@ -10,6 +10,13 @@
 //! macro call generates is read in the place of the call by [`infer_expanded`]. A call whose code
 //! does not fit there has a text of its own, which [`infer_call`] reads from what is around the
 //! call ([`Around`]).
+//!
+//! What a call returns is told by one of two ([`Returns`]):
+//!
+//! ```text
+//! a call --+--> a table of return types (ReturnTypes)
+//!          \--> callees: the function and its return type --> BodyTypes::targets
+//! ```
 
 mod bindings;
 mod calls;
@@ -20,6 +27,7 @@ mod merge;
 mod resolve;
 mod std_methods;
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use proc_macro2::Span;
@@ -28,13 +36,15 @@ use syn::spanned::Spanned;
 
 use crate::domain::ast::FnDecl;
 use crate::domain::body::{Body, parse_body};
+use crate::domain::callees::{Callees, Known, Targets};
 use crate::domain::expanded_body::{ExpandedBody, SourceMap, ident_tokens};
 use crate::domain::generated_items::CodeText;
 use crate::domain::macros::{MacroId, Origin};
-use crate::domain::no_alloc::uses_and_names;
+use crate::domain::members::Members;
+use crate::domain::no_alloc::{ProgramReturns, uses_and_names};
 use crate::domain::scopes::{Scopes, ScopesAround, TextId};
 use crate::domain::symbols::{
-    ARRAY, Found, Imports, Placed, Receiver, SLICE, Symbols, Ty, params_of,
+    ARRAY, Found, Imports, Open, Placed, Receiver, SLICE, Symbols, Ty, params_of,
 };
 use crate::domain::word::Word;
 
@@ -55,6 +65,64 @@ pub trait ReturnTypes {
         bounds: &HashMap<Word, Ty>,
     ) -> Option<Ty>;
     fn of_method(&self, on: &Ty, name: &Word) -> Option<Ty>;
+}
+
+/// Whom the inference asks what a call returns.
+#[derive(Clone, Copy)]
+pub(crate) enum Returns<'a> {
+    /// A table of return types, which does not tell which function is called.
+    Before(&'a dyn ReturnTypes),
+    /// [`callees`](crate::domain::callees): what each call leads to is kept
+    /// ([`BodyTypes::targets`]).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Callees(Asking<'a>),
+}
+
+/// What [`callees`](crate::domain::callees) is asked with, for a whole text.
+#[derive(Clone, Copy)]
+pub(crate) struct Asking<'a> {
+    callees: &'a Callees<'a>,
+    /// Which of the calls give a type.
+    wanted: Known,
+    /// For the text of a call ([`infer_call`]): what the body around it declares, and which type
+    /// parameters are effects there. A body has its own.
+    around: Option<(&'a Members, &'a Open)>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl<'a> Asking<'a> {
+    pub(crate) fn new(callees: &'a Callees<'a>, wanted: Known) -> Self {
+        Self {
+            callees,
+            wanted,
+            around: None,
+        }
+    }
+
+    pub(crate) fn within(self, members: &'a Members, open: &'a Open) -> Self {
+        Self {
+            around: Some((members, open)),
+            ..self
+        }
+    }
+}
+
+impl<'a> From<&'a dyn ReturnTypes> for Returns<'a> {
+    fn from(table: &'a dyn ReturnTypes) -> Self {
+        Self::Before(table)
+    }
+}
+
+impl<'a> From<&'a Symbols> for Returns<'a> {
+    fn from(table: &'a Symbols) -> Self {
+        Self::Before(table)
+    }
+}
+
+impl<'a> From<&'a ProgramReturns<'_>> for Returns<'a> {
+    fn from(table: &'a ProgramReturns<'_>) -> Self {
+        Self::Before(table)
+    }
 }
 
 /// What a name of one segment is, where it refers to no item.
@@ -165,6 +233,10 @@ pub struct BodyTypes {
     /// What is around each call that stays although its code is known, by the position of its `!`. A
     /// call in a pattern or in a type is not here.
     pub(crate) calls: BTreeMap<usize, Around>,
+    /// What each call leads to, and each path that is passed on as a value. `None`: the types were
+    /// inferred from a table of return types ([`Returns::Before`]), which does not tell it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) targets: Option<Targets>,
     exprs: HashMap<(usize, usize), Ty>,
     pats: HashMap<(usize, usize), Ty>,
 }
@@ -215,11 +287,16 @@ pub fn uses_in(func: &FnDecl) -> Imports {
 }
 
 /// Infers the types in a piece of code of the program.
-pub fn infer_types(placed: &Placed<'_>, symbols: &Symbols, returns: &dyn ReturnTypes) -> BodyTypes {
+pub(crate) fn infer_types<'a>(
+    placed: &Placed<'_>,
+    symbols: &Symbols,
+    returns: impl Into<Returns<'a>>,
+) -> BodyTypes {
+    let returns = returns.into();
     let func = &*placed.func;
     // A body that cannot be parsed is reported elsewhere.
     let Ok(body) = parse_body(&func.body, func.body_span.line) else {
-        return BodyTypes::default();
+        return unread(returns);
     };
     let text = CodeText::of(placed, symbols);
     infer_in(&body, (text, None), placed, symbols, returns)
@@ -229,23 +306,32 @@ pub fn infer_types(placed: &Placed<'_>, symbols: &Symbols, returns: &dyn ReturnT
 /// generate. As in rustc, a name refers only to a variable that a token of the same [`Origin`]
 /// binds, or for a name in the rules of a macro of the body, to one that is in scope where the
 /// macro is defined.
-pub fn infer_expanded(
+pub(crate) fn infer_expanded<'a>(
     code: &ExpandedBody,
     placed: &Placed<'_>,
     symbols: &Symbols,
-    returns: &dyn ReturnTypes,
+    returns: impl Into<Returns<'a>>,
 ) -> BodyTypes {
     let text = (code.text(), Some(&code.map));
-    infer_in(&code.body, text, placed, symbols, returns)
+    infer_in(&code.body, text, placed, symbols, returns.into())
+}
+
+/// What the inferrer has for its answers, before anything is read: a table of targets only if the
+/// targets are asked for.
+fn unread(returns: Returns<'_>) -> BodyTypes {
+    BodyTypes {
+        targets: matches!(returns, Returns::Callees(..)).then(Targets::default),
+        ..BodyTypes::default()
+    }
 }
 
 /// `text` is that of the body, with its source map if it is an [`ExpandedBody`].
-fn infer_in(
-    body: &Body,
-    text: (CodeText, Option<&SourceMap>),
-    placed: &Placed<'_>,
-    symbols: &Symbols,
-    returns: &dyn ReturnTypes,
+fn infer_in<'a>(
+    body: &'a Body,
+    text: (CodeText, Option<&'a SourceMap>),
+    placed: &'a Placed<'_>,
+    symbols: &'a Symbols,
+    returns: Returns<'a>,
 ) -> BodyTypes {
     let (text, map) = text;
     let params = params_of(&placed.func);
@@ -260,13 +346,22 @@ fn infer_in(
         scopes: Scopes::new(symbols, &placed.module, text),
         symbols,
         returns,
+        declares: Declares::Body {
+            block: &body.block,
+            members: OnceCell::new(),
+        },
+        open: match returns {
+            Returns::Callees(..) => symbols.open_effects(&placed.func, &placed.module),
+            Returns::Before(_) => Open::new(),
+        },
+        expected: BTreeMap::new(),
         map: None,
         values: None,
         vars: Vec::new(),
         macros: BTreeMap::new(),
         late: Vec::new(),
         targets: Vec::new(),
-        reading: BodyTypes::default(),
+        reading: unread(returns),
     };
     if params.receiver != Receiver::None {
         inferrer.bind_self(params.receiver == Receiver::Ref, None);
@@ -290,16 +385,27 @@ fn infer_in(
 /// outside of the text, by their position, and `values` the types of the calls that stay in it, by
 /// the position of their `!`. The code of a declaration, which no variable is around, is read in the
 /// same way.
-pub(crate) fn infer_call(
+pub(crate) fn infer_call<'a>(
     code: &ExpandedBody,
     around: &Around,
     in_rules: &Passed,
     scopes: Scopes<'_>,
-    returns: &dyn ReturnTypes,
+    returns: impl Into<Returns<'a>>,
     values: &BTreeMap<usize, Ty>,
 ) -> (BodyTypes, Option<Ty>) {
+    let returns = returns.into();
     let mut scopes = scopes;
     scopes.detach();
+    // What is declared around the call, and in the text, such as a type in the code of the call.
+    let (members, open) = match returns {
+        Returns::Callees(asking) => {
+            let (members, open) = asking.around.unzip();
+            let mut members = members.cloned().unwrap_or_default();
+            members.add_code(&code.root(), &mut scopes.clone());
+            (members, open.cloned().unwrap_or_default())
+        }
+        Returns::Before(_) => (Members::default(), Open::new()),
+    };
     let mut inferrer = Inferrer {
         module: scopes.module(),
         owner: around.owner.clone(),
@@ -308,13 +414,16 @@ pub(crate) fn infer_call(
         symbols: scopes.symbols(),
         scopes,
         returns,
+        declares: Declares::Text(members),
+        open,
+        expected: BTreeMap::new(),
         map: Some(&code.map),
         values: Some(values),
         vars: variables_outside(code, around, in_rules),
         macros: BTreeMap::new(),
         late: Vec::new(),
         targets: Vec::new(),
-        reading: BodyTypes::default(),
+        reading: unread(returns),
     };
     let ty = inferrer.root(code.root());
     (inferrer.reading, ty)
@@ -409,6 +518,18 @@ struct Var {
     certainty: Certainty,
 }
 
+/// What the text that is read declares, which [`callees`](crate::domain::callees) asks for. It is
+/// read only for [`Returns::Callees`].
+enum Declares<'a> {
+    /// A body: read from it when it is first asked for.
+    Body {
+        block: &'a syn::Block,
+        members: OnceCell<Members>,
+    },
+    /// The text of a call: what the body around the call declares, and what the text adds.
+    Text(Members),
+}
+
 struct Inferrer<'a> {
     module: &'a str,
     /// The type that `Self` refers to.
@@ -421,7 +542,13 @@ struct Inferrer<'a> {
     /// The items and `use`s of the enclosing blocks and `mod`s of the body.
     scopes: Scopes<'a>,
     symbols: &'a Symbols,
-    returns: &'a dyn ReturnTypes,
+    returns: Returns<'a>,
+    declares: Declares<'a>,
+    /// The effect type parameters of the function.
+    open: Open,
+    /// The annotations that the values of calls are bound under, by the position of the name that
+    /// the call has: the arguments of one may have a `let` with another.
+    expected: BTreeMap<usize, Ty>,
     /// Where the tokens of an [`ExpandedBody`] are written (`None`: it is none).
     map: Option<&'a SourceMap>,
     /// The types of the calls that stay in the text of a call, as far as they are known (`None`: it
@@ -507,4 +634,511 @@ fn is_number(name: &str) -> bool {
             | "f32"
             | "f64"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use syn::visit::{self, Visit};
+
+    use super::*;
+    use crate::domain::callees::{Target as Leads, Why};
+    use crate::domain::macros::Configured;
+    use crate::domain::parser::parse_program;
+
+    /// The positions of the methods and the paths with a name, in the order of the text.
+    struct Named<'n> {
+        name: &'n str,
+        at: Vec<usize>,
+    }
+
+    impl<'ast> Visit<'ast> for Named<'_> {
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            visit::visit_expr_method_call(self, call);
+            if call.method == self.name {
+                self.at.push(call.method.span().byte_range().start);
+            }
+        }
+
+        fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+            if let Some(last) = path.path.segments.last()
+                && last.ident == self.name
+            {
+                self.at.push(last.ident.span().byte_range().start);
+            }
+        }
+    }
+
+    /// [`probe_by`] asking `callees` for all that it knows.
+    fn probe<T>(source: &str, name: &str, read: impl FnOnce(&BodyTypes, usize) -> T) -> T {
+        probe_by(Some(Known::All), source, name, read)
+    }
+
+    /// Reads the types of `probe`, a function or a `const`, with the position of the first method or
+    /// path of the name `name` in it. They are inferred by asking `callees` for what is `wanted`
+    /// (`None`: by the table of effects).
+    fn probe_by<T>(
+        wanted: Option<Known>,
+        source: &str,
+        name: &str,
+        read: impl FnOnce(&BodyTypes, usize) -> T,
+    ) -> T {
+        let parsed = parse_program(source).expect("it parses");
+        let configured = Configured::of(&parsed, None);
+        let symbols = Symbols::of(&configured);
+        let callees = Callees::new(&configured.expanded, &symbols);
+        let (code, unreadable) = symbols.code_of(&configured.expanded);
+        assert!(unreadable.is_empty(), "{unreadable:?}");
+        let placed = code
+            .iter()
+            .find(|placed| placed.func.name.written() == "probe");
+        let placed = placed.expect("a probe");
+        let body = symbols.expanded_body(placed).expect("the probe parses");
+        let returns = match wanted {
+            Some(wanted) => Returns::Callees(Asking::new(&callees, wanted)),
+            None => Returns::from(&symbols),
+        };
+        let types = infer_expanded(&body, placed, &symbols, returns);
+        let mut named = Named {
+            name,
+            at: Vec::new(),
+        };
+        named.visit_block(&body.body.block);
+        let at = *named.at.first().expect("the name is in the probe");
+        read(&types, at)
+    }
+
+    fn shown(ty: &Ty) -> String {
+        let name = match &ty.home {
+            crate::domain::symbols::Home::Body { name, .. } => name.written(),
+            _ => ty.name.written(),
+        };
+        if ty.args.is_empty() {
+            return name.to_string();
+        }
+        let args: Vec<String> = ty.args.iter().map(shown).collect();
+        format!("{name}<{}>", args.join(", "))
+    }
+
+    /// The type of the receiver of the method `seen`, which no program declares.
+    fn receiver(source: &str) -> Option<String> {
+        receiver_by(Some(Known::All), source)
+    }
+
+    /// The same, inferred as by [`probe_by`].
+    fn receiver_by(wanted: Option<Known>, source: &str) -> Option<String> {
+        probe_by(wanted, source, "seen", |types, at| {
+            types.receivers.get(&at).map(shown)
+        })
+    }
+
+    /// What is kept for the first method or path of the name `name`.
+    fn leads<T>(source: &str, name: &str, read: impl FnOnce(&Leads) -> T) -> T {
+        probe(source, name, |types, at| {
+            let targets = types.targets.as_ref().expect("targets are kept");
+            read(targets.at(at).expect("it was read"))
+        })
+    }
+
+    fn types_of(cases: &[(&str, Option<&str>)]) {
+        for (source, expected) in cases {
+            assert_eq!(receiver(source).as_deref(), *expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn what_a_call_returns_follows_from_what_it_leads_to() {
+        types_of(&[
+            // A function of the program, an operation of an effect, a function of the body.
+            (
+                "struct W; fn made() -> W { W } fn probe() { made().seen(); }",
+                Some("W"),
+            ),
+            (
+                "#[effect] trait Store { fn get(&self) -> u32; } \
+                 fn probe() with { Store } { Store::get().seen(); }",
+                Some("u32"),
+            ),
+            (
+                "fn probe() { fn made() -> u8 { 1 } made().seen(); }",
+                Some("u8"),
+            ),
+            // It is not known what `Self` is.
+            (
+                "trait Tr { fn make() -> u8 { 1 } } struct A; impl Tr for A {} \
+                 fn probe() { Tr::make().seen(); }",
+                None,
+            ),
+            // Only the name fits: nothing is known of the receiver, or of what is in it.
+            (
+                "struct A; impl A { fn get(&self) -> u8 { 1 } } \
+                 fn probe() { let x = lost(); x.get().seen(); }",
+                None,
+            ),
+            (
+                "struct A; impl A { fn get(&self) -> u8 { 1 } } \
+                 fn probe() { let x = Box::new(lost()); x.get().seen(); }",
+                None,
+            ),
+            (
+                "fn probe() { let x = lost(); x.to_string().seen(); }",
+                Some("String"),
+            ),
+            // A method of a type of the body whose return type is not known.
+            (
+                "fn probe() { struct Here; Here.to_string().seen(); }",
+                Some("String"),
+            ),
+            // A derived `clone`.
+            (
+                "#[derive(Clone)] struct W; fn probe(x: &W) { x.clone().seen(); }",
+                Some("W"),
+            ),
+            // A struct with a type argument from its field.
+            (
+                "struct Wide<T>(T); fn probe() { Wide(1u8).seen(); }",
+                Some("Wide<u8>"),
+            ),
+            // Outside of the program: by the path that the call resolves to.
+            (
+                "use std::iter::once as single; fn probe() { single(1u8).seen(); }",
+                Some("{iterator}<u8>"),
+            ),
+            (
+                "type Names = Vec<u8>; fn probe() { Names::new().seen(); }",
+                Some("Vec<u8>"),
+            ),
+            (
+                "fn probe(x: Result<u8, u16>) { x.ok().seen(); }",
+                Some("Option<u8>"),
+            ),
+        ]);
+    }
+
+    /// What the path of the target names may be something else where the call is written.
+    #[test]
+    fn a_type_of_the_standard_library_is_that_of_the_target() {
+        types_of(&[
+            // Beside a `use ..::*` of a crate.
+            (
+                "use std::collections::*; struct Token; fn probe() { Some(Token).seen(); }",
+                Some("Option<Token>"),
+            ),
+            (
+                "use std::fmt::*; fn probe() { Ok(1u8).seen(); }",
+                Some("Result<u8, _>"),
+            ),
+            (
+                "use dep::*; struct Id(u32); fn probe() { Id(0).seen(); }",
+                Some("Id"),
+            ),
+            // Beside a type of the program with the same name.
+            (
+                "struct Vec; fn probe() { std::vec::Vec::from([1u8]).seen(); }",
+                Some("Vec<u8>"),
+            ),
+            (
+                "mod m { pub struct VecDeque; } struct Token; \
+                 fn probe() { std::collections::VecDeque::from([Token]).seen(); }",
+                Some("VecDeque<Token>"),
+            ),
+            // The body has another type under the name of an alias.
+            (
+                "type Names = Vec<u8>; \
+                 fn probe() { use std::string::String as Names; Names::new().seen(); }",
+                Some("String"),
+            ),
+        ]);
+    }
+
+    /// The way of the rules that ask the table of effects.
+    #[test]
+    fn a_type_as_before_is_that_of_the_table_of_effects() {
+        for (source, expected) in [
+            // A `clone` that the program writes, by the path of its trait.
+            (
+                "struct T0; impl Clone for T0 { fn clone(&self) -> T0 { T0 } } \
+                 fn probe(x: &T0) { Clone::clone(x).seen(); }",
+                "T0",
+            ),
+            (
+                "struct T0; impl Clone for T0 { fn clone(&self) -> T0 { T0 } } \
+                 fn probe(x: Option<&T0>) { x.map(Clone::clone).seen(); }",
+                "Option<T0>",
+            ),
+            // Only the name fits, and an operation of an effect is none of its functions.
+            (
+                "#[effect] trait Store { fn get(&self) -> u32; } \
+                 struct A; impl A { fn get(&self) -> u8 { 1 } } \
+                 fn probe() { let x = Box::new(lost()); x.get().seen(); }",
+                "u8",
+            ),
+            // A default method is not looked for, and the name has a type of its own.
+            (
+                "struct W; trait Tr { fn as_str(&self) -> u8 { 1 } } impl Tr for W {} \
+                 fn probe(x: &W) { x.as_str().seen(); }",
+                "str",
+            ),
+            // The functions of the program differ, and the type has a method of this name.
+            (
+                "struct A; struct B; \
+                 trait P { fn take(self) -> u8; } trait Q { fn take(self) -> u16; } \
+                 impl P for Option<A> { fn take(self) -> u8 { 1 } } \
+                 impl Q for Option<B> { fn take(self) -> u16 { 1 } } \
+                 fn probe() { let x = Some(lost()); x.take().seen(); }",
+                "Option<_>",
+            ),
+        ] {
+            let by_table = receiver_by(None, source);
+            assert_eq!(by_table.as_deref(), Some(expected), "{source}");
+            let as_before = receiver_by(Some(Known::AsBefore), source);
+            assert_eq!(as_before, by_table, "{source}");
+        }
+    }
+
+    #[test]
+    fn the_type_of_one_call_is_the_receiver_of_the_next() {
+        types_of(&[
+            // Through a default method.
+            (
+                "struct W; impl W { fn tick(&self) -> u16 { 1 } } \
+                 trait Tr { fn make(&self) -> W { W } } struct A; impl Tr for A {} \
+                 fn probe(a: &A) { a.make().tick().seen(); }",
+                Some("u16"),
+            ),
+            // Through a `Deref`.
+            (
+                "use std::ops::Deref; struct Inner; impl Inner { fn get(&self) -> u8 { 1 } } \
+                 struct Outer(Inner); \
+                 impl Deref for Outer { type Target = Inner; fn deref(&self) -> &Inner { &self.0 } } \
+                 fn probe(o: &Outer) { o.get().seen(); }",
+                Some("u8"),
+            ),
+        ]);
+    }
+
+    /// `rustc` rejects each call through such a type.
+    #[test]
+    fn a_deref_that_leads_back_to_itself_comes_to_an_end() {
+        types_of(&[(
+            "use std::ops::Deref; struct A; struct B; \
+             impl Deref for A { type Target = B; fn deref(&self) -> &B { &B } } \
+             impl Deref for B { type Target = A; fn deref(&self) -> &A { &A } } \
+             fn probe(a: &A) { a.lost().seen(); }",
+            None,
+        )]);
+    }
+
+    #[test]
+    fn a_type_that_a_const_or_the_code_of_a_macro_declares_is_known() {
+        types_of(&[
+            (
+                "const probe: () = { #[derive(Clone)] struct In; In.clone().seen(); };",
+                Some("In"),
+            ),
+            (
+                "macro_rules! declare { () => { #[derive(Clone)] struct Made; }; } \
+                 fn probe() { declare!(); Made.clone().seen(); }",
+                Some("Made"),
+            ),
+        ]);
+    }
+
+    /// A call whose code is nested too deeply stays, and the code is a text of its own.
+    #[test]
+    fn what_the_body_around_a_call_declares_is_known_in_the_code_of_the_call() {
+        let (open, close) = ("(".repeat(70), ")".repeat(70));
+        let source = format!(
+            "macro_rules! again {{ ($e:expr) => {{ {open}$e.clone(){close} }}; }} \
+             fn probe() {{ #[derive(Clone)] struct Out; let x = Out; let y = again!(x); }}"
+        );
+        let parsed = parse_program(&source).expect("it parses");
+        let configured = Configured::of(&parsed, None);
+        let symbols = Symbols::of(&configured);
+        let callees = Callees::new(&configured.expanded, &symbols);
+        let (code, _) = symbols.code_of(&configured.expanded);
+        let placed = code
+            .iter()
+            .find(|placed| placed.func.name.written() == "probe");
+        let placed = placed.expect("a probe");
+        let body = symbols.expanded_body(placed).expect("the probe parses");
+        let asking = Asking::new(&callees, Known::All);
+        let types = infer_expanded(&body, placed, &symbols, Returns::Callees(asking));
+        let scopes = Scopes::new(&symbols, &placed.module, body.text());
+        let (members, open) = (Members::of_body(&body.body.block, scopes), Open::new());
+        let texts = types.calls.iter().filter_map(|(bang, around)| {
+            let text = symbols.text_of_call(&body, *bang, usize::MAX, &placed.module)?;
+            Some((around, text))
+        });
+        let texts: Vec<_> = texts.collect();
+        let [(around, text)] = texts.as_slice() else {
+            panic!("one call stays with its code, not {}", texts.len());
+        };
+        let derives = |asking: Asking<'_>| {
+            let scopes = Scopes::within(&symbols, &placed.module, text.text(), &around.scopes);
+            let (in_rules, values) = (Passed::new(), BTreeMap::new());
+            let returns = Returns::Callees(asking);
+            let (types, _) = infer_call(text, around, &in_rules, scopes, returns, &values);
+            let mut named = Named {
+                name: "clone",
+                at: Vec::new(),
+            };
+            named.visit_block(&text.body.block);
+            let at = *named.at.first().expect("a call of `clone`");
+            let targets = types.targets.expect("targets are kept");
+            matches!(targets.at(at), Some(Leads::DerivedClone(_)))
+        };
+        assert!(derives(asking.within(&members, &open)));
+        assert!(!derives(asking));
+    }
+
+    #[test]
+    fn the_annotation_of_a_let_tells_what_self_is() {
+        let items = "trait Build { fn build() -> Self; } \
+                     struct Made; impl Build for Made { fn build() -> Self { Made } } \
+                     struct Other; impl Build for Other { fn build() -> Self { Other } }";
+        let count = |source: &str| {
+            leads(source, "build", |target| match target {
+                Leads::Functions { all, why, .. } => (all.len(), *why),
+                other => panic!("{other:?}"),
+            })
+        };
+        let annotated = format!("{items} fn probe() {{ let x: Made = Build::build(); }}");
+        assert_eq!(count(&annotated), (1, Why::One));
+        let plain = format!("{items} fn probe() {{ let x = Build::build(); }}");
+        assert_eq!(count(&plain), (2, Why::SelfUnknown));
+    }
+
+    #[test]
+    fn a_let_in_the_arguments_of_a_call_has_an_annotation_of_its_own() {
+        let source = "trait Build { fn build(from: u8) -> Self; } \
+                      struct Made; impl Build for Made { fn build(from: u8) -> Self { Made } } \
+                      struct Other; impl Build for Other { fn build(from: u8) -> Self { Other } } \
+                      fn one() -> u8 { 1 } \
+                      fn probe() { let x: Made = Build::build({ let y: u8 = one(); y }); }";
+        let (count, why) = leads(source, "build", |target| match target {
+            Leads::Functions { all, why, .. } => (all.len(), *why),
+            other => panic!("{other:?}"),
+        });
+        assert_eq!((count, why), (1, Why::One));
+    }
+
+    #[test]
+    fn the_method_of_the_standard_library_is_asked_for_in_one_way() {
+        let is_ok = |source: &str| leads(source, "ok", |target| target.is_std("Result", "ok"));
+        assert!(is_ok("fn probe(x: Result<u8, u8>) { x.ok(); }"));
+        assert!(is_ok("fn probe(x: Result<u8, u8>) { Result::ok(x); }"));
+        assert!(is_ok(
+            "type Saved = Result<u32, String>; fn save() -> Saved { Ok(1) } \
+             fn probe() { Saved::ok(save()); }"
+        ));
+        assert!(!is_ok(
+            "struct Result; impl Result { fn ok(self) -> u32 { 1 } } \
+             fn probe() { Result::ok(Result); }"
+        ));
+    }
+
+    #[test]
+    fn a_passed_path_and_an_own_method_lead_where_rustc_resolves_them_to() {
+        let label = "#[derive(Clone)] struct Label; \
+                     fn probe(label: Option<&Label>) { label.map(Clone::clone); }";
+        assert!(leads(label, "clone", |target| matches!(
+            target,
+            Leads::DerivedClone(_)
+        )));
+        let string = "struct W; impl Clone for W { fn clone(&self) -> W { W } } \
+                      fn probe(x: Option<&String>) { x.map(Clone::clone); }";
+        assert!(leads(string, "clone", |target| matches!(
+            target,
+            Leads::Outside { .. }
+        )));
+        let slot = "struct Token; trait Drain { fn take(&mut self) -> u32; } \
+                    impl Drain for Option<Token> { fn take(&mut self) -> u32 { 0 } } \
+                    fn probe(slot: &mut Option<Token>) { slot.take(); }";
+        assert!(leads(slot, "take", |target| target.is_std("Option", "take")));
+    }
+
+    #[test]
+    fn a_position_that_was_not_read_is_told_apart_from_an_unknown_target() {
+        let source = "fn probe() { lost(); }";
+        probe(source, "lost", |types, at| {
+            let targets = types.targets.as_ref().expect("targets are kept");
+            assert!(matches!(targets.at(at), Some(Leads::Unknown)));
+            assert!(targets.at(at + 1).is_none());
+        });
+        let parsed = parse_program(source).expect("it parses");
+        let configured = Configured::of(&parsed, None);
+        let symbols = Symbols::of(&configured);
+        let (code, _) = symbols.code_of(&configured.expanded);
+        for placed in &code {
+            assert!(infer_types(placed, &symbols, &symbols).targets.is_none());
+        }
+        // Nothing is read of a body that cannot be parsed, and the targets were asked for.
+        let callees = Callees::new(&configured.expanded, &symbols);
+        let mut unparsed = code.first().expect("a probe").clone();
+        unparsed.func.to_mut().body = "{ let = ; }".to_string();
+        let returns = Returns::Callees(Asking::new(&callees, Known::All));
+        let types = infer_types(&unparsed, &symbols, returns);
+        assert!(types.targets.is_some_and(|targets| targets.at(0).is_none()));
+    }
+
+    /// Infers every function of the program by asking `callees`, on the default stack of a thread.
+    fn infer_on_a_small_stack(source: String) {
+        let infer = move || {
+            let parsed = parse_program(&source).expect("it parses");
+            let configured = Configured::of(&parsed, None);
+            let symbols = Symbols::of(&configured);
+            let callees = Callees::new(&configured.expanded, &symbols);
+            let (code, _) = symbols.code_of(&configured.expanded);
+            for placed in &code {
+                if let Some(body) = symbols.expanded_body(placed) {
+                    let returns = Returns::Callees(Asking::new(&callees, Known::All));
+                    infer_expanded(&body, placed, &symbols, returns);
+                }
+            }
+        };
+        let thread = std::thread::Builder::new().stack_size(2 << 20);
+        let done = thread.spawn(infer).expect("a thread").join();
+        done.expect("it is inferred");
+    }
+
+    /// The programs of the tests of `flow` with code of a macro that is nested to the maximum.
+    #[test]
+    fn code_that_is_nested_to_the_maximum_does_not_overflow_the_stack() {
+        for step in [
+            "if k { X } else { 0u64 }",
+            "match n { 0 => X, _ => 0u64 }",
+            "{ let m = X; m }",
+            "Some(X).map_or(0, |m| m)",
+            "(|| X)()",
+            "1u64.max(X)",
+            "id(X)",
+        ] {
+            for levels in (10..=120).step_by(10) {
+                let step = step.replace('X', "deep!($($t)*)");
+                infer_on_a_small_stack(format!(
+                    "macro_rules! deep {{ () => {{ {{ let _ = std::time::Instant::now(); 1u64 }} }}; (a $($t:tt)*) => {{ {step} }}; }}\n\
+                     fn f(k: bool, n: u8) -> u64 with {{}} {{ deep!({}) }}\n\
+                     fn id(n: u64) -> u64 {{ n }}\n",
+                    "a ".repeat(levels)
+                ));
+            }
+        }
+    }
+
+    /// The programs of the test of `no_alloc` with a chain of texts.
+    #[test]
+    fn a_chain_of_macros_does_not_overflow_the_stack() {
+        let chain = format!("deep!($($t)*){}", ".max(1)".repeat(10));
+        for (step, levels) in [("Some(deep!($($t)*)).unwrap_or(0)", 60), (&chain, 35)] {
+            infer_on_a_small_stack(format!(
+                "macro_rules! deep {{\n\
+                     () => {{ vec![1].len() }};\n\
+                     (a $($t:tt)*) => {{ {step} }};\n\
+                 }}\n\
+                 #[no_alloc]\n\
+                 fn f() -> usize {{ deep!({}) }}\n",
+                "a ".repeat(levels)
+            ));
+        }
+    }
 }

@@ -5,10 +5,10 @@ use std::fmt;
 use syn::parse::{ParseStream, Parser};
 
 use crate::domain::std_effects::is_prelude;
-use crate::domain::types::{COLLECTED, ITERATOR};
+use crate::domain::types::{COLLECTED, ITERATOR, RANGE};
 use crate::domain::word::{Word, path_key};
 
-use super::{ARRAY, Home, LOCAL, SLICE, TUPLE, TraitRef, Ty, TypeKey, TypeRef};
+use super::{ARRAY, Home, LOCAL, Reference, SLICE, TUPLE, TraitRef, Ty, TypeKey, TypeRef};
 
 impl TypeKey {
     pub fn home(&self) -> Home {
@@ -34,6 +34,30 @@ impl TypeRef {
 
 const UNKNOWN: &str = "_";
 
+impl PartialEq for Ty {
+    fn eq(&self, other: &Self) -> bool {
+        // Every field is named here, so that one that is added is thought of.
+        let Self {
+            name,
+            args,
+            by_ref,
+            reference: _,
+            also,
+            is_constructed,
+            home,
+            of_std: _,
+        } = self;
+        *name == other.name
+            && *by_ref == other.by_ref
+            && *is_constructed == other.is_constructed
+            && *home == other.home
+            && *also == other.also
+            && *args == other.args
+    }
+}
+
+impl Eq for Ty {}
+
 impl Ty {
     /// A type of this name, declared at `home`.
     pub fn placed(name: &str, args: Vec<Ty>, home: Home) -> Self {
@@ -41,9 +65,11 @@ impl Ty {
             name: Word::from_source(name),
             args,
             by_ref: false,
+            reference: Reference::Unknown,
             also: Vec::new(),
             is_constructed: false,
             home,
+            of_std: None,
         }
     }
 
@@ -70,6 +96,20 @@ impl Ty {
         match self.home {
             Home::Own { .. } | Home::Body { .. } => None,
             _ => Some(self.name.key()),
+        }
+    }
+
+    /// Whether it is known to be a type of the standard library. One of another crate may have the
+    /// same name.
+    pub fn is_of_std(&self) -> bool {
+        match self.home {
+            Home::Own { .. } | Home::Body { .. } => false,
+            Home::Outside => self.of_std != Some(false),
+            Home::Unknown | Home::Written(_) | Home::Bound(_) => {
+                let is_built_in =
+                    matches!(self.name.key(), SLICE | ARRAY | ITERATOR | RANGE | "str");
+                is_built_in || self.of_std == Some(true)
+            }
         }
     }
 
@@ -230,13 +270,37 @@ impl Ty {
     }
 
     pub fn referenced(mut self) -> Self {
+        if !self.by_ref || self.reference == Reference::Field {
+            self.reference = Reference::Unknown;
+        }
         self.by_ref = true;
         self
     }
 
+    /// A reference to it, as it is written. One to a reference is as that reference.
+    fn referenced_by(self, reference: Reference) -> Self {
+        let held = self.by_ref.then_some(self.reference);
+        let mut ty = self.referenced();
+        ty.reference = held.unwrap_or(reference);
+        ty
+    }
+
     pub fn owned(mut self) -> Self {
         self.by_ref = false;
+        self.reference = Reference::Unknown;
         self
+    }
+
+    /// Makes it a reference if `other` is one.
+    pub(super) fn by_ref_of(&mut self, other: &Self) {
+        if other.by_ref && !self.by_ref {
+            self.by_ref = true;
+            self.reference = match other.reference {
+                // What is in a field is no field itself.
+                Reference::Field => Reference::Unknown,
+                known => known,
+            };
+        }
     }
 
     /// Whether the type is, or has as a type argument, an `#[effect] struct` constructed here.
@@ -262,7 +326,7 @@ impl Ty {
             return None;
         }
         let mut inner = self.args.first()?.clone();
-        inner.by_ref |= self.by_ref;
+        inner.by_ref_of(self);
         Some(inner)
     }
 
@@ -270,14 +334,13 @@ impl Ty {
     /// unknown becomes the unknown type if `forget`, and stays as it is otherwise.
     pub fn with_args(mut self, params: &[Word], args: &[Ty], forget: bool) -> Self {
         if let Some(idx) = params.iter().position(|param| *param == self.name) {
-            let by_ref = self.by_ref;
-            match args.get(idx).filter(|arg| arg.is_known()) {
-                Some(arg) => self = arg.clone(),
-                None if forget => self = Self::unknown(),
-                None => {}
-            }
-            self.by_ref |= by_ref;
-            return self;
+            let mut given = match args.get(idx).filter(|arg| arg.is_known()) {
+                Some(arg) => arg.clone(),
+                None if forget => Self::unknown(),
+                None => return self,
+            };
+            given.by_ref_of(&self);
+            return given;
         }
         let inner = self.args.into_iter();
         self.args = inner
@@ -356,7 +419,13 @@ impl Ty {
                 let home = Home::Written(names_of(&path.path));
                 Self::placed(Word::of(&last.ident).written(), args, home)
             }
-            syn::Type::Reference(inner) => Self::read(&inner.elem, full).referenced(),
+            syn::Type::Reference(inner) => {
+                let reference = match inner.mutability {
+                    Some(_) => Reference::Mut,
+                    None => Reference::Shared,
+                };
+                Self::read(&inner.elem, full).referenced_by(reference)
+            }
             syn::Type::Paren(inner) => Self::read(&inner.elem, full),
             syn::Type::Group(inner) => Self::read(&inner.elem, full),
             syn::Type::Tuple(tuple) => Self::built_in(

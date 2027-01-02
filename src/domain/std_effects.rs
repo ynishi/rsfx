@@ -1,11 +1,17 @@
 //! The effects of the standard library: which of its items interact with the outside of the
 //! program, and with which effect. An item that is not listed here is assumed to be pure.
 
+mod own;
+
 use crate::domain::ast::{Effect, ImplicitEffect};
 use crate::domain::scopes::Namespace;
 use crate::domain::symbols::{Ty, is_std};
 use crate::domain::types::is_primitive;
 use crate::domain::word::Word;
+
+#[cfg(test)]
+pub(crate) use own::all_own;
+pub use own::{OwnMethod, Takes, is_own_function, own_method};
 
 /// The effect of a path to a function (or an associated function) of the standard library, with
 /// its `use`s resolved: `std::fs::write`, `std::time::Instant::now`.
@@ -654,4 +660,150 @@ pub fn is_prelude(name: &str) -> bool {
             | "Drop"
             | "Self"
     )
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// The method names that the code of the return types spells out, from `start` to `end`.
+    fn listed(start: &str, end: &str) -> Vec<&'static str> {
+        let source: &'static str = include_str!("types/std_methods.rs");
+        let section = source.split_once(start).and_then(|(_, rest)| {
+            let (section, _) = rest.split_once(end)?;
+            Some(section)
+        });
+        let section = section.unwrap_or_else(|| panic!("no code from `{start}` to `{end}`"));
+        let quoted = section.split('"').skip(1).step_by(2);
+        quoted
+            .filter(|name| name.starts_with(|first: char| first.is_ascii_lowercase()))
+            .collect()
+    }
+
+    /// Those that are no method of a type of its own: names of types, a prefix, and the methods of
+    /// traits and of other crates.
+    const OTHER: [&str; 13] = [
+        "bool",
+        "char",
+        "u8",
+        "usize",
+        "str",
+        "is",
+        "clone",
+        "into_iter",
+        "extend",
+        "to_string",
+        "to_owned",
+        "context",
+        "with_context",
+    ];
+
+    /// The methods of a wrapper, of a text and of a container that have a return type.
+    fn with_return_type() -> [Vec<&'static str>; 3] {
+        let mut all = [
+            listed("fn on_wrapper(", "fn on_iterator("),
+            listed("fn on_text(", "fn on_container("),
+            listed("fn on_container(", "/// The return types of methods"),
+        ];
+        all[2].extend(listed("pub fn is_inserting(", "pub fn inserted_type_args("));
+        all.map(|names| {
+            let names = names.into_iter().filter(|name| !OTHER.contains(name));
+            names.collect()
+        })
+    }
+
+    /// All of them.
+    pub(crate) fn names_with_return_type() -> Vec<&'static str> {
+        with_return_type().concat()
+    }
+
+    fn is_own(of: &str, name: &str) -> bool {
+        let of = Ty::std(of, Vec::new());
+        own_method(&of, name).is_some() || own_method(&of.referenced(), name).is_some()
+    }
+
+    /// A method that is added to the return types alone would be taken for one that a trait of the
+    /// program may provide. The return types have one list for several types, so the names of it that
+    /// a type does not have are stated.
+    #[test]
+    fn each_method_with_a_return_type_is_one_of_its_type() {
+        let [of_wrapper, of_text, of_container] = with_return_type();
+        let not_of_option = [
+            "unwrap_err",
+            "expect_err",
+            "is_ok_and",
+            "is_err_and",
+            "map_err",
+            "ok",
+            "err",
+            "is_ok",
+            "is_err",
+        ];
+        let not_of_result = [
+            "filter",
+            "is_some_and",
+            "is_none_or",
+            "ok_or",
+            "ok_or_else",
+            "xor",
+            "take",
+            "replace",
+            "zip",
+            "is_some",
+            "is_none",
+            "insert",
+            "get_or_insert",
+            "get_or_insert_with",
+        ];
+        let types = [
+            ("Option", &of_wrapper, &not_of_option[..]),
+            ("Result", &of_wrapper, &not_of_result[..]),
+            ("str", &of_text, &["as_str", "into_bytes"][..]),
+            ("String", &of_text, &[][..]),
+        ];
+        for (of, names, not_of_it) in types {
+            assert!(!names.is_empty(), "{of}");
+            for name in names {
+                let expected = !not_of_it.contains(name);
+                assert_eq!(is_own(of, name), expected, "`{name}` of `{of}`");
+            }
+        }
+        // Which of the containers have each of them, the comparison with `rustc` tells.
+        let containers = all_own().into_iter().map(|(of, _)| of);
+        let containers = containers.filter(|of| !types.iter().any(|(one, ..)| one == of));
+        let containers: Vec<&str> = containers.collect();
+        assert!(!of_container.is_empty());
+        for name in of_container {
+            let has = containers.iter().any(|of| is_own(of, name));
+            assert!(has, "`{name}` of a container");
+        }
+    }
+
+    #[test]
+    fn a_method_of_an_impl_for_another_argument_is_not_there() {
+        let option = |arg: Ty| Ty::std("Option", vec![arg]);
+        let number = || Ty::std("u8", Vec::new());
+        assert_eq!(own_method(&option(number()), "cloned"), None);
+        let of_reference = own_method(&option(number().referenced()), "cloned");
+        assert_eq!(
+            of_reference,
+            Some(OwnMethod {
+                takes: Takes::Value,
+                derefs: 0
+            })
+        );
+        let of_slice = own_method(&Ty::std("Vec", vec![number()]), "is_ascii");
+        assert_eq!(
+            of_slice,
+            Some(OwnMethod {
+                takes: Takes::Ref,
+                derefs: 1
+            })
+        );
+        let texts = Ty::std("Vec", vec![Ty::std("String", Vec::new())]);
+        assert_eq!(own_method(&texts, "is_ascii"), None);
+        // A path does not dereference.
+        assert!(!is_own_function(&texts, "first"));
+        assert!(is_own_function(&texts, "with_capacity"));
+    }
 }

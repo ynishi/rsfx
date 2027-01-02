@@ -52,6 +52,7 @@ impl Inferrer<'_> {
                 Stmt::Local(local) => {
                     let mut ty = None;
                     if let Some(init) = &local.init {
+                        self.expect_annotated(local);
                         ty = self.expr(&init.expr);
                         if let Some((_, otherwise)) = &init.diverge {
                             self.expr(otherwise);
