@@ -17,7 +17,7 @@ use crate::domain::callees::{self, Callees, PathUse, Returned, Site, Target, Uns
 use crate::domain::linear_parts::clone_copies_reference;
 use crate::domain::members::Members;
 use crate::domain::scopes::{Construction, LocalItem, Namespace, Resolved, Scopes};
-use crate::domain::symbols::{Ty, names_of_expr};
+use crate::domain::symbols::{Reference, Ty, names_of_expr, names_with_type};
 use crate::domain::word::Word;
 
 use super::merge::known;
@@ -282,7 +282,8 @@ impl<'a> Inferrer<'a> {
         }
         let names = names_of_expr(path);
         let expected = at.and_then(|at| self.expected.remove(&at));
-        let target = self.ask_path(asking.callees, path, &names, &given, expected.as_ref());
+        let expected = expected.as_ref();
+        let target = self.ask_path(asking.callees, path, &names, &given, expected, true);
         self.keep(at, Rc::clone(&target));
         match Self::returned(asking, &target, &given) {
             Returned::Type(made) if matches!(*target, Target::Makes(..)) => {
@@ -310,7 +311,7 @@ impl<'a> Inferrer<'a> {
         given: &[Option<Ty>],
         asking: Asking<'_>,
     ) -> Option<Ty> {
-        let target = self.ask_path(asking.callees, path, names, given, None);
+        let target = self.ask_path(asking.callees, path, names, given, None, false);
         self.keep(name_at(&path.path), Rc::clone(&target));
         match Self::returned(asking, &target, given) {
             Returned::Type(ty) => Some(ty),
@@ -328,7 +329,8 @@ impl<'a> Inferrer<'a> {
         let Returns::Callees(asking) = self.returns else {
             return;
         };
-        let target = self.ask_path(asking.callees, path, &names_of_expr(path), &[], None);
+        let names = names_of_expr(path);
+        let target = self.ask_path(asking.callees, path, &names, &[], None, false);
         self.keep(name_at(&path.path), target);
     }
 
@@ -423,17 +425,28 @@ impl<'a> Inferrer<'a> {
         names: &[Word],
         given: &[Option<Ty>],
         expected: Option<&Ty>,
+        is_called: bool,
     ) -> Rc<Target> {
         let qualified = path.qself.as_ref().filter(|qself| qself.position > 0);
         let qualified = qualified.map(|qself| Ty::of(&qself.ty));
+        // `<[u8]>::to_vec`, `<&Hand>::make`: the path goes through the type, which is named as
+        // [`names`](crate::domain::names) names it.
+        let through = path.qself.as_ref().filter(|qself| qself.position == 0);
+        let with_type = through.map(|_| names_with_type(path));
+        let is_of_reference = through.is_some_and(|qself| {
+            let of = Ty::of(&qself.ty);
+            of.by_ref && of.reference == Reference::Shared
+        });
         let args = given.iter();
         let args = args.map(|ty| ty.as_ref().filter(|ty| ty.is_known()));
         let args: Vec<Option<&Ty>> = args.collect();
         let used = PathUse {
-            names,
+            names: with_type.as_deref().unwrap_or(names),
             qualified: qualified.as_ref(),
             args: &args,
             expected,
+            is_called,
+            is_of_reference,
         };
         callees::of_path(callees, &self.site(), &used)
     }
@@ -449,6 +462,10 @@ impl<'a> Inferrer<'a> {
             open: &self.open,
             std_traits_by_path: match self.returns {
                 Returns::Callees(asking) => asking.std_traits_by_path,
+                Returns::Before(_) => false,
+            },
+            only_certain: match self.returns {
+                Returns::Callees(asking) => asking.only_certain,
                 Returns::Before(_) => false,
             },
         }

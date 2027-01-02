@@ -112,4 +112,8 @@ error[E0404] main.rsfx:2: function `a` is marked `#[no_alloc]` and cannot call `
 
 Cloning a value whose type derives `Clone` counts as an allocation if cloning one of its fields allocates, also for a type declared in a function body.
 
+If the type of the value is known, it does not matter how its clone is written: `x.clone()`, `Clone::clone(&x)` and `items.map(Clone::clone)` are the same. There are three exceptions. `Clone::clone(&boxed)` of a `Box` does not count where nothing tells that the result is a `Box`, since it may clone what the `Box` holds. `x.clone()` on a `&&T` counts as a clone of the `T`, although it copies the reference. And for a type of another crate that has the name of one of the standard library, such as another `Vec`, only `x.clone()` counts as an allocation.
+
+A method that a type of a module has from a trait of the program, or through `Deref`, is followed if it is certain which function is called. It is not, for example, where a `use` brings a trait of another crate into scope, where the type derives a trait of another crate, where an `impl` for it calls a macro of another crate among its functions, or where what a `Deref` leads to is a `dyn Trait`. In such a method, a call on `Self` or on a type parameter, such as `self.area()` in a default method, is not followed: which type it is for is not looked at. Nor does `rsfx` find a method that an `impl<T> Trait for T` of the program gives to a type of the standard library, or a default method of a supertrait of a bound.
+
 `rsfx` does not analyze the handler behind an effect, a closure passed as an argument, or an operator, and for other crates it recognizes only the common names of allocating functions.

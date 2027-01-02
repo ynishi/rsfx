@@ -36,6 +36,7 @@ pub use macro_calls::is_console_macro;
 pub use paths::{function_name, is_std, is_within, module_at, parent, seen_in, submodule};
 pub use resolve::is_from_std;
 pub use ty::{names_of, names_of_expr, same_shape};
+pub(crate) use ty::{names_with_qself, names_with_type};
 pub use values::any_of;
 
 /// The module a type was declared in, as far as it is known. Two types may have the same name.
@@ -192,8 +193,9 @@ pub enum Reference {
 
 /// A type, with as much detail as the checks need: its last path segment and its type arguments.
 ///
-/// Two types are equal whatever their [`reference`](Self::reference) and [`of_std`](Self::of_std)
-/// are: these tell more of the same type, where it is known.
+/// Two types are equal whatever their [`reference`](Self::reference), [`of_std`](Self::of_std) and
+/// [`hides_reference`](Self::hides_reference) are: these tell more of the same type, where it is
+/// known.
 #[derive(Debug, Clone)]
 pub struct Ty {
     pub name: Word,
@@ -203,6 +205,8 @@ pub struct Ty {
     pub reference: Reference,
     /// The other trait bounds, when trait bounds are all that is known (`impl Read + Write`).
     pub also: Vec<TraitRef>,
+    /// Whether a reference around the type may be left out: `&&T` is told as `&T`.
+    pub hides_reference: bool,
     /// An `#[effect] struct` constructed in the code at hand: its ports were checked at the
     /// construction.
     pub is_constructed: bool,
@@ -254,6 +258,23 @@ pub enum Shadowing<'a> {
 /// operations of the effects, and the functions of `extern` blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FnId(usize);
+
+/// The functions of the list that have code, each at its [`FnId`] ([`Symbols::code_of_fns`]).
+pub struct CodeOfFns<'a>(Vec<Placed<'a>>);
+
+impl<'a> CodeOfFns<'a> {
+    /// `None`: an operation of an effect, or a function of an `extern` block.
+    pub fn get(&self, id: FnId) -> Option<&Placed<'a>> {
+        self.0.get(id.0)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (FnId, &Placed<'a>)> {
+        self.0
+            .iter()
+            .enumerate()
+            .map(|(at, placed)| (FnId(at), placed))
+    }
+}
 
 /// What a function of the list is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -679,11 +700,51 @@ mod tests {
     use crate::domain::word::Word;
     use quote::ToTokens;
 
-    use super::{Configured, Imports, Last, Reach, Symbols, foreign_item};
+    use super::{Configured, Imports, Last, Reach, Source, Symbols, foreign_item};
     use crate::domain::parser::parse_program;
 
     fn symbols_of(program: &str) -> Symbols {
         Symbols::of(&Configured::of(&parse_program(program).unwrap(), None))
+    }
+
+    #[test]
+    fn the_code_of_each_function_of_the_list_is_at_its_id() {
+        let source = r#"
+#[effect]
+trait Store {
+    fn put(&mut self, n: u64);
+    fn twice(&self) -> u64 { 2 }
+}
+unsafe extern "C" {
+    fn abs(x: i32) -> i32;
+}
+const ONE: u64 = 1;
+struct W;
+impl W {
+    fn make(&self) -> u64 requires true { ONE }
+}
+macro_rules! more { () => { fn made() {} }; }
+more!();
+mod low {
+    pub fn f() {}
+    pub trait T { fn t(&self) {} }
+}
+fn main() {}
+"#;
+        let program = parse_program(source).unwrap();
+        let configured = Configured::of(&program, None);
+        let symbols = Symbols::of(&configured);
+        let code = symbols.code_of_fns(&configured.expanded);
+        for (id, sig) in symbols.sigs() {
+            let placed = code.get(id);
+            let found = placed.map(|placed| (&placed.func.name, &placed.module));
+            match sig.source {
+                Source::Code => assert_eq!(found, Some((&sig.name, &sig.module))),
+                Source::Operation | Source::Foreign => assert_eq!(found, None),
+            }
+        }
+        let coded = symbols.sigs().filter(|(_, sig)| sig.source == Source::Code);
+        assert_eq!(code.iter().count(), coded.count());
     }
 
     #[test]

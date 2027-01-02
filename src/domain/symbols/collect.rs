@@ -36,12 +36,12 @@ impl Symbols {
         symbols.collect_supers(program, "");
         symbols.close_supers();
         symbols.collect_port_fields(program, "");
-        let (all_code, _) = symbols.code_of(program);
+        let all_code = symbols.code_of_fns(program);
         let mut fns = Vec::new();
         let (mut takes_mut_self, mut built_in_owners) = (BTreeSet::new(), BTreeMap::new());
         let mut provided_returns = BTreeMap::new();
         let mut from_macros = BTreeSet::new();
-        for placed in all_code.into_iter().filter(|placed| !placed.nameless) {
+        for placed in all_code.0 {
             let id = FnId(fns.len());
             if placed.expanded_from.is_some() {
                 from_macros.insert(id);

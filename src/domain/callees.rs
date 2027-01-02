@@ -16,7 +16,9 @@
 //!
 //! A function that is found only by the later lookups is one that `rustc` certainly calls; where
 //! that cannot be told, the answer is what the declarations of the receiver have, and if they have
-//! nothing, [`Target::Unknown`]. [`traits`] decides what a trait provides.
+//! nothing, [`Target::Unknown`] or [`Target::MayHave`]. [`traits`] decides what a trait provides.
+//! [`Target::is_certain`] tells an answer that is certain from one that is not, and with
+//! [`Site::only_certain`] an answer that is only likely is told as one that is not certain.
 //!
 //! A type of the standard library has methods of its own, and a trait of the program may give it one
 //! of the same name. `rustc` looks for the two at each [`step`] of the receiver, and takes the first
@@ -39,15 +41,16 @@ use crate::domain::generated_items::unexpanded_in;
 use crate::domain::members::{MAX_DEREFS, Member, Members, Method};
 use crate::domain::scopes::{Construction, LocalItem, Namespace, Resolved, Scopes};
 use crate::domain::std_effects::{
-    OwnMethod, Takes, is_always_of_pointer, is_for_some_args, is_method_of_pointer,
-    is_own_function, is_passed_on, is_std_type, own_method, std_effect, std_namespace,
-    std_trait_self,
+    OwnMethod, Takes, is_always_of_pointer, is_for_some_args, is_method_of_pointer, is_of_pointers,
+    is_own_function, is_passed_on, is_std_type, known_std_trait_methods, own_method, std_effect,
+    std_namespace, std_trait_methods, std_trait_self,
 };
 use crate::domain::symbols::{
-    ARRAY, FnId, FnSig, Found, Home, Imported, Meant, Open, Receiver, Reference, SLICE, Symbols,
-    Ty, TypeRef, is_std, same_shape,
+    ARRAY, FnId, FnSig, Found, Home, Imported, Meant, Open, Receiver, Reference, SLICE, Source,
+    Symbols, Ty, TypeRef, is_std, same_shape,
 };
-use crate::domain::type_facts::{Declared, TypeFacts, written};
+use crate::domain::trait_impls::derived_methods;
+use crate::domain::type_facts::{Declared, SelfIn, TypeFacts, written};
 use crate::domain::types::is_primitive;
 use crate::domain::word::{Word, joined};
 
@@ -65,11 +68,16 @@ pub(crate) enum Target {
         /// Those of them, or beside them, that a return type is taken from with
         /// [`Known::AsBefore`].
         before: Vec<FnId>,
+        /// Whether what the receiver dereferences to has them, and not the receiver itself.
+        is_behind: bool,
     },
     /// An operation of an effect, which may be a type parameter of the function.
     Operation {
         effect: Effect,
         op: FnId,
+        /// The body that the effect itself gives the operation, or an `#[effect] struct` its
+        /// method: none for an operation of a supertrait.
+        default: Option<FnId>,
     },
     /// A function that the body declares: its code is checked where it is written. One of an
     /// `extern` block has none.
@@ -93,11 +101,15 @@ pub(crate) enum Target {
     Static {
         is_state: bool,
     },
-    /// It is not certain whether the type of the body that the method is called on has the method.
-    /// If it has not, the call leads to `otherwise`, by what the type dereferences to. That is given
-    /// only as far as the declarations of the body tell it: a type of a module is not looked behind,
-    /// and the answer is then [`Unsure::HasMethod`].
+    /// It is not certain whether the type has the method.
     MayHave {
+        /// The type, which may be what the receiver dereferences to.
+        on: Box<Ty>,
+        /// The functions of the modules that the type may have by the name (empty: none is known).
+        has: Vec<FnId>,
+        /// What the call leads to if the type has not. It is given only as far as the declarations
+        /// of a body tell what the type dereferences to: a type of a module is not looked behind,
+        /// and the answer is then [`Unsure::HasMethod`].
         otherwise: Box<Target>,
     },
     Unknown(Unsure),
@@ -117,9 +129,67 @@ pub(crate) enum Unsure {
     HasMethod,
     /// It is not known what the path refers to.
     Path,
+    /// The receiver has a type by a `type` of the body, and an `impl` of the body has the name.
+    InBody,
 }
 
 impl Target {
+    /// Whether the call certainly leads there, or to each of these for some values of a bound.
+    pub(crate) fn is_certain(&self) -> bool {
+        match self {
+            Self::Functions { why, is_behind, .. } => {
+                *why == Why::One || (*why == Why::AnyOf && !is_behind)
+            }
+            Self::Operation { .. }
+            | Self::OfBody { .. }
+            | Self::Makes(..)
+            | Self::Static { .. }
+            | Self::DerivedClone(_) => true,
+            // A name of another function of a type that has no such function tells nothing.
+            Self::Outside { path, on } => {
+                let [.., of, name] = path.as_slice() else {
+                    return false;
+                };
+                let on = on.as_deref();
+                // What a type or a trait of another crate has is not known, whatever its name.
+                if on.is_some_and(|on| on.of_std == Some(false) && !is_of_program(on)) {
+                    return false;
+                }
+                if *name == "clone" {
+                    let is_own = |on: &Ty| on.name == *of && is_of_std(on);
+                    return *of == "Clone" || on.is_none_or(is_own);
+                }
+                is_of_std_trait(of, name)
+                    || on.is_some_and(|on| {
+                        is_of_program(on)
+                            || own_method(on, name.key()).is_some()
+                            || is_own_function(on, name.key())
+                    })
+            }
+            Self::MayHave { .. } | Self::Unknown(_) => false,
+        }
+    }
+
+    /// The same, found by what the receiver dereferences to.
+    fn behind_deref(self) -> Self {
+        match self {
+            Self::Functions {
+                all,
+                why,
+                on,
+                before,
+                ..
+            } => Self::Functions {
+                all,
+                why,
+                on,
+                before,
+                is_behind: true,
+            },
+            other => other,
+        }
+    }
+
     /// Whether it is the method `name` of the type `of` of the standard library, however the call
     /// is written. A type of another crate with this name is another one.
     pub(crate) fn is_std(&self, of: &str, name: &str) -> bool {
@@ -134,16 +204,37 @@ impl Target {
     fn or_of_alias(self) -> Self {
         match self {
             Self::Functions {
-                all, on, before, ..
+                all,
+                on,
+                before,
+                is_behind,
+                ..
             } => Self::Functions {
                 all,
                 why: Why::OrAlias,
                 on,
                 before,
+                is_behind,
             },
             other => other,
         }
     }
+}
+
+/// Whether `of::name` is a method of a trait of the standard library.
+fn is_of_std_trait(of: &Word, name: &Word) -> bool {
+    let methods = std_trait_methods(of.key()).or_else(|| known_std_trait_methods(of.key()));
+    methods.is_some_and(|all| all.contains(&name.key()))
+}
+
+/// Whether it is a type that a module or a body of the program declares.
+fn is_of_program(ty: &Ty) -> bool {
+    ty.is_local() || matches!(ty.home, Home::Own { .. } | Home::Body { .. })
+}
+
+/// Whether it is known to be a type of the standard library or of the language.
+pub(crate) fn is_of_std(ty: &Ty) -> bool {
+    ty.is_of_std() || ty.is_tuple() || is_primitive(ty.std_key())
 }
 
 /// What is known of the type that a call returns ([`return_type`]).
@@ -166,6 +257,11 @@ impl Targets {
     /// leads to is not known.
     pub(crate) fn at(&self, position: usize) -> Option<&Target> {
         self.0.get(&position).map(Rc::as_ref)
+    }
+
+    /// [`Self::at`], to keep.
+    pub(crate) fn shared_at(&self, position: usize) -> Option<Rc<Target>> {
+        self.0.get(&position).cloned()
     }
 
     /// Keeps the answer of the last time that the position was read.
@@ -261,6 +357,8 @@ pub(crate) enum Why {
     One,
     /// A trait bound or a `#[cfg(..)]`: each of them may be called.
     AnyOf,
+    /// Traits, or the `impl`s of a slice, give several, and it is not certain which one is called.
+    NotSure,
     /// The type of the receiver is not known, or only its outer part, and only the name fits.
     ByName(Unsure),
     /// It is not known what `Self` of this path through a trait is.
@@ -285,6 +383,10 @@ pub(crate) struct PathUse<'a> {
     pub(crate) args: &'a [Option<&'a Ty>],
     /// The annotation that the value of the call is bound under.
     pub(crate) expected: Option<&'a Ty>,
+    /// Whether the path is called. What a call is to give may tell its `Self`.
+    pub(crate) is_called: bool,
+    /// Whether it is `<&X>::name`.
+    pub(crate) is_of_reference: bool,
 }
 
 /// Where a call is written. A caller without scopes gives `None`, and no function is then found
@@ -301,6 +403,8 @@ pub(crate) struct Site<'a, 's> {
     /// name only if its path tells that it is. Otherwise the name is enough, so what a trait of
     /// another crate with that name gives the type is missed.
     pub(crate) std_traits_by_path: bool,
+    /// Whether an answer that is only likely is told as one that is not certain.
+    pub(crate) only_certain: bool,
 }
 
 /// Which calls give a return type.
@@ -332,6 +436,7 @@ struct Lookup<'a, 's> {
     bounds: &'a HashMap<Word, Ty>,
     open: &'a Open,
     std_traits_by_path: bool,
+    only_certain: bool,
 }
 
 impl<'a, 's> Lookup<'a, 's> {
@@ -347,6 +452,7 @@ impl<'a, 's> Lookup<'a, 's> {
             bounds: site.bounds,
             open: site.open,
             std_traits_by_path: site.std_traits_by_path,
+            only_certain: site.only_certain,
         }
     }
 }
@@ -370,6 +476,21 @@ pub(crate) fn of_method(
     Rc::new(Lookup::new(callees, site).method(on, name, 0))
 }
 
+/// What `<ty as Clone>::clone` leads to: [`Target::Unknown`] where that is not certain.
+pub(crate) fn of_clone(callees: &Callees<'_>, site: &Site<'_, '_>, ty: &Ty) -> Rc<Target> {
+    Rc::new(Lookup::new(callees, site).clone_of(ty))
+}
+
+/// The answer that it is not certain whether the type `on` has the method. `otherwise`: what the
+/// call leads to if it has not (`None`: it is not known).
+fn may_have(on: &Ty, has: Vec<FnId>, otherwise: Option<Target>) -> Target {
+    Target::MayHave {
+        on: Box::new(on.clone()),
+        has,
+        otherwise: Box::new(otherwise.unwrap_or(Target::Unknown(Unsure::HasMethod))),
+    }
+}
+
 /// The methods of this name, for a receiver of which no type is known.
 pub(crate) fn by_name(symbols: &Symbols, name: &Word) -> Rc<Target> {
     Rc::new(named(symbols, name, Unsure::Receiver))
@@ -390,6 +511,7 @@ fn named(symbols: &Symbols, name: &Word, why: Unsure) -> Target {
         all,
         why: Why::ByName(why),
         on: None,
+        is_behind: false,
     }
 }
 
@@ -408,6 +530,7 @@ pub(crate) fn return_type(
             why,
             on,
             before,
+            ..
         } => match known {
             Known::AsBefore => common_return(symbols, before, on.as_deref(), known),
             Known::All | Known::Written => match why {
@@ -422,14 +545,17 @@ pub(crate) fn return_type(
                 Why::SelfUnknown if is_clone_of_std(symbols, all) => return Returned::Standard,
                 // The type that is meant may be one of another crate, for a trait that is not of
                 // the program. What the program has is taken for it if all of that agrees.
-                Why::SelfUnknown | Why::One | Why::AnyOf | Why::SameName { .. } | Why::OrAlias => {
-                    match known {
-                        Known::Written => written_first(symbols, all, *why, on.as_deref()),
-                        Known::All | Known::AsBefore => {
-                            common_return(symbols, all, on.as_deref(), known)
-                        }
+                Why::SelfUnknown
+                | Why::One
+                | Why::AnyOf
+                | Why::NotSure
+                | Why::SameName { .. }
+                | Why::OrAlias => match known {
+                    Known::Written => written_first(symbols, all, *why, on.as_deref()),
+                    Known::All | Known::AsBefore => {
+                        common_return(symbols, all, on.as_deref(), known)
                     }
-                }
+                },
             },
         },
         Target::Operation { op, .. } => symbols.sig(*op).full_ret.clone(),
@@ -495,7 +621,7 @@ fn is_of_any_iterator(symbols: &Symbols, all: &[FnId], on: Option<&Ty>) -> bool 
 
 /// Whether the function of the standard library at this path, on this type, returns a copy of the
 /// reference that it is called on.
-fn copies_reference(path: &[Word], on: &Ty) -> bool {
+pub(crate) fn copies_reference(path: &[Word], on: &Ty) -> bool {
     let [.., of, name] = path else {
         return false;
     };
@@ -629,6 +755,21 @@ fn why_of(meant: Meant<'_>, count: usize) -> Why {
 impl Lookup<'_, '_> {
     fn path(&self, path: &PathUse<'_>) -> Target {
         let names = path.names;
+        if path.is_of_reference
+            && let [of @ .., name] = names
+            && *name == "clone"
+            && !of.is_empty()
+        {
+            return self.clone_of_reference(of, name);
+        }
+        // `<X as Trait>::name` of a type of the body is as `X::name`.
+        if self.only_certain
+            && let Some(on) = path.qualified.map(|on| self.qualified(on))
+            && on.is_local()
+            && let Some(name) = names.last()
+        {
+            return self.through_type_of_body(&on, name);
+        }
         let resolved = match self.scopes {
             Some(scopes) => scopes.resolve(names, Namespace::Value),
             None => Resolved::Outside(self.symbols.expand(names, self.module)),
@@ -644,6 +785,9 @@ impl Lookup<'_, '_> {
         if let Some(operation) = self.operation(names, &found) {
             return operation;
         }
+        // `_` is a type without a name, as in `<[u8]>::to_vec`, and no `use .. as _` names it. Where
+        // the `use` is of a trait of the program, its functions are still taken, as before.
+        let is_nameless = matches!(names, [first, _, ..] if first == "_");
         // A `use ..::*` may give several resolutions, of which a later one names the function.
         let mut outside = None;
         let mut is_guessed = false;
@@ -656,7 +800,9 @@ impl Lookup<'_, '_> {
                 return self.with_effect(place);
             }
             match self.at(path, place) {
-                Target::Unknown(_) => {}
+                // A later resolution of the path may tell what it names.
+                Target::Unknown(_) | Target::MayHave { .. } => {}
+                Target::Outside { .. } if is_nameless => {}
                 target @ Target::Outside { .. } => {
                     let is_sure = self.is_sure(names, place);
                     let held = outside.as_ref();
@@ -687,12 +833,56 @@ impl Lookup<'_, '_> {
         if is_guessed {
             return Target::Unknown(Unsure::Path);
         }
+        if is_nameless {
+            return Target::Outside {
+                path: names.to_vec(),
+                on: None,
+            };
+        }
         match found.first() {
             Some(place) if place.path.len() > 1 => Target::Outside {
                 path: place.path.clone(),
                 on: None,
             },
             _ => Target::Unknown(Unsure::Path),
+        }
+    }
+
+    /// `<&X>::clone`, which copies the reference.
+    fn clone_of_reference(&self, of: &[Word], name: &Word) -> Target {
+        let of = match self.scopes {
+            Some(scopes) => scopes.resolve_type(written(of.to_vec()), self.owner),
+            None => self
+                .symbols
+                .resolve_type(Ty::written(of.to_vec()), self.module),
+        };
+        Target::Outside {
+            path: vec![Word::from_source("Clone"), name.clone()],
+            on: Some(Box::new(of.referenced())),
+        }
+    }
+
+    /// The `X` of `<X as Trait>::name`. It is resolved as of the module, or with
+    /// [`Site::only_certain`] where it is written: `Self` is the type of the `impl` there, a type
+    /// parameter what its bound is, and it may be a type of the body.
+    fn qualified(&self, written: &Ty) -> Ty {
+        let of_module = || self.symbols.resolve_type(written.clone(), self.module);
+        let Some(scopes) = self.scopes.filter(|_| self.only_certain) else {
+            return of_module();
+        };
+        let is_one_name = match &written.home {
+            Home::Written(names) => names.len() == 1,
+            _ => true,
+        };
+        let bound = self.bounds.get(&written.name).filter(|_| is_one_name);
+        let on = match (self.owner, bound) {
+            (Some(owner), _) if is_one_name && written.name == "Self" => owner.clone(),
+            (_, Some(bound)) => self.symbols.resolve_type(bound.clone(), self.module),
+            _ => return scopes.resolve_type(written.clone(), self.owner),
+        };
+        match written.by_ref {
+            true => on.referenced(),
+            false => on,
         }
     }
 
@@ -814,15 +1004,20 @@ impl Lookup<'_, '_> {
             Some(owner) if owner.is_local() && of.len() == 1 && of[0] == "Self" => owner.clone(),
             _ => scopes.resolve_type(written(of.to_vec()), None),
         };
+        self.through_type_of_body(&ty, name)
+    }
+
+    /// The function `name` of this type of the body, in a path.
+    fn through_type_of_body(&self, ty: &Ty, name: &Word) -> Target {
         let Some(members) = self.members else {
             return Target::Unknown(Unsure::Path);
         };
-        let clone = || match name == "clone" && members.derives_clone(&ty) {
+        let clone = || match name == "clone" && members.derives_clone(ty) {
             true => Target::DerivedClone(Box::new(ty.clone())),
-            false => Target::Unknown(Unsure::Path),
+            false => Target::Unknown(Unsure::NotFound),
         };
         let provided =
-            |traits: &[Ty], is_trait| self.provided_to_body(&ty, traits, is_trait, name, false);
+            |traits: &[Ty], is_trait| self.provided_to_body(ty, traits, is_trait, name, false);
         let found = if matches!(ty.home, Home::Body { .. }) {
             members.find(&ty.home, name, false, provided)
         } else if members.facts.names.contains(name) {
@@ -835,7 +1030,7 @@ impl Lookup<'_, '_> {
                 ret: None,
                 foreign: None,
             },
-            Member::Provided(all) => Self::given_to_body(all, &ty),
+            Member::Provided(all) => Self::given_to_body(all, ty),
             Member::Unknown => clone(),
         }
     }
@@ -843,8 +1038,8 @@ impl Lookup<'_, '_> {
     /// What a call on a type of the body leads to that the modules provide the functions for.
     fn given_to_body(all: Provided, on: &Ty) -> Target {
         let why = |count| why_of(Meant::Outside, count);
-        let unsure = Target::Unknown(Unsure::HasMethod);
-        all.target(on, why, true).unwrap_or(unsure)
+        all.target(on, why, true)
+            .unwrap_or_else(|| may_have(on, Vec::new(), None))
     }
 
     /// `Effect::op`, if the path is one.
@@ -859,22 +1054,36 @@ impl Lookup<'_, '_> {
             let param = open.find(|effect| Word::from_source(&effect.to_string()) == *qualifier);
             param.or_else(|| self.symbols.effect_at(&found.module, qualifier))
         })?;
-        let op = if self.symbols.is_port_struct(effect) {
+        // Whether the function is of the type or the trait of this effect.
+        let is_of = |sig: &FnSig, effect: &Effect| {
+            let of = sig.owner_ty.as_ref().map(Ty::type_ref);
+            of.and_then(|of| self.symbols.effect_of(&of)) == Some(effect)
+        };
+        let (op, default) = if self.symbols.is_port_struct(effect) {
             let of_struct = self.symbols.sigs().find(|(_, sig)| {
-                let of = sig.owner_ty.as_ref().map(Ty::type_ref);
-                sig.name == *name
-                    && sig.receiver != Receiver::None
-                    && of.and_then(|of| self.symbols.effect_of(&of)) == Some(effect)
+                sig.name == *name && sig.receiver != Receiver::None && is_of(sig, effect)
             });
-            of_struct.map(|(id, _)| id)
+            of_struct.map(|(id, _)| (id, Some(id)))
         } else {
             let bounds = self.open.get(effect).into_iter().flatten();
             let mut all = std::iter::once(effect).chain(bounds);
-            all.find_map(|effect| self.symbols.op_id(effect, name))
+            all.find_map(|effect| {
+                let op = self.symbols.op_id(effect, name)?;
+                // The body that the declaration of this effect gives it: one of an `impl` is that
+                // of a handler.
+                let default = self.symbols.sigs().find(|(_, sig)| {
+                    sig.source == Source::Code
+                        && sig.trait_ref.is_none()
+                        && sig.name == *name
+                        && is_of(sig, effect)
+                });
+                Some((op, default.map(|(id, _)| id)))
+            })
         }?;
         Some(Target::Operation {
             effect: effect.clone(),
             op,
+            default,
         })
     }
 
@@ -893,6 +1102,7 @@ impl Lookup<'_, '_> {
                 before: all.clone(),
                 all,
                 on: None,
+                is_behind: false,
             };
         };
         let bound = self.bounds.get(last).filter(|_| qualifiers.len() == 1);
@@ -918,11 +1128,13 @@ impl Lookup<'_, '_> {
                     why: Why::SelfUnknown,
                     on,
                     before,
+                    is_behind,
                 } if bound.is_some() => Target::Functions {
                     all,
                     why: Why::AnyOf,
                     on,
                     before,
+                    is_behind,
                 },
                 other => other,
             }
@@ -984,10 +1196,14 @@ impl Lookup<'_, '_> {
                 before: own.clone(),
                 all: own,
                 on: Some(Box::new(of.clone())),
+                is_behind: false,
             };
         }
         if has_own.is_none() {
             return Self::outside_of(place, of, name);
+        }
+        if self.may_have_unseen(of, name) {
+            return may_have(of, Vec::new(), None);
         }
         let provided = self.provided(of, name, false, None);
         if let Some(target) = provided.target(of, |count| why_of(meant, count), false) {
@@ -1058,10 +1274,16 @@ impl Lookup<'_, '_> {
             let provided = self.provided(on, name, false, Some(of)).sure;
             (!provided.is_empty()).then_some(provided)
         };
-        let mut found = on.as_ref().and_then(&find);
+        // It may have another function for this call than those that are found.
+        let is_doubted = self.only_certain
+            && on.as_ref().is_some_and(|on| {
+                self.has_impls_by_args(on, of) || self.has_unexpanded_members(on)
+            });
+        let mut found = on.as_ref().filter(|_| !is_doubted).and_then(&find);
         // The standard library has an `impl` for the pointer that calls that of what it points to.
         let pointer = on.as_ref().filter(|on| {
             found.is_none()
+                && !is_doubted
                 && is_passed_on(on.std_key(), of.std_key(), name.key())
                 && !self.symbols.is_program_type(on)
         });
@@ -1071,9 +1293,12 @@ impl Lookup<'_, '_> {
             found = find(&inner);
             on = Some(inner);
         }
+        // A trait of another crate may have the name of one of the standard library, or a `clone`.
+        let may_be_std = !self.only_certain || of.of_std != Some(false);
         // The derived `clone` is the one of its type, whatever other types write.
         if name == "clone"
             && found.is_none()
+            && may_be_std
             && let Some(on) = on.as_ref().filter(|on| self.derives_clone(on))
         {
             return Target::DerivedClone(Box::new(on.clone()));
@@ -1081,9 +1306,12 @@ impl Lookup<'_, '_> {
         // A trait of the standard library, and no `impl` of the program of it fits `Self`.
         if found.is_none()
             && !is_through_pointer
+            && !is_doubted
+            && may_be_std
             && of.std_name().is_some()
             && !self.symbols.is_program_type(of)
             && let Some(on) = on.as_ref()
+            && !(self.only_certain && self.may_call_that_of_a_part(of, on, name))
             && let Some(target) = self.without_impl(place, on, name)
         {
             return target;
@@ -1126,6 +1354,7 @@ impl Lookup<'_, '_> {
             why,
             on: on.map(Box::new),
             before: self.symbols.path_candidates(place, self.owner),
+            is_behind: false,
         }
     }
 
@@ -1147,6 +1376,8 @@ impl Lookup<'_, '_> {
         }
         let (is_certain, is_of_program) = match (&on.home, self.symbols.declarations(on)) {
             (Home::Body { .. }, _) => (true, true),
+            // Whether a type of another crate has the trait, and what it does, is not known.
+            (_, Meant::Outside) if self.only_certain && on.of_std == Some(false) => (false, false),
             (_, Meant::Outside) => (!on.is_local() && on.std_name().is_some(), false),
             (_, Meant::One(_)) => (!self.facts.has_unexpanded, true),
             (_, Meant::Any { .. }) => (false, true),
@@ -1174,24 +1405,68 @@ impl Lookup<'_, '_> {
         })
     }
 
+    /// Whether the function `name` of this trait of the standard library, which the program does not
+    /// write for `on`, may call one that the program writes for a part of it: a derived one calls
+    /// that of each field, and that of an `Option` calls that of its payload. What a `clone` calls is
+    /// found by the type.
+    fn may_call_that_of_a_part(&self, of: &Ty, on: &Ty, name: &Word) -> bool {
+        if name == "clone" {
+            return false;
+        }
+        if is_of_program(on) || self.symbols.is_program_type(on) {
+            return derived_methods(of.std_key()).is_some();
+        }
+        on.args.iter().any(|arg| self.may_hold_own(arg))
+    }
+
+    /// Whether the type may be one of the program, or have one in its arguments.
+    fn may_hold_own(&self, ty: &Ty) -> bool {
+        let is_own = is_of_program(ty) || self.symbols.is_program_type(ty);
+        is_own
+            || !ty.is_known()
+            || ty.param_name().is_some()
+            || ty.args.iter().any(|arg| self.may_hold_own(arg))
+    }
+
     /// What `Self` is in a call of `of::name` (`None`: not known).
     fn self_of(&self, path: &PathUse<'_>, of: &Ty, name: &Word) -> Option<Ty> {
         if let Some(qualified) = path.qualified {
-            let on = self.symbols.resolve_type(qualified.clone(), self.module);
-            return Some(on).filter(Ty::is_known);
+            return Some(self.qualified(qualified)).filter(Ty::is_known);
         }
         let declared = of.refs().find_map(|of| {
             let signature = self.facts.of.get(&of.home)?.signatures.get(name)?;
-            Some((signature.params.clone(), signature.returns))
+            let SelfIn {
+                params,
+                returns,
+                is_in_return,
+            } = signature;
+            Some((params.clone(), *returns, *is_in_return))
         });
         let of_std = || {
             of.refs().find_map(|of| {
                 let signature = std_trait_self(Ty::from_ref(&of).std_name()?, name.key())?;
                 let params: Vec<(usize, usize)> = signature.param.into_iter().collect();
-                Some((params, signature.returns))
+                Some((params, signature.returns, signature.returns))
             })
         };
-        let (params, returns) = declared.or_else(of_std)?;
+        let (params, returns, is_in_return) = declared.or_else(of_std)?;
+        // A trait that a reference has as well: which of the two `Self` is, is not known where a
+        // reference may be left out of the type of the argument. An `impl` of the program for a
+        // reference is not told from one for the type, also where the argument is the reference.
+        let may_be_reference = self.only_certain && {
+            let by_program = self.is_implemented_for_reference(of);
+            let is_of_reference = by_program || of.refs().any(|of| is_of_pointers(of.name.key()));
+            params.iter().any(|(at, references)| {
+                let arg = path.args.get(*at).copied().flatten();
+                arg.is_some_and(|arg| {
+                    (is_of_reference && arg.hides_reference)
+                        || (by_program && *references == 0 && arg.by_ref)
+                })
+            })
+        };
+        if may_be_reference {
+            return None;
+        }
         let from_args = params.iter().find_map(|(at, references)| {
             let arg = path.args.get(*at).copied().flatten()?;
             match references {
@@ -1204,7 +1479,24 @@ impl Lookup<'_, '_> {
             let is_named = expected.is_known() && !expected.by_ref && !self.is_trait(expected);
             is_named.then(|| expected.clone())
         };
+        // `rustc` may dereference the argument of a call for what the call is to give.
+        if self.only_certain
+            && path.is_called
+            && is_in_return
+            && from_args
+                .as_ref()
+                .is_some_and(|ty| self.may_be_dereferenced(ty))
+        {
+            return expected();
+        }
         from_args.or_else(expected).filter(Ty::is_known)
+    }
+
+    /// Whether the type dereferences to another one: a pointer of the standard library, or a type
+    /// of the program with a `Deref`.
+    fn may_be_dereferenced(&self, ty: &Ty) -> bool {
+        is_method_of_pointer(ty.std_key(), "deref").is_some()
+            || self.declared(ty).is_some_and(|of| !of.targets.is_empty())
     }
 
     /// Whether the type is a trait: that of a bound, of a `dyn` or an `impl`, or of a qualifier.
@@ -1278,22 +1570,82 @@ impl Lookup<'_, '_> {
             "to_string" => match self.implements(on, &Ty::std("Display", Vec::new())) {
                 Holds::Yes => outside("ToString", owned()),
                 Holds::No => return None,
-                Holds::Unknown => Target::Unknown(Unsure::HasMethod),
+                Holds::Unknown => may_have(on, Vec::new(), None),
             },
             "to_owned" => match self.is_clone(on) {
                 Holds::Yes => outside("ToOwned", owned()),
                 // `T` is not `Clone`, and `&T` is: the reference is copied.
                 Holds::No if is_reference => outside("ToOwned", on.clone()),
                 Holds::No => return None,
-                Holds::Unknown => Target::Unknown(Unsure::HasMethod),
+                Holds::Unknown => may_have(on, Vec::new(), None),
             },
             "clone" if is_reference => match self.is_clone(on) {
                 Holds::Yes => return None,
                 Holds::No => outside("Clone", on.clone()),
-                Holds::Unknown => Target::Unknown(Unsure::HasMethod),
+                Holds::Unknown => may_have(on, Vec::new(), None),
             },
             _ => return None,
         })
+    }
+
+    /// [`of_clone`]: what the derived clone of a type that has a field of this type calls.
+    fn clone_of(&self, ty: &Ty) -> Target {
+        let name = Word::from_source("clone");
+        let of_body = || Target::OfBody {
+            ret: None,
+            foreign: None,
+        };
+        let derived = || Target::DerivedClone(Box::new(ty.clone()));
+        if ty.is_local() {
+            // It is not known which type of the body it is.
+            let members = self.members;
+            let Some(members) = members.filter(|_| matches!(ty.home, Home::Body { .. })) else {
+                return Target::Unknown(Unsure::InBody);
+            };
+            return match members.declares_method(&ty.home, &name) {
+                true => of_body(),
+                false if members.derives_clone(ty) => derived(),
+                false => Target::Unknown(Unsure::NotFound),
+            };
+        }
+        // A bound does not tell which type it stands for.
+        if ty.param_name().is_some() || self.is_trait(ty) {
+            return Target::Unknown(Unsure::NotFound);
+        }
+        if self.has_in_body(ty, &name) {
+            return of_body();
+        }
+        // Those of an `impl` of the `Clone` of the standard library: a derived clone calls no
+        // other function of the name. A `use` may give the trait another name, and under one it may
+        // also be a trait of another crate: this counts only if there is no `impl Clone`.
+        let all = self.symbols.sigs().filter(|(id, sig)| {
+            let of = sig.trait_ref.as_ref();
+            sig.name == name
+                && !sig.handles
+                && sig.receiver != Receiver::None
+                && of.is_some_and(|of| !matches!(of.home, Home::Own { .. }))
+                && self.is_in_impl_for(*id, sig, ty)
+        });
+        let (named, others): (Vec<_>, Vec<_>) =
+            all.partition(|(_, sig)| sig.trait_ref.as_ref().is_some_and(|of| of.name == "Clone"));
+        let all = match named.is_empty() {
+            true => others,
+            false => named,
+        };
+        let all: Vec<FnId> = all.into_iter().map(|(id, _)| id).collect();
+        if all.is_empty() {
+            return match self.derives_clone(ty) {
+                true => derived(),
+                false => Target::Unknown(Unsure::NotFound),
+            };
+        }
+        Target::Functions {
+            why: why_of(self.symbols.declarations(ty), all.len()),
+            all,
+            on: Some(Box::new(ty.clone())),
+            before: Vec::new(),
+            is_behind: false,
+        }
     }
 
     /// The methods of this name that the `impl`s for a type of the standard library have.
@@ -1397,11 +1749,14 @@ impl Lookup<'_, '_> {
             Some(Some(true)) => of_own(),
             None | Some(Some(false)) => self.of_module_type(on, name, depth),
             Some(None) => match self.of_module_type(on, name, depth) {
-                Target::Functions { all, on, .. } => Target::Functions {
+                Target::Functions {
+                    all, on, is_behind, ..
+                } => Target::Functions {
                     all,
                     why: Why::OrOwn,
                     on,
                     before: Vec::new(),
+                    is_behind,
                 },
                 _ => of_own(),
             },
@@ -1422,7 +1777,7 @@ impl Lookup<'_, '_> {
             Target::Functions { why, .. } => {
                 matches!(
                     why,
-                    Why::One | Why::AnyOf | Why::SameName { .. } | Why::OrAlias
+                    Why::One | Why::AnyOf | Why::NotSure | Why::SameName { .. } | Why::OrAlias
                 )
             }
             Target::OfBody { .. } => true,
@@ -1433,7 +1788,7 @@ impl Lookup<'_, '_> {
 
     fn of_body_type(&self, on: &Ty, name: &Word, depth: usize) -> Target {
         let Some(members) = self.members else {
-            return Target::Unknown(Unsure::HasMethod);
+            return may_have(on, Vec::new(), None);
         };
         let provided =
             |traits: &[Ty], is_trait| self.provided_to_body(on, traits, is_trait, name, true);
@@ -1447,6 +1802,9 @@ impl Lookup<'_, '_> {
             if name == "clone" && members.derives_clone(on) {
                 return Target::DerivedClone(Box::new(on.clone()));
             }
+            if self.may_have_unseen(on, name) {
+                return may_have(on, Vec::new(), None);
+            }
             if let Some(target) = self.of_std_trait(on, name) {
                 return target;
             }
@@ -1454,7 +1812,9 @@ impl Lookup<'_, '_> {
             let is_derived = declared.is_some_and(|of| of.derived.contains(name.key()));
             if !is_derived && let Some(target) = self.before_deref(on, name) {
                 return match target {
-                    Target::Unknown(_) => self.unless_it_has(on, name, depth),
+                    Target::Unknown(_) | Target::MayHave { .. } => {
+                        self.unless_it_has(on, name, depth, Vec::new())
+                    }
                     other => other,
                 };
             }
@@ -1462,7 +1822,7 @@ impl Lookup<'_, '_> {
                 && depth < MAX_DEREFS
                 && let Some(target) = members.target_of(on)
             {
-                return self.method(Some(&target), name, depth + 1);
+                return self.method(Some(&target), name, depth + 1).behind_deref();
             }
         }
         match members.method(on, name, provided) {
@@ -1470,18 +1830,22 @@ impl Lookup<'_, '_> {
                 ret: None,
                 foreign: None,
             },
+            Method::NotFound => Target::Unknown(Unsure::NotFound),
             Method::Provided(all) => match Self::given_to_body(all, on) {
-                Target::Unknown(_) => self.unless_it_has(on, name, depth),
+                Target::MayHave { has, .. } => self.unless_it_has(on, name, depth, has),
                 given => given,
             },
             Method::Of(target) if depth < MAX_DEREFS && target.is_known() => {
-                self.method(Some(&target), name, depth + 1)
+                self.method(Some(&target), name, depth + 1).behind_deref()
             }
             Method::Of(target) => {
                 // The receiver itself may have a type by a `type` of the body, which is known to be
                 // no other one, and not what it stands for.
                 let is_by_alias = depth == 0 && !matches!(on.home, Home::Body { .. });
-                let why = match target.is_known() || is_by_alias {
+                if is_by_alias {
+                    return self.by_alias_of_body(name);
+                }
+                let why = match target.is_known() {
                     true => Unsure::NotFound,
                     false => Unsure::Receiver,
                 };
@@ -1490,17 +1854,43 @@ impl Lookup<'_, '_> {
         }
     }
 
-    /// What a method call leads to on a type of the body of which it is not certain that it has the
-    /// method: [`Target::MayHave`], if the declarations of the body tell what it dereferences to, or
-    /// that this is not known.
-    fn unless_it_has(&self, on: &Ty, name: &Word, depth: usize) -> Target {
-        let members = self.members.filter(|_| depth < MAX_DEREFS);
-        match members.map(|members| members.callee(self.symbols, on, name)) {
-            Some(Method::Of(to)) if !matches!(to.home, Home::Own { .. }) => Target::MayHave {
-                otherwise: Box::new(self.method(Some(&to), name, depth + 1)),
-            },
-            _ => Target::Unknown(Unsure::HasMethod),
+    /// What a method call leads to on a receiver that has a type by a `type` of the body: an
+    /// `impl` of the body may have the method, or else one that the modules provide, which is not
+    /// certain. Otherwise only the name tells it.
+    fn by_alias_of_body(&self, name: &Word) -> Target {
+        let declared = self.members.map(|members| &members.facts.names);
+        if declared.is_some_and(|names| names.contains(name)) {
+            return named(self.symbols, name, Unsure::InBody);
         }
+        let provided = self.symbols.sigs().filter(|(_, sig)| {
+            sig.name == *name && sig.is_provided && !sig.handles && sig.receiver != Receiver::None
+        });
+        let all: Vec<FnId> = provided.map(|(id, _)| id).collect();
+        if all.is_empty() {
+            return named(self.symbols, name, Unsure::NotFound);
+        }
+        Target::Functions {
+            // As for [`named`].
+            before: self.symbols.method_candidates(None, name),
+            all,
+            why: Why::ByName(Unsure::HasMethod),
+            on: None,
+            is_behind: false,
+        }
+    }
+
+    /// What a method call leads to on a type of the body of which it is not certain that it has the
+    /// method: [`Target::MayHave`], with what it leads to if it has not, where the declarations of
+    /// the body tell what it dereferences to. `has`: the functions that it may have.
+    fn unless_it_has(&self, on: &Ty, name: &Word, depth: usize, has: Vec<FnId>) -> Target {
+        let members = self.members.filter(|_| depth < MAX_DEREFS);
+        let behind = match members.map(|members| members.callee(self.symbols, on, name)) {
+            Some(Method::Of(to)) if !matches!(to.home, Home::Own { .. }) => {
+                Some(self.method(Some(&to), name, depth + 1))
+            }
+            _ => None,
+        };
+        may_have(on, has, behind)
     }
 
     /// A receiver of a type of a module, of another crate, or a trait.
@@ -1531,7 +1921,10 @@ impl Lookup<'_, '_> {
             .filter(|id| fits_args(self.symbols.sig(*id), on))
             .collect();
         let found = |all: Vec<FnId>, before: Vec<FnId>| {
+            // The `impl`s of a slice or an array are for the elements, which may not be known.
+            let is_of_elements = matches!(on.name.key(), SLICE | ARRAY) && all.len() > 1;
             let why = match why_of(meant, all.len()) {
+                _ if is_of_elements => Why::NotSure,
                 Why::One if is_trait => Why::AnyOf,
                 why => why,
             };
@@ -1540,6 +1933,7 @@ impl Lookup<'_, '_> {
                 why,
                 on: Some(Box::new(on.clone())),
                 before,
+                is_behind: false,
             }
         };
         if !fitting.is_empty() {
@@ -1550,7 +1944,11 @@ impl Lookup<'_, '_> {
         // Nothing of the type's own fits: its `Deref` target comes before an `impl` for other
         // type arguments.
         match self.behind(on, name, is_trait, depth) {
-            Target::Unknown(_) | Target::Outside { .. } if !all.is_empty() => found(all, today),
+            Target::Unknown(_) | Target::MayHave { .. } | Target::Outside { .. }
+                if !all.is_empty() =>
+            {
+                found(all, today)
+            }
             behind => behind,
         }
     }
@@ -1562,6 +1960,9 @@ impl Lookup<'_, '_> {
                 ret: None,
                 foreign: None,
             };
+        }
+        if self.may_have_unseen(on, name) {
+            return may_have(on, Vec::new(), None);
         }
         let why = |count| why_of(self.symbols.declarations(on), count);
         let provided = self.provided(on, name, true, None);
@@ -1598,6 +1999,13 @@ impl Lookup<'_, '_> {
         if let Some(target) = target.filter(Ty::is_known)
             && depth < MAX_DEREFS
         {
+            // Which traits of the program a type outside of it has is not decided here.
+            if self.only_certain
+                && !self.symbols.is_program_type(on)
+                && self.may_be_provided_to_outside(on, name)
+            {
+                return may_have(on, Vec::new(), None);
+            }
             return match self.method(Some(&target), name, depth + 1) {
                 // A way that is new gives no type to the walk over linear values.
                 Target::Functions { all, why, on, .. } => Target::Functions {
@@ -1605,6 +2013,7 @@ impl Lookup<'_, '_> {
                     why,
                     on,
                     before: Vec::new(),
+                    is_behind: true,
                 },
                 other => other,
             };
@@ -1648,6 +2057,7 @@ mod tests {
             bounds: &bounds,
             open: &open,
             std_traits_by_path: false,
+            only_certain: false,
         };
         ask(&callees, &site)
     }
@@ -1683,6 +2093,8 @@ mod tests {
             qualified: None,
             args,
             expected: None,
+            is_called: true,
+            is_of_reference: false,
         };
         of_path(callees, site, &used)
     }
@@ -1727,6 +2139,81 @@ mod tests {
         assert!(sources.windows(2).all(|two| rank(&two[0]) <= rank(&two[1])));
         let count = |of| sources.iter().filter(|source| **source == of).count();
         assert_eq!((count(Source::Operation), count(Source::Foreign)), (1, 1));
+    }
+
+    #[test]
+    fn an_answer_is_certain_only_where_the_call_leads_there() {
+        ask(PROGRAM, |callees, _| {
+            let own = of_type(callees, "Own");
+            let vec = Ty::std("Vec", Vec::new());
+            let of_other = typed(callees, "foreign::Vec<u8>");
+            let trait_of_other = typed(callees, "foreign::Dup");
+            let functions = |why, is_behind| Target::Functions {
+                all: Vec::new(),
+                why,
+                on: None,
+                before: Vec::new(),
+                is_behind,
+            };
+            let outside = |path: &str, on: Option<&Ty>| Target::Outside {
+                path: path.split("::").map(Word::from_source).collect(),
+                on: on.cloned().map(Box::new),
+            };
+            let (op, _) = callees.symbols().sigs().next().expect("a function");
+            let effect = callees.symbols().effects.values().next();
+            let effect = effect.expect("an effect").clone();
+            let ret = Box::new(own.clone());
+            for (target, expected) in [
+                (functions(Why::One, false), true),
+                // The one function that a type has, also by what it dereferences to.
+                (functions(Why::One, true), true),
+                (functions(Why::AnyOf, false), true),
+                // Behind a `Deref`, it may be a `dyn Trait`, of which any is called.
+                (functions(Why::AnyOf, true), false),
+                (functions(Why::NotSure, false), false),
+                (functions(Why::ByName(Unsure::HasMethod), false), false),
+                (functions(Why::SelfUnknown, false), false),
+                (functions(Why::SameName { or_outside: false }, false), false),
+                (functions(Why::OrOwn, false), false),
+                (functions(Why::OrAlias, false), false),
+                (
+                    Target::Operation {
+                        effect,
+                        op,
+                        default: None,
+                    },
+                    true,
+                ),
+                (
+                    Target::OfBody {
+                        ret: None,
+                        foreign: None,
+                    },
+                    true,
+                ),
+                (Target::Makes(ret.clone(), Construction::Call), true),
+                (Target::Static { is_state: false }, true),
+                (Target::DerivedClone(ret), true),
+                (outside("Box::clone", None), true),
+                (outside("ToString::to_string", None), true),
+                // A method of a derive macro of a type of the program.
+                (outside("Own::cmp", Some(&own)), true),
+                (outside("Vec::push", Some(&vec)), true),
+                (outside("Vec::new", Some(&vec)), true),
+                (outside("Vec::twin", Some(&vec)), false),
+                (outside("Vec::clone", Some(&vec)), true),
+                // A type of another crate is not the one of the standard library with its name, and
+                // a trait of another crate may have a `clone` as well.
+                (outside("Vec::push", Some(&of_other)), false),
+                (outside("Clone::clone", Some(&of_other)), false),
+                (outside("foreign::Dup::clone", Some(&trait_of_other)), false),
+                (outside("dep::read", None), false),
+                (may_have(&own, Vec::new(), None), false),
+                (Target::Unknown(Unsure::NotFound), false),
+            ] {
+                assert_eq!(target.is_certain(), expected, "{target:?}");
+            }
+        });
     }
 
     #[test]
@@ -2086,6 +2573,7 @@ mod tests {
                 owner: site.owner,
                 open: site.open,
                 std_traits_by_path: site.std_traits_by_path,
+                only_certain: site.only_certain,
             };
             for (path, expected) in [("T::a", "u8"), ("T::b", "u16")] {
                 let target = path_to(callees, &site, path, &[]);

@@ -7,7 +7,7 @@ use syn::spanned::Spanned;
 use crate::domain::macros::{Origin, Written};
 use crate::domain::pattern::is_plain;
 use crate::domain::scopes::{Namespace, Scopes};
-use crate::domain::symbols::{FieldsOf, SLICE, Ty, names_of};
+use crate::domain::symbols::{FieldsOf, SLICE, Symbols, Ty, names_of};
 use crate::domain::word::Word;
 
 use super::merge::{fill_unknown, known};
@@ -236,7 +236,7 @@ impl Inferrer<'_> {
                 let count = symbols.fields_of(&shape).len();
                 let of = |at: usize| {
                     let at = Word::from_source(&at.to_string());
-                    symbols.full_field(&shape, &at, ty.as_ref())
+                    field_in_pattern(symbols, &shape, &at, ty.as_ref())
                 };
                 self.bind_elements(parts.elems.iter().collect(), count, of);
             }
@@ -245,7 +245,7 @@ impl Inferrer<'_> {
                 let (shape, _) = named.unwrap_or_default();
                 for part in &parts.fields {
                     let member = member(&part.member);
-                    let field = self.symbols.full_field(&shape, &member, ty.as_ref());
+                    let field = field_in_pattern(self.symbols, &shape, &member, ty.as_ref());
                     self.bind(&part.pat, field);
                 }
             }
@@ -304,7 +304,7 @@ impl Inferrer<'_> {
         }
         let of = FieldsOf::of_variant(&of, variant);
         let names = self.symbols.fields_of(&of).iter();
-        let types = names.map(|name| self.symbols.full_field(&of, name, Some(ty)));
+        let types = names.map(|name| field_in_pattern(self.symbols, &of, name, Some(ty)));
         Some(types.collect())
     }
 
@@ -323,6 +323,24 @@ impl Inferrer<'_> {
         }
         self.expect_assignments(base, local.init.is_some());
     }
+}
+
+/// The type that a pattern gives to a field of a value of the type `whole`. A pattern on a reference
+/// takes a reference to the field, also to one that is a reference itself, where the expression
+/// `value.field` is the field.
+fn field_in_pattern(
+    symbols: &Symbols,
+    owner: &FieldsOf,
+    field: &Word,
+    whole: Option<&Ty>,
+) -> Option<Ty> {
+    let mut ty = symbols.full_field(owner, field, whole)?;
+    if let Some(whole) = whole.filter(|whole| whole.by_ref) {
+        let value = whole.clone().owned();
+        let held = symbols.full_field(owner, field, Some(&value));
+        ty.hides_reference |= held.is_some_and(|held| held.by_ref);
+    }
+    Some(ty)
 }
 
 pub fn member(member: &syn::Member) -> Word {

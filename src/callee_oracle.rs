@@ -25,7 +25,6 @@ use syn::visit::{self, Visit};
 
 use crate::domain::callees::{Callees, Known, Target, Targets};
 use crate::domain::macros::Configured;
-use crate::domain::no_alloc::ProgramReturns;
 use crate::domain::parser::parse_program;
 use crate::domain::std_effects::all_own;
 use crate::domain::std_effects::tests::names_with_return_type;
@@ -415,6 +414,27 @@ fn probe_body_type() {
     Here.here();
 }
 
+fn to_vec(x: u32) -> u32 { x }
+
+struct Hand;
+
+trait Makes { fn make(&self) -> u32; }
+
+impl Makes for &Hand { fn make(&self) -> u32 { 1 } } //@make_of_reference
+
+#[derive(Clone, Copy)]
+struct Pair;
+
+impl Pair { fn clone(&self) -> u32 { 1 } }
+
+struct Kept { it: Pair }
+
+fn probe_slice_to_vec(x: &[u8]) { <[u8]>::to_vec(x); }
+fn probe_through_reference(h: &Hand) { <&Hand>::make(&h); }
+fn probe_clone_of_two_references(x: &&Vec<u8>) { Clone::clone(x); }
+fn probe_self_by_result(x: &Box<Label>) { let y: Label = Clone::clone(x); }
+fn probe_clone_of_field(x: &Kept) { Clone::clone(&x.it); }
+
 fn main() {}
 "#;
 
@@ -429,6 +449,8 @@ enum Expect {
     Foreign,
     /// That it is not known: the function that `rustc` calls is not one that rsfx can tell.
     Unknown,
+    /// An answer that is not certain.
+    NotCertain,
 }
 
 struct Probe {
@@ -437,6 +459,8 @@ struct Probe {
     mir: &'static [&'static str],
     /// Whether the function that is asked about is the one passed on to the call.
     is_passed: bool,
+    /// Whether it is asked about as `#[no_alloc]` asks ([`Asking::for_no_alloc`]).
+    only_certain: bool,
     rsfx: Expect,
 }
 
@@ -445,7 +469,16 @@ const fn call(name: &'static str, mir: &'static [&'static str], rsfx: Expect) ->
         name,
         mir,
         is_passed: false,
+        only_certain: false,
         rsfx,
+    }
+}
+
+/// A [`call`] that is asked about as `#[no_alloc]` asks.
+const fn certain(name: &'static str, mir: &'static [&'static str], rsfx: Expect) -> Probe {
+    Probe {
+        only_certain: true,
+        ..call(name, mir, rsfx)
     }
 }
 
@@ -454,6 +487,7 @@ const fn passed(name: &'static str, mir: &'static [&'static str], rsfx: Expect) 
         name,
         mir,
         is_passed: true,
+        only_certain: false,
         rsfx,
     }
 }
@@ -783,6 +817,30 @@ const PROBES: &[Probe] = &[
         &["<Option<u8> as Flat>::flatten"],
         Expect::Decl("flat"),
     ),
+    // A path through a type without a name, or through a reference.
+    call(
+        "probe_slice_to_vec",
+        &["slice::<impl [u8]>::to_vec"],
+        Expect::Outside("_::to_vec"),
+    ),
+    call(
+        "probe_through_reference",
+        &["<&Hand as Makes>::make"],
+        Expect::Decl("make_of_reference"),
+    ),
+    // `Self` is the reference, which is copied.
+    certain("probe_clone_of_two_references", &[], Expect::NotCertain),
+    certain(
+        "probe_self_by_result",
+        &["<Label as Clone>::clone"],
+        Expect::Derived("Label"),
+    ),
+    // The derived `Clone`, and not the function that the type has by itself.
+    call(
+        "probe_clone_of_field",
+        &["<Pair as Clone>::clone"],
+        Expect::Derived("Pair"),
+    ),
 ];
 
 /// The calls in each `fn probe_..` of a MIR text, in order: the callee, and after it each argument
@@ -929,18 +987,22 @@ impl Program {
         &self,
         expanded: &crate::domain::ast::Program,
         placed: &Placed<'_>,
-        is_passed: bool,
+        probe: &Probe,
     ) -> Result<(Targets, usize)> {
         let symbols = &self.symbols;
         let code = symbols.expanded_body(placed).context("the body parses")?;
         let callees = Callees::new(expanded, symbols);
-        let returns = Returns::Callees(Asking::new(&callees, Known::All));
+        let asking = match probe.only_certain {
+            true => Asking::for_no_alloc(&callees),
+            false => Asking::new(&callees, Known::All),
+        };
+        let returns = Returns::Callees(asking);
         let types: BodyTypes = infer_expanded(&code, placed, symbols, returns);
         let mut first = FirstCall::default();
         first.visit_block(&code.body.block);
         let at = match first.0.context("a call in the probe")? {
             syn::Expr::Call(call) => name_at(&call.func)?,
-            syn::Expr::MethodCall(call) if is_passed => {
+            syn::Expr::MethodCall(call) if probe.is_passed => {
                 let passed = call.args.first();
                 name_at(passed.context("the function that is passed on")?)?
             }
@@ -980,7 +1042,7 @@ fn each_call_leads_where_rustc_resolves_it_to() -> Result<()> {
             .iter()
             .find(|placed| placed.func.name.written() == probe.name)
             .context("rsfx has the probe")?;
-        let (targets, at) = program.target(&expanded, placed, probe.is_passed)?;
+        let (targets, at) = program.target(&expanded, placed, probe)?;
         let target = targets.at(at).with_context(|| {
             let name = probe.name;
             format!("the call of `{name}` was read")
@@ -1000,7 +1062,9 @@ fn each_call_leads_where_rustc_resolves_it_to() -> Result<()> {
             },
             (Target::DerivedClone(ty), Expect::Derived(name)) => declared_name(ty) == name,
             (Target::Outside { path, .. }, Expect::Outside(expected)) => joined(path) == expected,
-            (Target::OfBody { .. }, Expect::OfBody) | (Target::Unknown(_), Expect::Unknown) => true,
+            (Target::OfBody { .. }, Expect::OfBody)
+            | (Target::Unknown(_) | Target::MayHave { .. }, Expect::Unknown) => true,
+            (target, Expect::NotCertain) => !target.is_certain(),
             _ => false,
         };
         if !holds {
@@ -1152,7 +1216,8 @@ fn programs_in(directory: &Path, all: &mut Vec<PathBuf>) -> Result<()> {
 
 /// Where the types of the expressions, and of the receivers of the method calls, of one program
 /// differ: a line for each and for each two ways to infer them. The table of `symbols`, which the
-/// check of effects asks, is also compared with what `callees` tells as [`Known::AsBefore`].
+/// check of effects asks, is compared with what `callees` tells, with what it tells where
+/// `#[no_alloc]` asks it, and with what it tells as [`Known::AsBefore`].
 ///
 /// The types of patterns, and those in the text of a macro call that stays in the body, are not
 /// compared.
@@ -1161,22 +1226,20 @@ fn differences(name: &str, source: &str) -> Result<Vec<String>> {
     let symbols = &program.symbols;
     let callees = Callees::new(&expanded, symbols);
     let (code, _) = symbols.code_of(&expanded);
-    let returns = ProgramReturns::new(code.clone(), symbols);
     let mut all = Vec::new();
     for placed in &code {
         let Some(body) = symbols.expanded_body(placed) else {
             continue;
         };
-        let by_callees = |wanted: Known| {
-            let asked = Returns::Callees(Asking::new(&callees, wanted));
-            infer_expanded(&body, placed, symbols, asked)
-        };
-        let (known, as_before) = (by_callees(Known::All), by_callees(Known::AsBefore));
+        let infer =
+            |asking: Asking<'_>| infer_expanded(&body, placed, symbols, Returns::Callees(asking));
+        let known = infer(Asking::new(&callees, Known::All));
+        let certain = infer(Asking::for_no_alloc(&callees));
+        let as_before = infer(Asking::new(&callees, Known::AsBefore));
         let of_symbols = infer_expanded(&body, placed, symbols, symbols);
-        let of_program = infer_expanded(&body, placed, symbols, &returns);
         let compared = [
             (("symbols", &of_symbols), ("callees", &known)),
-            (("program", &of_program), ("callees", &known)),
+            (("symbols", &of_symbols), ("callees only certain", &certain)),
             (("symbols", &of_symbols), ("callees as before", &as_before)),
         ];
         let function = placed.func.name.written();
@@ -1236,7 +1299,7 @@ fn a_type_that_only_callees_gives_is_a_difference() -> Result<()> {
     let all = differences("one", source)?;
     insta::assert_snapshot!(all.join("\n"), @r"
     one `probe` 1: `a . make ()`: symbols ?, callees u8
-    one `probe` 1: `a . make ()`: program ?, callees u8
+    one `probe` 1: `a . make ()`: symbols ?, callees only certain u8
     ");
     Ok(())
 }
@@ -1252,8 +1315,8 @@ fn a_receiver_that_only_callees_knows_is_a_difference() -> Result<()> {
     insta::assert_snapshot!(all.join("\n"), @r"
     two `probe` 1: the receiver of `seen`: symbols ?, callees u8
     two `probe` 1: `x . made ()`: symbols ?, callees u8
-    two `probe` 1: the receiver of `seen`: program ?, callees u8
-    two `probe` 1: `x . made ()`: program ?, callees u8
+    two `probe` 1: the receiver of `seen`: symbols ?, callees only certain u8
+    two `probe` 1: `x . made ()`: symbols ?, callees only certain u8
     two `probe` 1: the receiver of `seen`: symbols ?, callees as before u8
     two `probe` 1: `x . made ()`: symbols ?, callees as before u8
     ");
@@ -1332,30 +1395,33 @@ const FORMS: &[(&str, &str)] = &[
 ];
 
 /// A rule that asks `callees` in the place of a table loses no type: where the two differ,
-/// `callees` gives a type.
+/// `callees` gives a type. That is so for what `#[no_alloc]` asks it, too.
 #[test]
 fn no_type_of_a_table_is_lost() -> Result<()> {
     let mut all = Vec::new();
     for (name, source) in FORMS {
         all.extend(differences(name, source)?);
     }
-    let is_lost = |line: &&String| line.ends_with(", callees ?");
+    let is_lost = |line: &&String| {
+        line.ends_with(", callees ?") || line.ends_with(", callees only certain ?")
+    };
     let lost: Vec<&String> = all.iter().filter(is_lost).collect();
     assert!(lost.is_empty(), "{lost:#?}");
     insta::assert_snapshot!(all.join("\n"), @r"
     default `probe` 1: `k . same ()`: symbols ?, callees Kind
-    default `probe` 1: `k . same ()`: program ?, callees Kind
+    default `probe` 1: `k . same ()`: symbols ?, callees only certain Kind
     any `probe` 1: `k . same ()`: symbols ?, callees Kind
-    any `probe` 1: `k . same ()`: program ?, callees Kind
+    any `probe` 1: `k . same ()`: symbols ?, callees only certain Kind
     variant `probe` 1: `Ok (k)`: symbols Result<Kind, _>, callees Ev
     variant `probe` 1: `x`: symbols Result<Kind, _>, callees Ev
-    variant `probe` 1: `Ok (k)`: program Result<Kind, _>, callees Ev
-    variant `probe` 1: `x`: program Result<Kind, _>, callees Ev
+    variant `probe` 1: `Ok (k)`: symbols Result<Kind, _>, callees only certain Ev
+    variant `probe` 1: `x`: symbols Result<Kind, _>, callees only certain Ev
     variant `probe` 1: `Ok (k)`: symbols Result<Kind, _>, callees as before Ev
     variant `probe` 1: `x`: symbols Result<Kind, _>, callees as before Ev
     pointer `probe` 1: `Iterator :: next (& mut b)`: symbols ?, callees Option<Kind>
+    pointer `probe` 1: `Iterator :: next (& mut b)`: symbols ?, callees only certain Option<Kind>
     deref `probe` 1: `x . tick ()`: symbols ?, callees u8
-    deref `probe` 1: `x . tick ()`: program ?, callees u8
+    deref `probe` 1: `x . tick ()`: symbols ?, callees only certain u8
     ");
     Ok(())
 }

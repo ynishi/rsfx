@@ -36,12 +36,12 @@ use syn::spanned::Spanned;
 
 use crate::domain::ast::FnDecl;
 use crate::domain::body::{Body, parse_body};
-use crate::domain::callees::{Callees, Known, Targets};
+use crate::domain::callees::{Callees, Known, Site, Targets};
 use crate::domain::expanded_body::{ExpandedBody, SourceMap, ident_tokens};
 use crate::domain::generated_items::CodeText;
 use crate::domain::macros::{MacroId, Origin};
 use crate::domain::members::Members;
-use crate::domain::no_alloc::{ProgramReturns, uses_and_names};
+use crate::domain::no_alloc::uses_and_names;
 use crate::domain::scopes::{Scopes, ScopesAround, TextId};
 use crate::domain::symbols::{
     ARRAY, Found, Imports, Open, Placed, Receiver, SLICE, Symbols, Ty, params_of,
@@ -87,6 +87,8 @@ pub(crate) struct Asking<'a> {
     takes_aliases: bool,
     /// [`Site::std_traits_by_path`](crate::domain::callees::Site::std_traits_by_path)
     std_traits_by_path: bool,
+    /// [`Site::only_certain`](crate::domain::callees::Site::only_certain)
+    only_certain: bool,
     /// For the text of a call ([`infer_call`]): what the body around it declares, and which type
     /// parameters are effects there. A body has its own.
     around: Option<(&'a Members, &'a Open)>,
@@ -99,7 +101,50 @@ impl<'a> Asking<'a> {
             wanted,
             takes_aliases: false,
             std_traits_by_path: false,
+            only_certain: false,
             around: None,
+        }
+    }
+
+    /// What `#[no_alloc]` asks: the type of every call, and only what is certain.
+    pub(crate) fn for_no_alloc(callees: &'a Callees<'a>) -> Self {
+        Self::new(callees, Known::All)
+            .with_std_traits_by_path()
+            .only_certain()
+    }
+
+    /// What `self` asks.
+    pub(crate) fn callees(self) -> &'a Callees<'a> {
+        self.callees
+    }
+
+    /// The [`Site`] of a name that the inference does not read, by what is around it.
+    pub(crate) fn site<'b, 's>(
+        self,
+        scopes: &'b Scopes<'s>,
+        members: &'b Members,
+        owner: Option<&'b Ty>,
+        bounds: &'b HashMap<Word, Ty>,
+        open: &'b Open,
+    ) -> Site<'b, 's> {
+        Site {
+            module: scopes.module(),
+            scopes: Some(scopes),
+            members: Some(members),
+            owner,
+            bounds,
+            open,
+            std_traits_by_path: self.std_traits_by_path,
+            only_certain: self.only_certain,
+        }
+    }
+
+    /// Tells an answer that is only likely as one that is not certain
+    /// ([`Site::only_certain`](crate::domain::callees::Site::only_certain)).
+    fn only_certain(self) -> Self {
+        Self {
+            only_certain: true,
+            ..self
         }
     }
 
@@ -139,12 +184,6 @@ impl<'a> From<&'a dyn ReturnTypes> for Returns<'a> {
 
 impl<'a> From<&'a Symbols> for Returns<'a> {
     fn from(table: &'a Symbols) -> Self {
-        Self::Before(table)
-    }
-}
-
-impl<'a> From<&'a ProgramReturns<'_>> for Returns<'a> {
-    fn from(table: &'a ProgramReturns<'_>) -> Self {
         Self::Before(table)
     }
 }

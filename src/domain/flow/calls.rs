@@ -334,7 +334,7 @@ impl<'a> Walk<'a> {
         let local = on.as_ref().map(Ty::pointee).filter(|on| on.is_local());
         let of_body = local.map(|on| self.declared().members.callee(symbols, on, &name));
         let callee = match of_body {
-            Some(Method::OfBody) => Callee::Unknown,
+            Some(Method::OfBody | Method::NotFound) => Callee::Unknown,
             Some(Method::Provided(callee)) => callee,
             Some(Method::Of(target)) => method_behind(symbols, Some(&target), &name),
             None if ty.is_none() => method_behind(symbols, on.as_ref(), &name),

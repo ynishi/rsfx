@@ -4,7 +4,7 @@
 //!
 //! All the code of a body is analyzed, with the arguments of its macro calls. Not followed: the
 //! handler of an effect, a closure that is passed in, an operator, and code outside the program other
-//! than the names in `allocates` and `method_allocates`.
+//! than the names in `allocates_outside`.
 //!
 //! The code of the macro calls in a body, and in a `requires`, is read in the place of the call
 //! ([`ExpandedBody`](crate::domain::expanded_body::ExpandedBody)), or as a text of its own
@@ -12,268 +12,179 @@
 //! call. The message names the macro for code in its rules. If a call cannot be expanded, all the
 //! rules of its macro are read, and all of its arguments.
 //!
-//! [`names`] finds the names in the code and what each refers to. Here, each one is classified:
+//! Which function a call leads to is not decided here. [`names`] finds the names in the code, and
+//! [`callees`](crate::domain::callees) tells where each leads, by what the inference of types kept
+//! for it, or, where the inference does not read, by what is around the name. Here,
+//! `Allocations::meaning` decides what that means for the rule:
 //!
 //! ```text
-//! body --> names::read --> Allocations
-//!   a path: Resolved      Local     --> nothing: the code of an item in the body is analyzed where
-//!                                       it is written
-//!                         Outside   --> a function of the program, or one of the standard library
-//!                                       that allocates
-//!   a method, or a path through a type, of a type of the body
-//!           Members::find InBody    --> nothing, as for Local
-//!                         Provided  --> a default method of a trait of a module, or a member of an
-//!                                       `impl<T> Trait for T`
-//!                         Unknown   --> as if the type were not known
-//!   a clone, of a type of the body or of a module
-//!           `clone` is written      --> that function, as above
-//!                   is derived      --> the clone of each field
-//!                   is neither      --> nothing: it copies a reference
+//! inference --> callees --> what each call, and each path that is passed on, leads to
+//!                              |
+//!   rules, arguments that are no expression: `names` asks `callees` there
+//!                              |
+//!                              v
+//!   only what it means
+//!     is the answer certain?
+//!       yes --> a function of the program --> its code --> the calls in it --> ..
+//!           --> a clone                   --> what the type holds: the clone of a field is also
+//!                                             what `callees` tells
+//!           --> a function outside        --> the names that usually allocate
+//!       no  --> what the functions that are known, the type and the name tell
 //!   a macro that the program does not define
-//!                                   --> `vec!` and `format!` allocate
+//!                                         --> `vec!` and `format!` allocate
 //! ```
+//!
+//! A call may lead to a function that the type does not declare: a trait provides it, or the type
+//! has it through `Deref` (`Call::is_given`). Such a function is written for other types as well,
+//! and what it calls on `Self` or on a type parameter is not known there. So from there on, only what
+//! is certain counts (`Call::is_sure`): not each function that `self.area()` in a default method
+//! may lead to. From a function that the type declares, or that a path names, all of them count.
+//!
+//! `x.clone()` and `Clone::clone(&x)` are the same for a value of a known type, but in three places.
+//! `.clone()` on a `&&T` counts as a clone of the `T`, although it copies a `&T`.
+//! `Clone::clone(&boxed)` of a `Box`, where nothing tells whether it is to give the `Box` or what
+//! the `Box` holds, is not counted, although it may clone the `Box`. And a type of another crate
+//! with the name of one of the standard library is taken for that one by `.clone()` only.
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use proc_macro2::{TokenStream, TokenTree};
 
-use crate::domain::ast::{Attr, ContractKind, Diagnostic, Effect, Program};
+use crate::domain::ast::{Attr, ContractKind, Diagnostic, Effect};
+use crate::domain::callees::{Callees, Target, Unsure, Why, copies_reference, is_of_std};
 use crate::domain::code::RsfxCode;
 use crate::domain::expanded_body::{CodeOfFn, Location, SourcePlace, TextKind};
-use crate::domain::members::{
-    Environment, MAX_DEREFS, Member, Members, is_punct, is_same_type, written,
-};
+use crate::domain::members::{Environment, Member, Members, is_punct, is_same_type, written};
 use crate::domain::names::{self, Context, Name};
 use crate::domain::rule_scope::RuleScope;
-use crate::domain::scopes::{LocalItem, Resolved};
+use crate::domain::scopes::Resolved;
+use crate::domain::std_effects::is_std_type;
 use crate::domain::symbols::{
-    ARRAY, FieldsOf, Found, Home, Imports, Placed, Receiver, SLICE, Symbols, Ty, TypeRef,
+    ARRAY, CodeOfFns, FieldsOf, FnId, Found, Home, Imports, Placed, SLICE, Symbols, Ty,
     contracts_with_args, params_of,
 };
-use crate::domain::types::{Around, ReturnTypes, infer_expanded};
+use crate::domain::types::{Around, Asking, Returns, infer_expanded};
 use crate::domain::word::{Word, joined};
 
-/// Checks an expanded program.
-pub fn check_no_alloc(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
+/// Checks the expanded program that `callees` is about.
+pub(crate) fn check_no_alloc(callees: &Callees<'_>, diagnostics: &mut Vec<Diagnostic>) {
+    let (program, symbols) = (callees.program(), callees.symbols());
     // A `mod` expanded from a macro inherits the `#[no_alloc]` of the enclosing module.
     let scope = RuleScope::of(program, |module| module.no_alloc, Attr::is_no_alloc);
     if scope.is_empty() {
         return;
     }
-    let (code, _) = symbols.code_of(program);
-    let returns = ProgramReturns::new(code, symbols);
-    let marked: Vec<bool> = returns
-        .iter_placed()
-        .map(|placed| scope.covers(placed))
-        .collect();
-    let facts = (0..returns.len()).map(|_| OnceCell::new()).collect();
-    let program = Bodies {
-        returns,
-        marked,
-        facts,
+    let code = symbols.code_of_fns(program);
+    let functions = code.iter().map(|(id, placed)| {
+        let function = Function {
+            placed,
+            is_marked: scope.covers(placed),
+            facts: OnceCell::new(),
+        };
+        (id, function)
+    });
+    let bodies = Bodies {
+        code: &code,
+        functions: functions.collect(),
+        callees,
         symbols,
     };
-    for (at, is_marked) in program.marked.iter().enumerate() {
-        if *is_marked {
-            program.check(at, diagnostics);
+    for function in bodies.functions.values() {
+        if function.is_marked {
+            bodies.check(function, diagnostics);
         }
     }
 }
 
-/// Shared [`ReturnTypes`] implementation resolving function and method return types across a
-/// program's collected [`Placed`] items.
-pub struct ProgramReturns<'a> {
-    entries: Vec<ReturnEntry<'a>>,
-    symbols: &'a Symbols,
-}
-
-struct ReturnEntry<'a> {
-    placed: Placed<'a>,
-    is_method: bool,
-}
-
-impl<'a> ProgramReturns<'a> {
-    pub fn new(code: Vec<Placed<'a>>, symbols: &'a Symbols) -> Self {
-        let entries = code
-            .into_iter()
-            .filter(|placed| !placed.nameless)
-            .map(|placed| ReturnEntry {
-                is_method: params_of(&placed.func).receiver != Receiver::None,
-                placed,
-            })
-            .collect();
-        Self { entries, symbols }
-    }
-
-    pub(crate) fn placed(&self, index: usize) -> &Placed<'a> {
-        &self.entries[index].placed
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub(crate) fn iter_placed(&self) -> impl Iterator<Item = &Placed<'a>> {
-        self.entries.iter().map(|entry| &entry.placed)
-    }
-
-    /// The functions a path may name: those of the first resolution of the path that has any.
-    pub(crate) fn functions(
-        &self,
-        found: &[Found],
-        owner: Option<&Ty>,
-        bounds: &HashMap<Word, Ty>,
-    ) -> Vec<usize> {
-        for place in found {
-            let Some((name, qualifiers)) = place.path.split_last() else {
-                continue;
-            };
-            let owners: Option<Vec<TypeRef>> = qualifiers.last().map(|qualifier| {
-                let ty = match (qualifier.key(), owner) {
-                    ("Self", Some(owner)) => owner.clone(),
-                    _ => bounds
-                        .get(qualifier)
-                        .cloned()
-                        .unwrap_or_else(|| Ty::written(qualifiers.to_vec())),
-                };
-                let ty = self.symbols.resolve_type(ty, &place.module);
-                ty.refs().collect()
-            });
-            let all = self.named(name.key(), |entry| match &owners {
-                None => entry.placed.owner.is_none() && entry.placed.module == place.module,
-                Some(owners) => owners.iter().any(|owner| of_placed(&entry.placed, owner)),
-            });
-            if !all.is_empty() {
-                return all;
-            }
-        }
-        Vec::new()
-    }
-
-    /// The methods that a method call on a value may refer to.
-    pub(crate) fn methods(&self, ty: Option<&Ty>, name: &str) -> Vec<usize> {
-        self.named(name, |entry| {
-            entry.is_method
-                && match ty {
-                    Some(ty) => ty.refs().any(|owner| of_placed(&entry.placed, &owner)),
-                    None => entry.placed.handles.is_none(),
-                }
-        })
-    }
-
-    pub(crate) fn own_methods(&self, name: &str, owner: &TypeRef) -> Vec<usize> {
-        self.named(name, |entry| {
-            entry.is_method && is_of_type(&entry.placed, owner)
-        })
-    }
-
-    /// The functions of this name that a type declared in a body may have from the modules
-    /// ([`Placed::is_provided`]).
-    fn provided(&self, name: &str) -> Vec<usize> {
-        self.named(name, |entry| {
-            entry.placed.is_provided && entry.placed.handles.is_none()
-        })
-    }
-
-    /// Those of [`Self::provided`] that a type has which implements these traits of the modules: a
-    /// default method of one of them, or a member of an `impl<T> Trait for T`.
-    fn provided_by(&self, traits: &[Ty], name: &str) -> Vec<usize> {
-        self.named(name, |entry| {
-            let placed = &entry.placed;
-            placed.is_provided
-                && placed.handles.is_none()
-                && (placed.of_trait || traits.iter().any(|of| is_in_trait(placed, of)))
-        })
-    }
-
-    /// The functions of this name of these traits of the modules, in every `impl` of them.
-    fn of_traits(&self, traits: &[Ty], name: &str) -> Vec<usize> {
-        self.named(name, |entry| {
-            let placed = &entry.placed;
-            let implemented = placed.trait_name.as_ref();
-            let implemented = implemented.filter(|_| placed.handles.is_none());
-            traits.iter().any(|of| {
-                is_in_trait(placed, of)
-                    || implemented.is_some_and(|name| of.is_trait(name, &placed.trait_home))
-            })
-        })
-    }
-
-    fn named(&self, name: &str, fits: impl Fn(&ReturnEntry<'_>) -> bool) -> Vec<usize> {
-        self.entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| entry.placed.func.name == name && fits(entry))
-            .map(|(at, _)| at)
-            .collect()
-    }
-
-    /// The return type of these functions, if they all have the same one.
-    fn common_return_type(&self, all: &[usize], on: Option<&Ty>) -> Option<Ty> {
-        let mut each = all
-            .iter()
-            .map(|at| self.symbols.full_return(&self.entries[*at].placed, on));
-        let first = each.next()??;
-        each.try_fold(first, |all, other| {
-            let other = other.filter(|other| all.same_shape(other))?;
-            Some(all.common(&other))
-        })
-    }
-}
-
-impl ReturnTypes for ProgramReturns<'_> {
-    fn of_path(
-        &self,
-        found: &[Found],
-        owner: Option<&Ty>,
-        bounds: &HashMap<Word, Ty>,
-    ) -> Option<Ty> {
-        self.common_return_type(&self.functions(found, owner, bounds), None)
-    }
-
-    fn of_method(&self, on: &Ty, name: &Word) -> Option<Ty> {
-        self.common_return_type(&self.methods(Some(on), name.key()), Some(on))
-    }
+/// A function of the list that has code.
+struct Function<'a> {
+    placed: &'a Placed<'a>,
+    /// Whether it is marked `#[no_alloc]`: it is checked itself, so a caller need not analyze it.
+    is_marked: bool,
+    facts: OnceCell<Facts>,
 }
 
 struct Bodies<'a> {
-    returns: ProgramReturns<'a>,
-    /// The functions marked `#[no_alloc]`: each is checked itself, so a caller need not analyze it.
-    marked: Vec<bool>,
-    facts: Vec<OnceCell<Facts>>,
+    /// Which functions of the list have code.
+    code: &'a CodeOfFns<'a>,
+    functions: BTreeMap<FnId, Function<'a>>,
+    callees: &'a Callees<'a>,
     symbols: &'a Symbols,
 }
 
 /// The allocations and the calls in a body.
 #[derive(Default)]
 struct Facts {
-    allocates: Vec<(String, Location)>,
+    allocates: Vec<Allocation>,
     calls: Vec<Call>,
+}
+
+struct Allocation {
+    shown: String,
+    site: Location,
+    /// As [`Call::is_sure`].
+    is_sure: bool,
 }
 
 struct Call {
     shown: String,
     site: Location,
-    /// The functions that may be called, by their index in [`ProgramReturns`].
-    candidates: Vec<usize>,
+    /// The functions that may be called.
+    candidates: Vec<FnId>,
     /// Whether the type of the receiver is known: if not, the call may refer to any method of that
     /// name.
     is_receiver_known: bool,
+    /// Whether neither the type of the receiver nor what the path names declares the functions: a
+    /// trait provides them, or a `Deref` leads to them.
+    is_given: bool,
+    /// Whether it is certain that the call leads there, and not only to one of several for some
+    /// values of a bound or of `Self`.
+    is_sure: bool,
 }
 
-impl Bodies<'_> {
-    fn name(&self, at: usize) -> String {
-        let placed = self.returns.placed(at);
-        match &placed.owner {
-            Some(owner) => format!("{}::{}", owner.written(), placed.func.name.written()),
-            None => placed.func.name.written().to_string(),
+/// A function that a search comes to, with whether only what is sure counts from there on.
+type Step = (FnId, bool);
+
+/// What the clone of a value does.
+#[derive(Default)]
+struct Cloned {
+    /// The allocation, as shown, with whether it is sure.
+    allocation: Option<(String, bool)>,
+    /// The `clone` methods of the modules that are called.
+    calls: Vec<FnId>,
+    /// Whether something in the type is not known, which may do more.
+    has_unknown: bool,
+}
+
+impl Cloned {
+    /// Whether it is certain what the clone does, as far as the rule goes.
+    fn is_told(&self) -> bool {
+        match &self.allocation {
+            Some((_, is_sure)) => *is_sure,
+            None => !self.has_unknown,
         }
     }
+}
 
-    fn check(&self, at: usize, diagnostics: &mut Vec<Diagnostic>) {
-        let placed = self.returns.placed(at);
+/// The name of a function in a call chain.
+fn shown_name(placed: &Placed<'_>) -> String {
+    match &placed.owner {
+        Some(owner) => format!("{}::{}", owner.written(), placed.func.name.written()),
+        None => placed.func.name.written().to_string(),
+    }
+}
+
+impl<'a> Bodies<'a> {
+    /// What `callees` is asked with: an answer that is only likely is told as one that is not
+    /// certain.
+    fn asking(&self) -> Asking<'a> {
+        Asking::for_no_alloc(self.callees)
+    }
+
+    fn check(&self, function: &Function<'a>, diagnostics: &mut Vec<Diagnostic>) {
+        let placed = function.placed;
         let func = &*placed.func;
         let file = self.symbols.file_of(&placed.module);
         let mut report = |problem: String, line: usize, macro_name: Option<&str>| {
@@ -290,13 +201,16 @@ impl Bodies<'_> {
             let problem = format!("but declares `{alloc}` effect");
             report(problem, func.span.line, expanded_from);
         }
-        let facts = self.facts(at);
-        for (alloc, site) in &facts.allocates {
+        let facts = self.facts(function);
+        for Allocation {
+            shown: alloc, site, ..
+        } in &facts.allocates
+        {
             let problem = format!("and cannot perform heap allocation `{alloc}`");
             report(problem, site.line, site.macro_name.as_deref());
         }
         for call in &facts.calls {
-            if let Some(chain) = self.allocation_path(&call.candidates) {
+            if let Some(chain) = self.allocation_path(call) {
                 let note = if call.is_receiver_known {
                     ""
                 } else {
@@ -321,65 +235,71 @@ impl Bodies<'_> {
         Some(self.symbols.shown(alloc, &open))
     }
 
-    /// The shortest call chain from one of these functions to an allocation, as text.
-    fn allocation_path(&self, from: &[usize]) -> Option<String> {
-        let mut before: BTreeMap<usize, Option<usize>> =
-            from.iter().map(|at| (*at, None)).collect();
-        let mut next: VecDeque<usize> = from.iter().copied().collect();
+    /// The shortest call chain from one of the functions of a call to an allocation, as text. A
+    /// function may be searched twice: for what is sure in it, and for all of it.
+    fn allocation_path(&self, from: &Call) -> Option<String> {
+        let first = || from.candidates.iter().map(|id| (*id, from.is_given));
+        let mut before: BTreeMap<Step, Option<Step>> = first().map(|at| (at, None)).collect();
+        let mut next: VecDeque<Step> = first().collect();
         while let Some(at) = next.pop_front() {
-            if self.marked[at] {
+            let (id, only_sure) = at;
+            let function = self.functions.get(&id);
+            let Some(function) = function.filter(|function| !function.is_marked) else {
                 continue;
-            }
-            let placed = self.returns.placed(at);
+            };
+            let placed = function.placed;
             let file = self.symbols.file_of(&placed.module);
             let place = |line: usize| match file {
                 Some(file) => format!("{file}:{line}"),
                 None => format!("line {line}"),
             };
-            let facts = self.facts(at);
+            let facts = self.facts(function);
             let end = if let Some(alloc) = self.declared_alloc(placed) {
                 Some(format!(
                     "declares `{alloc}` ({})",
                     place(placed.func.span.line)
                 ))
             } else {
-                facts
-                    .allocates
-                    .first()
-                    .map(|(alloc, site)| format!("`{alloc}` ({})", place(site.line)))
+                let mut all = facts.allocates.iter();
+                all.find(|one| one.is_sure || !only_sure)
+                    .map(|one| format!("`{}` ({})", one.shown, place(one.site.line)))
             };
             if let Some(end) = end {
                 let mut chain = vec![end];
                 let mut step = Some(at);
                 while let Some(at) = step {
-                    chain.push(format!("`{}`", self.name(at)));
+                    let named = self.functions.get(&at.0);
+                    chain.extend(named.map(|one| format!("`{}`", shown_name(one.placed))));
                     step = before[&at];
                 }
                 chain.reverse();
                 return Some(chain.join(" -> "));
             }
-            for to in facts.calls.iter().flat_map(|call| &call.candidates) {
-                before.entry(*to).or_insert_with(|| {
-                    next.push_back(*to);
-                    Some(at)
-                });
+            let calls = facts.calls.iter();
+            for call in calls.filter(|call| call.is_sure || !only_sure) {
+                for id in &call.candidates {
+                    let to = (*id, only_sure || call.is_given);
+                    before.entry(to).or_insert_with(|| {
+                        next.push_back(to);
+                        Some(at)
+                    });
+                }
             }
         }
         None
     }
 
-    fn facts(&self, at: usize) -> &Facts {
-        self.facts[at].get_or_init(|| self.read(at))
+    fn facts<'f>(&'f self, function: &'f Function<'a>) -> &'f Facts {
+        function.facts.get_or_init(|| self.read(function.placed))
     }
 
-    fn read(&self, at: usize) -> Facts {
-        let placed = self.returns.placed(at);
+    fn read(&self, placed: &Placed<'_>) -> Facts {
         let func = &*placed.func;
         let mut bounds = placed.bounds.clone();
         bounds.extend(params_of(func).bounds);
         let mut allocations = Allocations {
             bodies: self,
-            recorded: BTreeSet::new(),
+            recorded: BTreeMap::new(),
             facts: Facts::default(),
         };
         // A body and a contract are each read as a whole.
@@ -390,17 +310,18 @@ impl Bodies<'_> {
         };
         let none = Members::default();
         let open = self.symbols.open_effects(func, &placed.module);
+        let returns = Returns::Callees(self.asking());
         let environment = Environment {
             symbols: self.symbols,
             module: &placed.module,
-            returns: (&self.returns).into(),
+            returns,
             members: &none,
             open: &open,
         };
         let mut read = |placed: &Placed<'_>, kind: TextKind| {
             // A text that cannot be parsed is reported elsewhere.
             if let Some(code) = self.symbols.expanded_body(placed) {
-                let types = infer_expanded(&code, placed, self.symbols, &self.returns);
+                let types = infer_expanded(&code, placed, self.symbols, returns);
                 let code = Rc::new(CodeOfFn::new(placed, code, kind));
                 names::read(
                     &code,
@@ -422,89 +343,77 @@ impl Bodies<'_> {
         allocations.facts
     }
 
-    /// Calls [`ProgramReturns::functions`].
-    fn functions(
-        &self,
-        found: &[Found],
-        owner: Option<&Ty>,
-        bounds: &HashMap<Word, Ty>,
-    ) -> Vec<usize> {
-        self.returns.functions(found, owner, bounds)
-    }
-
-    /// Calls [`ProgramReturns::methods`].
-    fn methods(&self, ty: Option<&Ty>, name: &str) -> Vec<usize> {
-        self.returns.methods(ty, name)
+    /// What a clone of a value of this type does.
+    fn cloned(&self, ty: &Ty, context: &Context<'_, '_>) -> Cloned {
+        let mut cloned = Cloned::default();
+        let ty = ty.clone().owned();
+        cloned.allocation = self.clone_allocation(&ty, context, &mut Vec::new(), &mut cloned);
+        cloned
     }
 
     /// Returns the allocation that a clone of a value of this type performs: the type itself, or a
-    /// field that contains an allocating type. The `clone` methods of the modules that the clone
-    /// calls are added to `calls`. `seen` has the types of the program whose fields were read.
+    /// field that contains an allocating type. What else the clone does is added to `cloned`.
+    /// `seen` has the types of the program whose fields were read.
     fn clone_allocation(
         &self,
         ty: &Ty,
-        members: &Members,
+        context: &Context<'_, '_>,
         seen: &mut Vec<Ty>,
-        calls: &mut Vec<usize>,
-    ) -> Option<String> {
+        cloned: &mut Cloned,
+    ) -> Option<(String, bool)> {
         // Cloning a reference copies the reference only.
         if ty.by_ref {
             return None;
         }
         let name = ty.std_key();
         if !ty.is_local() && !self.symbols.is_program_type(ty) {
-            return if ty.is_wrapper() || ty.is_tuple() || name == ARRAY {
-                ty.args
-                    .iter()
-                    .find_map(|ty| self.clone_allocation(ty, members, seen, calls))
-            } else {
-                owns_heap(name).then(|| ty.to_string())
-            };
+            if ty.is_wrapper() || ty.is_tuple() || name == ARRAY {
+                cloned.has_unknown |= !is_of_std(ty);
+                let mut parts = ty.args.iter();
+                return parts.find_map(|ty| self.clone_allocation(ty, context, seen, cloned));
+            }
+            let is_told = is_of_std(ty);
+            let is_shared = matches!(name, "Rc" | "Arc");
+            cloned.has_unknown |= !is_told || (!is_shared && self.holds_own(&ty.args));
+            return owns_heap(name).then(|| (ty.to_string(), is_told));
         }
-        match self.written_clone(ty, members) {
-            Member::InBody => return None,
-            Member::Provided(clones) => {
-                calls.extend(clones);
+        let target = context.clone_of(self.asking(), ty);
+        let is_sure = match &*target {
+            // Its code is analyzed where it is written.
+            Target::OfBody { .. } => return None,
+            Target::Functions { all, why, .. } => {
+                let coded = all.iter().filter(|id| self.code.get(**id).is_some());
+                cloned.calls.extend(coded.copied());
+                cloned.has_unknown |= *why != Why::One;
                 return None;
             }
-            Member::Unknown => {}
-        }
+            // It is derived, or the type has none: the fields are read.
+            target => target.is_certain(),
+        };
+        cloned.has_unknown |= !is_sure;
         if !is_to_read(seen, ty) {
             return None;
         }
         seen.push(ty.clone());
         let fields = match ty.is_local() {
-            true => members.cloned_fields(ty),
+            true => context.members.cloned_fields(ty),
             false => self.fields_of_module_type(ty),
         };
         fields.into_iter().find_map(|(shown, ty)| {
-            let found = self.clone_allocation(&ty, members, seen, calls)?;
-            Some(format!("{shown}: {found}"))
+            let (found, is_found) = self.clone_allocation(&ty, context, seen, cloned)?;
+            Some((format!("{shown}: {found}"), is_sure && is_found))
         })
     }
 
-    /// The `clone` that the program writes for this type of it (`Unknown`: none, so the type
-    /// derives it, or has none).
-    fn written_clone(&self, ty: &Ty, members: &Members) -> Member<Vec<usize>> {
-        // Its code is analyzed where it is written.
-        if members.declares_method(&ty.home, &Word::from_source("clone")) {
-            return Member::InBody;
-        }
-        if !ty.is_local() {
-            let own = self.returns.own_methods("clone", &ty.type_ref());
-            return match own.is_empty() {
-                true => Member::Unknown,
-                false => Member::Provided(own),
-            };
-        }
-        match ty.home {
-            Home::Body { .. } => {
-                let clone = Word::from_source("clone");
-                self.returns.member(members, ty, &clone, true)
-            }
-            // It is not known which type of the body it is.
-            _ => Member::Unknown,
-        }
+    /// Whether one of these types is one of the program or a type parameter, or holds one: what is
+    /// cloned with a value of a type of the standard library that has it as an argument is not known.
+    fn holds_own(&self, all: &[Ty]) -> bool {
+        all.iter().filter(|ty| !ty.by_ref).any(|ty| {
+            ty.is_local()
+                || ty.param_name().is_some()
+                || self.symbols.is_program_type(ty)
+                || self.holds_own(&ty.args)
+        })
     }
 
     /// The fields of a type of a module, of all variants for an `enum`: each as shown in a message,
@@ -531,37 +440,6 @@ impl Bodies<'_> {
         }
         all
     }
-
-    /// The type whose `clone` `.clone()` calls on a value of this type: that of the `Deref` target
-    /// for an owned value of a type of the body that has none.
-    fn cloned_by_method(&self, ty: &Ty, members: &Members) -> Ty {
-        let mut ty = ty.clone();
-        for _ in 0..MAX_DEREFS {
-            let has_clone = || {
-                members.derives_clone(&ty)
-                    || !matches!(self.written_clone(&ty, members), Member::Unknown)
-            };
-            if ty.by_ref || !matches!(ty.home, Home::Body { .. }) || has_clone() {
-                break;
-            }
-            let Some(target) = members.target_of(&ty) else {
-                break;
-            };
-            ty = target;
-        }
-        ty
-    }
-
-    /// Whether `.clone()` on a value of this type copies a reference, because it is one to a type
-    /// of a module that has no `clone`. On an owned value of such a type, the method is that of its
-    /// `Deref` target.
-    fn copies_reference(&self, ty: &Ty) -> bool {
-        ty.by_ref
-            && self.symbols.is_program_type(ty)
-            && !self.symbols.may_be_clone(ty)
-            && self.returns.own_methods("clone", &ty.type_ref()).is_empty()
-            && self.returns.provided("clone").is_empty()
-    }
 }
 
 /// The maximum number of parts, of all types together, for which one declaration is read with
@@ -580,61 +458,87 @@ fn is_to_read(seen: &[Ty], ty: &Ty) -> bool {
     held.is_empty() || (parts <= MAX_PARTS && !held.iter().any(|one| is_same_type(one, ty)))
 }
 
-/// Whether it is a function of this type, or of an `impl` of this trait. The handlers of an effect
-/// are not included: which handler an effect uses is determined elsewhere.
-fn of_placed(placed: &Placed<'_>, of: &TypeRef) -> bool {
-    is_of_type(placed, of)
-        || (placed.handles.is_none()
-            && placed
-                .trait_name
-                .as_ref()
-                .is_some_and(|name| of.may_be(name, &placed.trait_home)))
+/// What a call means for the rule.
+enum Meaning {
+    /// It calls one of these functions of the program.
+    Calls {
+        all: Vec<FnId>,
+        is_receiver_known: bool,
+        /// [`Call::is_given`]
+        is_given: bool,
+    },
+    /// It clones a value of this type.
+    Clones {
+        ty: Ty,
+        /// Whether neither the receiver nor the path has the type: a `Deref` leads to it, or the
+        /// path names only the trait.
+        is_given: bool,
+    },
+    /// It calls a function outside of the program that allocates.
+    Allocates,
+    Nothing,
 }
 
-/// Whether it is in an `impl` or a trait of this name.
-fn is_of_type(placed: &Placed<'_>, of: &TypeRef) -> bool {
-    let owner = placed.owner_type();
-    owner.is_some_and(|owner| of.may_be(&owner.name, &owner.home))
-}
-
-/// Whether it is in the declaration of this trait, which a body names.
-fn is_in_trait(placed: &Placed<'_>, of: &Ty) -> bool {
-    let owner = placed.owner.as_ref().filter(|_| !placed.of_trait);
-    owner.is_some_and(|owner| of.is_trait(owner, &placed.owner_home))
-}
-
-impl ProgramReturns<'_> {
-    /// What a type or a trait of the body has by a name: the functions that the modules provide are
-    /// those of `self`. If `takes_self`, only methods count.
-    fn member(
-        &self,
-        members: &Members,
-        ty: &Ty,
-        name: &Word,
-        takes_self: bool,
-    ) -> Member<Vec<usize>> {
-        let any = |all: Vec<usize>| (!all.is_empty()).then_some(all);
-        if !matches!(ty.home, Home::Body { .. }) {
-            if members.facts.names.contains(name) {
-                return Member::InBody;
-            }
-            return any(self.provided(name.key())).map_or(Member::Unknown, Member::Provided);
+impl Meaning {
+    fn allocation(allocates: bool) -> Self {
+        match allocates {
+            true => Self::Allocates,
+            false => Self::Nothing,
         }
-        members.find(&ty.home, name, takes_self, |traits, is_trait| {
-            // `Self` in a trait is any type that implements it, and so its supertraits.
-            let of_supertraits = is_trait.then(|| self.of_traits(traits, name.key()));
-            let of_supertraits = of_supertraits.and_then(any);
-            of_supertraits.or_else(|| any(self.provided_by(traits, name.key())))
-        })
+    }
+}
+
+/// A call, or a path that is passed on, as the code writes it.
+struct Called<'c> {
+    /// The name of the method, or the last one of the path.
+    name: &'c Word,
+    /// The type of the receiver of a method, if it was inferred, or the one that is written before
+    /// the name in a path.
+    ty: Option<Ty>,
+    /// What the path resolves to (`None`: it is a method).
+    resolved: Option<&'c Resolved>,
+    /// What is around it.
+    context: &'c Context<'c, 'c>,
+}
+
+impl Called<'_> {
+    fn is_method(&self) -> bool {
+        self.resolved.is_none()
+    }
+
+    /// Whether it is a method of a receiver that has a type by a `type` of the body.
+    fn is_of_alias(&self) -> bool {
+        let on = self.ty.as_ref().map(Ty::pointee);
+        self.is_method()
+            && on.is_some_and(|on| on.is_local() && !matches!(on.home, Home::Body { .. }))
+    }
+}
+
+/// The type that is written before the last name of a path (`None`: none is written, or none that
+/// is known).
+fn written_type(path: &[Word], context: &Context<'_, '_>) -> Option<Ty> {
+    let [of @ .., _] = path else {
+        return None;
+    };
+    if of.is_empty() {
+        return None;
+    }
+    match (of, context.owner) {
+        ([first], Some(owner)) if first == "Self" && owner.is_local() => Some(owner.clone()),
+        _ => {
+            let of = written(of.to_vec());
+            let of = context.scopes.resolve_type(of, context.owner);
+            Some(of).filter(Ty::is_known)
+        }
     }
 }
 
 /// Gathers the allocations and the calls of a body from the names in it.
 struct Allocations<'a> {
     bodies: &'a Bodies<'a>,
-    /// The facts so far, each by its place and the functions that it calls: the code of a macro may
-    /// be read more than once.
-    recorded: BTreeSet<(Place, Vec<usize>)>,
+    /// Which of the facts so far is at a place and calls these functions (none for an allocation):
+    /// the code of a macro may be read more than once.
+    recorded: BTreeMap<(Place, Vec<FnId>), usize>,
     facts: Facts,
 }
 
@@ -643,172 +547,488 @@ type Place = (TextKind, SourcePlace);
 
 impl Allocations<'_> {
     fn add(&mut self, name: Name<'_>, context: &Context<'_, '_>, site: Location) {
-        match name {
+        let (shown, called, at) = match &name {
             Name::Path {
                 may_call: false, ..
-            } => {}
-            Name::Path { path, resolved, .. } => self.path(path, resolved, context, site),
-            Name::Method { name, ty } => self.method(name, ty, context.members, site),
-            Name::Macro { path } => self.unknown_macro(path, site),
-        }
-    }
-
-    /// Adds a path that may be called.
-    fn path(
-        &mut self,
-        path: &[Word],
-        resolved: Resolved,
-        context: &Context<'_, '_>,
-        site: Location,
-    ) {
-        let Some(last) = path.last() else {
-            return;
-        };
-        let shown = joined(path);
-        let (found, local) = resolved.parts();
-        let owner = context.owner;
-        let is_of_self = matches!(path, [first, _, ..] if first == "Self");
-        let is_local_self = is_of_self && context.owner.is_some_and(Ty::is_local);
-        if local.is_some() || is_local_self {
-            // The code of a function in the body is analyzed where it is written.
-            let [of @ .., _] = path else { return };
-            let is_of_type = is_local_self || matches!(local, Some(LocalItem::Type));
-            if of.is_empty() || !is_of_type {
-                return;
+            } => return,
+            Name::Path {
+                path, resolved, at, ..
+            } => {
+                let Some(last) = path.last() else {
+                    return;
+                };
+                let called = Called {
+                    name: last,
+                    ty: written_type(path, context),
+                    resolved: Some(resolved),
+                    context,
+                };
+                (joined(path), called, at)
             }
-            let ty = match context.owner {
-                Some(owner) if is_local_self && of.len() == 1 => owner.clone(),
-                _ => context.scopes.resolve_type(written(of.to_vec()), None),
-            };
-            let returns = &self.bodies.returns;
-            match returns.member(context.members, &ty, last, false) {
-                Member::InBody => {}
-                Member::Provided(candidates) => self.record_call(Call {
-                    shown,
-                    site,
-                    candidates,
-                    is_receiver_known: true,
-                }),
-                Member::Unknown if last == "clone" => {
-                    self.clone_of(&ty, context.members, shown, site);
-                }
-                Member::Unknown if method_allocates(last.key()) => {
-                    self.record_allocation(shown, site);
-                }
-                Member::Unknown => {}
+            Name::Method {
+                name: method,
+                ty,
+                at,
+            } => {
+                let called = Called {
+                    name: method,
+                    ty: ty.clone().filter(Ty::is_known),
+                    resolved: None,
+                    context,
+                };
+                (format!(".{}()", method.written()), called, at)
             }
-            return;
-        }
-        let candidates = self.bodies.functions(&found, owner, context.bounds);
-        let of_type = match path {
-            [of @ .., name] if name == "clone" => of.last().map(|ty| (ty, of)),
-            _ => None,
+            Name::Macro { path, at } => return self.unknown_macro(path, at.is_some(), site),
         };
-        if !candidates.is_empty() {
-            self.record_call(Call {
+        let target = context.leads_to(self.bodies.asking(), &name);
+        // Which of the rules of a macro applies is not known where they are read.
+        let is_sure = at.is_some() && self.is_sure(&target);
+        match self.meaning(&target, &called) {
+            Meaning::Calls {
+                all,
+                is_receiver_known,
+                is_given,
+            } => self.record_call(Call {
                 shown,
                 site,
-                candidates,
-                is_receiver_known: true,
-            });
-        } else if let Some((ty, of)) = of_type {
-            let ty = Ty::placed(ty.written(), Vec::new(), Home::Written(of.to_vec()));
-            let ty = context.scopes.resolve_type(ty, context.owner);
-            self.clone_of(&ty, context.members, shown, site);
-        } else if found.iter().any(|found| self.allocates(found)) {
-            self.record_allocation(shown, site);
+                candidates: all,
+                is_receiver_known,
+                is_given,
+                is_sure,
+            }),
+            Meaning::Clones { ty, is_given } => {
+                let (cloned, is_given) = match is_given {
+                    true => self.cloned_if_given(&ty, &called),
+                    false => (self.bodies.cloned(&ty, context), false),
+                };
+                self.record_clone(cloned, shown, site, is_given, is_sure);
+            }
+            Meaning::Allocates => self.record_allocation(shown, site, is_sure),
+            Meaning::Nothing => {}
         }
     }
 
-    fn method(&mut self, name: &Word, ty: Option<Ty>, members: &Members, site: Location) {
-        let mut ty = ty.filter(Ty::is_known);
-        let shown = format!(".{}()", name.written());
-        if let Some(known) = &ty {
-            // `Option::cloned` clones the referent of its payload.
-            let inside = known.payload().filter(|_| name == "cloned");
-            if name == "clone" {
-                let cloned = self.bodies.cloned_by_method(known, members);
-                if !self.bodies.copies_reference(&cloned) {
-                    self.clone_of(&cloned, members, shown, site);
+    /// [`Call::is_sure`] of a call that leads to `target`.
+    fn is_sure(&self, target: &Target) -> bool {
+        let code = self.bodies.code;
+        match target {
+            Target::Functions { all, why, .. } => {
+                *why == Why::One && all.iter().all(|id| code.get(*id).is_some())
+            }
+            // A handler may put another body in the place of the one that the effect gives.
+            Target::Operation { .. } => false,
+            // No trait comes before a constructor that the type has.
+            Target::Outside { path, on: Some(on) } if is_of_std(on) => {
+                let name = path.last().map_or("", Word::key);
+                target.is_certain() || constructor_allocates(on.std_key(), name)
+            }
+            _ => target.is_certain(),
+        }
+    }
+
+    /// What a call that leads to `target` means: the one place that decides it.
+    fn meaning(&self, target: &Target, called: &Called<'_>) -> Meaning {
+        // The code of a function of the body is analyzed where it is written.
+        if self.is_of_body(called) {
+            return Meaning::Nothing;
+        }
+        if !target.is_certain() || self.is_of_unnamed_trait(target, called) {
+            return self.meaning_if_uncertain(target, called);
+        }
+        match target {
+            Target::DerivedClone(ty) => self.clones(ty, called),
+            // Which `clone` a bound stands for is up to the caller.
+            Target::Functions {
+                why: Why::AnyOf, ..
+            } if self.is_clone_of_bound(called) => Meaning::Nothing,
+            Target::Functions {
+                all,
+                why,
+                is_behind,
+                ..
+            } => {
+                let is_given = *why == Why::One && self.is_given(all, *is_behind, called);
+                let calls = self.calls(all, true, is_given);
+                calls.unwrap_or_else(|| self.by_table(called))
+            }
+            // What a handler does is charged to the caller that provides it: the body that the
+            // effect itself gives the operation is what is followed.
+            Target::Operation { default, .. } => {
+                let calls = self.calls(default.as_slice(), true, false);
+                calls.unwrap_or_else(|| self.by_table(called))
+            }
+            Target::Outside { path, on } => self.outside(path, on.as_deref(), called),
+            // The code of a function of the body is analyzed where it is written.
+            Target::OfBody { .. }
+            | Target::Makes(..)
+            | Target::Static { .. }
+            | Target::MayHave { .. }
+            | Target::Unknown(_) => Meaning::Nothing,
+        }
+    }
+
+    /// Whether the body, with the texts of its calls that were read so far, declares the function of
+    /// this name for the type of the receiver, or for the one that the path names. The inference does
+    /// not know what the text of a call declares.
+    fn is_of_body(&self, called: &Called<'_>) -> bool {
+        // `.clone()` on a pointer clones the pointer.
+        let on = called.ty.as_ref().map(|ty| match called.name == "clone" {
+            true => ty,
+            false => ty.pointee(),
+        });
+        let Some(on) = on.filter(|on| matches!(on.home, Home::Body { .. })) else {
+            return false;
+        };
+        let members = called.context.members;
+        let found = members.find(&on.home, called.name, called.is_method(), |_, _| None::<()>);
+        matches!(found, Member::InBody)
+    }
+
+    /// Whether any function of a trait may be called, and the path does not name the trait or a type
+    /// parameter with it, as in `<dyn Trait as Trait>::name`.
+    fn is_of_unnamed_trait(&self, target: &Target, called: &Called<'_>) -> bool {
+        match target {
+            Target::Functions {
+                all,
+                why: Why::AnyOf,
+                ..
+            } => !called.is_method() && !all.iter().any(|id| self.declares(called, *id)),
+            _ => false,
+        }
+    }
+
+    /// [`Call::is_given`] of a call that certainly leads to these functions.
+    fn is_given(&self, all: &[FnId], is_behind: bool, called: &Called<'_>) -> bool {
+        let on = called.ty.as_ref().map(Ty::pointee);
+        if on.is_some_and(Ty::is_local) {
+            // Where the type does not tell what has the method, its name does, unless it is a common
+            // one ([`Self::by_method_name`]).
+            return is_behind && is_std_method_name(called.name.key());
+        }
+        !all.iter().any(|id| self.declares(called, *id))
+    }
+
+    /// Whether the type of the receiver, or what the path names, declares the function: in an `impl`
+    /// for the type, or for a trait in its declaration or in one of its `impl`s.
+    fn declares(&self, called: &Called<'_>, id: FnId) -> bool {
+        let symbols = self.bodies.symbols;
+        let sig = symbols.sig(id);
+        let is_of = |ty: &Ty| {
+            ty.refs().any(|of| {
+                let implemented = sig.trait_ref.as_ref();
+                sig.may_be_of(&of) || implemented.is_some_and(|one| of.may_be(&one.name, &one.home))
+            })
+        };
+        let found = match called.resolved {
+            None => {
+                let on = called.ty.as_ref();
+                return on.is_some_and(|ty| is_of(symbols.method_receiver(ty, called.name)));
+            }
+            Some(Resolved::Local(_)) => return true,
+            Some(Resolved::Outside(found)) => found,
+        };
+        if called.ty.as_ref().is_some_and(Ty::is_local) {
+            return true;
+        }
+        let context = called.context;
+        found.iter().any(|place| {
+            let Some((_, of)) = place.path.split_last() else {
+                return false;
+            };
+            let Some(last) = of.last() else {
+                return sig.owner.is_none() && sig.trait_ref.is_none();
+            };
+            match context.owner.filter(|_| last == "Self") {
+                Some(owner) => is_of(owner),
+                None => {
+                    let bound = context.bounds.get(last).cloned();
+                    let ty = bound.unwrap_or_else(|| Ty::written(of.to_vec()));
+                    is_of(&symbols.resolve_type(ty, &place.module))
                 }
-                return;
             }
-            if let Some(inside) = inside {
-                self.clone_of(&inside, members, shown, site);
-                return;
-            }
+        })
+    }
+
+    /// The clone of a value of the type `ty`, which the call certainly leads to.
+    fn clones(&self, ty: &Ty, called: &Called<'_>) -> Meaning {
+        let is_it = |of: &Ty| of.is_local() || of.type_ref().may_be(&ty.name, &ty.home);
+        Meaning::Clones {
+            ty: ty.clone(),
+            is_given: !called.ty.as_ref().is_some_and(is_it),
         }
-        let mut provided = Vec::new();
-        if let Some(local) = ty.as_ref().map(Ty::pointee).filter(|ty| ty.is_local()) {
-            match self.bodies.returns.member(members, local, name, true) {
-                Member::InBody => return,
-                Member::Provided(candidates) => provided = candidates,
-                Member::Unknown => ty = None,
-            }
+    }
+
+    /// What a call of a function outside of the program means, where it is certain that it is the one
+    /// that is called.
+    fn outside(&self, path: &[Word], on: Option<&Ty>, called: &Called<'_>) -> Meaning {
+        let Some(name) = path.last() else {
+            return Meaning::Nothing;
+        };
+        if name == "clone" {
+            return match on {
+                Some(on) if !copies_reference(path, on) => self.clones(on, called),
+                _ => Meaning::Nothing,
+            };
         }
-        let ty = ty.as_ref();
-        let ty = ty.map(|ty| self.bodies.symbols.method_receiver(ty, name));
-        let candidates = if provided.is_empty() {
-            self.bodies.methods(ty, name.key())
-        } else {
-            provided
-        };
-        let is_receiver_known = ty.is_some();
-        let call = Call {
-            shown,
-            site,
-            candidates,
-            is_receiver_known,
-        };
-        if is_receiver_known && !call.candidates.is_empty() {
-            self.record_call(call);
-        } else if method_allocates(name.key())
-            || ty.is_some_and(|ty| method_of_std_allocates(ty.std_key(), name.key()))
+        // `Option::cloned` clones the referent of its payload.
+        if name == "cloned"
+            && let Some(ty) = on.and_then(Ty::payload)
         {
-            self.record_allocation(call.shown, call.site);
-        } else if !call.candidates.is_empty() && !is_std_method_name(name.key()) {
-            self.record_call(call);
+            let is_direct = called.is_method() && called.ty.as_ref().is_some_and(Ty::is_wrapper);
+            return Meaning::Clones {
+                ty,
+                is_given: !is_direct,
+            };
         }
+        let of = match on {
+            Some(on) => on.std_key(),
+            None => path.iter().rev().nth(1).map_or("", Word::key),
+        };
+        Meaning::allocation(allocates_outside(of, name.key()))
     }
 
-    fn unknown_macro(&mut self, path: &[Word], site: Location) {
+    /// [`Self::meaning`] where it is not certain what the call leads to: by the functions that are
+    /// known, the type and the name.
+    fn meaning_if_uncertain(&self, target: &Target, called: &Called<'_>) -> Meaning {
+        // It is not certain which type is meant, or what `Self` is: any of them may be called.
+        if let Target::Functions {
+            all,
+            why,
+            on,
+            is_behind: false,
+            ..
+        } = target
+            && is_any_of_them(*why, on.as_deref())
+        {
+            // `<Type as Trait>::name` is as `Type::name`: only what the type declares counts.
+            let declared = all.iter().copied();
+            let declared: Vec<FnId> = declared
+                .filter(|id| called.is_method() || self.declares(called, *id))
+                .collect();
+            if let Some(calls) = self.calls(&declared, true, false) {
+                return calls;
+            }
+        }
+        // What a type of the body may have, or has from one of several traits.
+        let of_body_type = match target {
+            Target::MayHave { on, has, .. } if on.is_local() => Some(has),
+            Target::Functions {
+                all,
+                why: Why::NotSure,
+                on: Some(on),
+                is_behind: false,
+                ..
+            } if on.is_local() => Some(all),
+            _ => None,
+        };
+        if let Some(calls) = of_body_type.and_then(|all| self.calls(all, true, false)) {
+            return calls;
+        }
+        if called.is_of_alias() {
+            match target {
+                Target::Functions {
+                    all,
+                    why: Why::ByName(Unsure::HasMethod),
+                    ..
+                } => return self.calls(all, true, false).unwrap_or(Meaning::Nothing),
+                // The code of the `impl` of the body is analyzed where it is written.
+                Target::Functions {
+                    why: Why::ByName(Unsure::InBody),
+                    ..
+                }
+                | Target::Unknown(Unsure::InBody) => return Meaning::Nothing,
+                _ => {}
+            }
+        }
+        let name = called.name.key();
+        if name == "clone" {
+            if let Target::MayHave { on, has, .. } = target
+                && has.is_empty()
+                && self.is_copied_reference(on)
+            {
+                return Meaning::Nothing;
+            }
+            let ty = match target {
+                Target::MayHave { on, .. } => Some(&**on),
+                _ => called.ty.as_ref(),
+            };
+            if let Some(ty) = ty.filter(|ty| ty.is_known()) {
+                return Meaning::Clones {
+                    ty: ty.clone(),
+                    is_given: false,
+                };
+            }
+        }
+        let on = called.ty.as_ref().map(Ty::pointee);
+        if called.is_method() && on.is_none_or(Ty::is_local) {
+            return self.by_method_name(called);
+        }
+        self.by_table(called)
+    }
+
+    /// A method of a receiver of which no type tells the methods: one of the common names is taken
+    /// for that of the standard library, and any other for each method of the program with it.
+    fn by_method_name(&self, called: &Called<'_>) -> Meaning {
+        let name = called.name.key();
+        if method_allocates(name) {
+            return Meaning::Allocates;
+        }
+        if is_std_method_name(name) {
+            return Meaning::Nothing;
+        }
+        let target = called.context.by_name(self.bodies.asking(), called.name);
+        let Target::Functions { all, .. } = &*target else {
+            return Meaning::Nothing;
+        };
+        // Which handler an effect uses is determined elsewhere.
+        let all = all.iter().copied();
+        let all: Vec<FnId> = all
+            .filter(|id| !self.bodies.symbols.sig(*id).handles)
+            .collect();
+        self.calls(&all, false, false).unwrap_or(Meaning::Nothing)
+    }
+
+    /// The call of those of these functions that have code (`None`: none has).
+    fn calls(&self, all: &[FnId], is_receiver_known: bool, is_given: bool) -> Option<Meaning> {
+        let coded = all.iter().copied();
+        let all: Vec<FnId> = coded
+            .filter(|id| self.bodies.code.get(*id).is_some())
+            .collect();
+        (!all.is_empty()).then_some(Meaning::Calls {
+            all,
+            is_receiver_known,
+            is_given,
+        })
+    }
+
+    /// What the names of a call tell, where there is no code to follow.
+    fn by_table(&self, called: &Called<'_>) -> Meaning {
+        let name = called.name.key();
+        let ty = called.ty.as_ref();
+        let allocates = match called.resolved {
+            None => {
+                let of_std = |ty: &Ty| {
+                    let ty = self.bodies.symbols.method_receiver(ty, called.name);
+                    method_of_std_allocates(ty.std_key(), name)
+                };
+                method_allocates(name) || ty.is_some_and(of_std)
+            }
+            // Only the name tells what a type of the body has.
+            Some(_) if ty.is_some_and(Ty::is_local) => method_allocates(name),
+            Some(Resolved::Outside(found)) => found.iter().any(|found| self.allocates(found)),
+            Some(Resolved::Local(_)) => false,
+        };
+        Meaning::allocation(allocates)
+    }
+
+    /// Whether it is `.clone()` on a value of which only a trait bound is known.
+    fn is_clone_of_bound(&self, called: &Called<'_>) -> bool {
+        let is_bound = |ty: &Ty| {
+            !ty.is_local() && !self.bodies.symbols.is_program_type(ty) && !is_std_type(ty.std_key())
+        };
+        called.is_method() && called.name == "clone" && called.ty.as_ref().is_some_and(is_bound)
+    }
+
+    /// Whether `.clone()` on a value of this type copies a reference, because it is one to a type of
+    /// a module that is not `Clone`.
+    fn is_copied_reference(&self, ty: &Ty) -> bool {
+        let symbols = self.bodies.symbols;
+        ty.by_ref && symbols.is_program_type(ty) && !symbols.may_be_clone(ty)
+    }
+
+    fn unknown_macro(&mut self, path: &[Word], is_sure: bool, site: Location) {
         if let Some(name @ ("vec" | "format")) = path.last().map(Word::key) {
-            self.record_allocation(format!("{name}!"), site);
+            self.record_allocation(format!("{name}!"), site, is_sure);
         }
     }
 
-    /// Whether a fact at this place is new, and records that it is there.
-    fn is_new(&mut self, place: Place, candidates: &[usize]) -> bool {
-        self.recorded.insert((place, candidates.to_vec()))
-    }
-
-    fn record_allocation(&mut self, shown: String, site: Location) {
-        if self.is_new(site.place, &[]) {
-            self.facts.allocates.push((shown, site));
+    fn record_allocation(&mut self, shown: String, site: Location, is_sure: bool) {
+        let facts = &mut self.facts.allocates;
+        let key = (site.place, Vec::new());
+        let at = *self.recorded.entry(key).or_insert(facts.len());
+        match facts.get_mut(at) {
+            Some(held) => held.is_sure |= is_sure,
+            None => facts.push(Allocation {
+                shown,
+                site,
+                is_sure,
+            }),
         }
     }
 
     fn record_call(&mut self, call: Call) {
-        if self.is_new(call.site.place, &call.candidates) {
-            self.facts.calls.push(call);
+        let facts = &mut self.facts.calls;
+        let key = (call.site.place, call.candidates.clone());
+        let at = *self.recorded.entry(key).or_insert(facts.len());
+        match facts.get_mut(at) {
+            Some(held) => {
+                held.is_sure |= call.is_sure;
+                held.is_given &= call.is_given;
+            }
+            None => facts.push(call),
         }
     }
 
-    /// Records the allocation or the calls of a clone, which depend only on the type.
-    fn clone_of(&mut self, ty: &Ty, members: &Members, shown: String, site: Location) {
-        let mut clones = Vec::new();
-        let ty = ty.clone().owned();
-        let allocation = self
-            .bodies
-            .clone_allocation(&ty, members, &mut Vec::new(), &mut clones);
-        if let Some(allocation) = allocation {
-            self.record_allocation(format!("{shown}` of `{allocation}"), site);
-        } else if !clones.is_empty() {
+    /// What the clone of a value of the type `ty` does, where neither the receiver nor the path has
+    /// this type, with [`Call::is_given`] of its calls. If it is not told, it is taken for what is
+    /// written there.
+    fn cloned_if_given(&self, ty: &Ty, called: &Called<'_>) -> (Cloned, bool) {
+        let cloned = self.bodies.cloned(ty, called.context);
+        let written = self.cloned_as_written(called);
+        if !cloned.is_told() {
+            return (written, false);
+        }
+        let is_written = cloned.calls.iter().all(|id| written.calls.contains(id));
+        (cloned, !is_written)
+    }
+
+    /// What a clone does as far as only the type of the receiver tells it, or the trait that the
+    /// path names: it may be any `clone` of the trait.
+    fn cloned_as_written(&self, called: &Called<'_>) -> Cloned {
+        if called.name != "clone" {
+            return Cloned::default();
+        }
+        if called.is_method() {
+            let on = called
+                .ty
+                .as_ref()
+                .filter(|on| !self.is_copied_reference(on));
+            return on.map_or_else(Cloned::default, |on| self.bodies.cloned(on, called.context));
+        }
+        let sigs = self.bodies.symbols.sigs();
+        let all = sigs.filter(|(id, sig)| {
+            sig.name == *called.name
+                && !sig.handles
+                && self.bodies.code.get(*id).is_some()
+                && self.declares(called, *id)
+        });
+        Cloned {
+            calls: all.map(|(id, _)| id).collect(),
+            ..Cloned::default()
+        }
+    }
+
+    /// Records the allocation or the calls of a clone. `is_sure`: whether it is certain that the
+    /// call is this clone.
+    fn record_clone(
+        &mut self,
+        cloned: Cloned,
+        shown: String,
+        site: Location,
+        is_given: bool,
+        is_sure: bool,
+    ) {
+        let is_sure = is_sure && cloned.is_told();
+        if let Some((allocation, _)) = cloned.allocation {
+            self.record_allocation(format!("{shown}` of `{allocation}"), site, is_sure);
+        } else if !cloned.calls.is_empty() {
             self.record_call(Call {
                 shown,
                 site,
-                candidates: clones,
+                candidates: cloned.calls,
                 is_receiver_known: true,
+                is_given,
+                is_sure,
             });
         }
     }
@@ -823,18 +1043,38 @@ impl Allocations<'_> {
             .symbols
             .resolve_type(Ty::unplaced(ty.written(), Vec::new()), &found.module)
             .name;
-        matches!(
-            (ty.key(), name.key()),
-            ("Box", "new" | "pin")
-                | ("Vec" | "String", "new" | "with_capacity" | "from")
-                | (
-                    "HashMap" | "BTreeMap" | "HashSet" | "BTreeSet",
-                    "new" | "with_capacity"
-                )
-                | ("Rc" | "Arc", "new")
-        ) || method_allocates(name.key())
-            || method_of_std_allocates(ty.key(), name.key())
+        allocates_outside(ty.key(), name.key())
     }
+}
+
+/// Whether it is not certain only which type, or what `Self` is, and each of the functions may be
+/// the one that is called. The method that a slice or an array has of its own is not doubted for
+/// those of its `impl`s.
+fn is_any_of_them(why: Why, on: Option<&Ty>) -> bool {
+    match why {
+        Why::SameName { .. } | Why::OrAlias | Why::SelfUnknown => true,
+        Why::OrOwn => !on.is_some_and(|on| matches!(on.name.key(), SLICE | ARRAY)),
+        Why::One | Why::AnyOf | Why::NotSure | Why::ByName(_) => false,
+    }
+}
+
+/// Whether the function `name` of the type `of` outside of the program allocates: a constructor, or
+/// one of the names of methods.
+fn allocates_outside(of: &str, name: &str) -> bool {
+    constructor_allocates(of, name) || method_allocates(name) || method_of_std_allocates(of, name)
+}
+
+fn constructor_allocates(of: &str, name: &str) -> bool {
+    matches!(
+        (of, name),
+        ("Box", "new" | "pin")
+            | ("Vec" | "String", "new" | "with_capacity" | "from")
+            | (
+                "HashMap" | "BTreeMap" | "HashSet" | "BTreeSet",
+                "new" | "with_capacity"
+            )
+            | ("Rc" | "Arc", "new")
+    )
 }
 
 /// The types of the standard library whose clone allocates (`Rc` and `Arc` only increment a

@@ -82,7 +82,7 @@ pub fn check_with(configured: &Configured<'_>, symbols: &Symbols) -> Vec<Diagnos
     check_owned(&callees, &mut diagnostics);
     // This one reads a macro as code of the module that defines it.
     check_deps(configured.written, symbols, &mut diagnostics);
-    check_no_alloc(program, symbols, &mut diagnostics);
+    check_no_alloc(&callees, &mut diagnostics);
     check_no_swallow(&callees, &mut diagnostics);
     check_no_wildcard_match(&callees, &mut diagnostics);
     // This one also reads a macro as code of the module that defines it.

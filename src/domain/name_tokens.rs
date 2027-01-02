@@ -57,6 +57,8 @@ pub(crate) struct NameInTokens {
     /// The index after it.
     pub(crate) end: usize,
     pub(crate) kind: NameKind,
+    /// The position of the identifier of its last segment (`None`: it has none).
+    pub(crate) name: Option<usize>,
 }
 
 pub(crate) enum NameKind {
@@ -98,7 +100,7 @@ pub(crate) fn next_at(tokens: &[TokenTree], at: usize) -> Next<'_> {
         TokenTree::Punct(p) if p.as_char() == '<' && starts_value(tokens, at) => {}
         _ => return Next::Skipped(at + 1),
     }
-    let (path, end) = read_path(tokens, at);
+    let (path, end, name) = read_path(tokens, at);
     // Only types appear between `<` and `>`.
     let end = end.max(at + 1);
     if path.is_empty() {
@@ -131,7 +133,12 @@ pub(crate) fn next_at(tokens: &[TokenTree], at: usize) -> Next<'_> {
             may_call,
         }
     };
-    Next::Name(NameInTokens { path, end, kind })
+    Next::Name(NameInTokens {
+        path,
+        end,
+        kind,
+        name,
+    })
 }
 
 /// The arguments of the macro call whose path ends before the index `end`.
@@ -158,10 +165,11 @@ fn starts_value(tokens: &[TokenTree], at: usize) -> bool {
     }
 }
 
-/// The segments of a path and the index where it ends: `a::b::<T>::c`, and `<a::T<U> as Trait>::c`
-/// as `T::c`.
-fn read_path(tokens: &[TokenTree], from: usize) -> (Vec<Word>, usize) {
+/// The segments of a path, the index where it ends and the position of its last identifier:
+/// `a::b::<T>::c`, and `<a::T<U> as Trait>::c` as `T::c`.
+fn read_path(tokens: &[TokenTree], from: usize) -> (Vec<Word>, usize, Option<usize>) {
     let mut path = Vec::new();
+    let mut name = None;
     let mut at = from;
     if is_punct(tokens.get(at), '<') {
         let end = skip_angles(tokens, at);
@@ -172,27 +180,29 @@ fn read_path(tokens: &[TokenTree], from: usize) -> (Vec<Word>, usize) {
             at += 1;
         }
         if let Some(TokenTree::Ident(_)) = tokens.get(at) {
-            path = read_path(tokens, at).0;
+            (path, _, name) = read_path(tokens, at);
         } else {
             // `<[T]>::to_vec`
             path.push(Word::from_source("_"));
         }
         at = end;
-    } else if let Some(TokenTree::Ident(ident)) = tokens.get(at) {
+    } else if let Some(token @ TokenTree::Ident(ident)) = tokens.get(at) {
         path.push(Word::of(ident));
+        name = Some(start_of(token));
         at += 1;
     }
     while is_punct(tokens.get(at), ':') && is_punct(tokens.get(at + 1), ':') {
         match tokens.get(at + 2) {
-            Some(TokenTree::Ident(ident)) => {
+            Some(token @ TokenTree::Ident(ident)) => {
                 path.push(Word::of(ident));
+                name = Some(start_of(token));
                 at += 3;
             }
             Some(TokenTree::Punct(p)) if p.as_char() == '<' => at = skip_angles(tokens, at + 2),
             _ => break,
         }
     }
-    (path, at)
+    (path, at, name)
 }
 
 /// The index after the `>` that closes the `<` at `from`.
@@ -254,7 +264,12 @@ fn read_name(
     at: usize,
     name: NameInTokens,
 ) -> usize {
-    let NameInTokens { path, end, kind } = name;
+    let NameInTokens {
+        path,
+        end,
+        kind,
+        name,
+    } = name;
     let first = start_of(&tokens[at]);
     let last = start_of(&tokens[end - 1]);
     match kind {
@@ -274,6 +289,7 @@ fn read_name(
                 role: Role::Unknown,
                 is_called,
                 may_call,
+                name,
             };
             reader.path(&path, &at);
         }
@@ -486,7 +502,10 @@ impl RulesReader<'_, '_, '_> {
     }
 
     fn name(&mut self, tokens: &[TokenTree], at: usize, name: &NameInTokens, text: &TextOfRules) {
-        let NameInTokens { path, end, kind } = name;
+        // A position in the rules is none of the text.
+        let NameInTokens {
+            path, end, kind, ..
+        } = name;
         let place = start_of(&tokens[at]);
         match kind {
             NameKind::Other => {}
@@ -494,7 +513,7 @@ impl RulesReader<'_, '_, '_> {
                 let ty = text.around.receivers.get(&place).cloned();
                 if let Some(last) = path.last() {
                     let location = self.location_of(place, text);
-                    self.reader.report_method(last, ty, location);
+                    self.reader.report_method(last, ty, None, location);
                 }
             }
             NameKind::Path {
@@ -507,7 +526,7 @@ impl RulesReader<'_, '_, '_> {
                 if !is_variable {
                     let location = self.location_of(place, text);
                     self.reader
-                        .report_path(path, Role::Unknown, *may_call, location);
+                        .report_path(path, Role::Unknown, *may_call, None, location);
                 }
             }
             NameKind::Macro => {
@@ -529,7 +548,7 @@ impl RulesReader<'_, '_, '_> {
                     Some(definition) => self.rules(&definition),
                     None => {
                         let location = self.location_of(place, text);
-                        self.reader.report_macro(path, location);
+                        self.reader.report_macro(path, None, location);
                     }
                 }
             }

@@ -390,6 +390,11 @@ impl MacroSources {
 
 /// Whether an attribute is built into rustc or rsfx and generates no items.
 fn is_builtin_attr(attr: &syn::Attribute) -> bool {
+    is_builtin_attr_path(attr.path())
+}
+
+/// [`is_builtin_attr`] of an attribute with this path.
+pub(crate) fn is_builtin_attr_path(path: &syn::Path) -> bool {
     const KNOWN: [&str; 25] = [
         "allow",
         "cfg",
@@ -417,7 +422,7 @@ fn is_builtin_attr(attr: &syn::Attribute) -> bool {
         "transition",
         "warn",
     ];
-    let first = attr.path().segments.first();
+    let first = path.segments.first();
     first.is_some_and(|first| KNOWN.contains(&Word::of(&first.ident).key()))
 }
 

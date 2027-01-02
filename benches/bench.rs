@@ -106,6 +106,27 @@ fn macro_calls(c: &mut Criterion) {
     group.finish();
 }
 
+/// Many calls by a method and by a path in one body under `#[no_alloc]`, which asks what each of
+/// them leads to.
+fn no_alloc_calls(c: &mut Criterion) {
+    let mut group = c.benchmark_group("no_alloc_calls");
+    let items = "#[derive(Clone)]\nstruct S { n: u64 }\n\
+                 impl S {\n    fn add(&self, a: u64) -> u64 { a + self.n }\n}\n\
+                 trait Twice { fn twice(&self, a: u64) -> u64 { a * 2 } }\nimpl Twice for S {}\n\
+                 const ONE: S = S { n: 1 };";
+    for calls in [20, 200] {
+        let source = repeating(NO_ALLOC, items, calls, |at| match at % 4 {
+            0 => format!("ONE.add({at})"),
+            1 => format!("S::add(&ONE, {at})"),
+            2 => format!("ONE.twice({at})"),
+            _ => format!("Clone::clone(&ONE).add({at})"),
+        });
+        let id = BenchmarkId::new("calls", calls);
+        group.bench_with_input(id, &source, |b, source| b.iter(|| check(black_box(source))));
+    }
+    group.finish();
+}
+
 /// Calls of macros, and of functions and methods, under the two rules that read the body with the
 /// code of the macros in it.
 fn expanded_body(c: &mut Criterion) {
@@ -221,6 +242,7 @@ criterion_group!(
     benches,
     examples,
     macro_calls,
+    no_alloc_calls,
     expanded_body,
     sealed_fields,
     owned_calls,
