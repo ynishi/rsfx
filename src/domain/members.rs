@@ -23,10 +23,10 @@ use crate::domain::macros::{
     BodyCall, Definition, MacroId, MacroKind, call_before, local_definition,
 };
 use crate::domain::scopes::{BlockItems, Scopes};
-use crate::domain::symbols::{Callee, Home, Symbols, Ty, names_of};
+use crate::domain::symbols::{Callee, Home, Open, Symbols, Ty, names_of};
 use crate::domain::type_facts::{Collector, TypeFacts};
 pub(crate) use crate::domain::type_facts::{Member, is_same_type, written};
-use crate::domain::types::ReturnTypes;
+use crate::domain::types::Returns;
 use crate::domain::word::Word;
 
 /// What is known around the function bodies of a check.
@@ -34,9 +34,14 @@ use crate::domain::word::Word;
 pub(crate) struct Environment<'a> {
     pub(crate) symbols: &'a Symbols,
     pub(crate) module: &'a str,
-    pub(crate) returns: &'a dyn ReturnTypes,
-    /// What the body declares that the code to read is a part of (empty: the code is a whole body).
+    /// Whom the inference asks what a call returns. What reads the calls that stay hands it on.
+    pub(crate) returns: Returns<'a>,
+    /// What the code around the code to read declares (empty: the code is a whole body). For
+    /// [`code_of_call`](crate::domain::call_code::code_of_call), it has what the text given to it
+    /// declares as well.
     pub(crate) members: &'a Members,
+    /// Which type parameters are effects there (empty: the code is in no function).
+    pub(crate) open: &'a Open,
 }
 
 /// What starts at a `{` of a body.

@@ -97,7 +97,6 @@ impl<'a> Asking<'a> {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn within(self, members: &'a Members, open: &'a Open) -> Self {
         Self {
             around: Some((members, open)),

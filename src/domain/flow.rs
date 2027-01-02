@@ -160,7 +160,7 @@ pub fn analyze(placed: &Placed<'_>, symbols: &Symbols) -> Result<Analysis> {
         defined: AroundMacros::new(),
         available,
         port_effects: symbols.parameter_effects(placed),
-        open: symbols.open_effects(func, &placed.module),
+        open: Rc::new(symbols.open_effects(func, &placed.module)),
         withheld: BTreeMap::new(),
         closure_params: BTreeSet::new(),
         bounds: placed.bounds.clone(),
@@ -507,7 +507,7 @@ struct Walk<'a> {
     /// The effects of the ports the function receives as ordinary arguments (it has no `with`).
     port_effects: BTreeSet<Effect>,
     /// The effects that are type parameters of the function.
-    open: Open,
+    open: Rc<Open>,
     /// Inside a `with |..|` closure: each capability the closure does not have, since its caller
     /// holds it, mapped to the capability the closure receives instead.
     withheld: BTreeMap<Effect, Effect>,

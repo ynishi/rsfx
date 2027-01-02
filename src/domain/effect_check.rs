@@ -77,13 +77,13 @@ pub fn check_with(configured: &Configured<'_>, symbols: &Symbols) -> Vec<Diagnos
         diagnostics.extend(Generators::of(configured, &decls, symbols).problems());
     }
     check_module_contracts(program, symbols, &mut diagnostics);
-    check_owned(program, symbols, &mut diagnostics);
+    // What the calls of the program lead to, for the rules that ask it.
+    let callees = Callees::new(program, symbols);
+    check_owned(&callees, &mut diagnostics);
     // This one reads a macro as code of the module that defines it.
     check_deps(configured.written, symbols, &mut diagnostics);
     check_no_alloc(program, symbols, &mut diagnostics);
     check_no_swallow(program, symbols, &mut diagnostics);
-    // What the calls of the program lead to, for the rules that ask it.
-    let callees = Callees::new(program, symbols);
     check_no_wildcard_match(&callees, &mut diagnostics);
     // This one also reads a macro as code of the module that defines it.
     check_seal_fields(configured.written, &callees, &mut diagnostics);

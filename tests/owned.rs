@@ -856,3 +856,124 @@ fn a_construction_in_a_contract_and_one_in_the_body_are_both_reported() {
         assert!(line.starts_with(start), "{output}");
     }
 }
+
+/// Whether a name of one segment in a pattern is a variant or binds a variable follows from the type
+/// of the value, here that which a call returns. The `match` is written in the body, and in the code
+/// of a call that is nested too deeply to be put into the text with it.
+#[test]
+fn the_type_of_a_call_tells_a_variant_from_a_variable() {
+    let arms = "{ Open => Open, other => other }";
+    let (open, close) = ("(".repeat(70), ")".repeat(70));
+    let deep = format!("macro_rules! deep {{ ($v:expr) => {{ {open}match $v {arms}{close} }}; }}");
+    let now = "fn now(&self) -> order::Status { order::status() }";
+    let default = format!("trait Now {{ {now} }}");
+    let inner = format!("struct Inner; impl Inner {{ {now} }} struct Outer(Inner);");
+    let deref = "impl std::ops::Deref for Outer { type Target = Inner; \
+                 fn deref(&self) -> &Inner { &self.0 } }";
+    // The items, the head of the function, what its body has before the `match`, and the value.
+    let cases = [
+        (
+            "call-default",
+            format!("{default} struct P; impl Now for P {{}}"),
+            "fn f(p: P) -> order::Status",
+            "",
+            "p.now()",
+        ),
+        (
+            "call-deref",
+            format!("{inner} {deref}"),
+            "fn f(p: Outer) -> order::Status",
+            "",
+            "p.now()",
+        ),
+        (
+            "call-option",
+            format!(
+                "trait Now {{ fn now(&self) -> order::Status; }} impl Now for Option<u8> {{ {now} }}"
+            ),
+            "fn f(p: Option<u8>) -> order::Status",
+            "",
+            "p.now()",
+        ),
+        (
+            "call-body-type",
+            default.clone(),
+            "fn f() -> order::Status",
+            "struct Here; impl Now for Here {}",
+            "Here.now()",
+        ),
+        (
+            "call-effect",
+            "#[effect] trait Store { fn current(&self) -> order::Status; }".to_string(),
+            "fn f<S: Store>() -> order::Status with { S }",
+            "",
+            "S::current()",
+        ),
+        (
+            "call-effect-super",
+            "#[effect] trait Store { fn current(&self) -> order::Status; } \
+             #[effect] trait Deep: Store { fn deep(&self) -> u8; }"
+                .to_string(),
+            "fn f<S: Deep>() -> order::Status with { S }",
+            "",
+            "S::current()",
+        ),
+        (
+            "call-unknown-self",
+            format!("{default} struct P; impl Now for P {{}}"),
+            "fn f(p: P) -> order::Status",
+            "let p = std::hint::black_box(p);",
+            "Now::now(&p)",
+        ),
+    ];
+    for (name, items, head, before, value) in &cases {
+        let start = format!("use order::Status::*; {items}");
+        let in_body = format!("{start} {head} {{ {before} match {value} {arms} }}");
+        let in_text = format!("{start} {deep} {head} {{ {before} deep!({value}) }}");
+        let in_text_name = format!("{name}-in-text");
+        assert_constructs(&[(name, &in_body), (&in_text_name, &in_text)]);
+    }
+
+    // Code in a declaration, and a type that the text around a call declares: of the text with the
+    // call, of the one around that, and where the type of a value is known only later.
+    let wrap = |code: &str| format!("{open}{code}{close}");
+    let macros = format!(
+        "{deep} macro_rules! outer {{ ($v:expr) => {{ {} }}; }} \
+         macro_rules! same {{ ($v:expr) => {{ {} }}; }} \
+         macro_rules! whole {{ ($($t:tt)*) => {{ {} }}; }}",
+        wrap("deep!($v)"),
+        wrap("$v"),
+        wrap("{ $($t)* }"),
+    );
+    let start = format!("use order::Status::*; {macros} {default} struct P; impl Now for P {{}}");
+    let here = "struct Here; impl Now for Here {}";
+    let in_fn = |body: &str| format!("fn g(p: P) -> order::Status {{ {body} }}");
+    let of_match = in_fn(&format!("match p.now() {arms}"));
+    let of_call = in_fn("deep!(p.now())");
+    for (name, code) in [
+        (
+            "length",
+            format!("struct L {{ a: [u8; {{ {of_match} 3 }}] }}"),
+        ),
+        (
+            "length-in-text",
+            format!("struct L {{ a: [u8; {{ {of_call} 3 }}] }}"),
+        ),
+        (
+            "discriminant",
+            format!("enum D {{ A = {{ {of_match} 3 }} }}"),
+        ),
+        (
+            "declared-two-texts-out",
+            format!("fn f() -> order::Status {{ whole!({here} outer!(Here.now())) }}"),
+        ),
+        (
+            "declared-and-known-later",
+            format!(
+                "fn f() -> order::Status {{ whole!({here} let v = same!(Here); deep!(v.now())) }}"
+            ),
+        ),
+    ] {
+        assert_constructs(&[(name, &format!("{start} {code}"))]);
+    }
+}

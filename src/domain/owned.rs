@@ -55,18 +55,20 @@ use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 
 use crate::domain::ast::{Diagnostic, FnDecl, Item, Program};
+use crate::domain::callees::{Callees, Known};
 use crate::domain::changes::in_impl;
 use crate::domain::code::RsfxCode;
 use crate::domain::expanded_body::{Code, CodeOfFn, LinesInFile, Location, SourcePlace, TextKind};
 use crate::domain::members::{Environment, Members};
 use crate::domain::names::{self, Context, Name, Role};
-use crate::domain::no_alloc::ProgramReturns;
 use crate::domain::scopes::{Construction, Scopes};
 use crate::domain::symbols::{
-    Home, Imports, Placed, Symbols, Ty, contracts_with_args, head_of, is_within, macro_at,
+    Home, Imports, Open, Placed, Symbols, Ty, contracts_with_args, head_of, is_within, macro_at,
     names_of, params_of, submodule,
 };
-use crate::domain::types::{Around, BodyTypes, Passed, infer_call, infer_expanded};
+use crate::domain::types::{
+    Around, Asking, BodyTypes, Passed, Returns, infer_call, infer_expanded,
+};
 use crate::domain::word::Word;
 
 /// The declaration of a type: its module and its name.
@@ -76,7 +78,8 @@ type Key = (String, Word);
 type Owners = BTreeMap<Key, BTreeSet<String>>;
 
 /// Enforces `#[owns(..)]` on an expanded program.
-pub fn check_owned(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
+pub(crate) fn check_owned(callees: &Callees<'_>, diagnostics: &mut Vec<Diagnostic>) {
+    let (program, symbols) = (callees.program(), callees.symbols());
     let mut owners = Owners::new();
     check_ownership_graphs(
         program,
@@ -90,13 +93,12 @@ pub fn check_owned(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<D
         return;
     }
     let (code, _) = symbols.code_of(program);
-    // It leaves out the code without a name, such as the value of a `const`, which is checked too.
-    let returns = ProgramReturns::new(code.clone(), symbols);
+    let returns = Returns::Callees(Asking::new(callees, Known::All));
     // The contracts are read with their function, which tells what the parameters are.
     for placed in code.iter().filter(|placed| !placed.is_contract) {
-        check_code(placed, &owners, symbols, &returns, diagnostics);
+        check_code(placed, &owners, symbols, returns, diagnostics);
     }
-    check_declarations(program, "", &owners, symbols, &returns, diagnostics);
+    check_declarations(program, "", &owners, symbols, returns, diagnostics);
 }
 
 // ---- the attribute ----
@@ -352,18 +354,20 @@ fn check_code(
     placed: &Placed<'_>,
     owners: &Owners,
     symbols: &Symbols,
-    returns: &ProgramReturns<'_>,
+    returns: Returns<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let func = &*placed.func;
     let mut bounds = placed.bounds.clone();
     bounds.extend(params_of(func).bounds);
     let members = Members::default();
+    let open = symbols.open_effects(func, &placed.module);
     let environment = Environment {
         symbols,
         module: &placed.module,
         returns,
         members: &members,
+        open: &open,
     };
     let around = Around {
         owner: placed.owner_type(),
@@ -421,15 +425,16 @@ fn check_declarations(
     module: &str,
     owners: &Owners,
     symbols: &Symbols,
-    returns: &ProgramReturns<'_>,
+    returns: Returns<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let members = Members::default();
+    let (members, open) = (Members::default(), Open::new());
     let environment = Environment {
         symbols,
         module,
         returns,
         members: &members,
+        open: &open,
     };
     let mut check = |all: Declarations<'_>,
                      lines: LinesInFile,

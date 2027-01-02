@@ -579,13 +579,18 @@ impl<'r, 'a> Reader<'r, 'a> {
             return !is_certainly_of(own.is_known, own.is_certain);
         }
         let here = here(&*self);
+        // What the code of the call is a part of declares: the texts read so far.
+        let environment = Environment {
+            members: &self.members,
+            ..self.environment
+        };
         let call_code = match code_of_call(
             &text,
             &self.types,
             &self.root.1,
             here,
             &self.defined,
-            self.environment,
+            environment,
         ) {
             CodeOf::NotCode => return false,
             CodeOf::NotDefined => {
