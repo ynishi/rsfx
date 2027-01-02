@@ -1,29 +1,37 @@
-//! Compares what [`callees`](crate::domain::callees) finds for a call with the function that
-//! `rustc` resolves it to, as `rustc --emit=mir` prints it. The form of that text may change with
-//! each release, which this test can take because its toolchain is fixed: each probe states the
-//! whole list of the calls in its function, so that a change of the form fails it.
+//! Compares what the inference of types keeps for a call, as [`callees`](crate::domain::callees)
+//! finds it, with the function that `rustc` resolves it to, as `rustc --emit=mir` prints it. The
+//! form of that text may change with each release, which this test can take because its toolchain
+//! is fixed: each probe states the whole list of the calls in its function, so that a change of the
+//! form fails it.
 //!
 //! ```text
 //! the program --> rustc --emit=mir --> the calls of each `fn probe_..`  == what the probe states
-//!            \--> the call in the same function --> callees            == what the probe states
+//!            \--> the inference --> the target kept for the call        == what the probe states
 //! ```
+//!
+//! It also compares the lists of the functions that the types of the standard library have of their
+//! own with those that `rustc` finds, and lists where the types of the programs in `examples/`
+//! differ between each table of return types and `callees`.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, anyhow, ensure};
+use proc_macro2::Span;
+use quote::ToTokens;
+use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 
-use crate::domain::callees::{PathUse, Site, Target, of_method, of_path};
+use crate::domain::callees::{Callees, Known, Target, Targets};
 use crate::domain::macros::Configured;
-use crate::domain::members::Members;
+use crate::domain::no_alloc::ProgramReturns;
 use crate::domain::parser::parse_program;
-use crate::domain::scopes::Scopes;
-use crate::domain::symbols::{FnId, Open, Placed, Source, Symbols, Ty, names_of_expr};
-use crate::domain::type_facts::TypeFacts;
-use crate::domain::types::{BodyTypes, infer_expanded};
-use crate::domain::word::{Word, joined};
+use crate::domain::std_effects::all_own;
+use crate::domain::std_effects::tests::names_with_return_type;
+use crate::domain::symbols::{ARRAY, FnId, Home, Placed, SLICE, Source, Symbols, Ty};
+use crate::domain::types::{Asking, BodyTypes, Returns, infer_expanded};
+use crate::domain::word::joined;
 
 /// A program of plain Rust, which is also one of rsfx. `//@name` marks the line of a declaration.
 const PROGRAM: &str = r#"#![allow(unused, unconditional_recursion)]
@@ -99,6 +107,198 @@ impl Wide<u16> {
 unsafe extern "C" {
     fn abs(x: i32) -> i32;
 }
+
+struct Written;
+
+impl Clone for Written {
+    fn clone(&self) -> Written { Written }
+}
+
+struct Token;
+
+trait Drain {
+    fn take(&mut self) -> u32;
+}
+
+impl Drain for Option<Token> {
+    fn take(&mut self) -> u32 { 0 }
+}
+
+type Saved = Result<u32, String>;
+
+trait Build {
+    fn build() -> Self;
+}
+
+struct Made;
+
+impl Build for Made { fn build() -> Self { Made } } //@build_made
+
+struct Other;
+
+impl Build for Other { fn build() -> Self { Other } }
+
+macro_rules! declare {
+    () => {
+        #[derive(Clone)]
+        struct Generated;
+    };
+}
+
+struct Mark;
+
+trait ByValue { fn take(self) -> u32; }
+
+impl ByValue for Option<Mark> { fn take(self) -> u32 { 1 } } //@by_value
+
+trait Shared { fn insert(&self) -> u32; }
+
+impl Shared for Option<Mark> { fn insert(&self) -> u32 { 1 } } //@shared
+
+trait Slices { fn as_slice(&self) -> u32; }
+
+impl Slices for Option<Mark> { fn as_slice(&self) -> u32 { 1 } }
+
+trait Picks { fn cloned(self) -> u32; }
+
+impl Picks for Option<Mark> { fn cloned(self) -> u32 { 1 } } //@picks
+
+trait Firsts { fn first(&self) -> u32; }
+
+impl Firsts for Vec<Mark> { fn first(&self) -> u32 { 1 } } //@firsts
+
+trait Clears { fn clear(&mut self) -> u32; }
+
+impl Clears for Vec<Mark> { fn clear(&mut self) -> u32 { 1 } }
+
+trait Trims { fn trim(&self) -> u32; }
+
+impl Trims for String { fn trim(&self) -> u32 { 1 } } //@trims
+
+trait Lens { fn len(&self) -> u32; }
+
+impl Lens for [Mark; 2] { fn len(&self) -> u32 { 1 } } //@lens
+
+struct Case(Label);
+
+impl Deref for Case {
+    type Target = Label;
+    fn deref(&self) -> &Label { &self.0 }
+}
+
+struct Shelf {
+    case: Case,
+}
+
+trait Second { fn second() -> u32; }
+
+impl Second for Inner { fn second() -> u32 { 2 } } //@second
+
+trait Whole { fn whole(&self) -> u32; }
+
+impl<T> Whole for T { fn whole(&self) -> u32 { 5 } } //@whole
+
+#[derive(Clone)]
+struct Vest;
+
+impl Vest {
+    fn to_string(&self) -> u32 { 1 }
+    fn to_owned(&self) -> u32 { 1 }
+}
+
+#[derive(Clone)]
+struct Coat(Vest);
+
+impl Deref for Coat {
+    type Target = Vest;
+    fn deref(&self) -> &Vest { &self.0 }
+}
+
+impl std::fmt::Display for Coat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { Ok(()) }
+}
+
+fn probe_trait_by_value(x: Option<Mark>) { x.take(); }
+fn probe_own_by_mut(x: &mut Option<Mark>) { x.take(); }
+fn probe_trait_shared(x: &Option<Mark>) { x.insert(); }
+fn probe_own_insert(x: &mut Option<Mark>) { x.insert(Mark); }
+fn probe_own_path(x: &mut Option<Mark>) { Option::insert(x, Mark); }
+fn probe_own_shared(x: &Option<Mark>) { x.as_slice(); }
+fn probe_own_of_references(x: Option<Mark>) { x.cloned(); }
+fn probe_vec_first(x: &Vec<Mark>) { x.first(); }
+fn probe_vec_first_owned(x: Vec<Mark>) { x.first(); }
+fn probe_vec_clear(x: &mut Vec<Mark>) { x.clear(); }
+fn probe_slice_first(x: &[Mark]) { x.first(); }
+fn probe_string_trim(x: &String) { x.trim(); }
+fn probe_array_len(x: &[Mark; 2]) { x.len(); }
+fn probe_copied_reference() {
+    #[derive(Clone)]
+    struct Seed;
+    struct Pod { seed: Seed }
+    impl Deref for Pod {
+        type Target = Seed;
+        fn deref(&self) -> &Seed { &self.seed }
+    }
+    let x = Pod { seed: Seed };
+    let y = &x;
+    y.clone();
+}
+fn probe_copied_reference_of_module(x: &Case) { x.clone(); }
+fn probe_derived_behind(x: Case) { x.clone(); }
+fn probe_derived_behind_field(x: &Shelf) { x.case.clone(); }
+fn probe_clone_path_of_reference(x: &Mark) { Clone::clone(&x); }
+fn probe_glob_variant() {
+    use std::collections::*;
+    Some(Mark);
+}
+fn probe_glob_type() {
+    use std::collections::*;
+    VecDeque::<u8>::new();
+}
+fn probe_second_bound<T: Tock + Second>() { T::second(); }
+fn probe_blanket_path(x: &Inner) { Every::every(x); }
+fn probe_blanket_qualified(x: &Inner) { <Inner as Whole>::whole(x); }
+fn probe_shown(x: &Coat) { x.to_string(); }
+fn probe_shown_in_body() {
+    struct Robe { vest: Vest }
+    impl Deref for Robe {
+        type Target = Vest;
+        fn deref(&self) -> &Vest { &self.vest }
+    }
+    impl std::fmt::Display for Robe {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { Ok(()) }
+    }
+    let x = Robe { vest: Vest };
+    x.to_string();
+}
+fn probe_to_owned(x: &Coat) { x.to_owned(); }
+
+fn probe_std_clone(x: Option<&String>) { x.map(Clone::clone); }
+fn probe_own_method(x: &mut Option<Token>) { x.take(); }
+fn probe_body_derived() {
+    #[derive(Clone)]
+    struct Twin;
+    let x = Twin;
+    x.clone();
+}
+fn probe_body_derived_behind() {
+    #[derive(Clone)]
+    struct Held;
+    struct Holder { held: Held }
+    impl Deref for Holder {
+        type Target = Held;
+        fn deref(&self) -> &Held { &self.held }
+    }
+    let x = Holder { held: Held };
+    x.clone();
+}
+fn probe_macro_type() {
+    declare!();
+    let x = Generated;
+    x.clone();
+}
+fn probe_alias_std(x: Saved) { Saved::ok(x); }
+fn probe_annotated() { let x: Made = Build::build(); }
 
 fn probe_free() { free(1); }
 fn probe_module() { m::inside(1); }
@@ -280,6 +480,172 @@ const PROBES: &[Probe] = &[
     call("probe_extern", &["abs"], Expect::Foreign),
     call("probe_body", &["within"], Expect::OfBody),
     call("probe_body_type", &["Here::here"], Expect::OfBody),
+    passed(
+        "probe_std_clone",
+        &[
+            "Option::<&String>::map::<String, for<'a> fn(&'a String) -> String {<String as Clone>::clone}>",
+            "passed <String as Clone>::clone",
+        ],
+        Expect::Outside("Clone::clone"),
+    ),
+    call(
+        "probe_own_method",
+        &["Option::<Token>::take"],
+        Expect::Outside("Option::take"),
+    ),
+    call(
+        "probe_body_derived",
+        &["<Twin as Clone>::clone"],
+        Expect::Derived("Twin"),
+    ),
+    call(
+        "probe_body_derived_behind",
+        &["<Holder as Deref>::deref", "<Held as Clone>::clone"],
+        Expect::Derived("Held"),
+    ),
+    call(
+        "probe_macro_type",
+        &["<Generated as Clone>::clone"],
+        Expect::Derived("Generated"),
+    ),
+    call(
+        "probe_alias_std",
+        &["Result::<u32, String>::ok"],
+        Expect::Outside("Result::ok"),
+    ),
+    call(
+        "probe_annotated",
+        &["<Made as Build>::build"],
+        Expect::Decl("build_made"),
+    ),
+    // A method of a trait and one that the type of the standard library has of its own.
+    call(
+        "probe_trait_by_value",
+        &["<Option<Mark> as ByValue>::take"],
+        Expect::Decl("by_value"),
+    ),
+    call(
+        "probe_own_by_mut",
+        &["Option::<Mark>::take"],
+        Expect::Outside("Option::take"),
+    ),
+    call(
+        "probe_trait_shared",
+        &["<Option<Mark> as Shared>::insert"],
+        Expect::Decl("shared"),
+    ),
+    call(
+        "probe_own_insert",
+        &["Option::<Mark>::insert"],
+        Expect::Outside("Option::insert"),
+    ),
+    call(
+        "probe_own_path",
+        &["Option::<Mark>::insert"],
+        Expect::Outside("Option::insert"),
+    ),
+    call(
+        "probe_own_shared",
+        &["Option::<Mark>::as_slice"],
+        Expect::Outside("Option::as_slice"),
+    ),
+    call(
+        "probe_own_of_references",
+        &["<Option<Mark> as Picks>::cloned"],
+        Expect::Decl("picks"),
+    ),
+    call(
+        "probe_vec_first",
+        &["<Vec<Mark> as Firsts>::first"],
+        Expect::Decl("firsts"),
+    ),
+    call(
+        "probe_vec_first_owned",
+        &["<Vec<Mark> as Firsts>::first"],
+        Expect::Decl("firsts"),
+    ),
+    call(
+        "probe_vec_clear",
+        &["Vec::<Mark>::clear"],
+        Expect::Outside("Vec::clear"),
+    ),
+    call(
+        "probe_slice_first",
+        &["core::slice::<impl [Mark]>::first"],
+        Expect::Outside("[]::first"),
+    ),
+    call(
+        "probe_string_trim",
+        &["<String as Trims>::trim"],
+        Expect::Decl("trims"),
+    ),
+    call(
+        "probe_array_len",
+        &["<[Mark; 2] as Lens>::len"],
+        Expect::Decl("lens"),
+    ),
+    // The MIR of a copy of a reference has no call.
+    call(
+        "probe_copied_reference",
+        &[],
+        Expect::Outside("Clone::clone"),
+    ),
+    call(
+        "probe_copied_reference_of_module",
+        &[],
+        Expect::Outside("Clone::clone"),
+    ),
+    call(
+        "probe_derived_behind",
+        &["<Case as Deref>::deref", "<Label as Clone>::clone"],
+        Expect::Derived("Label"),
+    ),
+    call(
+        "probe_derived_behind_field",
+        &["<Case as Deref>::deref", "<Label as Clone>::clone"],
+        Expect::Derived("Label"),
+    ),
+    call(
+        "probe_clone_path_of_reference",
+        &[],
+        Expect::Outside("Clone::clone"),
+    ),
+    call("probe_glob_variant", &[], Expect::Outside("Some")),
+    call(
+        "probe_glob_type",
+        &["std::collections::VecDeque::<u8>::new"],
+        Expect::Outside("VecDeque::new"),
+    ),
+    call(
+        "probe_second_bound",
+        &["<T as Second>::second"],
+        Expect::Decl("second"),
+    ),
+    call(
+        "probe_blanket_path",
+        &["<Inner as Every>::every"],
+        Expect::Decl("every"),
+    ),
+    call(
+        "probe_blanket_qualified",
+        &["<Inner as Whole>::whole"],
+        Expect::Decl("whole"),
+    ),
+    call(
+        "probe_shown",
+        &["<Coat as ToString>::to_string"],
+        Expect::Outside("ToString::to_string"),
+    ),
+    call(
+        "probe_shown_in_body",
+        &["<Robe as ToString>::to_string"],
+        Expect::Outside("ToString::to_string"),
+    ),
+    call(
+        "probe_to_owned",
+        &["<Coat as ToOwned>::to_owned"],
+        Expect::Outside("ToOwned::to_owned"),
+    ),
 ];
 
 /// The calls in each `fn probe_..` of a MIR text, in order: the callee, and after it each argument
@@ -350,14 +716,20 @@ fn output_dir(test: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// The `rustc` of the toolchain of this repository.
+fn rustc() -> Command {
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let mut command = Command::new(rustc);
+    command.current_dir(env!("CARGO_MANIFEST_DIR"));
+    command
+}
+
 fn mir_of(program: &str, test: &str) -> Result<String> {
     let dir = output_dir(test)?;
     let source = dir.join("probe.rs");
     let mir = dir.join("probe.mir");
     std::fs::write(&source, program).context("the source file")?;
-    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
-    let done = Command::new(rustc)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
+    let done = rustc()
         .args([
             "--emit=mir",
             "--edition",
@@ -392,9 +764,17 @@ impl<'t> Visit<'t> for FirstCall<'t> {
     }
 }
 
+/// The position of the name that the path of an expression calls.
+fn name_at(expr: &syn::Expr) -> Result<usize> {
+    let syn::Expr::Path(path) = expr else {
+        return Err(anyhow!("a path is called or passed on"));
+    };
+    let last = path.path.segments.last().context("a name in the path")?;
+    Ok(last.ident.span().byte_range().start)
+}
+
 struct Program {
     symbols: Symbols,
-    facts: TypeFacts,
 }
 
 impl Program {
@@ -402,76 +782,36 @@ impl Program {
         let parsed = parse_program(source).map_err(|error| anyhow!("{error:?}"))?;
         let configured = Configured::of(&parsed, None);
         let symbols = Symbols::of(&configured);
-        let facts = TypeFacts::of_program(&configured.expanded, &symbols);
         let expanded = (*configured.expanded).clone();
-        Ok((Self { symbols, facts }, expanded))
+        Ok((Self { symbols }, expanded))
     }
 
-    /// What `callees` finds for the call in `placed`.
-    fn target(&self, placed: &Placed<'_>, is_passed: bool) -> Result<Target> {
+    /// The targets that the inference keeps for `placed`, and the position of the call that the
+    /// probe is about.
+    fn target(
+        &self,
+        expanded: &crate::domain::ast::Program,
+        placed: &Placed<'_>,
+        is_passed: bool,
+    ) -> Result<(Targets, usize)> {
         let symbols = &self.symbols;
         let code = symbols.expanded_body(placed).context("the body parses")?;
-        let types: BodyTypes = infer_expanded(&code, placed, symbols, symbols);
-        let scopes = || Scopes::new(symbols, &placed.module, code.text());
-        let block = &code.body.block;
-        let members = Members::of_body(block, scopes());
-        let mut here = scopes();
-        here.enter_block(block, 0);
+        let callees = Callees::new(expanded, symbols);
+        let returns = Returns::Callees(Asking::new(&callees, Known::All));
+        let types: BodyTypes = infer_expanded(&code, placed, symbols, returns);
         let mut first = FirstCall::default();
-        first.visit_block(block);
-        let first = first.0.context("a call in the probe")?;
-        let bounds = crate::domain::symbols::params_of(&placed.func).bounds;
-        let open = Open::new();
-        let owner = placed.owner_type();
-        let site = Site {
-            symbols,
-            facts: &self.facts,
-            module: &placed.module,
-            scopes: Some(&here),
-            members: Some(&members),
-            owner: owner.as_ref(),
-            bounds: &bounds,
-            open: &open,
-        };
-        let path_target = |expr: &syn::Expr, args: &[Option<&Ty>]| {
-            let syn::Expr::Path(path) = expr else {
-                return Err(anyhow!("a path is called or passed on"));
-            };
-            let names = names_of_expr(path);
-            let qualified = path.qself.as_ref().filter(|qself| qself.position > 0);
-            let qualified = qualified.map(|qself| Ty::of(&qself.ty));
-            let path_use = PathUse {
-                names: &names,
-                qualified: qualified.as_ref(),
-                args,
-                expected: None,
-            };
-            Ok(of_path(&site, &path_use))
-        };
-        let found = match first {
-            syn::Expr::Call(call) => {
-                let args: Vec<Option<&Ty>> = call.args.iter().map(|arg| types.expr(arg)).collect();
-                path_target(&call.func, &args)?
+        first.visit_block(&code.body.block);
+        let at = match first.0.context("a call in the probe")? {
+            syn::Expr::Call(call) => name_at(&call.func)?,
+            syn::Expr::MethodCall(call) if is_passed => {
+                let passed = call.args.first();
+                name_at(passed.context("the function that is passed on")?)?
             }
-            syn::Expr::MethodCall(call) => {
-                let at = call.method.span().byte_range().start;
-                let on = types.receivers.get(&at);
-                let on = on.or_else(|| types.expr(&call.receiver));
-                if is_passed {
-                    // A function passed on to `Option::map` is called with the payload.
-                    let payload = on.and_then(Ty::payload);
-                    let passed = call
-                        .args
-                        .first()
-                        .context("the function that is passed on")?;
-                    path_target(passed, &[payload.as_ref()])?
-                } else {
-                    of_method(&site, on, &Word::of(&call.method))
-                }
-            }
+            syn::Expr::MethodCall(call) => call.method.span().byte_range().start,
             _ => return Err(anyhow!("only calls are collected")),
         };
-        std::rc::Rc::try_unwrap(found).map_err(|_| anyhow!("the only holder"))
+        let targets = types.targets.context("the targets are kept")?;
+        Ok((targets, at))
     }
 }
 
@@ -503,8 +843,12 @@ fn each_call_leads_where_rustc_resolves_it_to() -> Result<()> {
             .iter()
             .find(|placed| placed.func.name.written() == probe.name)
             .context("rsfx has the probe")?;
-        let target = program.target(placed, probe.is_passed)?;
-        let holds = match (&target, probe.rsfx) {
+        let (targets, at) = program.target(&expanded, placed, probe.is_passed)?;
+        let target = targets.at(at).with_context(|| {
+            let name = probe.name;
+            format!("the call of `{name}` was read")
+        })?;
+        let holds = match (target, probe.rsfx) {
             (Target::Functions { all, .. }, Expect::Decl(mark)) => match all.as_slice() {
                 [one] => {
                     let sig = program.symbols.sig(*one);
@@ -517,7 +861,7 @@ fn each_call_leads_where_rustc_resolves_it_to() -> Result<()> {
                 [one] => program.symbols.sig(*one).source == Source::Foreign,
                 _ => false,
             },
-            (Target::DerivedClone(ty), Expect::Derived(name)) => ty.name == name,
+            (Target::DerivedClone(ty), Expect::Derived(name)) => declared_name(ty) == name,
             (Target::Outside { path, .. }, Expect::Outside(expected)) => joined(path) == expected,
             (Target::OfBody { .. }, Expect::OfBody) => true,
             _ => false,
@@ -530,6 +874,252 @@ fn each_call_leads_where_rustc_resolves_it_to() -> Result<()> {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// The lines of a program where `rustc` finds that a type has no function of the name of a path that
+/// can be called: there is none, it is private, or it is not stable.
+fn lines_without_function(program: &str, test: &str) -> Result<BTreeSet<usize>> {
+    let dir = output_dir(test)?;
+    let source = dir.join("paths.rs");
+    std::fs::write(&source, program).context("the source file")?;
+    let done = rustc()
+        .args([
+            "--emit=metadata",
+            "--error-format=short",
+            "--edition",
+            "2024",
+            "--crate-name",
+            "paths",
+            "-o",
+        ])
+        .arg(dir.join("paths.rmeta"))
+        .arg(&source)
+        .output()
+        .context("rustc runs")?;
+    let errors = String::from_utf8_lossy(&done.stderr);
+    // `<file>:<line>:<column>: error[<code>]: ..`
+    let places = errors.lines().filter_map(|line| {
+        let (_, place) = line.split_once("paths.rs:")?;
+        let mut parts = place.splitn(3, ':');
+        let (line, _, message) = (parts.next()?, parts.next()?, parts.next()?);
+        let codes = ["error[E0599]", "error[E0624]", "error[E0658]"];
+        let is_absent = codes.iter().any(|code| message.trim().starts_with(code));
+        line.parse().ok().filter(|_| is_absent)
+    });
+    Ok(places.collect())
+}
+
+/// The lists of the functions that the types of the standard library have of their own, against
+/// `rustc`. Each name of a list, and each method that the inference has a return type for, is asked
+/// for on each of the types, so a name that is missing from the list of one type is found.
+#[test]
+fn a_type_has_the_functions_of_its_own_that_rustc_finds() -> Result<()> {
+    let own = all_own();
+    let mut names: BTreeSet<&str> = names_with_return_type().into_iter().collect();
+    names.extend(own.iter().flat_map(|(_, names)| names.iter().copied()));
+    // The line of each path is its place in the list.
+    let head = "#![allow(unused, deprecated)] use std::collections::*; fn main() {}";
+    let mut program = head.to_string();
+    let mut asked = vec![None];
+    for (of, listed) in &own {
+        let ty = match *of {
+            SLICE => "[_]".to_string(),
+            ARRAY => "[_; 1]".to_string(),
+            "str" | "String" => of.to_string(),
+            "Result" | "HashMap" | "BTreeMap" => format!("{of}<_, _>"),
+            _ => format!("{of}<_>"),
+        };
+        for name in &names {
+            // `AsRef` and `AsMut` are in scope, and other types have them.
+            let is_of_trait = matches!(*name, "as_ref" | "as_mut");
+            if is_of_trait && !matches!(*of, "Option" | "Result") {
+                continue;
+            }
+            // Not stable, which `rustc` does not say where the type of the elements is inferred.
+            if matches!((*of, *name), (SLICE, "as_bytes") | (ARRAY, "transpose")) {
+                continue;
+            }
+            program.push_str(&format!(
+                "\nfn path_{}() {{ let _ = <{ty}>::{name}; }}",
+                asked.len()
+            ));
+            asked.push(Some((*of, *name, listed.contains(name))));
+        }
+    }
+    let absent = lines_without_function(&program, "own_functions")?;
+    ensure!(!absent.is_empty(), "rustc finds no error");
+    let mut wrong = Vec::new();
+    for (at, asked) in asked.into_iter().enumerate() {
+        let Some((of, name, is_listed)) = asked else {
+            continue;
+        };
+        let is_there = !absent.contains(&(at + 1));
+        if is_listed != is_there {
+            wrong.push(format!(
+                "`{of}::{name}`: listed {is_listed}, rustc {is_there}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// The name that a type is declared with, also for one of a body.
+fn declared_name(ty: &Ty) -> &str {
+    match &ty.home {
+        Home::Body { name, .. } => name.key(),
+        _ => ty.name.key(),
+    }
+}
+
+/// A type as the list of differences shows it.
+fn shown(ty: Option<&Ty>) -> String {
+    let Some(ty) = ty else {
+        return "?".to_string();
+    };
+    let reference = if ty.by_ref { "&" } else { "" };
+    let args: Vec<String> = ty.args.iter().map(|arg| shown(Some(arg))).collect();
+    let args = match args.is_empty() {
+        true => String::new(),
+        false => format!("<{}>", args.join(", ")),
+    };
+    format!("{reference}{}{args}", declared_name(ty))
+}
+
+/// The expressions of a body, each before its parts.
+#[derive(Default)]
+struct Expressions<'t>(Vec<&'t syn::Expr>);
+
+impl<'t> Visit<'t> for Expressions<'t> {
+    fn visit_expr(&mut self, expr: &'t syn::Expr) {
+        self.0.push(expr);
+        visit::visit_expr(self, expr);
+    }
+}
+
+fn programs_in(directory: &Path, all: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in std::fs::read_dir(directory).context("the directory of the examples")? {
+        let path = entry.context("an entry of the examples")?.path();
+        if path.is_dir() {
+            programs_in(&path, all)?;
+        } else if path
+            .extension()
+            .is_some_and(|extension| extension == "rsfx")
+        {
+            all.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Where the types of the expressions, and of the receivers of the method calls, of one program
+/// differ: a line for each and for each two ways to infer them. The table of `symbols`, which the
+/// check of effects asks, is also compared with what `callees` tells as [`Known::AsBefore`].
+///
+/// The types of patterns, and those in the text of a macro call that stays in the body, are not
+/// compared.
+fn differences(name: &str, source: &str) -> Result<Vec<String>> {
+    let (program, expanded) = Program::of(source)?;
+    let symbols = &program.symbols;
+    let callees = Callees::new(&expanded, symbols);
+    let (code, _) = symbols.code_of(&expanded);
+    let returns = ProgramReturns::new(code.clone(), symbols);
+    let mut all = Vec::new();
+    for placed in &code {
+        let Some(body) = symbols.expanded_body(placed) else {
+            continue;
+        };
+        let by_callees = |wanted: Known| {
+            let asked = Returns::Callees(Asking::new(&callees, wanted));
+            infer_expanded(&body, placed, symbols, asked)
+        };
+        let (known, as_before) = (by_callees(Known::All), by_callees(Known::AsBefore));
+        let of_symbols = infer_expanded(&body, placed, symbols, symbols);
+        let of_program = infer_expanded(&body, placed, symbols, &returns);
+        let compared = [
+            (("symbols", &of_symbols), ("callees", &known)),
+            (("program", &of_program), ("callees", &known)),
+            (("symbols", &of_symbols), ("callees as before", &as_before)),
+        ];
+        let function = placed.func.name.written();
+        let mut expressions = Expressions::default();
+        expressions.visit_block(&body.body.block);
+        for ((table, before), (asked, after)) in compared {
+            let mut compare =
+                |span: Span, what: &dyn Fn() -> String, old: Option<&Ty>, new: Option<&Ty>| {
+                    if old != new {
+                        let (line, what) = (span.start().line, what());
+                        let (old, new) = (shown(old), shown(new));
+                        all.push(format!(
+                            "{name} `{function}` {line}: {what}: {table} {old}, {asked} {new}"
+                        ));
+                    }
+                };
+            for expr in &expressions.0 {
+                let text = || format!("`{}`", expr.to_token_stream());
+                compare(expr.span(), &text, before.expr(expr), after.expr(expr));
+                if let syn::Expr::MethodCall(call) = expr {
+                    let method = &call.method;
+                    let at = method.span().byte_range().start;
+                    let (old, new) = (before.receivers.get(&at), after.receivers.get(&at));
+                    let text = || format!("the receiver of `{method}`");
+                    compare(method.span(), &text, old, new);
+                }
+            }
+        }
+    }
+    Ok(all)
+}
+
+/// The differences that a switch of a rule to `callees` would meet in the examples. A difference
+/// that is added or goes fails the test, so that it is judged.
+#[test]
+fn the_examples_differ_from_each_table_where_listed() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let mut programs = Vec::new();
+    programs_in(&root, &mut programs)?;
+    programs.sort();
+    ensure!(!programs.is_empty(), "there are examples");
+    let mut all = Vec::new();
+    for path in programs {
+        let source = std::fs::read_to_string(&path).context("an example")?;
+        let name = path.strip_prefix(&root).context("under the examples")?;
+        all.extend(differences(&name.display().to_string(), &source)?);
+    }
+    insta::assert_snapshot!(all.join("\n"), @"");
+    Ok(())
+}
+
+/// The comparison sees a difference: a default method gives a type with `callees` only.
+#[test]
+fn a_type_that_only_callees_gives_is_a_difference() -> Result<()> {
+    let source = "trait Tr { fn make(&self) -> u8 { 1 } } struct A; impl Tr for A {} \
+                  fn probe(a: &A) { a.make(); }";
+    let all = differences("one", source)?;
+    insta::assert_snapshot!(all.join("\n"), @r"
+    one `probe` 1: `a . make ()`: symbols ?, callees u8
+    one `probe` 1: `a . make ()`: program ?, callees u8
+    ");
+    Ok(())
+}
+
+/// It sees one of a receiver, and one that is there as before: no table gives a type for a method
+/// that the program gives a type of the standard library.
+#[test]
+fn a_receiver_that_only_callees_knows_is_a_difference() -> Result<()> {
+    let source = "struct Token; trait Tr { fn made(&self) -> u8; } \
+                  impl Tr for Option<Token> { fn made(&self) -> u8 { 1 } } \
+                  fn probe(x: &Option<Token>) { x.made().seen(); }";
+    let all = differences("two", source)?;
+    insta::assert_snapshot!(all.join("\n"), @r"
+    two `probe` 1: the receiver of `seen`: symbols ?, callees u8
+    two `probe` 1: `x . made ()`: symbols ?, callees u8
+    two `probe` 1: the receiver of `seen`: program ?, callees u8
+    two `probe` 1: `x . made ()`: program ?, callees u8
+    two `probe` 1: the receiver of `seen`: symbols ?, callees as before u8
+    two `probe` 1: `x . made ()`: symbols ?, callees as before u8
+    ");
     Ok(())
 }
 

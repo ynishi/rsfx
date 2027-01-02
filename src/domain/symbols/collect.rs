@@ -1,7 +1,7 @@
 //! The first pass over a program: the names and declarations that fill the tables.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::TokenTree;
 use syn::parse::{ParseStream, Parser};
@@ -15,8 +15,8 @@ use crate::domain::word::Word;
 use super::code::params_of;
 use super::paths::{parent, seen_in, submodule};
 use super::{
-    Declaration, Fields, FieldsKey, FnSig, Home, Imports, OpSig, Open, PortStruct, ProgramNames,
-    Receiver, Source, Symbols, Ty, TypeAlias, TypeKey, TypeRef, Use, Written,
+    Declaration, Fields, FieldsKey, FnId, FnSig, Home, Imports, OpSig, Open, PortStruct,
+    ProgramNames, Receiver, Source, Symbols, Ty, TypeAlias, TypeKey, TypeRef, Use, Written,
 };
 
 impl Symbols {
@@ -38,7 +38,12 @@ impl Symbols {
         symbols.collect_port_fields(program, "");
         let (all_code, _) = symbols.code_of(program);
         let mut fns = Vec::new();
+        let (mut takes_mut_self, mut built_in_owners) = (BTreeSet::new(), BTreeMap::new());
         for placed in all_code.into_iter().filter(|placed| !placed.nameless) {
+            let id = FnId(fns.len());
+            if let Some(of) = &placed.built_in_owner {
+                built_in_owners.insert(id, of.clone());
+            }
             let func = &*placed.func;
             let owner_type = placed.owner_type();
             let mut params = placed.type_params.clone();
@@ -56,6 +61,9 @@ impl Symbols {
             let ret = returns.and_then(Ty::parse).map(resolved);
             let full_ret = returns.and_then(Ty::parse_full).map(resolved);
             let params = params_of(func);
+            if params.changes_self {
+                takes_mut_self.insert(id);
+            }
             // A method of an `#[effect] struct` may use its ports.
             let on_ports = match params.receiver {
                 Receiver::None => None,
@@ -109,6 +117,9 @@ impl Symbols {
                 let mut effects = EffectSet::empty();
                 effects.insert_mut(effect.clone(), sig.takes_mut);
                 effects.extend_from(&sig.given);
+                if sig.takes_mut {
+                    takes_mut_self.insert(FnId(fns.len()));
+                }
                 fns.push(FnSig {
                     source: Source::Operation,
                     handles: false,
@@ -132,6 +143,8 @@ impl Symbols {
             fns.push(Self::foreign_sig(module, name));
         }
         symbols.fns = fns;
+        symbols.takes_mut_self = takes_mut_self;
+        symbols.built_in_owners = built_in_owners;
         symbols
     }
 

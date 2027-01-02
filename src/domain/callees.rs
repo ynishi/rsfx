@@ -15,19 +15,32 @@
 //!
 //! A function that is found only by the second kind of lookup is one that `rustc` certainly calls;
 //! where that cannot be told, the answer is what the declarations of the receiver have.
+//!
+//! A type of the standard library has methods of its own, and a trait of the program may give it one
+//! of the same name. `rustc` looks for the two at each [`step`] of the receiver, and takes the first
+//! that it finds: one of the type's own, if a step has both.
+//!
+//! [`Callees`] is what is known of the program, and a [`Site`] where the call is written. The
+//! inference of types asks for each call, and keeps the answers ([`Targets`]).
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use crate::domain::ast::Effect;
+use crate::domain::ast::{Effect, Program};
 use crate::domain::members::{MAX_DEREFS, Member, Members, Method};
 use crate::domain::scopes::{Construction, LocalItem, Namespace, Resolved, Scopes};
-use crate::domain::std_effects::{is_method_of_pointer, std_effect, std_trait_self};
+use crate::domain::std_effects::{
+    OwnMethod, Takes, is_method_of_pointer, is_own_function, is_std_type, own_method, std_effect,
+    std_namespace, std_trait_self,
+};
 use crate::domain::symbols::{
-    FnId, FnSig, Found, Home, Meant, Open, Receiver, Symbols, Ty, same_shape,
+    ARRAY, FnId, FnSig, Found, Home, Meant, Open, Receiver, Reference, SLICE, Symbols, Ty, TypeRef,
+    is_std, same_shape,
 };
 use crate::domain::type_facts::{Declared, TypeFacts, written};
+use crate::domain::types::is_primitive;
 use crate::domain::word::{Word, joined};
 
 /// What a call leads to, or a path that is used as a value.
@@ -55,7 +68,10 @@ pub(crate) enum Target {
         foreign: Option<Box<FnSig>>,
     },
     /// A function of the standard library or of another crate, by its path, with the type whose
-    /// method it is.
+    /// method it is. The path of one of a type of the standard library is the name of the type and
+    /// that of the function, however the call is written; of a type of another crate, it is the one
+    /// that the written path leads to. A `clone` or a `to_owned` that copies a reference is that of
+    /// the trait, on the type of the reference.
     Outside {
         path: Vec<Word>,
         on: Option<Box<Ty>>,
@@ -68,6 +84,73 @@ pub(crate) enum Target {
         is_state: bool,
     },
     Unknown,
+}
+
+impl Target {
+    /// Whether it is the method `name` of the type `of` of the standard library, however the call
+    /// is written. A type of another crate with this name is another one.
+    pub(crate) fn is_std(&self, of: &str, name: &str) -> bool {
+        let Target::Outside { path, on: Some(on) } = self else {
+            return false;
+        };
+        on.is_of_std() && on.std_name() == Some(of) && path.last().is_some_and(|last| *last == name)
+    }
+}
+
+/// What is known of the type that a call returns ([`return_type`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Returned {
+    Type(Ty),
+    /// It is a call of something whose return type is not told. Only with [`Known::All`].
+    NotKnown,
+    /// It is to be looked up among those of the standard library, by the path or the name.
+    Standard,
+}
+
+/// What each call of a text leads to, and each path that is passed on as a value, by the position of
+/// the last name: that of the method, or that of the last segment of the path.
+#[derive(Debug, Default)]
+pub(crate) struct Targets(BTreeMap<usize, Rc<Target>>);
+
+impl Targets {
+    /// `None`: nothing at this position was read. [`Target::Unknown`]: it was read, and what it
+    /// leads to is not known.
+    pub(crate) fn at(&self, position: usize) -> Option<&Target> {
+        self.0.get(&position).map(Rc::as_ref)
+    }
+
+    /// Keeps the answer of the last time that the position was read.
+    pub(crate) fn insert(&mut self, position: usize, target: Rc<Target>) {
+        self.0.insert(position, target);
+    }
+}
+
+/// What is known of the program to find what its calls lead to: one for all of its bodies.
+pub(crate) struct Callees<'p> {
+    /// The expanded program.
+    program: &'p Program,
+    symbols: &'p Symbols,
+    /// Read when it is first asked for.
+    facts: OnceCell<TypeFacts>,
+}
+
+impl<'p> Callees<'p> {
+    pub(crate) fn new(program: &'p Program, symbols: &'p Symbols) -> Self {
+        Self {
+            program,
+            symbols,
+            facts: OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn symbols(&self) -> &'p Symbols {
+        self.symbols
+    }
+
+    fn facts(&self) -> &TypeFacts {
+        self.facts
+            .get_or_init(|| TypeFacts::of_program(self.program, self.symbols))
+    }
 }
 
 /// Why there are the functions that there are.
@@ -83,6 +166,9 @@ pub(crate) enum Why {
     SelfUnknown,
     /// It is not known which of the types with this name it is.
     SameName { or_outside: bool },
+    /// Or the method of this name that the type of the standard library has of its own: that depends
+    /// on whether the receiver is a `&mut`, which is not known.
+    OrOwn,
 }
 
 /// A path that names what is called, or that is passed on as a value.
@@ -99,8 +185,6 @@ pub(crate) struct PathUse<'a> {
 /// Where a call is written. A caller without scopes gives `None`, and no function is then found
 /// for which it would have to be known what is in scope.
 pub(crate) struct Site<'a, 's> {
-    pub(crate) symbols: &'a Symbols,
-    pub(crate) facts: &'a TypeFacts,
     pub(crate) module: &'a str,
     pub(crate) scopes: Option<&'a Scopes<'s>>,
     pub(crate) members: Option<&'a Members>,
@@ -115,19 +199,56 @@ pub(crate) struct Site<'a, 's> {
 pub(crate) enum Known {
     /// Those that the walk over linear values takes one for: a free function, a method or path of
     /// the type's own, a default method named through its trait, what the modules provide for a
-    /// type of the body, an operation, a function of the body, a lookup by name.
+    /// type of the body, an operation, a function of the body, a lookup by name. Where these tell
+    /// none, it takes one that the standard library has for the path or the name.
     AsBefore,
     All,
 }
 
+/// A [`Site`] with what is known of the program.
+struct Lookup<'a, 's> {
+    symbols: &'a Symbols,
+    facts: &'a TypeFacts,
+    module: &'a str,
+    scopes: Option<&'a Scopes<'s>>,
+    members: Option<&'a Members>,
+    owner: Option<&'a Ty>,
+    bounds: &'a HashMap<Word, Ty>,
+    open: &'a Open,
+}
+
+impl<'a, 's> Lookup<'a, 's> {
+    fn new(callees: &'a Callees<'_>, site: &Site<'a, 's>) -> Self {
+        Self {
+            symbols: callees.symbols,
+            facts: callees.facts(),
+            module: site.module,
+            scopes: site.scopes,
+            members: site.members,
+            owner: site.owner,
+            bounds: site.bounds,
+            open: site.open,
+        }
+    }
+}
+
 /// What the path of `path` leads to.
-pub(crate) fn of_path(site: &Site<'_, '_>, path: &PathUse<'_>) -> Rc<Target> {
-    Rc::new(site.path(path))
+pub(crate) fn of_path(
+    callees: &Callees<'_>,
+    site: &Site<'_, '_>,
+    path: &PathUse<'_>,
+) -> Rc<Target> {
+    Rc::new(Lookup::new(callees, site).path(path))
 }
 
 /// What a method call of `name` on a value of type `on` leads to (`None`: the type is not known).
-pub(crate) fn of_method(site: &Site<'_, '_>, on: Option<&Ty>, name: &Word) -> Rc<Target> {
-    Rc::new(site.method(on, name, 0))
+pub(crate) fn of_method(
+    callees: &Callees<'_>,
+    site: &Site<'_, '_>,
+    on: Option<&Ty>,
+    name: &Word,
+) -> Rc<Target> {
+    Rc::new(Lookup::new(callees, site).method(on, name, 0))
 }
 
 /// The methods of this name, for a receiver of which no type is known.
@@ -144,40 +265,93 @@ fn named(symbols: &Symbols, name: &Word) -> Target {
         return Target::Unknown;
     }
     Target::Functions {
-        before: all.clone(),
+        // Without the operations of the effects, which have common names.
+        before: symbols.method_candidates(None, name),
         all,
         why: Why::ByName,
         on: None,
     }
 }
 
-/// The return type of a call that leads to `target`, if all that it may call give the same one.
-/// `args` are the types of the arguments, for a function with type parameters.
+/// What is known of the return type of a call that leads to `target`: the one place that decides it,
+/// and whether the standard library is asked. A type is known if all that the call may lead to give
+/// the same one. `args` are the types of the arguments, for a function with type parameters.
 pub(crate) fn return_type(
     symbols: &Symbols,
     target: &Target,
     known: Known,
     _args: &[Option<&Ty>],
-) -> Option<Ty> {
-    match target {
+) -> Returned {
+    let ty = match target {
         Target::Functions {
             all,
             why,
             on,
             before,
-        } => {
-            let all = match known {
-                Known::AsBefore => before,
-                Known::All if *why == Why::SelfUnknown => return None,
-                Known::All => all,
-            };
-            common_return(symbols, all, on.as_deref(), known)
-        }
+        } => match known {
+            Known::AsBefore => common_return(symbols, before, on.as_deref(), known),
+            Known::All => match why {
+                // Functions that only the name fits are not what the call is known to lead to.
+                Why::SelfUnknown | Why::ByName | Why::OrOwn => None,
+                Why::One | Why::AnyOf | Why::SameName { .. } => {
+                    common_return(symbols, all, on.as_deref(), known)
+                }
+            },
+        },
         Target::Operation { op, .. } => symbols.sig(*op).full_ret.clone(),
-        Target::OfBody { ret, .. } => ret.as_deref().cloned(),
+        // Such as the `to_string` of a type of the body, whose name tells the type.
+        Target::OfBody { ret: None, .. } => return Returned::Standard,
+        Target::OfBody { ret: Some(ret), .. } => Some((**ret).clone()),
         Target::Makes(ty, _) => Some((**ty).clone()),
         Target::DerivedClone(ty) => Some((**ty).clone().owned()),
-        Target::Outside { .. } | Target::Static { .. } | Target::Unknown => None,
+        Target::Outside { path, on: Some(on) } if copies_reference(path, on) => {
+            Some((**on).clone())
+        }
+        Target::Outside { .. } | Target::Static { .. } | Target::Unknown => {
+            return Returned::Standard;
+        }
+    };
+    match ty.filter(Ty::is_known) {
+        Some(ty) => Returned::Type(ty),
+        None if known == Known::AsBefore => Returned::Standard,
+        None => Returned::NotKnown,
+    }
+}
+
+/// Whether the function of the standard library at this path, on this type, returns a copy of the
+/// reference that it is called on.
+fn copies_reference(path: &[Word], on: &Ty) -> bool {
+    let [.., of, name] = path else {
+        return false;
+    };
+    let names = (of.key(), name.key());
+    on.by_ref && matches!(names, ("Clone", "clone") | ("ToOwned", "to_owned"))
+}
+
+/// The place of a method among those that `rustc` looks through for a receiver: for each type that
+/// the receiver dereferences to, the type as it is, `&` of it and `&mut` of it. `derefs`: how many
+/// times the type behind the reference, or the value, is dereferenced for the method. `reference`:
+/// whether the receiver is a `&mut` (`None`: it is no reference).
+///
+/// ```text
+/// x: Option<T>     Option<T>, &Option<T>, &mut Option<T>
+/// x: &Option<T>    &Option<T>, &&Option<T>, &mut &Option<T>, then as above
+/// x: Vec<T>        as an Option<T>, then [T], &[T], &mut [T]
+/// ```
+fn step(reference: Option<bool>, takes: Takes, derefs: usize) -> usize {
+    let own = match takes {
+        Takes::Value | Takes::Boxed => 0,
+        Takes::Ref => 1,
+        Takes::Mut | Takes::MutOfRef => 2,
+    };
+    let Some(is_mut) = reference else {
+        return 3 * derefs + own;
+    };
+    match (takes, is_mut) {
+        (Takes::Ref, false) | (Takes::Mut, true) if derefs == 0 => 0,
+        (Takes::MutOfRef, _) => own,
+        // What is behind the reference comes after the reference.
+        _ => 3 * (derefs + 1) + own,
     }
 }
 
@@ -214,6 +388,11 @@ fn common_return(symbols: &Symbols, all: &[FnId], on: Option<&Ty>, known: Known)
 /// Whether the type arguments that an `impl` is written for can be those of the type: not if both
 /// are known and differ.
 fn fits_args(sig: &FnSig, on: &Ty) -> bool {
+    sig.owner_ty.as_ref().is_none_or(|of| fits(of, on))
+}
+
+/// [`fits_args`] of an `impl` that is for `of`.
+fn fits(of: &Ty, on: &Ty) -> bool {
     fn differ(one: &Ty, other: &Ty) -> bool {
         if !one.is_known() || !other.is_known() {
             return false;
@@ -230,9 +409,6 @@ fn fits_args(sig: &FnSig, on: &Ty) -> bool {
             || (one.args.len() == other.args.len()
                 && one.args.iter().zip(&other.args).any(|(a, b)| differ(a, b)))
     }
-    let Some(of) = &sig.owner_ty else {
-        return true;
-    };
     of.args.len() != on.args.len() || !of.args.iter().zip(&on.args).any(|(a, b)| differ(a, b))
 }
 
@@ -244,7 +420,7 @@ fn why_of(meant: Meant<'_>, count: usize) -> Why {
     }
 }
 
-impl Site<'_, '_> {
+impl Lookup<'_, '_> {
     fn path(&self, path: &PathUse<'_>) -> Target {
         let names = path.names;
         let resolved = match self.scopes {
@@ -264,7 +440,12 @@ impl Site<'_, '_> {
         }
         // A `use ..::*` may give several resolutions, of which a later one names the function.
         let mut outside = None;
+        let mut is_guessed = false;
         for place in &found {
+            if self.is_guess(names, &found, place) {
+                is_guessed = true;
+                continue;
+            }
             if std_effect(&place.path).is_some() {
                 return Target::Outside {
                     path: place.path.clone(),
@@ -274,18 +455,34 @@ impl Site<'_, '_> {
             match self.at(path, place) {
                 Target::Unknown => {}
                 target @ Target::Outside { .. } => {
-                    outside.get_or_insert(target);
+                    let is_sure = self.is_sure(names, place);
+                    let held = outside.as_ref();
+                    if held.is_none_or(|(_, was_sure)| is_sure && !was_sure) {
+                        outside = Some((target, is_sure));
+                    }
                 }
                 target => return target,
             }
         }
-        if let Some(outside) = outside {
-            return outside;
-        }
+        // An item of the program comes before what a `use ..::*` may import.
         if let Some(scopes) = self.scopes
             && let Some(made) = scopes.constructed(names, Construction::Call, self.owner)
         {
             return Target::Makes(Box::new(made), Construction::Call);
+        }
+        if let Some((target, is_sure)) = outside
+            && (is_sure || !is_guessed)
+        {
+            return target;
+        }
+        if self.is_variant_of_prelude(names, &found) {
+            return Target::Outside {
+                path: names.to_vec(),
+                on: None,
+            };
+        }
+        if is_guessed {
+            return Target::Unknown;
         }
         match found.first() {
             Some(place) if place.path.len() > 1 => Target::Outside {
@@ -294,6 +491,67 @@ impl Site<'_, '_> {
             },
             _ => Target::Unknown,
         }
+    }
+
+    /// Whether only a `use ..::*` of another crate gives this resolution to the path, one of
+    /// `found`, and it is not known whether that crate has the name.
+    fn is_guess(&self, names: &[Word], found: &[Found], place: &Found) -> bool {
+        // Where no `use` names it, the path stays as it is written in one of the modules.
+        let is_written = |one: &Found| names.ends_with(&one.path);
+        if is_written(place) || place.by_use() || !place.is_in_crate() {
+            return false;
+        }
+        if !found.iter().any(is_written) {
+            return false;
+        }
+        // What the `use` is to import, without what follows that name in the path.
+        let behind = names.len().saturating_sub(1);
+        let imported = &place.path[..place.path.len().saturating_sub(behind)];
+        let namespace = match behind {
+            0 => Namespace::Value,
+            _ => Namespace::Type,
+        };
+        let is_of_std = imported.first().is_some_and(|root| is_std(root.key()));
+        let is_type_of_std =
+            is_of_std && behind > 0 && imported.last().is_some_and(|of| is_std_type(of.key()));
+        if is_type_of_std || std_namespace(imported) == Some(namespace) {
+            return false;
+        }
+        // A module that the `use ..::*` is of may have a `use` of the type by its name.
+        let Some(scopes) = self.scopes.filter(|_| behind > 0) else {
+            return true;
+        };
+        let (of, _) = scopes.resolve(&names[..behind], Namespace::Type).parts();
+        let mut of = of.iter().filter(|one| one.by_use());
+        !of.any(|one| place.path.starts_with(&one.path))
+    }
+
+    /// Whether the path, which resolves to something outside of the program at `place`, is known
+    /// not to start with a name that a `use ..::*` of another crate may import.
+    fn is_sure(&self, names: &[Word], place: &Found) -> bool {
+        let is_known = names.first().is_some_and(|name| {
+            let here = (place.module.clone(), name.clone());
+            name == "Self" || self.bounds.contains_key(name) || self.symbols.is_alias(&here)
+        });
+        let of = place.path.split_last().map_or(&[][..], |(_, of)| of);
+        let is_of_std = || {
+            let of = Ty::written(of.to_vec());
+            self.symbols.resolve_type(of, &place.module).is_of_std()
+        };
+        is_known || place.is_in_crate() || (!of.is_empty() && is_of_std())
+    }
+
+    /// Whether the path is a variant that the prelude of the standard library has in scope, and no
+    /// item or `use` of the program has the name.
+    fn is_variant_of_prelude(&self, names: &[Word], found: &[Found]) -> bool {
+        let [name] = names else {
+            return false;
+        };
+        // No resolution at all: an item that a macro generates may have the name.
+        let is_free = found.iter().any(|one| one.path == names && !one.by_use())
+            && !self.symbols.is_constant(found)
+            && self.symbols.variant_among(found, None).is_none();
+        matches!(name.key(), "Some" | "None" | "Ok" | "Err") && is_free
     }
 
     fn local_item(&self, names: &[Word], item: LocalItem) -> Target {
@@ -503,11 +761,14 @@ impl Site<'_, '_> {
             return Target::Unknown;
         }
         let meant = self.symbols.declarations(of);
+        // Through a type, an inherent function comes before one of a trait, whatever it takes.
+        if meant == Meant::Outside && of.of_std != Some(false) && is_own_function(of, name.key()) {
+            return Self::outside_of(place, of, name);
+        }
         let own = self.symbols.sigs().filter(|(_, sig)| {
             sig.name == *name && of.refs().any(|of| sig.may_be_of(&of)) && fits_args(sig, of)
         });
         let own: Vec<(FnId, &FnSig)> = own.collect();
-        // Through a type, an inherent function comes before one of a trait.
         let has_inherent = own.iter().any(|(_, sig)| sig.trait_ref.is_none());
         let own = own.iter();
         let own = own.filter(|(_, sig)| !has_inherent || sig.trait_ref.is_none());
@@ -520,7 +781,7 @@ impl Site<'_, '_> {
                 on: Some(Box::new(of.clone())),
             };
         }
-        let provided = self.provided(of, name, false);
+        let provided = self.provided(of, name, false, None);
         if !provided.is_empty() {
             return Target::Functions {
                 why: why_of(meant, provided.len()),
@@ -533,23 +794,35 @@ impl Site<'_, '_> {
             return Target::DerivedClone(Box::new(of.clone()));
         }
         if meant == Meant::Outside && !self.symbols.has_variant(&of.type_ref(), name) {
-            return Target::Outside {
-                path: place.path.clone(),
-                on: Some(Box::new(of.clone())),
-            };
+            return Self::outside_of(place, of, name);
         }
         Target::Unknown
+    }
+
+    /// The function `name` of this type, or of this module, of another crate.
+    fn outside_of(place: &Found, of: &Ty, name: &Word) -> Target {
+        // The type may be written by an alias. A qualifier that names a module stays as it is, and
+        // so does the path to a type that is not known to be of the standard library.
+        let key = of.std_key();
+        let is_type = key.starts_with(char::is_uppercase) || is_primitive(key) || key == "str";
+        let path = match is_type && of.is_of_std() {
+            true => vec![of.name.clone(), name.clone()],
+            false => place.path.clone(),
+        };
+        Target::Outside {
+            path,
+            on: Some(Box::new(of.clone())),
+        }
     }
 
     /// `Trait::name`, `<X as Trait>::name` and `T::name` of a bound.
     fn through_trait(&self, path: &PathUse<'_>, place: &Found, of: &Ty, name: &Word) -> Target {
         let on = self.self_of(path, of, name);
-        let of_ref = of.type_ref();
         let sigs = || self.symbols.sigs().filter(|(_, sig)| sig.name == *name);
-        let impls = sigs().filter(|(_, sig)| {
-            let implemented = sig.trait_ref.as_ref();
-            !sig.handles && implemented.is_some_and(|one| of_ref.may_be(&one.name, &one.home))
-        });
+        // A bound may have several traits (`T: A + B`).
+        let is_of = |one: &TypeRef| of.refs().any(|of| of.may_be(&one.name, &one.home));
+        let impls =
+            sigs().filter(|(_, sig)| !sig.handles && sig.trait_ref.as_ref().is_some_and(is_of));
         let impls: Vec<(FnId, &FnSig)> = impls.collect();
         // The default methods and, for an effect, the operations, with those of its other bounds.
         let defaults = sigs()
@@ -559,14 +832,19 @@ impl Site<'_, '_> {
             !self.is_trait(on) && on.param_name().is_none() && !on.is_local() && on.is_known()
         });
         let found: Option<Vec<FnId>> = on_type.and_then(|on| {
-            let own = impls.iter().filter(|(_, sig)| {
-                on.refs().any(|on| sig.may_be_of(&on)) && fits_args(sig, on) && !sig.is_provided
-            });
+            let own = impls
+                .iter()
+                .filter(|(id, sig)| !sig.is_provided && self.is_in_impl_for(*id, sig, on));
             let own: Vec<FnId> = own.map(|(id, _)| *id).collect();
             if !own.is_empty() {
                 return Some(own);
             }
-            (self.implements(on, of) && !defaults.is_empty()).then(|| defaults.clone())
+            if self.implements(on, of) && !defaults.is_empty() {
+                return Some(defaults.clone());
+            }
+            // Of an `impl<T> Trait for T`.
+            let provided = self.provided(on, name, false, Some(of));
+            (!provided.is_empty()).then_some(provided)
         });
         // The derived `clone` is the one of its type, whatever other types write.
         if name == "clone"
@@ -574,6 +852,15 @@ impl Site<'_, '_> {
             && let Some(on) = on.as_ref().filter(|on| self.derives_clone(on))
         {
             return Target::DerivedClone(Box::new(on.clone()));
+        }
+        // A trait of the standard library, and no `impl` of the program of it fits `Self`.
+        if found.is_none()
+            && of.std_name().is_some()
+            && !self.symbols.is_program_type(of)
+            && let Some(on) = on.as_ref()
+            && let Some(target) = self.without_impl(place, on, name)
+        {
+            return target;
         }
         let (all, why, on) = match (found, on) {
             (Some(found), on) => {
@@ -612,21 +899,62 @@ impl Site<'_, '_> {
         }
     }
 
+    /// What the path `Trait::name` of a trait of the standard library leads to where `Self` is `on`,
+    /// for which no `impl` of the modules and no derived `clone` was found: not to what another type
+    /// writes (`None`: it is not certain that there is none).
+    fn without_impl(&self, place: &Found, on: &Ty, name: &Word) -> Option<Target> {
+        if !on.is_known() || on.param_name().is_some() || self.is_trait(on) {
+            return None;
+        }
+        // An `impl` in the body, also for a type of a module.
+        let declared = self.members;
+        let declared = declared.and_then(|members| members.facts.of.get(&on.home));
+        if declared.is_some_and(|declared| declared.functions.contains_key(name)) {
+            return Some(Target::OfBody {
+                ret: None,
+                foreign: None,
+            });
+        }
+        let (is_certain, is_of_program) = match (&on.home, self.symbols.declarations(on)) {
+            (Home::Body { .. }, _) => (true, true),
+            (_, Meant::Outside) => (!on.is_local() && on.std_name().is_some(), false),
+            (_, Meant::One(_)) => (!self.facts.has_unexpanded, true),
+            (_, Meant::Any { .. }) => (false, true),
+        };
+        if !is_certain {
+            return None;
+        }
+        // `T` is not `Clone`, and `&T` is: `Self` is the reference, which is copied.
+        let is_copy =
+            is_of_program && matches!(name.key(), "clone" | "to_owned") && !self.is_clone(on);
+        let on = match is_copy {
+            true => on.clone().referenced(),
+            false => on.clone(),
+        };
+        Some(Target::Outside {
+            path: place.path.clone(),
+            on: Some(Box::new(on)),
+        })
+    }
+
     /// What `Self` is in a call of `of::name` (`None`: not known).
     fn self_of(&self, path: &PathUse<'_>, of: &Ty, name: &Word) -> Option<Ty> {
         if let Some(qualified) = path.qualified {
             let on = self.symbols.resolve_type(qualified.clone(), self.module);
             return Some(on).filter(Ty::is_known);
         }
-        let declared = self.facts.of.get(&of.home);
-        let (params, returns): (Vec<(usize, usize)>, bool) =
-            match declared.and_then(|declared| declared.signatures.get(name)) {
-                Some(signature) => (signature.params.clone(), signature.returns),
-                None => {
-                    let signature = std_trait_self(of.std_name()?, name.key())?;
-                    (signature.param.into_iter().collect(), signature.returns)
-                }
-            };
+        let declared = of.refs().find_map(|of| {
+            let signature = self.facts.of.get(&of.home)?.signatures.get(name)?;
+            Some((signature.params.clone(), signature.returns))
+        });
+        let of_std = || {
+            of.refs().find_map(|of| {
+                let signature = std_trait_self(Ty::from_ref(&of).std_name()?, name.key())?;
+                let params: Vec<(usize, usize)> = signature.param.into_iter().collect();
+                Some((params, signature.returns))
+            })
+        };
+        let (params, returns) = declared.or_else(of_std)?;
         let from_args = params.iter().find_map(|(at, references)| {
             let arg = path.args.get(*at).copied().flatten()?;
             match references {
@@ -663,20 +991,70 @@ impl Site<'_, '_> {
         implemented.any(|one| of.may_be(&one.name, &one.home))
     }
 
+    /// What the modules declare for a type of a module, or the body for one of its own.
     fn declared(&self, ty: &Ty) -> Option<&Declared> {
         match &ty.home {
             Home::Own { .. } => self.facts.of.get(&ty.home),
+            Home::Body { .. } => self.members?.facts.of.get(&ty.home),
             _ => None,
         }
     }
 
+    /// Whether the function is in an `impl` that may be for this type.
+    fn is_in_impl_for(&self, id: FnId, sig: &FnSig, on: &Ty) -> bool {
+        match self.symbols.built_in_owner(id) {
+            Some(of) => of.name == on.name && fits(of, on),
+            None => on.refs().any(|on| sig.may_be_of(&on)) && fits_args(sig, on),
+        }
+    }
+
     fn derives_clone(&self, ty: &Ty) -> bool {
+        if ty.is_local() {
+            return self
+                .members
+                .is_some_and(|members| members.derives_clone(ty));
+        }
         self.declared(ty)
             .is_some_and(|declared| declared.derives_clone)
     }
 
-    /// Whether the type of a module is known to implement the trait: by an `impl` written for it,
-    /// or by a derive of a trait of another crate.
+    /// Whether the type is known to be `Clone`.
+    fn is_clone(&self, ty: &Ty) -> bool {
+        self.derives_clone(ty) || self.implements(ty, &Ty::std("Clone", Vec::new()))
+    }
+
+    /// What a method call leads to on a type of the program that does not declare the method, where
+    /// a trait of the standard library gives it to the type, or to a reference to it: that comes
+    /// before what the type dereferences to. The derived `clone` of the type is no such one.
+    fn of_std_trait(&self, on: &Ty, name: &Word) -> Option<Target> {
+        self.declared(on).filter(|declared| !declared.is_trait)?;
+        let outside = |of_trait: &str, on: Ty| Target::Outside {
+            path: vec![Word::from_source(of_trait), name.clone()],
+            on: Some(Box::new(on)),
+        };
+        let owned = || on.clone().owned();
+        // A field that is read through a reference is a value.
+        let is_reference = on.by_ref && on.reference != Reference::Field;
+        let of_trait = match name.key() {
+            "to_string" => {
+                let is_shown = self.implements(on, &Ty::std("Display", Vec::new()));
+                return is_shown.then(|| outside("ToString", owned()));
+            }
+            "to_owned" if self.is_clone(on) => return Some(outside("ToOwned", owned())),
+            "clone" if is_reference && !self.is_clone(on) => "Clone",
+            "to_owned" if is_reference => "ToOwned",
+            _ => return None,
+        };
+        // `T` is not `Clone`, and `&T` is: the reference is copied.
+        let is_certain = !matches!(on.home, Home::Own { .. }) || !self.facts.has_unexpanded;
+        Some(match is_certain {
+            true => outside(of_trait, on.clone()),
+            false => Target::Unknown,
+        })
+    }
+
+    /// Whether the type is known to implement the trait: by an `impl` written for it, or by a
+    /// derive of a trait of another crate.
     fn implements(&self, ty: &Ty, of_trait: &Ty) -> bool {
         let Some(declared) = self.declared(ty) else {
             return false;
@@ -697,26 +1075,33 @@ impl Site<'_, '_> {
     }
 
     /// The default methods and the members of `impl<T> Trait for T` that a type of a module
-    /// certainly has by this name.
-    fn provided(&self, ty: &Ty, name: &Word, takes_self: bool) -> Vec<FnId> {
+    /// certainly has by this name: of a trait that is in scope, or of the one that the path names.
+    fn provided(&self, ty: &Ty, name: &Word, takes_self: bool, by_path: Option<&Ty>) -> Vec<FnId> {
         let program = matches!(ty.home, Home::Own { .. }) && self.symbols.is_program_type(ty);
         if !program || self.facts.has_unexpanded {
             return Vec::new();
         }
+        let is_reached = |name: &Word, home: &Home| match by_path {
+            Some(of) => of.refs().any(|of| of.may_be(name, home)),
+            None => self.sees(name, home),
+        };
         let all = self.symbols.sigs().filter(|(_, sig)| {
             sig.name == *name
                 && !sig.handles
                 && (!takes_self || sig.receiver != Receiver::None)
+                && sig.is_provided
                 && match &sig.trait_ref {
                     // A default method of a trait of a module.
-                    None => sig.is_provided && self.has_default(ty, sig),
-                    Some(of) => sig.is_provided && self.has_blanket(ty, &of.name, &of.home),
+                    None => self.has_default(ty, sig, &is_reached),
+                    Some(of) => {
+                        is_reached(&of.name, &of.home) && self.has_blanket(ty, &of.name, &of.home)
+                    }
                 }
         });
         all.map(|(id, _)| id).collect()
     }
 
-    fn has_default(&self, ty: &Ty, sig: &FnSig) -> bool {
+    fn has_default(&self, ty: &Ty, sig: &FnSig, is_reached: &dyn Fn(&Word, &Home) -> bool) -> bool {
         let Some(owner) = &sig.owner else {
             return false;
         };
@@ -727,8 +1112,8 @@ impl Site<'_, '_> {
         let mut of_trait = Ty::unplaced(owner.written(), Vec::new());
         of_trait.home = home.clone();
         // Also through an `impl<T> Trait for T` that leaves the method to the trait.
-        self.implements(ty, &of_trait) && self.sees(owner, &home)
-            || self.has_blanket(ty, owner, &home)
+        is_reached(owner, &home)
+            && (self.implements(ty, &of_trait) || self.has_blanket(ty, owner, &home))
     }
 
     fn has_blanket(&self, ty: &Ty, name: &Word, home: &Home) -> bool {
@@ -736,8 +1121,58 @@ impl Site<'_, '_> {
             let of = &blanket.of_trait;
             of.is_trait(name, home)
         });
-        self.sees(name, home)
-            && blankets.any(|blanket| blanket.bounds.iter().all(|one| self.implements(ty, one)))
+        blankets.any(|blanket| blanket.bounds.iter().all(|one| self.implements(ty, one)))
+    }
+
+    /// The methods of this name that the `impl`s for a type of the standard library have.
+    fn of_impls(&self, on: &Ty, name: &Word) -> Vec<FnId> {
+        let all = self.symbols.sigs().filter(|(id, sig)| {
+            sig.name == *name && sig.receiver != Receiver::None && self.is_in_impl_for(*id, sig, on)
+        });
+        all.map(|(id, _)| id).collect()
+    }
+
+    /// Whether the method that the type of the standard library has of its own comes before those
+    /// that the `impl`s of the program give it (`None`: that depends on whether the receiver is a
+    /// `&mut`, which is not known).
+    fn is_own_first(&self, on: &Ty, name: &Word, own: OwnMethod) -> Option<bool> {
+        let of_impls = self.of_impls(on, name);
+        let is_first = |reference: Option<bool>| {
+            let own = step(reference, own.takes, own.derefs);
+            let others = of_impls.iter();
+            let mut others = others.filter_map(|id| self.step_of(*id, reference));
+            others.all(|other| own <= other)
+        };
+        match on.reference {
+            _ if !on.by_ref => Some(is_first(None)),
+            Reference::Shared => Some(is_first(Some(false))),
+            Reference::Mut => Some(is_first(Some(true))),
+            // Where the two agree, so does the value that a field may be.
+            Reference::Unknown | Reference::Field => {
+                let shared = is_first(Some(false));
+                (shared == is_first(Some(true))).then_some(shared)
+            }
+        }
+    }
+
+    /// [`step`] of a method of an `impl` (`None`: the receiver does not get there).
+    fn step_of(&self, id: FnId, reference: Option<bool>) -> Option<usize> {
+        let sig = self.symbols.sig(id);
+        let takes = match sig.receiver {
+            Receiver::None => return None,
+            Receiver::Value => Takes::Value,
+            Receiver::Ref if self.symbols.takes_mut_self(id) => Takes::Mut,
+            Receiver::Ref => Takes::Ref,
+        };
+        let of = self.symbols.built_in_owner(id).or(sig.owner_ty.as_ref());
+        if !of.is_some_and(|of| of.by_ref) {
+            return Some(step(reference, takes, 0));
+        }
+        // `Self` is the reference, which is the first type, or `&` of the value.
+        match reference {
+            Some(_) => Some(step(None, takes, 0)),
+            None => (takes == Takes::Value).then(|| step(None, Takes::Ref, 0)),
+        }
     }
 
     fn method(&self, on: Option<&Ty>, name: &Word, depth: usize) -> Target {
@@ -766,17 +1201,59 @@ impl Site<'_, '_> {
         if on.is_local() {
             return self.of_body_type(on, name, depth);
         }
-        self.of_module_type(on, name, depth)
+        let own = match self.symbols.is_program_type(on) || on.of_std == Some(false) {
+            true => None,
+            false => own_method(on, name.key()),
+        };
+        let is_own_first = own.map(|own| self.is_own_first(on, name, own));
+        let of_own = || Target::Outside {
+            path: vec![on.name.clone(), name.clone()],
+            on: Some(Box::new(on.clone())),
+        };
+        match is_own_first {
+            Some(Some(true)) => of_own(),
+            None | Some(Some(false)) => self.of_module_type(on, name, depth),
+            Some(None) => match self.of_module_type(on, name, depth) {
+                Target::Functions { all, on, .. } => Target::Functions {
+                    all,
+                    why: Why::OrOwn,
+                    on,
+                    before: Vec::new(),
+                },
+                _ => of_own(),
+            },
+        }
     }
 
     fn of_body_type(&self, on: &Ty, name: &Word, depth: usize) -> Target {
         let Some(members) = self.members else {
             return Target::Unknown;
         };
-        let found = members.method(on, name, |traits, is_trait| {
-            self.provided_to_body(traits, is_trait, name, true)
-        });
-        match found {
+        let provided =
+            |traits: &[Ty], is_trait: bool| self.provided_to_body(traits, is_trait, name, true);
+        let is_undeclared = matches!(on.home, Home::Body { .. })
+            && matches!(
+                members.find(&on.home, name, true, provided),
+                Member::Unknown
+            );
+        // Each type that it dereferences to is looked at in turn.
+        if is_undeclared {
+            if name == "clone" && members.derives_clone(on) {
+                return Target::DerivedClone(Box::new(on.clone()));
+            }
+            if let Some(target) = self.of_std_trait(on, name) {
+                return target;
+            }
+            let declared = self.declared(on);
+            let is_derived = declared.is_some_and(|of| of.derived.contains(name.key()));
+            if !is_derived
+                && depth < MAX_DEREFS
+                && let Some(target) = members.target_of(on)
+            {
+                return self.method(Some(&target), name, depth + 1);
+            }
+        }
+        match members.method(on, name, provided) {
             Method::OfBody => Target::OfBody {
                 ret: None,
                 foreign: None,
@@ -812,6 +1289,10 @@ impl Site<'_, '_> {
             let impls: Vec<FnId> = impls.map(|(id, _)| id).collect();
             all.extend(impls.into_iter().filter(|id| !today.contains(id)));
         }
+        // The name of a slice or an array is not that of its `impl`.
+        if matches!(on.name.key(), SLICE | ARRAY) {
+            all.extend(self.of_impls(on, name));
+        }
         let fitting: Vec<FnId> = all
             .iter()
             .copied()
@@ -844,7 +1325,7 @@ impl Site<'_, '_> {
 
     /// What a method call leads to if the declarations of the type have no method of the name.
     fn behind(&self, on: &Ty, name: &Word, is_trait: bool, depth: usize) -> Target {
-        let provided = self.provided(on, name, true);
+        let provided = self.provided(on, name, true, None);
         if !provided.is_empty() {
             return Target::Functions {
                 why: why_of(self.symbols.declarations(on), provided.len()),
@@ -855,6 +1336,9 @@ impl Site<'_, '_> {
         }
         if name == "clone" && self.derives_clone(on) {
             return Target::DerivedClone(Box::new(on.clone()));
+        }
+        if let Some(target) = self.of_std_trait(on, name) {
+            return target;
         }
         let derived = self.declared(on);
         let is_derived = derived.is_some_and(|declared| declared.derived.contains(name.key()));
@@ -899,24 +1383,22 @@ mod tests {
     use crate::domain::generated_items::CodeText;
     use crate::domain::macros::Configured;
     use crate::domain::parser::parse_program;
-    use crate::domain::symbols::Source;
+    use crate::domain::symbols::{Source, bounds_of};
 
-    fn program(source: &str) -> (Symbols, TypeFacts) {
+    fn program(source: &str) -> (Symbols, Program) {
         let parsed = parse_program(source).expect("it parses");
         let configured = Configured::of(&parsed, None);
         let symbols = Symbols::of(&configured);
-        let facts = TypeFacts::of_program(&configured.expanded, &symbols);
-        (symbols, facts)
+        (symbols, (*configured.expanded).clone())
     }
 
     /// What `of_method` and `of_path` find in a function of the root module.
-    fn ask<T>(source: &str, ask: impl FnOnce(&Site<'_, '_>) -> T) -> T {
-        let (symbols, facts) = program(source);
+    fn ask<T>(source: &str, ask: impl FnOnce(&Callees<'_>, &Site<'_, '_>) -> T) -> T {
+        let (symbols, expanded) = program(source);
+        let callees = Callees::new(&expanded, &symbols);
         let scopes = Scopes::new(&symbols, "", CodeText::Body(Default::default()));
         let (bounds, open) = (HashMap::new(), Open::new());
         let site = Site {
-            symbols: &symbols,
-            facts: &facts,
             module: "",
             scopes: Some(&scopes),
             members: None,
@@ -924,17 +1406,50 @@ mod tests {
             bounds: &bounds,
             open: &open,
         };
-        ask(&site)
+        ask(&callees, &site)
     }
 
-    fn of_type(site: &Site<'_, '_>, name: &str) -> Ty {
+    fn of_type(callees: &Callees<'_>, name: &str) -> Ty {
         let written = Ty::written(vec![Word::from_source(name)]);
-        site.symbols.resolve_type(written, "")
+        callees.symbols().resolve_type(written, "")
     }
 
-    fn returns(site: &Site<'_, '_>, target: &Target, known: Known) -> Option<String> {
-        let ty = return_type(site.symbols, target, known, &[]);
-        ty.map(|ty| ty.name.written().to_string())
+    fn returns(callees: &Callees<'_>, target: &Target, known: Known) -> Option<String> {
+        match return_type(callees.symbols(), target, known, &[]) {
+            Returned::Type(ty) => Some(ty.name.written().to_string()),
+            Returned::NotKnown | Returned::Standard => None,
+        }
+    }
+
+    /// A type as it is written in the root module.
+    fn typed(callees: &Callees<'_>, text: &str) -> Ty {
+        let written: syn::Type = syn::parse_str(text).expect("a type");
+        callees.symbols().resolve_type(Ty::full(&written), "")
+    }
+
+    /// What a call of this path with arguments of these types leads to.
+    fn path_to(
+        callees: &Callees<'_>,
+        site: &Site<'_, '_>,
+        path: &str,
+        args: &[Option<&Ty>],
+    ) -> Rc<Target> {
+        let names: Vec<Word> = path.split("::").map(Word::from_source).collect();
+        let used = PathUse {
+            names: &names,
+            qualified: None,
+            args,
+            expected: None,
+        };
+        of_path(callees, site, &used)
+    }
+
+    /// The path of a function outside of the program.
+    fn outside_path(target: &Target) -> String {
+        match target {
+            Target::Outside { path, .. } => joined(path),
+            other => panic!("{other:?}"),
+        }
     }
 
     const PROGRAM: &str = "
@@ -973,19 +1488,21 @@ mod tests {
 
     #[test]
     fn a_default_method_of_a_type_gives_no_type_as_before() {
-        ask(PROGRAM, |site| {
+        ask(PROGRAM, |callees, site| {
             let name = Word::from_source("make");
-            let own = of_method(site, Some(&of_type(site, "Own")), &name);
-            assert_eq!(returns(site, &own, Known::AsBefore).as_deref(), Some("u32"));
-            let default = of_method(site, Some(&of_type(site, "W")), &name);
-            assert_eq!(returns(site, &default, Known::AsBefore), None);
-            assert_eq!(returns(site, &default, Known::All).as_deref(), Some("u32"));
+            let own = of_method(callees, site, Some(&of_type(callees, "Own")), &name);
+            let ty = returns(callees, &own, Known::AsBefore);
+            assert_eq!(ty.as_deref(), Some("u32"));
+            let default = of_method(callees, site, Some(&of_type(callees, "W")), &name);
+            assert_eq!(returns(callees, &default, Known::AsBefore), None);
+            let ty = returns(callees, &default, Known::All);
+            assert_eq!(ty.as_deref(), Some("u32"));
         });
     }
 
     #[test]
     fn a_path_through_a_trait_with_an_unknown_self_gives_no_type() {
-        ask(PROGRAM, |site| {
+        ask(PROGRAM, |callees, site| {
             let names = [Word::from_source("Tr"), Word::from_source("make")];
             let path = PathUse {
                 names: &names,
@@ -993,7 +1510,7 @@ mod tests {
                 args: &[],
                 expected: None,
             };
-            let target = of_path(site, &path);
+            let target = of_path(callees, site, &path);
             assert!(matches!(
                 &*target,
                 Target::Functions {
@@ -1001,7 +1518,7 @@ mod tests {
                     ..
                 }
             ));
-            assert_eq!(returns(site, &target, Known::All), None);
+            assert_eq!(returns(callees, &target, Known::All), None);
         });
     }
 
@@ -1017,11 +1534,12 @@ mod tests {
             }
             fn main() {}
         ";
-        ask(source, |site| {
-            let mut wide = of_type(site, "Wide");
+        ask(source, |callees, site| {
+            let mut wide = of_type(callees, "Wide");
             wide.args = vec![Ty::std("u16", Vec::new())];
-            let target = of_method(site, Some(&wide), &Word::from_source("width"));
-            assert_eq!(returns(site, &target, Known::All).as_deref(), Some("u16"));
+            let target = of_method(callees, site, Some(&wide), &Word::from_source("width"));
+            let ty = returns(callees, &target, Known::All);
+            assert_eq!(ty.as_deref(), Some("u16"));
         });
     }
 
@@ -1040,14 +1558,16 @@ mod tests {
             }
             fn main() {}
         ";
-        ask(source, |site| {
+        ask(source, |callees, site| {
             let name = Word::from_source("tick");
-            let boxed = Ty::std("Box", vec![of_type(site, "W")]);
-            let target = of_method(site, Some(&boxed), &name);
-            assert_eq!(returns(site, &target, Known::All).as_deref(), Some("u16"));
-            let counted = Ty::std("Rc", vec![of_type(site, "W")]);
-            let target = of_method(site, Some(&counted), &name);
-            assert_eq!(returns(site, &target, Known::All).as_deref(), Some("u8"));
+            let boxed = Ty::std("Box", vec![of_type(callees, "W")]);
+            let target = of_method(callees, site, Some(&boxed), &name);
+            let ty = returns(callees, &target, Known::All);
+            assert_eq!(ty.as_deref(), Some("u16"));
+            let counted = Ty::std("Rc", vec![of_type(callees, "W")]);
+            let target = of_method(callees, site, Some(&counted), &name);
+            let ty = returns(callees, &target, Known::All);
+            assert_eq!(ty.as_deref(), Some("u8"));
         });
     }
 
@@ -1061,12 +1581,202 @@ mod tests {
             }
             fn main() {}
         ";
-        ask(source, |site| {
-            let rc = Ty::std("Rc", vec![of_type(site, "W")]);
-            let clone = of_method(site, Some(&rc), &Word::from_source("clone"));
+        ask(source, |callees, site| {
+            let rc = Ty::std("Rc", vec![of_type(callees, "W")]);
+            let clone = of_method(callees, site, Some(&rc), &Word::from_source("clone"));
             assert!(matches!(&*clone, Target::Outside { .. }));
-            let tick = of_method(site, Some(&rc), &Word::from_source("tick"));
+            let tick = of_method(callees, site, Some(&rc), &Word::from_source("tick"));
             assert!(matches!(&*tick, Target::Functions { .. }));
+        });
+    }
+
+    #[test]
+    fn a_reference_of_an_unknown_kind_leads_to_the_trait_or_to_the_type() {
+        let source = "
+            struct Token;
+            trait Shared {
+                fn insert(&self) -> u32;
+            }
+            impl Shared for Option<Token> {
+                fn insert(&self) -> u32 { 1 }
+            }
+            fn main() {}
+        ";
+        ask(source, |callees, site| {
+            let insert = |on: &Ty| {
+                let target = of_method(callees, site, Some(on), &Word::from_source("insert"));
+                match &*target {
+                    Target::Functions { why, .. } => Some(*why),
+                    target => {
+                        assert!(target.is_std("Option", "insert"), "{target:?}");
+                        None
+                    }
+                }
+            };
+            let value = typed(callees, "Option<Token>");
+            assert_eq!(insert(&value), Some(Why::One));
+            assert_eq!(insert(&typed(callees, "&Option<Token>")), Some(Why::One));
+            assert_eq!(insert(&typed(callees, "&mut Option<Token>")), None);
+            let reference = value.referenced();
+            assert_eq!(insert(&reference), Some(Why::OrOwn));
+            let name = Word::from_source("insert");
+            let target = of_method(callees, site, Some(&reference), &name);
+            assert_eq!(returns(callees, &target, Known::All), None);
+        });
+    }
+
+    #[test]
+    fn a_type_of_another_crate_is_not_that_of_the_standard_library() {
+        let source = "use other::Result; fn main() {}";
+        ask(source, |callees, site| {
+            for (path, of, name, expected) in [
+                ("Result::ok", "Result", "ok", "other::Result::ok"),
+                ("foreign::Result::ok", "Result", "ok", "foreign::Result::ok"),
+                ("foreign::Mutex::new", "Mutex", "new", "foreign::Mutex::new"),
+            ] {
+                let target = path_to(callees, site, path, &[]);
+                assert_eq!(outside_path(&target), expected);
+                assert!(!target.is_std(of, name), "{path}");
+            }
+            for (path, of, name) in [
+                ("std::result::Result::ok", "Result", "ok"),
+                ("core::option::Option::take", "Option", "take"),
+                ("std::sync::Mutex::new", "Mutex", "new"),
+                ("Vec::new", "Vec", "new"),
+            ] {
+                let target = path_to(callees, site, path, &[]);
+                assert_eq!(outside_path(&target), format!("{of}::{name}"));
+                assert!(target.is_std(of, name), "{path}");
+            }
+            let on = typed(callees, "foreign::Result<u8, u8>");
+            let ok = of_method(callees, site, Some(&on), &Word::from_source("ok"));
+            assert!(!ok.is_std("Result", "ok"));
+        });
+    }
+
+    #[test]
+    fn a_name_that_a_glob_of_another_crate_may_import_is_not_known() {
+        let source = "use dep::*; struct Id(u32); type Saved = Result<u8, u8>; fn main() {}";
+        ask(source, |callees, site| {
+            let to = |path: &str| path_to(callees, site, path, &[]);
+            assert!(matches!(&*to("Id"), Target::Makes(..)));
+            assert!(matches!(&*to("helper"), Target::Unknown));
+            assert!(matches!(&*to("HashMap::new"), Target::Unknown));
+            for name in ["Some", "Ok", "Err", "None"] {
+                assert_eq!(outside_path(&to(name)), name);
+            }
+            // What names a crate, the prelude or an alias of the program is no such name.
+            assert_eq!(outside_path(&to("json::to_string")), "json::to_string");
+            assert!(to("Vec::new").is_std("Vec", "new"));
+            assert!(to("Saved::ok").is_std("Result", "ok"));
+        });
+        let source = "use std::collections::*; fn main() {}";
+        ask(source, |callees, site| {
+            let to = |path: &str| path_to(callees, site, path, &[]);
+            assert!(to("HashMap::new").is_std("HashMap", "new"));
+            assert_eq!(outside_path(&to("Some")), "Some");
+            assert!(matches!(&*to("helper"), Target::Unknown));
+        });
+        let source = "enum Kind { Some(u8) } use Kind::*; fn main() {}";
+        ask(source, |callees, site| {
+            let some = path_to(callees, site, "Some", &[]);
+            assert!(matches!(&*some, Target::Makes(..)));
+        });
+    }
+
+    #[test]
+    fn a_trait_of_the_standard_library_leads_to_no_impl_for_another_type() {
+        let source = "
+            struct Token;
+            struct W;
+            impl Clone for W {
+                fn clone(&self) -> W { W }
+            }
+            fn main() {}
+        ";
+        ask(source, |callees, site| {
+            let clone_of = |on: &str| {
+                let on = typed(callees, on);
+                let target = path_to(callees, site, "Clone::clone", &[Some(&on)]);
+                let returned = return_type(callees.symbols(), &target, Known::All, &[]);
+                (target, returned)
+            };
+            let (target, returned) = clone_of("&W");
+            assert!(matches!(&*target, Target::Functions { why: Why::One, .. }));
+            let Returned::Type(ty) = returned else {
+                panic!("{returned:?}");
+            };
+            assert_eq!((ty.name.key(), ty.by_ref), ("W", false));
+            // `T` is not `Clone`: the reference is copied.
+            let (target, returned) = clone_of("&Token");
+            assert_eq!(outside_path(&target), "Clone::clone");
+            let Returned::Type(ty) = returned else {
+                panic!("{returned:?}");
+            };
+            assert_eq!((ty.name.key(), ty.by_ref), ("Token", true));
+        });
+    }
+
+    #[test]
+    fn a_text_of_a_type_that_is_not_shown_is_that_of_what_it_dereferences_to() {
+        let items = "
+            use std::ops::Deref;
+            struct Inner;
+            impl Inner {
+                fn to_string(&self) -> u8 { 1 }
+            }
+            struct Outer(Inner);
+            impl Deref for Outer {
+                type Target = Inner;
+                fn deref(&self) -> &Inner { &self.0 }
+            }
+            fn main() {}
+        ";
+        let shown = "
+            impl std::fmt::Display for Outer {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { Ok(()) }
+            }
+        ";
+        let to_string = |callees: &Callees<'_>, site: &Site<'_, '_>| {
+            let on = typed(callees, "&Outer");
+            of_method(callees, site, Some(&on), &Word::from_source("to_string"))
+        };
+        ask(items, |callees, site| {
+            let target = to_string(callees, site);
+            assert!(matches!(&*target, Target::Functions { .. }));
+        });
+        ask(&format!("{items}{shown}"), |callees, site| {
+            let target = to_string(callees, site);
+            assert_eq!(outside_path(&target), "ToString::to_string");
+        });
+    }
+
+    #[test]
+    fn a_bound_with_several_traits_has_the_functions_of_each() {
+        let source = "
+            struct X;
+            trait A { fn a() -> u8; }
+            trait B { fn b() -> u16; }
+            impl A for X { fn a() -> u8 { 1 } }
+            impl B for X { fn b() -> u16 { 2 } }
+            fn main() {}
+        ";
+        ask(source, |callees, site| {
+            let func: syn::ItemFn = syn::parse_str("fn f<T: A + B>() {}").expect("a function");
+            let bounds = bounds_of(&func.sig.generics);
+            let site = Site {
+                bounds: &bounds,
+                module: site.module,
+                scopes: site.scopes,
+                members: site.members,
+                owner: site.owner,
+                open: site.open,
+            };
+            for (path, expected) in [("T::a", "u8"), ("T::b", "u16")] {
+                let target = path_to(callees, &site, path, &[]);
+                let ty = returns(callees, &target, Known::All);
+                assert_eq!(ty.as_deref(), Some(expected), "{path}");
+            }
         });
     }
 }

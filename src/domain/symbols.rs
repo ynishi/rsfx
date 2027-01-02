@@ -34,6 +34,7 @@ pub use collect::{foreign_item, is_param_alias, static_type, thread_locals, type
 pub use impls::is_for_any_type;
 pub use macro_calls::is_console_macro;
 pub use paths::{function_name, is_std, is_within, module_at, parent, seen_in, submodule};
+pub use resolve::is_from_std;
 pub use ty::{names_of, names_of_expr, same_shape};
 pub use values::any_of;
 
@@ -175,18 +176,40 @@ pub enum Shape {
     Unknown,
 }
 
+/// Which reference a type with [`Ty::by_ref`] is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Reference {
+    #[default]
+    Unknown,
+    /// `&T`
+    Shared,
+    /// `&mut T`
+    Mut,
+    /// A field that is read through a reference: in an expression a place of the type `T`, and in a
+    /// pattern a reference to it.
+    Field,
+}
+
 /// A type, with as much detail as the checks need: its last path segment and its type arguments.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Two types are equal whatever their [`reference`](Self::reference) and [`of_std`](Self::of_std)
+/// are: these tell more of the same type, where it is known.
+#[derive(Debug, Clone)]
 pub struct Ty {
     pub name: Word,
     pub args: Vec<Ty>,
     pub by_ref: bool,
+    /// For a reference.
+    pub reference: Reference,
     /// The other trait bounds, when trait bounds are all that is known (`impl Read + Write`).
     pub also: Vec<TraitRef>,
     /// An `#[effect] struct` constructed in the code at hand: its ports were checked at the
     /// construction.
     pub is_constructed: bool,
     pub home: Home,
+    /// For a type that the program does not declare: whether the path that names it leads to the
+    /// standard library, and not to another crate ([`Ty::is_of_std`]).
+    pub of_std: Option<bool>,
 }
 
 /// A type as written, with the module it is written in.
@@ -334,6 +357,10 @@ pub struct Symbols {
     port_structs: BTreeMap<Effect, PortStruct>,
     pub ops: HashMap<(Effect, Word), OpSig>,
     pub fns: Vec<FnSig>,
+    /// The methods among them that take `&mut self`.
+    takes_mut_self: BTreeSet<FnId>,
+    /// [`Placed::built_in_owner`] of those that have one.
+    built_in_owners: BTreeMap<FnId, Ty>,
     /// The structs and enums, and the names that each has.
     infos: BTreeMap<TypeKey, TypeInfo>,
     by_name: HashMap<Word, Vec<TypeKey>>,
@@ -505,6 +532,8 @@ pub struct Placed<'a> {
     /// [`FnSig::owner_ty`] has them.
     pub owner_args: Vec<Ty>,
     pub owner_by_ref: bool,
+    /// The slice or the array that the `impl` is for, of which the `owner` says nothing.
+    pub built_in_owner: Option<Ty>,
     /// The type parameters of the `impl` or the trait around it.
     pub type_params: Vec<Word>,
     /// The trait each type parameter in scope is bound by.

@@ -35,6 +35,17 @@ impl Symbols {
         self.fns.iter().enumerate().map(|(at, sig)| (FnId(at), sig))
     }
 
+    /// Whether it is a method that takes `&mut self`.
+    pub fn takes_mut_self(&self, id: FnId) -> bool {
+        self.takes_mut_self.contains(&id)
+    }
+
+    /// The slice or the array that the `impl` with the function is for (`None`: it is for another
+    /// type, or there is none).
+    pub fn built_in_owner(&self, id: FnId) -> Option<&Ty> {
+        self.built_in_owners.get(&id)
+    }
+
     /// The function that a path names, from the candidates the path may resolve to. `owner` is
     /// the type that `Self` refers to there.
     pub fn function(&self, found: &[Found], owner: Option<&Ty>) -> Callee<'_> {

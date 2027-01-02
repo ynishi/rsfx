@@ -24,7 +24,7 @@ use super::collect::{read_items, type_params};
 use super::impls::is_for_any_type;
 use super::paths::submodule;
 use super::ty::names_of;
-use super::{Home, Lines, Params, Placed, Receiver, Symbols, Ty};
+use super::{ARRAY, Home, Lines, Params, Placed, Receiver, SLICE, Symbols, Ty};
 
 impl Placed<'_> {
     /// The type that `Self` refers to, under the name that the `impl` has for it.
@@ -93,6 +93,7 @@ impl<'a> Placed<'a> {
             owner_home: Home::Unknown,
             owner_args: Vec::new(),
             owner_by_ref: false,
+            built_in_owner: None,
             type_params: Vec::new(),
             bounds: HashMap::new(),
             handles: None,
@@ -135,6 +136,9 @@ impl Symbols {
             || (Home::Unknown, Vec::new()),
             |resolved| (resolved.home, resolved.args),
         );
+        let built_in = header
+            .as_ref()
+            .and_then(|header| self.built_in(&header.self_ty, &generics, module));
         let of_trait = header.as_ref().and_then(|header| header.trait_.as_ref());
         let handles = of_trait.and_then(|(_, path, _)| self.effect_named(&names_of(path), module));
         let trait_name = of_trait.and_then(|(_, path, _)| names_of(path).pop());
@@ -148,6 +152,7 @@ impl Symbols {
             placed.owner_home.clone_from(&owner_home);
             placed.owner_args.clone_from(&owner_args);
             placed.owner_by_ref = owner_by_ref;
+            placed.built_in_owner.clone_from(&built_in);
             placed.type_params.clone_from(&generics);
             placed.bounds.clone_from(&bounds);
             placed.handles = handles.cloned();
@@ -175,6 +180,14 @@ impl Symbols {
             written
         };
         (name, resolved)
+    }
+
+    /// The self type of an `impl` with these type parameters, if it is a slice or an array: as
+    /// [`Ty::full`] has it, resolved.
+    fn built_in(&self, of: &syn::Type, generics: &[Word], module: &str) -> Option<Ty> {
+        let of = Ty::full(of);
+        let is_built_in = matches!(of.name.key(), SLICE | ARRAY);
+        is_built_in.then(|| self.resolve_type(of.mark_params(generics), module))
     }
 
     /// All the code of a program: what rsfx parses itself, and the bodies and initializers in the
@@ -323,6 +336,7 @@ impl Symbols {
                     let generics = type_params(&block.generics);
                     let (owner, resolved) = self.owner_of(owner, &generics, module);
                     let owner_by_ref = resolved.by_ref;
+                    let built_in = self.built_in(&block.self_ty, &generics, module);
                     let (owner_home, owner_args) = (resolved.home, resolved.args);
                     let handles = block
                         .trait_
@@ -346,6 +360,7 @@ impl Symbols {
                         placed.owner_home = owner_home.clone();
                         placed.owner_args = owner_args.clone();
                         placed.owner_by_ref = owner_by_ref;
+                        placed.built_in_owner.clone_from(&built_in);
                         placed.type_params = type_params(&block.generics);
                         placed.bounds = bounds_of(&block.generics);
                         placed.handles = handles.cloned();
@@ -488,6 +503,7 @@ impl<'t> RawCode<'t> {
             owner_home: Home::Unknown,
             owner_args: Vec::new(),
             owner_by_ref: false,
+            built_in_owner: None,
             type_params: Vec::new(),
             bounds: HashMap::new(),
             handles: None,

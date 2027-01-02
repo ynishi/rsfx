@@ -1,17 +1,30 @@
 //! In [`types`](super): the return type of a call.
+//!
+//! ```text
+//! a call --> Returns::Before ---> a table of return types, or the methods of the standard library
+//!        \-> Returns::Callees --> what it leads to (kept) --> a function of the program: its type
+//!                                                        \--> a constructor of the standard
+//!                                                         |    library: the type that it is of
+//!                                                         \-> otherwise: the same methods, by the
+//!                                                             path that it resolves to
+//! ```
+
+use std::rc::Rc;
 
 use syn::Expr;
 
+use crate::domain::callees::{self, Callees, PathUse, Returned, Site, Target};
 use crate::domain::linear_parts::clone_copies_reference;
-use crate::domain::scopes::{Construction, LocalItem, Namespace, Resolved};
+use crate::domain::members::Members;
+use crate::domain::scopes::{Construction, LocalItem, Namespace, Resolved, Scopes};
 use crate::domain::symbols::{Ty, names_of_expr};
 use crate::domain::word::Word;
 
 use super::merge::known;
 use super::std_methods::{is_std, iteration_item, owned_clone};
 use super::{
-    ITERATOR, Inferrer, RANGE, is_container, is_map, is_number, is_sequence, is_set, iterator_of,
-    option_of,
+    Asking, Declares, ITERATOR, Inferrer, RANGE, Returns, is_container, is_map, is_number,
+    is_sequence, is_set, iterator_of, option_of,
 };
 
 impl Inferrer<'_> {
@@ -28,23 +41,36 @@ impl Inferrer<'_> {
                     return None;
                 }
                 let names = names_of_expr(path);
-                let first = given.first().cloned().flatten();
-                match names.last()?.key() {
-                    "Some" => option_of(first),
-                    "Ok" => Some(Ty::std(
-                        "Result",
-                        vec![first.unwrap_or_else(Ty::unknown), Ty::unknown()],
-                    )),
-                    "clone" => first.map(Ty::owned),
-                    "to_owned" => first.map(owned_clone),
-                    "to_string" => Some(Ty::std("String", Vec::new())),
-                    _ => self.path_return(&names),
+                match self.returns {
+                    Returns::Callees(asking) => self.passed_to(path, &names, given, asking),
+                    Returns::Before(_) => {
+                        self.standard_passed(&names, &names, given.first().cloned().flatten())
+                    }
                 }
             }
             other => {
                 self.expr(other);
                 None
             }
+        }
+    }
+
+    /// The return type of a passed function that is called with `first`, where it is one of the
+    /// standard library or one that the path alone tells. The functions of the standard library are
+    /// looked up by `names`, and `written` is the path in the text, the only one that can be
+    /// resolved here.
+    #[inline(always)]
+    fn standard_passed(&self, names: &[Word], written: &[Word], first: Option<Ty>) -> Option<Ty> {
+        match names.last()?.key() {
+            "Some" => option_of(first),
+            "Ok" => Some(Ty::std(
+                "Result",
+                vec![first.unwrap_or_else(Ty::unknown), Ty::unknown()],
+            )),
+            "clone" => first.map(Ty::owned),
+            "to_owned" => first.map(owned_clone),
+            "to_string" => Some(Ty::std("String", Vec::new())),
+            _ => self.path_return(written),
         }
     }
 
@@ -55,9 +81,9 @@ impl Inferrer<'_> {
             Resolved::Local(_) => return self.constructed(names, Construction::Call),
             Resolved::Outside(found) => found,
         };
-        if let Some(ty) = self
-            .returns
-            .of_path(&found, self.owner.as_ref(), &self.bounds)
+        // `callees` was asked before: a function of the program is not looked for here.
+        if let Returns::Before(table) = self.returns
+            && let Some(ty) = table.of_path(&found, self.owner.as_ref(), &self.bounds)
         {
             return known(Some(ty));
         }
@@ -82,18 +108,13 @@ impl Inferrer<'_> {
         let ty = self
             .symbols
             .resolve_type(Ty::written(names[..names.len() - 1].to_vec()), self.module);
-        let is_constructor = matches!(
-            name.key(),
-            "new" | "with_capacity" | "from" | "from_iter" | "default"
-        );
-        let is_std = is_sequence(ty.std_key())
-            || is_set(ty.std_key())
-            || is_map(ty.std_key())
-            || is_number(ty.std_key());
-        (is_constructor && (is_std || ty.std_key() == "String")).then_some(ty)
+        (is_constructor(name) && is_constructible(&ty)).then_some(ty)
     }
 
     pub(super) fn call(&mut self, call: &syn::ExprCall) -> Option<Ty> {
+        if let Returns::Callees(asking) = self.returns {
+            return self.call_of_callees(call, asking);
+        }
         let given = self.all(&call.args);
         let Expr::Path(path) = &*call.func else {
             self.expr(&call.func);
@@ -107,6 +128,19 @@ impl Inferrer<'_> {
             self.variable(path);
             return None;
         }
+        self.standard_call(&names, &names, given)
+    }
+
+    /// The type of a call of this path with arguments of these types, where it is one of the
+    /// standard library or one that the path alone tells. `names` and `written` as in
+    /// [`Self::standard_passed`].
+    #[inline(always)]
+    fn standard_call(
+        &mut self,
+        names: &[Word],
+        written: &[Word],
+        given: Vec<Option<Ty>>,
+    ) -> Option<Ty> {
         let first = given.first().cloned().flatten();
         let or_unknown = |ty: Option<Ty>| ty.unwrap_or_else(Ty::unknown);
         match names.iter().map(Word::key).collect::<Vec<_>>().as_slice() {
@@ -124,30 +158,18 @@ impl Inferrer<'_> {
             [.., "mem", "take" | "replace"] => first.map(Ty::owned),
             [.., "iter", "once"] => iterator_of(first),
             [.., "from" | "from_iter"] if names.len() > 1 => {
-                let constructed = self.path_return(&names)?;
-                let item = first
-                    .as_ref()
-                    .filter(|_| constructed.args.is_empty())
-                    .and_then(iteration_item);
-                let is_std = is_container(constructed.std_key())
-                    && !self.symbols.is_program_type(&constructed);
-                Some(match item.filter(|_| is_std) {
-                    Some(item) if is_map(constructed.std_key()) => Ty {
-                        args: item.args,
-                        ..constructed
-                    },
-                    Some(item) => Ty {
-                        args: vec![item],
-                        ..constructed
-                    },
-                    None => constructed,
-                })
+                let constructed = self.path_return(written)?;
+                Some(self.with_items(constructed, first.as_ref()))
             }
-            _ => self.path_call(&names, given),
+            _ => self.path_call(written, given),
         }
     }
 
     pub(super) fn method_call(&mut self, call: &syn::ExprMethodCall) -> Option<Ty> {
+        let table = match self.returns {
+            Returns::Callees(asking) => return self.method_of_callees(call, asking),
+            Returns::Before(table) => table,
+        };
         let name = Word::of(&call.method);
         let ty = known(self.expr(&call.receiver));
         let Some(ty) = ty else {
@@ -165,12 +187,18 @@ impl Inferrer<'_> {
         if self.symbols.is_program_type(on) || !is_std(on.std_key()) {
             let on = on.clone();
             self.all(&call.args);
-            let ty = self.returns.of_method(&on, &name);
+            let ty = table.of_method(&on, &name);
             return known(ty.map(|ty| self.bounded(ty)))
                 .or_else(|| self.by_method_name(&name, Some(&on)));
         }
         let mut on = on.clone();
         on.by_ref |= ty.by_ref;
+        self.standard_method(call, &name, on)
+    }
+
+    /// The type of a method call on a value of a type of the standard library.
+    #[inline(always)]
+    fn standard_method(&mut self, call: &syn::ExprMethodCall, name: &Word, on: Ty) -> Option<Ty> {
         let given = match on.std_key() {
             "Option" | "Result" => self.on_wrapper(call, name.key(), &on),
             ITERATOR | "Iterator" | RANGE => self.on_iterator(call, name.key(), &on),
@@ -179,7 +207,7 @@ impl Inferrer<'_> {
         };
         given.unwrap_or_else(|| {
             self.all(&call.args);
-            self.by_method_name(&name, Some(&on))
+            self.by_method_name(name, Some(&on))
         })
     }
 
@@ -195,6 +223,297 @@ impl Inferrer<'_> {
     }
 }
 
+/// The calls that are asked about ([`Returns::Callees`]).
+impl<'a> Inferrer<'a> {
+    /// [`Self::call`]. It is recursive through the arguments: what is kept for one call is in
+    /// [`Self::path_of_callees`].
+    fn call_of_callees(&mut self, call: &syn::ExprCall, asking: Asking<'_>) -> Option<Ty> {
+        let given = self.all(&call.args);
+        let Expr::Path(path) = &*call.func else {
+            self.expr(&call.func);
+            return None;
+        };
+        self.path_of_callees(path, given, asking)
+    }
+
+    /// [`Self::method_call`].
+    fn method_of_callees(&mut self, call: &syn::ExprMethodCall, asking: Asking<'_>) -> Option<Ty> {
+        let name = Word::of(&call.method);
+        let ty = known(self.expr(&call.receiver));
+        let at = call.method.span().byte_range().start;
+        let target = self.ask_method(asking.callees, ty.as_ref(), &name);
+        self.keep(Some(at), Rc::clone(&target));
+        let Some(ty) = ty else {
+            self.all(&call.args);
+            return self.by_method_name(&name, None);
+        };
+        self.reading.receivers.insert(at, ty.clone());
+        if self.is_clone_of_reference(&name, &ty) {
+            return self.same_reference(call, &ty);
+        }
+        // `clone` on an `Rc` clones the `Rc`, not its pointee.
+        let on = if name == "clone" { &ty } else { ty.pointee() };
+        let returned = Self::returned(asking, &target, &[]);
+        if returned != Returned::Standard {
+            self.all(&call.args);
+            return self.returned_by_method(returned);
+        }
+        if self.symbols.is_program_type(on) || !is_std(on.std_key()) {
+            let on = on.clone();
+            self.all(&call.args);
+            return self.by_method_name(&name, Some(&on));
+        }
+        let mut on = on.clone();
+        on.by_ref |= ty.by_ref;
+        self.standard_method(call, &name, on)
+    }
+
+    /// The type of a method call whose target gives `returned`.
+    #[inline(never)]
+    fn returned_by_method(&self, returned: Returned) -> Option<Ty> {
+        match returned {
+            Returned::Type(ty) => known(Some(self.bounded(ty))),
+            Returned::NotKnown | Returned::Standard => None,
+        }
+    }
+
+    /// The type of a call of a path: its target is asked for, and kept.
+    #[inline(never)]
+    fn path_of_callees(
+        &mut self,
+        path: &syn::ExprPath,
+        given: Vec<Option<Ty>>,
+        asking: Asking<'_>,
+    ) -> Option<Ty> {
+        let at = name_at(&path.path);
+        if let Some(name) = path.path.get_ident()
+            && let Some(var) = self.var_named(name)
+            && self.vars[var].certainty.is_variable(true)
+        {
+            self.variable(path);
+            self.keep(at, Rc::new(Target::Unknown));
+            return None;
+        }
+        let names = names_of_expr(path);
+        let expected = at.and_then(|at| self.expected.remove(&at));
+        let target = self.ask_path(asking.callees, path, &names, &given, expected.as_ref());
+        self.keep(at, Rc::clone(&target));
+        match Self::returned(asking, &target, &given) {
+            Returned::Type(made) if matches!(*target, Target::Makes(..)) => {
+                let args = numbered(given);
+                Some(self.with_field_args(made, &names, Namespace::Value, &args))
+            }
+            Returned::Type(ty) => Some(ty),
+            Returned::NotKnown => None,
+            Returned::Standard => {
+                let first = given.first().and_then(Option::as_ref);
+                match self.made_outside(&target, &names, first) {
+                    Some(made) => Some(made),
+                    None => self.standard_call(looked_up(&target, &names), &names, given),
+                }
+            }
+        }
+    }
+
+    /// [`Self::callable_return`] of a path.
+    #[inline(never)]
+    fn passed_to(
+        &mut self,
+        path: &syn::ExprPath,
+        names: &[Word],
+        given: &[Option<Ty>],
+        asking: Asking<'_>,
+    ) -> Option<Ty> {
+        let target = self.ask_path(asking.callees, path, names, given, None);
+        self.keep(name_at(&path.path), Rc::clone(&target));
+        match Self::returned(asking, &target, given) {
+            Returned::Type(ty) => Some(ty),
+            Returned::NotKnown => None,
+            Returned::Standard => self.made_outside(&target, names, None).or_else(|| {
+                let first = given.first().cloned().flatten();
+                self.standard_passed(looked_up(&target, names), names, first)
+            }),
+        }
+    }
+
+    /// Keeps the target of a path that is used as a value.
+    #[inline(never)]
+    pub(super) fn passed_on(&mut self, path: &syn::ExprPath) {
+        let Returns::Callees(asking) = self.returns else {
+            return;
+        };
+        let target = self.ask_path(asking.callees, path, &names_of_expr(path), &[], None);
+        self.keep(name_at(&path.path), target);
+    }
+
+    /// Notes the annotation of a `let` whose value is a call, which may be all that tells what
+    /// `Self` is in it.
+    #[inline(never)]
+    pub(super) fn expect_annotated(&mut self, local: &syn::Local) {
+        if !matches!(self.returns, Returns::Callees(..)) {
+            return;
+        }
+        let (syn::Pat::Type(typed), Some(init)) = (&local.pat, &local.init) else {
+            return;
+        };
+        let mut value = &*init.expr;
+        loop {
+            value = match value {
+                Expr::Paren(inner) => &inner.expr,
+                Expr::Group(inner) => &inner.expr,
+                _ => break,
+            };
+        }
+        let Expr::Call(call) = value else {
+            return;
+        };
+        let Expr::Path(path) = &*call.func else {
+            return;
+        };
+        if let Some((at, ty)) = name_at(&path.path).zip(self.annotated(&typed.ty)) {
+            self.expected.insert(at, ty);
+        }
+    }
+
+    /// [`callees::return_type`] with arguments of these types.
+    #[inline(never)]
+    fn returned(asking: Asking<'_>, target: &Target, given: &[Option<Ty>]) -> Returned {
+        let args: Vec<Option<&Ty>> = given.iter().map(Option::as_ref).collect();
+        callees::return_type(asking.callees.symbols(), target, asking.wanted, &args)
+    }
+
+    /// The type that a constructor of the standard library makes, called with `first`: the type that
+    /// the target is a function of. The path of the target is not resolved again, as its names may
+    /// mean something else here. An alias in the `written` path may have the type arguments
+    /// (`Names::new()`, with `type Names = Vec<u8>`), which the target does not have.
+    #[inline(never)]
+    fn made_outside(&self, target: &Target, written: &[Word], first: Option<&Ty>) -> Option<Ty> {
+        let Target::Outside { path, on: Some(on) } = target else {
+            return None;
+        };
+        let [.., of, name] = path.as_slice() else {
+            return None;
+        };
+        // Through a trait, the path does not have the name of the type.
+        if *of != on.name || !is_constructor(name) || !is_constructible(on) {
+            return None;
+        }
+        let by_alias = || {
+            let (_, of) = written.split_last()?;
+            let of = Ty::written(of.to_vec());
+            let of = self.scopes.resolve_type(of, self.owner.as_ref());
+            (!of.args.is_empty() && of.std_key() == on.std_key()).then_some(of)
+        };
+        let aliased = match on.args.is_empty() {
+            true => by_alias(),
+            false => None,
+        };
+        let made = aliased.unwrap_or_else(|| (**on).clone()).owned();
+        Some(match name.key() {
+            "from" | "from_iter" => self.with_items(made, first),
+            _ => made,
+        })
+    }
+
+    fn keep(&mut self, at: Option<usize>, target: Rc<Target>) {
+        if let Some(at) = at
+            && let Some(targets) = &mut self.reading.targets
+        {
+            targets.insert(at, target);
+        }
+    }
+
+    /// Not inlined, as the two that ask: they are called in the recursion over a body.
+    #[inline(never)]
+    fn ask_method(&self, callees: &Callees<'_>, on: Option<&Ty>, name: &Word) -> Rc<Target> {
+        callees::of_method(callees, &self.site(), on, name)
+    }
+
+    #[inline(never)]
+    fn ask_path(
+        &self,
+        callees: &Callees<'_>,
+        path: &syn::ExprPath,
+        names: &[Word],
+        given: &[Option<Ty>],
+        expected: Option<&Ty>,
+    ) -> Rc<Target> {
+        let qualified = path.qself.as_ref().filter(|qself| qself.position > 0);
+        let qualified = qualified.map(|qself| Ty::of(&qself.ty));
+        let args = given.iter();
+        let args = args.map(|ty| ty.as_ref().filter(|ty| ty.is_known()));
+        let args: Vec<Option<&Ty>> = args.collect();
+        let used = PathUse {
+            names,
+            qualified: qualified.as_ref(),
+            args: &args,
+            expected,
+        };
+        callees::of_path(callees, &self.site(), &used)
+    }
+
+    /// Where the inferrer is.
+    fn site(&self) -> Site<'_, 'a> {
+        Site {
+            module: self.module,
+            scopes: Some(&self.scopes),
+            members: Some(self.members()),
+            owner: self.owner.as_ref(),
+            bounds: &self.bounds,
+            open: &self.open,
+        }
+    }
+
+    fn members(&self) -> &Members {
+        match &self.declares {
+            Declares::Body { block, members } => members.get_or_init(|| {
+                let text = self.scopes.text().clone();
+                Members::of_body(block, Scopes::new(self.symbols, self.module, text))
+            }),
+            Declares::Text(members) => members,
+        }
+    }
+}
+
+/// The position of the name that a path calls: that of its last segment.
+fn name_at(path: &syn::Path) -> Option<usize> {
+    let last = path.segments.last()?;
+    Some(last.ident.span().byte_range().start)
+}
+
+/// The path to look up among those of the standard library: the one that it resolves to, if it is
+/// of the standard library or of another crate, not the one that is written.
+fn looked_up<'p>(target: &'p Target, written: &'p [Word]) -> &'p [Word] {
+    match target {
+        Target::Outside { path, .. } => path,
+        _ => written,
+    }
+}
+
+fn is_constructor(name: &Word) -> bool {
+    matches!(
+        name.key(),
+        "new" | "with_capacity" | "from" | "from_iter" | "default"
+    )
+}
+
+/// Whether it is a type of the standard library that a function of it with one of these names
+/// returns.
+fn is_constructible(ty: &Ty) -> bool {
+    is_sequence(ty.std_key())
+        || is_set(ty.std_key())
+        || is_map(ty.std_key())
+        || is_number(ty.std_key())
+        || ty.std_key() == "String"
+}
+
+/// The arguments of a call that makes a struct or a variant, by the number of the field.
+fn numbered(args: Vec<Option<Ty>>) -> Vec<(Word, Option<Ty>)> {
+    let args = args.into_iter().enumerate();
+    let args = args.map(|(at, ty)| (Word::from_source(&at.to_string()), known(ty)));
+    args.collect()
+}
+
 /// Not inlined, as it is called in the recursion over a body: [`expressions`](super::expressions)
 /// tells why.
 impl Inferrer<'_> {
@@ -203,9 +522,27 @@ impl Inferrer<'_> {
     #[inline(never)]
     fn path_call(&self, names: &[Word], args: Vec<Option<Ty>>) -> Option<Ty> {
         let ty = self.path_return(names)?;
-        let args = args.into_iter().enumerate();
-        let args = args.map(|(at, ty)| (Word::from_source(&at.to_string()), known(ty)));
-        let args: Vec<_> = args.collect();
-        Some(self.with_field_args(ty, names, Namespace::Value, &args))
+        Some(self.with_field_args(ty, names, Namespace::Value, &numbered(args)))
+    }
+
+    /// The type that `from` or `from_iter` makes of a value of the type `first`: a container of the
+    /// standard library without type arguments gets those of its items.
+    #[inline(never)]
+    fn with_items(&self, made: Ty, first: Option<&Ty>) -> Ty {
+        let item = first
+            .filter(|_| made.args.is_empty())
+            .and_then(iteration_item);
+        let is_std = is_container(made.std_key()) && !self.symbols.is_program_type(&made);
+        match item.filter(|_| is_std) {
+            Some(item) if is_map(made.std_key()) => Ty {
+                args: item.args,
+                ..made
+            },
+            Some(item) => Ty {
+                args: vec![item],
+                ..made
+            },
+            None => made,
+        }
     }
 }

@@ -36,6 +36,7 @@ impl Inferrer<'_> {
                 if let Some(at) = self.variable(path) {
                     return self.vars[at].ty.clone();
                 }
+                self.passed_on(path);
                 self.constructed(&names_of_expr(path), Construction::Value)
             }
             Expr::Lit(lit) => match &lit.lit {
