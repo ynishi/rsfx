@@ -40,8 +40,12 @@ impl Symbols {
         let mut fns = Vec::new();
         let (mut takes_mut_self, mut built_in_owners) = (BTreeSet::new(), BTreeMap::new());
         let mut provided_returns = BTreeMap::new();
+        let mut from_macros = BTreeSet::new();
         for placed in all_code.into_iter().filter(|placed| !placed.nameless) {
             let id = FnId(fns.len());
+            if placed.expanded_from.is_some() {
+                from_macros.insert(id);
+            }
             if let Some(of) = &placed.built_in_owner {
                 built_in_owners.insert(id, of.clone());
             }
@@ -150,6 +154,7 @@ impl Symbols {
         }
         symbols.fns = fns;
         symbols.takes_mut_self = takes_mut_self;
+        symbols.from_macros = from_macros;
         symbols.built_in_owners = built_in_owners;
         symbols.provided_returns = provided_returns;
         symbols

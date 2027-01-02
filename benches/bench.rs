@@ -128,6 +128,26 @@ fn expanded_body(c: &mut Criterion) {
     group.finish();
 }
 
+/// Many calls in one body under `#[seal_fields]`, which reads a field of the value of each.
+fn sealed_fields(c: &mut Criterion) {
+    let mut group = c.benchmark_group("sealed_fields");
+    let items = "mod ast {\n    pub struct Attr { pub text: u64 }\n    \
+                 pub struct Note { pub text: u64 }\n}\n\
+                 #[seal_fields(crate::ast::Attr::text)]\nmod classifier {}\n\
+                 struct S;\nimpl S {\n    fn own(&self) -> ast::Note { ast::Note { text: 0 } }\n}\n\
+                 trait Given { fn given(&self) -> ast::Note { ast::Note { text: 0 } } }\n\
+                 impl Given for S {}";
+    for calls in [20, 200] {
+        let source = repeating("", items, calls, |at| match at % 2 {
+            0 => "S.own().text".to_string(),
+            _ => "S.given().text".to_string(),
+        });
+        let id = BenchmarkId::new("calls", calls);
+        group.bench_with_input(id, &source, |b, source| b.iter(|| check(black_box(source))));
+    }
+    group.finish();
+}
+
 /// Many calls with a `#[cfg(..)]` in their arguments.
 fn macro_arguments(c: &mut Criterion) {
     let mut group = c.benchmark_group("macro_arguments");
@@ -183,6 +203,7 @@ criterion_group!(
     examples,
     macro_calls,
     expanded_body,
+    sealed_fields,
     macro_arguments,
     recursive_macro,
     endless_macro
