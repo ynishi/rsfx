@@ -1000,7 +1000,7 @@ fn each_call_leads_where_rustc_resolves_it_to() -> Result<()> {
             },
             (Target::DerivedClone(ty), Expect::Derived(name)) => declared_name(ty) == name,
             (Target::Outside { path, .. }, Expect::Outside(expected)) => joined(path) == expected,
-            (Target::OfBody { .. }, Expect::OfBody) | (Target::Unknown, Expect::Unknown) => true,
+            (Target::OfBody { .. }, Expect::OfBody) | (Target::Unknown(_), Expect::Unknown) => true,
             _ => false,
         };
         if !holds {

@@ -71,6 +71,33 @@ pub fn std_trait_methods(name: &str) -> Option<&'static [&'static str]> {
     })
 }
 
+/// The same for more traits of the standard library, whose names say less: other crates have a
+/// `Binary` or a `Pointer` as well. So it is only for a trait that is known, by its path, to be of
+/// the standard library.
+pub fn known_std_trait_methods(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "Binary" | "Octal" | "LowerHex" | "UpperHex" | "LowerExp" | "UpperExp" | "Pointer" => {
+            &["fmt"]
+        }
+        "Termination" => &["report"],
+        "ToSocketAddrs" => &["to_socket_addrs"],
+        "Wake" => &["wake", "wake_by_ref"],
+        "GlobalAlloc" => &["alloc", "dealloc", "alloc_zeroed", "realloc"],
+        "AsFd" => &["as_fd"],
+        "AsRawFd" => &["as_raw_fd"],
+        "IntoRawFd" => &["into_raw_fd"],
+        "AsHandle" => &["as_handle"],
+        "AsRawHandle" => &["as_raw_handle"],
+        "IntoRawHandle" => &["into_raw_handle"],
+        "AsSocket" => &["as_socket"],
+        "AsRawSocket" => &["as_raw_socket"],
+        "IntoRawSocket" => &["into_raw_socket"],
+        // Without a method that a value is called with.
+        "FromRawFd" | "FromRawHandle" | "FromRawSocket" => &[],
+        _ => return None,
+    })
+}
+
 static ITERATOR: &[&str] = &[
     "next",
     "size_hint",

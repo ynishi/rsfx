@@ -15,7 +15,7 @@ pub(crate) use own::all_own;
 pub use own::{OwnMethod, Takes, is_for_some_args, is_own_function, own_method};
 pub use traits::{
     OF_EVERY_TYPE as TRAITS_OF_EVERY_TYPE, is_always_of_pointer, is_by_impl_only, is_of_pointers,
-    is_passed_on, std_trait_methods,
+    is_passed_on, known_std_trait_methods, std_trait_methods,
 };
 
 /// The effect of a path to a function (or an associated function) of the standard library, with

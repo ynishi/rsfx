@@ -39,24 +39,21 @@
 //!   `#[no_swallow]` scope, duplicated on the same function, or on a body with no
 //!   error-swallowing pattern. Fix by removing the redundant attribute.
 
-use std::cell::LazyCell;
 use std::rc::Rc;
 
 use proc_macro2::Span as ProcSpan;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 
-use crate::domain::ast::{Attr, Diagnostic, Program};
+use crate::domain::ast::{Attr, Diagnostic};
+use crate::domain::callees::{Callees, Known, Target, Unsure, Why};
 use crate::domain::code::RsfxCode;
 use crate::domain::expanded_body::{CodeOfFn, ExpandedBody, Location, TextKind, warn_unread};
 use crate::domain::leaving::{MacroExit, is_continuing_in_std, is_logging, macro_exit};
-use crate::domain::members::{Members, Method};
-use crate::domain::no_alloc::ProgramReturns;
 use crate::domain::opt_out::{self, ALLOW_SWALLOW, OptOut};
 use crate::domain::rule_scope::RuleScope;
-use crate::domain::scopes::Scopes;
-use crate::domain::symbols::{Home, Placed, Symbols, Ty, names_of};
-use crate::domain::types::{self, BodyTypes, ReturnTypes};
+use crate::domain::symbols::{Placed, Symbols, Ty, names_of};
+use crate::domain::types::{self, Asking, BodyTypes, Returns};
 use crate::domain::word::Word;
 
 /// Category of silent `Result` error-swallowing pattern detected under `#[no_swallow]`.
@@ -97,20 +94,19 @@ pub struct SwallowHit {
 
 /// Enforce `#[no_swallow]` ([`E0408`](crate::domain::code::RsfxCode::E0408)) and validate
 /// `#[allow_swallow]` ([`E0409`](crate::domain::code::RsfxCode::E0409),
-/// [`W0403`](crate::domain::code::RsfxCode::W0403)) across
-/// the program, which is given expanded.
-pub fn check_no_swallow(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
+/// [`W0403`](crate::domain::code::RsfxCode::W0403)) across the program of `callees`.
+pub(crate) fn check_no_swallow(callees: &Callees<'_>, diagnostics: &mut Vec<Diagnostic>) {
+    let (program, symbols) = (callees.program(), callees.symbols());
     let scope = RuleScope::of(program, |module| module.no_swallow, Attr::is_no_swallow);
     if scope.is_empty() && !opt_out::may_occur(program, &ALLOW_SWALLOW) {
         return;
     }
     let (code, _) = symbols.code_of(program);
-    let returns = ProgramReturns::new(code, symbols);
-    for placed in returns.iter_placed() {
+    for placed in code.iter().filter(|placed| !placed.nameless) {
         if placed.is_contract {
             continue;
         }
-        check_fn(placed, scope.covers(placed), symbols, &returns, diagnostics);
+        check_fn(placed, scope.covers(placed), callees, diagnostics);
     }
     let unneeded = "not subject to `#[no_swallow]`";
     opt_out::check_declarations(program, symbols, &ALLOW_SWALLOW, unneeded, diagnostics);
@@ -125,23 +121,20 @@ pub struct Swallows {
 }
 
 /// Scans a single function or method body for silent `Result` error-swallowing patterns.
-pub fn scan_swallows(
-    placed: &Placed<'_>,
-    symbols: &Symbols,
-    returns: &dyn ReturnTypes,
-) -> Swallows {
+fn scan_swallows(placed: &Placed<'_>, callees: &Callees<'_>) -> Swallows {
+    let symbols = callees.symbols();
     // A body that cannot be parsed is reported elsewhere.
     let Some(code) = symbols.expanded_body(placed) else {
         return Swallows::default();
     };
-    let block = &code.body.block;
+    // A `Result` of another crate is taken for the one of the standard library, as by `discarded_by`.
+    let asking = Asking::new(callees, Known::All).with_aliases();
+    // A trait of another crate may have the name of one of the standard library, and an `ok`.
+    let returns = Returns::Callees(asking.with_std_traits_by_path());
     let mut scanner = SwallowScanner {
         code: CodeOfFn::new(placed, Rc::clone(&code), TextKind::Body),
         reading: types::infer_expanded(&code, placed, symbols, returns),
         symbols,
-        members: LazyCell::new(|| {
-            Members::of_body(block, Scopes::new(symbols, &placed.module, code.text()))
-        }),
         macros: MacroFlows {
             code: &code,
             module: &placed.module,
@@ -149,22 +142,22 @@ pub fn scan_swallows(
         },
         found: Swallows::default(),
     };
-    scanner.visit_block(block);
+    scanner.visit_block(&code.body.block);
     scanner.found
 }
 
 fn check_fn(
     placed: &Placed<'_>,
     in_scope: bool,
-    symbols: &Symbols,
-    returns: &dyn ReturnTypes,
+    callees: &Callees<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    let symbols = callees.symbols();
     let func = &*placed.func;
     let file = symbols.file_of(&placed.module);
 
     // `None` out of scope, where the body is not read.
-    let found = in_scope.then(|| scan_swallows(placed, symbols, returns));
+    let found = in_scope.then(|| scan_swallows(placed, callees));
     let unneeded = match &found {
         None => Some("not in a `#[no_swallow]` scope"),
         Some(found) if found.hits.is_empty() && !found.may_be_more => {
@@ -204,17 +197,63 @@ fn check_fn(
     }
 }
 
-struct SwallowScanner<'a, F> {
+/// A method of a `Result` that discards the error.
+#[derive(Debug, PartialEq, Eq)]
+struct DiscardingMethod {
+    name: &'static str,
+    /// The number of its arguments, without the receiver.
+    params: usize,
+    kind: SwallowKind,
+}
+
+static DISCARDING_METHODS: [DiscardingMethod; 4] = [
+    DiscardingMethod {
+        name: "ok",
+        params: 0,
+        kind: SwallowKind::OkMethod,
+    },
+    DiscardingMethod {
+        name: "unwrap_or_else",
+        params: 1,
+        kind: SwallowKind::UnwrapOrElse,
+    },
+    DiscardingMethod {
+        name: "unwrap_or",
+        params: 1,
+        kind: SwallowKind::UnwrapOr,
+    },
+    DiscardingMethod {
+        name: "unwrap_or_default",
+        params: 0,
+        kind: SwallowKind::UnwrapOr,
+    },
+];
+
+impl DiscardingMethod {
+    fn named(name: &Word) -> Option<&'static Self> {
+        DISCARDING_METHODS.iter().find(|one| *name == one.name)
+    }
+}
+
+/// What a call does with the error of a `Result` that it is called on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Discard {
+    /// It discards it.
+    By(&'static DiscardingMethod),
+    Other,
+    /// That depends on the type of the receiver, which is not known.
+    NotKnown,
+}
+
+struct SwallowScanner<'a> {
     code: CodeOfFn,
     reading: BodyTypes,
     symbols: &'a Symbols,
-    /// The functions of the types that the body declares.
-    members: LazyCell<Members, F>,
     macros: MacroFlows<'a>,
     found: Swallows,
 }
 
-impl<F: FnOnce() -> Members> SwallowScanner<'_, F> {
+impl SwallowScanner<'_> {
     /// Adds a hit, unless the same place has one of this kind.
     fn hit(&mut self, kind: SwallowKind, span: ProcSpan) {
         let location = self.code.location(span.byte_range().start);
@@ -224,19 +263,77 @@ impl<F: FnOnce() -> Members> SwallowScanner<'_, F> {
         }
     }
 
-    /// The type whose method is called: that of the receiver, or for a type of the body that does
-    /// not have the method, what it dereferences to (`None`: it is not known).
-    fn receiver_ty(&self, call: &syn::ExprMethodCall, name: &Word) -> Option<Ty> {
-        let receivers = &self.reading.receivers;
-        let known = receivers.get(&call.method.span().byte_range().start);
-        let ty = known.or_else(|| self.reading.expr(&call.receiver))?;
-        let on = ty.pointee();
-        if !matches!(on.home, Home::Body { .. }) {
-            return Some(ty.clone());
+    /// What the call whose name is at `span` does with the error of a `Result` (`None`: the
+    /// inference did not read the call).
+    fn discard_at(&self, span: ProcSpan) -> Option<Discard> {
+        let targets = self.reading.targets.as_ref()?;
+        let target = targets.at(span.byte_range().start)?;
+        Some(self.discarded_by(target))
+    }
+
+    /// Whether a call that leads to `target` discards the error of a `Result`: the one place that
+    /// decides it. A `Result` of another crate is taken for the one of the standard library.
+    fn discarded_by(&self, target: &Target) -> Discard {
+        // The name of the function that is called, and the type whose method it is.
+        let (name, on) = match target {
+            Target::Outside { path, on } => (path.last(), on),
+            // The method of the standard library is taken for the one that is called: also where the
+            // type is one of another crate, or may be one of the program with the same name.
+            Target::Functions {
+                all,
+                why: Why::OrOwn | Why::OrAlias | Why::SameName { or_outside: true },
+                on,
+                ..
+            } => (all.first().map(|id| &self.symbols.sig(*id).name), on),
+            // That the type of the body has a method of the name is not known either.
+            Target::MayHave { otherwise } => return self.discarded_by(otherwise),
+            Target::Functions {
+                why: Why::ByName(Unsure::Receiver),
+                ..
+            }
+            | Target::Unknown(Unsure::Receiver) => return Discard::NotKnown,
+            Target::Functions { .. }
+            | Target::Operation { .. }
+            | Target::OfBody { .. }
+            | Target::DerivedClone(_)
+            | Target::Makes(..)
+            | Target::Static { .. }
+            | Target::Unknown(Unsure::NotFound | Unsure::HasMethod | Unsure::Path) => {
+                return Discard::Other;
+            }
+        };
+        if !is_result(on.as_deref()) {
+            return Discard::Other;
         }
-        match self.members.callee(self.symbols, on, name) {
-            Method::OfBody | Method::Provided(_) => Some(ty.clone()),
-            Method::Of(target) => Some(target).filter(Ty::is_known),
+        let method = name.and_then(DiscardingMethod::named);
+        method.map_or(Discard::Other, Discard::By)
+    }
+
+    /// The way in which a method call swallows an error. It is not inlined, as the visit is
+    /// recursive.
+    #[inline(never)]
+    fn swallow_of_method(&self, call: &syn::ExprMethodCall) -> Option<SwallowKind> {
+        match self
+            .discard_at(call.method.span())
+            .unwrap_or(Discard::NotKnown)
+        {
+            Discard::By(method) => (call.args.len() == method.params).then_some(method.kind),
+            Discard::Other => None,
+            Discard::NotKnown => swallow_of_unknown(call),
+        }
+    }
+
+    /// The same for a call of a path, which has the receiver among its arguments. A path that is not
+    /// known to lead to a method of a `Result` swallows nothing.
+    #[inline(never)]
+    fn swallow_of_path(&self, call: &syn::ExprCall) -> Option<SwallowKind> {
+        let syn::Expr::Path(path) = unwrap_parens(&call.func) else {
+            return None;
+        };
+        let name = path.path.segments.last()?;
+        match self.discard_at(name.ident.span())? {
+            Discard::By(method) => (call.args.len() == method.params + 1).then_some(method.kind),
+            Discard::Other | Discard::NotKnown => None,
         }
     }
 
@@ -254,60 +351,16 @@ impl<F: FnOnce() -> Members> SwallowScanner<'_, F> {
     }
 }
 
-impl<'ast, F: FnOnce() -> Members> Visit<'ast> for SwallowScanner<'_, F> {
+impl<'ast> Visit<'ast> for SwallowScanner<'_> {
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-        let name = Word::of(&call.method);
-        let discards = matches!(
-            name.key(),
-            "ok" | "unwrap_or_else" | "unwrap_or" | "unwrap_or_default"
-        );
-        let recv_ty = discards.then(|| self.receiver_ty(call, &name)).flatten();
-        let recv_ty = recv_ty.as_ref();
-        match name.key() {
-            "ok" if call.args.is_empty() && (recv_ty.is_none() || is_result(recv_ty)) => {
-                self.hit(SwallowKind::OkMethod, call.method.span());
-            }
-            "unwrap_or_else" if call.args.len() == 1 => {
-                let is_swallow = if is_result(recv_ty) {
-                    true
-                } else if recv_ty.is_none() {
-                    call.args.first().is_some_and(|arg| {
-                        matches!(
-                            unwrap_parens(arg),
-                            syn::Expr::Closure(cl) if cl.inputs.len() == 1
-                        )
-                    })
-                } else {
-                    false
-                };
-                if is_swallow {
-                    self.hit(SwallowKind::UnwrapOrElse, call.method.span());
-                }
-            }
-            "unwrap_or" if call.args.len() == 1 && is_result(recv_ty) => {
-                self.hit(SwallowKind::UnwrapOr, call.method.span());
-            }
-            "unwrap_or_default" if call.args.is_empty() && is_result(recv_ty) => {
-                self.hit(SwallowKind::UnwrapOr, call.method.span());
-            }
-            _ => {}
+        if let Some(kind) = self.swallow_of_method(call) {
+            self.hit(kind, call.method.span());
         }
         syn::visit::visit_expr_method_call(self, call);
     }
 
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-        let kind = if call.args.len() == 1 && is_result_ufcs(&call.func, "ok") {
-            Some(SwallowKind::OkMethod)
-        } else if call.args.len() == 2 && is_result_ufcs(&call.func, "unwrap_or_else") {
-            Some(SwallowKind::UnwrapOrElse)
-        } else if (call.args.len() == 2 && is_result_ufcs(&call.func, "unwrap_or"))
-            || (call.args.len() == 1 && is_result_ufcs(&call.func, "unwrap_or_default"))
-        {
-            Some(SwallowKind::UnwrapOr)
-        } else {
-            None
-        };
-        if let Some(kind) = kind {
+        if let Some(kind) = self.swallow_of_path(call) {
             self.hit(kind, call.func.span());
         }
         syn::visit::visit_expr_call(self, call);
@@ -373,17 +426,25 @@ fn unwrap_parens(mut expr: &syn::Expr) -> &syn::Expr {
     }
 }
 
-fn is_result_ufcs(func: &syn::Expr, method_name: &str) -> bool {
-    let syn::Expr::Path(ep) = unwrap_parens(func) else {
-        return false;
-    };
-    let segs = names_of(&ep.path);
-    if let Some(qself) = &ep.qself {
-        let is_res_ty = Ty::of(&qself.ty).pointee().std_key() == "Result";
-        return is_res_ty && segs.last().is_some_and(|m| m == method_name);
+/// The way in which a method call swallows an error if the type of its receiver is not known: by
+/// what is written, as no function that it leads to is known.
+fn swallow_of_unknown(call: &syn::ExprMethodCall) -> Option<SwallowKind> {
+    let method = DiscardingMethod::named(&Word::of(&call.method))?;
+    if call.args.len() != method.params {
+        return None;
     }
-    let refs: Vec<&str> = segs.iter().map(Word::key).collect();
-    matches!(refs.as_slice(), [.., "Result", m] if *m == method_name)
+    let is_swallow = match method.kind {
+        SwallowKind::OkMethod => true,
+        // Unlike that of an `Option`, it takes the error.
+        SwallowKind::UnwrapOrElse => call.args.first().is_some_and(|arg| {
+            matches!(
+                unwrap_parens(arg),
+                syn::Expr::Closure(cl) if cl.inputs.len() == 1
+            )
+        }),
+        SwallowKind::UnwrapOr | SwallowKind::LetDiscard | SwallowKind::MatchIgnoreErr => false,
+    };
+    is_swallow.then_some(method.kind)
 }
 
 fn is_result_variant_path(path: &syn::Path, variant: &str) -> bool {

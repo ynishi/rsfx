@@ -20,7 +20,9 @@
 //!
 //! A type of the standard library has methods of its own, and a trait of the program may give it one
 //! of the same name. `rustc` looks for the two at each [`step`] of the receiver, and takes the first
-//! that it finds: one of the type's own, if a step has both.
+//! that it finds: one of the type's own, if a step has both. What a type of another crate has of its
+//! own is not known. It may be an alias for the type of the standard library with its name, as
+//! `anyhow::Result` is, and the answer says where that would be another one ([`Why::OrAlias`]).
 //!
 //! [`Callees`] is what is known of the program, and a [`Site`] where the call is written. The
 //! inference of types asks for each call, and keeps the answers ([`Targets`]).
@@ -91,7 +93,30 @@ pub(crate) enum Target {
     Static {
         is_state: bool,
     },
-    Unknown,
+    /// It is not certain whether the type of the body that the method is called on has the method.
+    /// If it has not, the call leads to `otherwise`, by what the type dereferences to. That is given
+    /// only as far as the declarations of the body tell it: a type of a module is not looked behind,
+    /// and the answer is then [`Unsure::HasMethod`].
+    MayHave {
+        otherwise: Box<Target>,
+    },
+    Unknown(Unsure),
+}
+
+/// Why it is not known what a call leads to, or why only the name of a method tells it
+/// ([`Why::ByName`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unsure {
+    /// The type of the receiver is not known, also where it is what a type of the body dereferences
+    /// to.
+    Receiver,
+    /// The type of the receiver is known, at least its outer part, and no method of the name is
+    /// found for it.
+    NotFound,
+    /// It is not certain whether the type has the method, and [`Target::MayHave`] does not tell more.
+    HasMethod,
+    /// It is not known what the path refers to.
+    Path,
 }
 
 impl Target {
@@ -102,6 +127,22 @@ impl Target {
             return false;
         };
         on.is_of_std() && on.std_name() == Some(of) && path.last().is_some_and(|last| *last == name)
+    }
+
+    /// The same functions of the program for a type of another crate that may have the method of its
+    /// own ([`Why::OrAlias`]).
+    fn or_of_alias(self) -> Self {
+        match self {
+            Self::Functions {
+                all, on, before, ..
+            } => Self::Functions {
+                all,
+                why: Why::OrAlias,
+                on,
+                before,
+            },
+            other => other,
+        }
     }
 }
 
@@ -220,8 +261,8 @@ pub(crate) enum Why {
     One,
     /// A trait bound or a `#[cfg(..)]`: each of them may be called.
     AnyOf,
-    /// The type of the receiver is not known, and only the name fits.
-    ByName,
+    /// The type of the receiver is not known, or only its outer part, and only the name fits.
+    ByName(Unsure),
     /// It is not known what `Self` of this path through a trait is.
     SelfUnknown,
     /// It is not known which of the types with this name it is.
@@ -229,6 +270,10 @@ pub(crate) enum Why {
     /// Or the method of this name that the type of the standard library has of its own: that depends
     /// on whether the receiver is a `&mut`, which is not known.
     OrOwn,
+    /// Or the function of this name that the type of another crate has of its own: it has it if it is
+    /// an alias for the type of the standard library with its name, which is not known. There may be
+    /// several of the program, as with [`Self::AnyOf`].
+    OrAlias,
 }
 
 /// A path that names what is called, or that is passed on as a value.
@@ -252,6 +297,10 @@ pub(crate) struct Site<'a, 's> {
     pub(crate) bounds: &'a HashMap<Word, Ty>,
     /// The effect type parameters of the function.
     pub(crate) open: &'a Open,
+    /// Whether a trait that a type implements counts as the one of the standard library with its
+    /// name only if its path tells that it is. Otherwise the name is enough, so what a trait of
+    /// another crate with that name gives the type is missed.
+    pub(crate) std_traits_by_path: bool,
 }
 
 /// Which calls give a return type.
@@ -282,6 +331,7 @@ struct Lookup<'a, 's> {
     owner: Option<&'a Ty>,
     bounds: &'a HashMap<Word, Ty>,
     open: &'a Open,
+    std_traits_by_path: bool,
 }
 
 impl<'a, 's> Lookup<'a, 's> {
@@ -296,6 +346,7 @@ impl<'a, 's> Lookup<'a, 's> {
             owner: site.owner,
             bounds: site.bounds,
             open: site.open,
+            std_traits_by_path: site.std_traits_by_path,
         }
     }
 }
@@ -321,22 +372,23 @@ pub(crate) fn of_method(
 
 /// The methods of this name, for a receiver of which no type is known.
 pub(crate) fn by_name(symbols: &Symbols, name: &Word) -> Rc<Target> {
-    Rc::new(named(symbols, name))
+    Rc::new(named(symbols, name, Unsure::Receiver))
 }
 
-fn named(symbols: &Symbols, name: &Word) -> Target {
+/// The methods of this name, where `why` tells how much is known of the type of the receiver.
+fn named(symbols: &Symbols, name: &Word, why: Unsure) -> Target {
     let all = symbols
         .sigs()
         .filter(|(_, sig)| sig.receiver != Receiver::None && sig.name == *name);
     let all: Vec<FnId> = all.map(|(id, _)| id).collect();
     if all.is_empty() {
-        return Target::Unknown;
+        return Target::Unknown(why);
     }
     Target::Functions {
         // Without the operations of the effects, which have common names.
         before: symbols.method_candidates(None, name),
         all,
-        why: Why::ByName,
+        why: Why::ByName(why),
         on: None,
     }
 }
@@ -363,19 +415,21 @@ pub(crate) fn return_type(
                 // program returns from its own iterators does not.
                 _ if is_of_any_iterator(symbols, all, on.as_deref()) => return Returned::Standard,
                 // Functions that only the name fits are not what the call is known to lead to.
-                Why::ByName => None,
+                Why::ByName(_) => None,
                 // The method of the standard library is the likelier one.
                 Why::OrOwn => return Returned::Standard,
                 // The type of the value that is cloned tells more than what one type writes.
                 Why::SelfUnknown if is_clone_of_std(symbols, all) => return Returned::Standard,
                 // The type that is meant may be one of another crate, for a trait that is not of
                 // the program. What the program has is taken for it if all of that agrees.
-                Why::SelfUnknown | Why::One | Why::AnyOf | Why::SameName { .. } => match known {
-                    Known::Written => written_first(symbols, all, *why, on.as_deref()),
-                    Known::All | Known::AsBefore => {
-                        common_return(symbols, all, on.as_deref(), known)
+                Why::SelfUnknown | Why::One | Why::AnyOf | Why::SameName { .. } | Why::OrAlias => {
+                    match known {
+                        Known::Written => written_first(symbols, all, *why, on.as_deref()),
+                        Known::All | Known::AsBefore => {
+                            common_return(symbols, all, on.as_deref(), known)
+                        }
                     }
-                },
+                }
             },
         },
         Target::Operation { op, .. } => symbols.sig(*op).full_ret.clone(),
@@ -387,7 +441,10 @@ pub(crate) fn return_type(
         Target::Outside { path, on: Some(on) } if copies_reference(path, on) => {
             Some((**on).clone())
         }
-        Target::Outside { .. } | Target::Static { .. } | Target::Unknown => {
+        Target::Outside { .. }
+        | Target::Static { .. }
+        | Target::MayHave { .. }
+        | Target::Unknown(_) => {
             return Returned::Standard;
         }
     };
@@ -403,9 +460,10 @@ fn written_first(symbols: &Symbols, all: &[FnId], why: Why, on: Option<&Ty>) -> 
     let written = all.iter().copied();
     let written: Vec<FnId> = written.filter(|id| !symbols.is_from_macro(*id)).collect();
     let of_written = common_return(symbols, &written, on, Known::Written).filter(Ty::is_known);
-    match why {
-        Why::One => of_written.or_else(|| common_return(symbols, all, on, Known::Written)),
-        _ => of_written,
+    let is_one = why == Why::One || (why == Why::OrAlias && all.len() == 1);
+    match is_one {
+        true => of_written.or_else(|| common_return(symbols, all, on, Known::Written)),
+        false => of_written,
     }
 }
 
@@ -595,13 +653,10 @@ impl Lookup<'_, '_> {
                 continue;
             }
             if std_effect(&place.path).is_some() {
-                return Target::Outside {
-                    path: place.path.clone(),
-                    on: None,
-                };
+                return self.with_effect(place);
             }
             match self.at(path, place) {
-                Target::Unknown => {}
+                Target::Unknown(_) => {}
                 target @ Target::Outside { .. } => {
                     let is_sure = self.is_sure(names, place);
                     let held = outside.as_ref();
@@ -630,14 +685,33 @@ impl Lookup<'_, '_> {
             };
         }
         if is_guessed {
-            return Target::Unknown;
+            return Target::Unknown(Unsure::Path);
         }
         match found.first() {
             Some(place) if place.path.len() > 1 => Target::Outside {
                 path: place.path.clone(),
                 on: None,
             },
-            _ => Target::Unknown,
+            _ => Target::Unknown(Unsure::Path),
+        }
+    }
+
+    /// A path into a part of the standard library that has an effect. What it names may be a function
+    /// of a type without one: `std::thread::Result::ok`.
+    fn with_effect(&self, place: &Found) -> Target {
+        let outside = || Target::Outside {
+            path: place.path.clone(),
+            on: None,
+        };
+        let Some((name, of)) = place.path.split_last() else {
+            return outside();
+        };
+        let of = Ty::written(of.to_vec());
+        let of = self.symbols.resolve_type(of, &place.module);
+        match of.std_key().starts_with(char::is_uppercase) {
+            true => Self::outside_of(place, &of, name),
+            // A module.
+            false => outside(),
         }
     }
 
@@ -718,21 +792,21 @@ impl Lookup<'_, '_> {
             }
             LocalItem::Static { is_state } => Target::Static { is_state },
             LocalItem::Type => self.through_body_type(names),
-            LocalItem::Const | LocalItem::Module => Target::Unknown,
+            LocalItem::Const | LocalItem::Module => Target::Unknown(Unsure::Path),
         }
     }
 
     /// `Type::name` where the type is one of the body.
     fn through_body_type(&self, names: &[Word]) -> Target {
         let [of @ .., name] = names else {
-            return Target::Unknown;
+            return Target::Unknown(Unsure::Path);
         };
         let Some(scopes) = self.scopes else {
-            return Target::Unknown;
+            return Target::Unknown(Unsure::Path);
         };
         if of.is_empty() {
             let made = scopes.constructed(names, Construction::Call, self.owner);
-            return made.map_or(Target::Unknown, |made| {
+            return made.map_or(Target::Unknown(Unsure::Path), |made| {
                 Target::Makes(Box::new(made), Construction::Call)
             });
         }
@@ -741,11 +815,11 @@ impl Lookup<'_, '_> {
             _ => scopes.resolve_type(written(of.to_vec()), None),
         };
         let Some(members) = self.members else {
-            return Target::Unknown;
+            return Target::Unknown(Unsure::Path);
         };
         let clone = || match name == "clone" && members.derives_clone(&ty) {
             true => Target::DerivedClone(Box::new(ty.clone())),
-            false => Target::Unknown,
+            false => Target::Unknown(Unsure::Path),
         };
         let provided =
             |traits: &[Ty], is_trait| self.provided_to_body(&ty, traits, is_trait, name, false);
@@ -769,7 +843,8 @@ impl Lookup<'_, '_> {
     /// What a call on a type of the body leads to that the modules provide the functions for.
     fn given_to_body(all: Provided, on: &Ty) -> Target {
         let why = |count| why_of(Meant::Outside, count);
-        all.target(on, why, true).unwrap_or(Target::Unknown)
+        let unsure = Target::Unknown(Unsure::HasMethod);
+        all.target(on, why, true).unwrap_or(unsure)
     }
 
     /// `Effect::op`, if the path is one.
@@ -806,12 +881,12 @@ impl Lookup<'_, '_> {
     /// One resolution of a path.
     fn at(&self, path: &PathUse<'_>, place: &Found) -> Target {
         let Some((name, qualifiers)) = place.path.split_last() else {
-            return Target::Unknown;
+            return Target::Unknown(Unsure::Path);
         };
         let Some(last) = qualifiers.last() else {
             let all = self.symbols.path_candidates(place, self.owner);
             if all.is_empty() {
-                return Target::Unknown;
+                return Target::Unknown(Unsure::Path);
             }
             return Target::Functions {
                 why: why_of(Meant::Outside, all.len()),
@@ -876,7 +951,7 @@ impl Lookup<'_, '_> {
     /// `Type::name`.
     fn through_type(&self, path: &PathUse<'_>, place: &Found, of: &Ty, name: &Word) -> Target {
         if of.is_local() {
-            return Target::Unknown;
+            return Target::Unknown(Unsure::Path);
         }
         let meant = self.symbols.declarations(of);
         // Through a type, an inherent function comes before one of a trait, whatever it takes.
@@ -896,8 +971,13 @@ impl Lookup<'_, '_> {
         let own = own.filter(|(_, sig)| !has_inherent || sig.trait_ref.is_none());
         let own: Vec<FnId> = own.map(|(id, _)| *id).collect();
         if !own.is_empty() {
+            let is_alias = || {
+                let is_foreign = meant == Meant::Outside && of.of_std == Some(false);
+                is_foreign && is_own_function(of, name.key())
+            };
             return Target::Functions {
                 why: match has_own {
+                    Some(_) if is_alias() => Why::OrAlias,
                     Some(_) => why_of(meant, own.len()),
                     None => Why::SameName { or_outside: true },
                 },
@@ -919,7 +999,16 @@ impl Lookup<'_, '_> {
         if meant == Meant::Outside && !self.symbols.has_variant(&of.type_ref(), name) {
             return Self::outside_of(place, of, name);
         }
-        Target::Unknown
+        if Self::is_only_of_std(meant, of, name) {
+            return Self::outside_of(place, of, name);
+        }
+        Target::Unknown(Unsure::Path)
+    }
+
+    /// Whether the type may be one of the program or that of the standard library with its name, and
+    /// only the latter can have the method `name`: none of the program was found.
+    fn is_only_of_std(meant: Meant<'_>, of: &Ty, name: &Word) -> bool {
+        meant.or_outside() && own_method(of, name.key()).is_some()
     }
 
     /// The function `name` of this type, or of this module, of another crate.
@@ -1002,7 +1091,11 @@ impl Lookup<'_, '_> {
         let (all, why, on) = match (found, on) {
             (Some(found), on) => {
                 let meant = on.as_ref().map(|on| self.symbols.declarations(on));
-                let why = why_of(meant.unwrap_or(Meant::Outside), found.len());
+                let why = match why_of(meant.unwrap_or(Meant::Outside), found.len()) {
+                    // Whatever `Self` is, the function is the one of the trait.
+                    Why::SameName { .. } => Why::SameName { or_outside: false },
+                    why => why,
+                };
                 (found, why, on)
             }
             (None, on) => {
@@ -1025,7 +1118,7 @@ impl Lookup<'_, '_> {
                     path: place.path.clone(),
                     on: on.map(Box::new),
                 },
-                _ => Target::Unknown,
+                _ => Target::Unknown(Unsure::Path),
             };
         }
         Target::Functions {
@@ -1185,19 +1278,19 @@ impl Lookup<'_, '_> {
             "to_string" => match self.implements(on, &Ty::std("Display", Vec::new())) {
                 Holds::Yes => outside("ToString", owned()),
                 Holds::No => return None,
-                Holds::Unknown => Target::Unknown,
+                Holds::Unknown => Target::Unknown(Unsure::HasMethod),
             },
             "to_owned" => match self.is_clone(on) {
                 Holds::Yes => outside("ToOwned", owned()),
                 // `T` is not `Clone`, and `&T` is: the reference is copied.
                 Holds::No if is_reference => outside("ToOwned", on.clone()),
                 Holds::No => return None,
-                Holds::Unknown => Target::Unknown,
+                Holds::Unknown => Target::Unknown(Unsure::HasMethod),
             },
             "clone" if is_reference => match self.is_clone(on) {
                 Holds::Yes => return None,
                 Holds::No => outside("Clone", on.clone()),
-                Holds::Unknown => Target::Unknown,
+                Holds::Unknown => Target::Unknown(Unsure::HasMethod),
             },
             _ => return None,
         })
@@ -1256,7 +1349,7 @@ impl Lookup<'_, '_> {
 
     fn method(&self, on: Option<&Ty>, name: &Word, depth: usize) -> Target {
         let Some(on) = on.filter(|ty| ty.is_known()) else {
-            return named(self.symbols, name);
+            return named(self.symbols, name, Unsure::Receiver);
         };
         let bound = on.param_name().and_then(|param| {
             let bound = self.bounds.get(&Word::from_source(param))?;
@@ -1277,16 +1370,25 @@ impl Lookup<'_, '_> {
         }
         let on = self.symbols.method_receiver(on, name);
         if !on.is_known() {
-            return named(self.symbols, name);
+            // The pointer around it is known.
+            return named(self.symbols, name, Unsure::NotFound);
         }
         if on.is_local() {
             return self.of_body_type(on, name, depth);
         }
-        let own = match self.symbols.is_program_type(on) || on.of_std == Some(false) {
+        let own = match self.symbols.is_program_type(on) {
             true => None,
             false => own_method(on, name.key()),
         };
         let is_own_first = own.map(|own| self.is_own_first(on, name, own));
+        if on.of_std == Some(false) {
+            let target = self.of_module_type(on, name, depth);
+            return match is_own_first {
+                // An `impl` of the program comes first, whatever the type has.
+                None | Some(Some(false)) => target,
+                Some(_) => target.or_of_alias(),
+            };
+        }
         let of_own = || Target::Outside {
             path: vec![on.name.clone(), name.clone()],
             on: Some(Box::new(on.clone())),
@@ -1318,7 +1420,10 @@ impl Lookup<'_, '_> {
         let target = self.method(Some(pointer.args.first()?), name, depth);
         let is_known = match &target {
             Target::Functions { why, .. } => {
-                matches!(why, Why::One | Why::AnyOf | Why::SameName { .. })
+                matches!(
+                    why,
+                    Why::One | Why::AnyOf | Why::SameName { .. } | Why::OrAlias
+                )
             }
             Target::OfBody { .. } => true,
             _ => false,
@@ -1328,7 +1433,7 @@ impl Lookup<'_, '_> {
 
     fn of_body_type(&self, on: &Ty, name: &Word, depth: usize) -> Target {
         let Some(members) = self.members else {
-            return Target::Unknown;
+            return Target::Unknown(Unsure::HasMethod);
         };
         let provided =
             |traits: &[Ty], is_trait| self.provided_to_body(on, traits, is_trait, name, true);
@@ -1348,7 +1453,10 @@ impl Lookup<'_, '_> {
             let declared = self.declared(on);
             let is_derived = declared.is_some_and(|of| of.derived.contains(name.key()));
             if !is_derived && let Some(target) = self.before_deref(on, name) {
-                return target;
+                return match target {
+                    Target::Unknown(_) => self.unless_it_has(on, name, depth),
+                    other => other,
+                };
             }
             if !is_derived
                 && depth < MAX_DEREFS
@@ -1362,11 +1470,36 @@ impl Lookup<'_, '_> {
                 ret: None,
                 foreign: None,
             },
-            Method::Provided(all) => Self::given_to_body(all, on),
+            Method::Provided(all) => match Self::given_to_body(all, on) {
+                Target::Unknown(_) => self.unless_it_has(on, name, depth),
+                given => given,
+            },
             Method::Of(target) if depth < MAX_DEREFS && target.is_known() => {
                 self.method(Some(&target), name, depth + 1)
             }
-            Method::Of(_) => named(self.symbols, name),
+            Method::Of(target) => {
+                // The receiver itself may have a type by a `type` of the body, which is known to be
+                // no other one, and not what it stands for.
+                let is_by_alias = depth == 0 && !matches!(on.home, Home::Body { .. });
+                let why = match target.is_known() || is_by_alias {
+                    true => Unsure::NotFound,
+                    false => Unsure::Receiver,
+                };
+                named(self.symbols, name, why)
+            }
+        }
+    }
+
+    /// What a method call leads to on a type of the body of which it is not certain that it has the
+    /// method: [`Target::MayHave`], if the declarations of the body tell what it dereferences to, or
+    /// that this is not known.
+    fn unless_it_has(&self, on: &Ty, name: &Word, depth: usize) -> Target {
+        let members = self.members.filter(|_| depth < MAX_DEREFS);
+        match members.map(|members| members.callee(self.symbols, on, name)) {
+            Some(Method::Of(to)) if !matches!(to.home, Home::Own { .. }) => Target::MayHave {
+                otherwise: Box::new(self.method(Some(&to), name, depth + 1)),
+            },
+            _ => Target::Unknown(Unsure::HasMethod),
         }
     }
 
@@ -1417,7 +1550,7 @@ impl Lookup<'_, '_> {
         // Nothing of the type's own fits: its `Deref` target comes before an `impl` for other
         // type arguments.
         match self.behind(on, name, is_trait, depth) {
-            Target::Unknown | Target::Outside { .. } if !all.is_empty() => found(all, today),
+            Target::Unknown(_) | Target::Outside { .. } if !all.is_empty() => found(all, today),
             behind => behind,
         }
     }
@@ -1476,8 +1609,11 @@ impl Lookup<'_, '_> {
                 other => other,
             };
         }
+        if Self::is_only_of_std(self.symbols.declarations(on), on, name) {
+            return outside();
+        }
         if self.symbols.is_program_type(on) || is_trait {
-            return Target::Unknown;
+            return Target::Unknown(Unsure::NotFound);
         }
         outside()
     }
@@ -1511,6 +1647,7 @@ mod tests {
             owner: None,
             bounds: &bounds,
             open: &open,
+            std_traits_by_path: false,
         };
         ask(&callees, &site)
     }
@@ -1778,13 +1915,67 @@ mod tests {
     }
 
     #[test]
+    fn a_type_of_another_crate_may_have_the_method_of_its_namesake() {
+        let source = "
+            use other::Result;
+            trait Ext {
+                fn ok(&self) -> u32;
+                fn note(&self) -> u32;
+            }
+            impl<T> Ext for Result<T> {
+                fn ok(&self) -> u32 { 1 }
+                fn note(&self) -> u32 { 1 }
+            }
+            fn main() {}
+        ";
+        ask(source, |callees, site| {
+            let why = |target: &Target| match target {
+                Target::Functions { why, .. } => *why,
+                other => panic!("{other:?}"),
+            };
+            for (on, name, expected) in [
+                ("Result<u8>", "ok", Why::OrAlias),
+                ("&mut Result<u8>", "ok", Why::OrAlias),
+                ("&Result<u8>", "ok", Why::One),
+                // The one of the standard library has no such method.
+                ("Result<u8>", "note", Why::One),
+            ] {
+                let on = typed(callees, on);
+                let target = of_method(callees, site, Some(&on), &Word::from_source(name));
+                assert_eq!(why(&target), expected, "{on} {name}");
+                let ty = returns(callees, &target, Known::All);
+                assert_eq!(ty.as_deref(), Some("u32"));
+            }
+            assert_eq!(
+                why(&path_to(callees, site, "Result::ok", &[])),
+                Why::OrAlias
+            );
+            assert_eq!(why(&path_to(callees, site, "Result::note", &[])), Why::One);
+        });
+    }
+
+    #[test]
+    fn a_function_of_a_type_is_told_also_in_a_module_that_has_an_effect() {
+        ask("fn main() {}", |callees, site| {
+            let ok = path_to(callees, site, "std::thread::Result::ok", &[]);
+            assert!(ok.is_std("Result", "ok"), "{ok:?}");
+            let spawn = path_to(callees, site, "std::thread::spawn", &[]);
+            assert!(
+                matches!(&*spawn, Target::Outside { on: None, .. }),
+                "{spawn:?}"
+            );
+            assert_eq!(outside_path(&spawn), "std::thread::spawn");
+        });
+    }
+
+    #[test]
     fn a_name_that_a_glob_of_another_crate_may_import_is_not_known() {
         let source = "use dep::*; struct Id(u32); type Saved = Result<u8, u8>; fn main() {}";
         ask(source, |callees, site| {
             let to = |path: &str| path_to(callees, site, path, &[]);
             assert!(matches!(&*to("Id"), Target::Makes(..)));
-            assert!(matches!(&*to("helper"), Target::Unknown));
-            assert!(matches!(&*to("HashMap::new"), Target::Unknown));
+            assert!(matches!(&*to("helper"), Target::Unknown(_)));
+            assert!(matches!(&*to("HashMap::new"), Target::Unknown(_)));
             for name in ["Some", "Ok", "Err", "None"] {
                 assert_eq!(outside_path(&to(name)), name);
             }
@@ -1798,7 +1989,7 @@ mod tests {
             let to = |path: &str| path_to(callees, site, path, &[]);
             assert!(to("HashMap::new").is_std("HashMap", "new"));
             assert_eq!(outside_path(&to("Some")), "Some");
-            assert!(matches!(&*to("helper"), Target::Unknown));
+            assert!(matches!(&*to("helper"), Target::Unknown(_)));
         });
         let source = "enum Kind { Some(u8) } use Kind::*; fn main() {}";
         ask(source, |callees, site| {
@@ -1894,6 +2085,7 @@ mod tests {
                 members: site.members,
                 owner: site.owner,
                 open: site.open,
+                std_traits_by_path: site.std_traits_by_path,
             };
             for (path, expected) in [("T::a", "u8"), ("T::b", "u16")] {
                 let target = path_to(callees, &site, path, &[]);
