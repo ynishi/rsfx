@@ -43,6 +43,10 @@
 //! gets. So a text is inferred again as long as there are new types for it, at most [`MAX_TYPED`]
 //! times.
 //!
+//! The one who asks for the code of a call says whom the inference asks what a call returns
+//! ([`Environment::returns`]). [`callees`](crate::domain::callees) is told what is declared around
+//! a text too: what the [`Environment`] has, and what the texts of the calls around it declare.
+//!
 //! ## Macros that a text defines
 //!
 //! A macro that the code of a call defines is in scope after the call, too. Its rules name the
@@ -56,12 +60,13 @@ use std::rc::Rc;
 
 use crate::domain::expanded_body::{CodeOfFn, ExpandedBody, Place};
 use crate::domain::macros::{CodeOfCall, Definition, MacroId, is_certainly_of};
-use crate::domain::members::{Environment, is_same_type};
+use crate::domain::members::{Environment, Members, is_same_type};
 use crate::domain::names::{CallHere, Use, calls_that_stay};
 use crate::domain::scopes::{Scopes, ScopesAround};
 use crate::domain::symbols::Ty;
 use crate::domain::types::{
-    Around, AroundMacro, AroundMacros, BodyTypes, Passed, Variable, infer_call, macros_of_text,
+    Around, AroundMacro, AroundMacros, BodyTypes, Passed, Returns, Variable, infer_call,
+    macros_of_text,
 };
 
 /// The maximum number of pieces that are read for one call in a body. Beyond it, all the rules of
@@ -212,6 +217,10 @@ struct Reading {
     inferred: usize,
     /// The pieces around the call.
     open: BTreeSet<usize>,
+    /// [`TextsOfCall::declared_in`] the text with the call.
+    declared: Option<Rc<Members>>,
+    /// [`TextsOfCall::declared_in`] this text, once a call in it was read.
+    declared_here: Option<Rc<Members>>,
 }
 
 /// A piece that was read, with what its code may mean something else for.
@@ -372,7 +381,8 @@ impl TextsOfCall<'_, '_> {
         let values = BTreeMap::new();
         let own = Rc::new(text.of_call(own));
         let in_rules = self.variables_in_rules(own.code(), within, at);
-        let (types, value) = self.infer(&own, &around, &in_rules, &values);
+        let declared = self.declared_in(within);
+        let (types, value) = self.infer(&own, &around, &in_rules, &values, declared.as_deref());
         let types = Rc::new(types);
         let macros = macros_of_text(own.code(), &types);
         let calls = calls_that_stay(&own, &types, &around, call.how, self.environment);
@@ -393,8 +403,38 @@ impl TextsOfCall<'_, '_> {
             macros,
             inferred: 0,
             open,
+            declared,
+            declared_here: None,
         });
         Some(at)
+    }
+
+    /// What is declared for the text of a call in the text of this number (`None`: the one with the
+    /// call): what the environment has, and what that text and the ones around it among these
+    /// declare. Returns `None` if that is only what the environment has, and for a table of return
+    /// types, which does not take it. Each text is read once, not for every call in it.
+    fn declared_in(&mut self, within: Option<usize>) -> Option<Rc<Members>> {
+        let Environment {
+            symbols,
+            module,
+            returns,
+            members,
+            ..
+        } = self.environment;
+        let (Returns::Callees(_), Some(at)) = (returns, within) else {
+            return None;
+        };
+        let text = &self.texts[at];
+        if let Some(known) = &text.declared_here {
+            return Some(Rc::clone(known));
+        }
+        let mut all = text.declared.as_deref().unwrap_or(members).clone();
+        let code = text.own.code.code();
+        let mut scopes = Scopes::within(symbols, module, code.text(), &text.own.around.scopes);
+        all.add_code(&code.root(), &mut scopes);
+        let all = Rc::new(all);
+        self.texts[at].declared_here = Some(Rc::clone(&all));
+        Some(all)
     }
 
     /// The numbers of the pieces around the call in the text `within` whose `!` is at `bang`.
@@ -439,21 +479,30 @@ impl TextsOfCall<'_, '_> {
         named.collect()
     }
 
+    /// `declared` is what [`Self::declared_in`] returned for the text.
     fn infer(
         &self,
         code: &CodeOfFn,
         around: &Around,
         in_rules: &Passed,
         values: &BTreeMap<usize, Ty>,
+        declared: Option<&Members>,
     ) -> (BodyTypes, Option<Ty>) {
         let Environment {
             symbols,
             module,
             returns,
-            ..
+            members,
+            open,
         } = self.environment;
         let code = code.code();
         let scopes = Scopes::within(symbols, module, code.text(), &around.scopes);
+        let returns = match returns {
+            Returns::Callees(asking) => {
+                Returns::Callees(asking.within(declared.unwrap_or(members), open))
+            }
+            Returns::Before(_) => returns,
+        };
         infer_call(code, around, in_rules, scopes, returns, values)
     }
 
@@ -507,7 +556,14 @@ impl TextsOfCall<'_, '_> {
             return false;
         }
         let own = &text.own;
-        let (types, value) = self.infer(&own.code, &own.around, &text.in_rules, &text.values);
+        let declared = text.declared.as_deref();
+        let (types, value) = self.infer(
+            &own.code,
+            &own.around,
+            &text.in_rules,
+            &text.values,
+            declared,
+        );
         let text = &mut self.texts[at];
         text.macros = macros_of_text(text.own.code.code(), &types);
         text.own.types = Rc::new(types);
@@ -526,4 +582,141 @@ fn code_names(code: &ExpandedBody, bang: usize, around: &Around) -> Passed {
         Some((number, variable.clone()))
     });
     named.collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use syn::visit::{self, Visit};
+
+    use super::*;
+    use crate::domain::callees::{Callees, Known, Target as Leads};
+    use crate::domain::expanded_body::{Code, LinesInFile, TextKind};
+    use crate::domain::macros::Configured;
+    use crate::domain::parser::parse_program;
+    use crate::domain::symbols::{Open, Symbols};
+    use crate::domain::types::{Asking, infer_expanded};
+
+    /// The positions of the calls of `clone`, in the order of the text.
+    #[derive(Default)]
+    struct Clones(Vec<usize>);
+
+    impl<'ast> Visit<'ast> for Clones {
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            visit::visit_expr_method_call(self, call);
+            if call.method == "clone" {
+                self.0.push(call.method.span().byte_range().start);
+            }
+        }
+    }
+
+    /// Reads the texts of the one call that stays in the body of `probe`, or in the code of a
+    /// declaration. Returns for each `.clone()` in them whether it is known to be the derived one of
+    /// a type: that takes what declares the type.
+    fn in_the_texts(source: &str, declaration: Option<&str>) -> Vec<bool> {
+        let parsed = parse_program(source).expect("it parses");
+        let configured = Configured::of(&parsed, None);
+        let symbols = Symbols::of(&configured);
+        let callees = Callees::new(&configured.expanded, &symbols);
+        let returns = Returns::Callees(Asking::new(&callees, Known::All));
+        let (text, types, members) = match declaration {
+            None => {
+                let (code, _) = symbols.code_of(&configured.expanded);
+                let placed = code
+                    .iter()
+                    .find(|placed| placed.func.name.written() == "probe");
+                let placed = placed.expect("a probe");
+                let body = symbols.expanded_body(placed).expect("the probe parses");
+                let types = infer_expanded(&body, placed, &symbols, returns);
+                let scopes = Scopes::new(&symbols, "", body.text());
+                let members = Members::of_body(&body.body.block, scopes);
+                (CodeOfFn::new(placed, body, TextKind::Body), types, members)
+            }
+            Some(text) => {
+                let code = Code {
+                    text,
+                    module: "",
+                    unexpanded: None,
+                };
+                let code = symbols.expanded_code(&code).expect("it parses");
+                let around = Around::default();
+                let scopes = Scopes::within(&symbols, "", code.text(), &around.scopes);
+                let (in_rules, values) = (Passed::new(), BTreeMap::new());
+                let (types, _) = infer_call(&code, &around, &in_rules, scopes, returns, &values);
+                let mut members = Members::default();
+                let mut scopes = Scopes::within(&symbols, "", code.text(), &around.scopes);
+                members.add_code(&code.root(), &mut scopes);
+                let code = CodeOfFn::of_declaration(code, LinesInFile::At(1), None);
+                (code, types, members)
+            }
+        };
+        let (text, types) = (Rc::new(text), Rc::new(types));
+        let mut staying = types.calls.iter();
+        let (Some((bang, around)), None) = (staying.next(), staying.next()) else {
+            panic!("one call stays with its code, not {}", types.calls.len());
+        };
+        let here = CallHere {
+            bang: *bang,
+            how: Use::Value,
+            around: around.clone(),
+        };
+        let environment = Environment {
+            symbols: &symbols,
+            module: "",
+            returns,
+            members: &members,
+            open: &Open::new(),
+        };
+        let defined = AroundMacros::new();
+        let CodeOf::Call(call) = code_of_call(&text, &types, &types, here, &defined, environment)
+        else {
+            panic!("the code of the call is read");
+        };
+        let mut found = Vec::new();
+        for own in call.texts() {
+            let mut clones = Clones::default();
+            clones.visit_block(&own.code.code().body.block);
+            let targets = own.types.targets.as_ref().expect("targets are kept");
+            let is_derived = |at: &usize| matches!(targets.at(*at), Some(Leads::DerivedClone(_)));
+            found.extend(clones.0.iter().map(is_derived));
+        }
+        found
+    }
+
+    /// The code nested too deeply to be put into the text with a call of the macro that has it.
+    fn deep(code: &str) -> String {
+        format!("{}{code}{}", "(".repeat(70), ")".repeat(70))
+    }
+
+    const DECLARES_IN: &str = "#[derive(Clone)] struct In;";
+
+    #[test]
+    fn a_method_of_a_type_declared_in_the_code_of_a_call_is_found() {
+        let code = deep(&format!("{{ {DECLARES_IN} In.clone() }}"));
+        let source =
+            format!("macro_rules! m {{ () => {{ {code} }}; }} fn probe() {{ let _x = m!(); }}");
+        let found = in_the_texts(&source, None);
+        assert_eq!(found, [true]);
+    }
+
+    /// The type is declared in the text of the call around the one whose text uses it.
+    #[test]
+    fn a_method_of_a_type_declared_around_a_call_in_generated_code_is_found() {
+        let inner = deep("$e.clone()");
+        let outer = deep(&format!("{{ {DECLARES_IN} let _y = inner!(In); }}"));
+        let source = format!(
+            "macro_rules! inner {{ ($e:expr) => {{ {inner} }}; }} \
+             macro_rules! m {{ () => {{ {outer} }}; }} fn probe() {{ let _x = m!(); }}"
+        );
+        let found = in_the_texts(&source, None);
+        assert_eq!(found, [true]);
+    }
+
+    #[test]
+    fn a_method_of_a_type_declared_in_the_code_of_a_declaration_is_found() {
+        let code = deep("$e.clone()");
+        let source = format!("macro_rules! m {{ ($e:expr) => {{ {code} }}; }} fn probe() {{}}");
+        let declaration = format!("{{ {DECLARES_IN} let _y = m!(In); }}");
+        let found = in_the_texts(&source, Some(&declaration));
+        assert_eq!(found, [true]);
+    }
 }

@@ -389,11 +389,13 @@ impl Bodies<'_> {
             ..Around::default()
         };
         let none = Members::default();
+        let open = self.symbols.open_effects(func, &placed.module);
         let environment = Environment {
             symbols: self.symbols,
             module: &placed.module,
-            returns: &self.returns,
+            returns: (&self.returns).into(),
             members: &none,
+            open: &open,
         };
         let mut read = |placed: &Placed<'_>, kind: TextKind| {
             // A text that cannot be parsed is reported elsewhere.

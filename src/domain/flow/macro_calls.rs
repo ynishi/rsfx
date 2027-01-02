@@ -21,7 +21,7 @@ use crate::domain::names;
 use crate::domain::names::{CallHere, Here};
 use crate::domain::scopes::Scopes;
 use crate::domain::spent::Use;
-use crate::domain::symbols::{Ty, names_of};
+use crate::domain::symbols::{Open, Ty, names_of};
 use crate::domain::types::{Around, Passed, macros_of_text};
 use crate::domain::word::Word;
 use std::cell::OnceCell;
@@ -187,7 +187,8 @@ impl<'a> Walk<'a> {
         }
         let (symbols, module) = (self.symbols, self.module);
         let declared = Rc::clone(self.declared());
-        let environment = self.environment(&declared);
+        let open = Rc::clone(&self.open);
+        let environment = self.environment(&declared, &open);
         let here = CallHere {
             bang,
             how: names::Use::Value,
@@ -422,15 +423,16 @@ impl<'a> Walk<'a> {
         }
     }
 
-    fn environment<'e>(&self, declared: &'e Declared) -> Environment<'e>
+    fn environment<'e>(&self, declared: &'e Declared, open: &'e Open) -> Environment<'e>
     where
         'a: 'e,
     {
         Environment {
             symbols: self.symbols,
             module: self.module,
-            returns: self.symbols,
+            returns: self.symbols.into(),
             members: &declared.members,
+            open,
         }
     }
 
@@ -438,7 +440,7 @@ impl<'a> Walk<'a> {
     fn read_names(&self, read: impl FnOnce(&Here<'_, '_>)) {
         let declared = self.declared();
         read(&Here {
-            environment: self.environment(declared),
+            environment: self.environment(declared, &self.open),
             text: &self.text.place,
             types: &self.text.types,
             body: (&self.texts[0].place, &self.body_types),

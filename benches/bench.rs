@@ -148,6 +148,25 @@ fn sealed_fields(c: &mut Criterion) {
     group.finish();
 }
 
+/// Calls that stay, as their code is nested too deeply, each with a method call in the text of its
+/// own, under the rule that reads these texts for what is constructed.
+fn owned_calls(c: &mut Criterion) {
+    let mut group = c.benchmark_group("owned_calls");
+    let (open, close) = ("(".repeat(70), ")".repeat(70));
+    let rules = format!(
+        "#[owns(Root, Part)]\nmod owning {{\n    pub struct Part;\n    \
+         pub struct Root {{ pub part: Part }}\n}}\n\
+         struct S;\nimpl S {{\n    fn add(&self, a: u64) -> u64 {{ a }}\n}}\n\
+         macro_rules! m {{ ($a:expr) => {{ {open}S.add($a){close} }}; }}"
+    );
+    for calls in [20, 200] {
+        let source = repeating("", &rules, calls, |at| format!("m!({at})"));
+        let id = BenchmarkId::new("deep", calls);
+        group.bench_with_input(id, &source, |b, source| b.iter(|| check(black_box(source))));
+    }
+    group.finish();
+}
+
 /// Many calls with a `#[cfg(..)]` in their arguments.
 fn macro_arguments(c: &mut Criterion) {
     let mut group = c.benchmark_group("macro_arguments");
@@ -204,6 +223,7 @@ criterion_group!(
     macro_calls,
     expanded_body,
     sealed_fields,
+    owned_calls,
     macro_arguments,
     recursive_macro,
     endless_macro
