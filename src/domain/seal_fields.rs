@@ -74,13 +74,13 @@ use syn::visit::Visit;
 use syn::{Expr, Pat};
 
 use crate::domain::ast::{About, Diagnostic, FnDecl, Item, Program, SealedField, Span};
+use crate::domain::callees::{Callees, Known};
 use crate::domain::changes::in_impl;
 use crate::domain::code::RsfxCode;
 use crate::domain::expanded_body::{CodeOfFn, Location, SourcePlace, TextKind};
 use crate::domain::generated_items::CodeText;
 use crate::domain::macro_args::{MacroArgs, Matches, macro_args, matches_args, std_macro};
 use crate::domain::macros::{Definition, MacroId, Source, is_quote};
-use crate::domain::no_alloc::ProgramReturns;
 use crate::domain::parser::{is_seal_fields, seal_fields};
 use crate::domain::pattern::field_at;
 use crate::domain::scopes::{Namespace, Scopes};
@@ -88,7 +88,7 @@ use crate::domain::symbols::{
     Declaration, Home, Imports, Placed, Shape, Symbols, Ty, contracts_with_args, head_of,
     is_within, names_of, params_of, submodule,
 };
-use crate::domain::types::{self, BodyTypes, RANGE, member};
+use crate::domain::types::{self, Asking, BodyTypes, RANGE, Returns, member};
 use crate::domain::word::{Word, joined};
 
 /// A field of a struct, identified by the module that declares the struct.
@@ -102,12 +102,24 @@ struct FieldKey {
 /// The sealed fields, each with the module it is restricted to.
 type Seals = BTreeMap<FieldKey, String>;
 
-/// Enforce `#[seal_fields(..)]` across the program.
-pub fn check_seal_fields(program: &Program, symbols: &Symbols, diagnostics: &mut Vec<Diagnostic>) {
+/// Enforce `#[seal_fields(..)]` across the program. The code that is checked is that of `written`,
+/// whose macro calls are not expanded, and `callees` is about the expanded program, of the same
+/// symbols.
+///
+/// Only what a call returns is asked of `callees`. A function that a macro call among the items of
+/// a module generates is, as in `rustc`, the same function, called by the same name, so it may tell
+/// the type of a value ([`Known::Written`] says where it does not). Which module some code counts as
+/// code of stays that of `written`.
+pub(crate) fn check_seal_fields(
+    written: &Program,
+    callees: &Callees<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let symbols = callees.symbols();
     let mut seals = Seals::new();
     let mut conflicting = BTreeSet::new();
     read_seals(
-        program,
+        written,
         "",
         symbols,
         &mut seals,
@@ -119,12 +131,11 @@ pub fn check_seal_fields(program: &Program, symbols: &Symbols, diagnostics: &mut
     if seals.is_empty() {
         return;
     }
-    let (code, _) = symbols.code_of(program);
-    let returns = ProgramReturns::new(code.clone(), symbols);
+    let (code, _) = symbols.code_of(written);
     let mut check = Check {
         seals: &seals,
         symbols,
-        returns: &returns,
+        callees,
         judged: Judged::default(),
         diagnostics,
     };
@@ -134,8 +145,8 @@ pub fn check_seal_fields(program: &Program, symbols: &Symbols, diagnostics: &mut
             check.code(contract, TextKind::Contract(number));
         }
     }
-    check.declarations(program, "");
-    check.macros(program, "");
+    check.declarations(written, "");
+    check.macros(written, "");
 }
 
 // ---- the attribute ----
@@ -308,7 +319,7 @@ impl Judged {
 struct Check<'c, 'p> {
     seals: &'c Seals,
     symbols: &'c Symbols,
-    returns: &'c ProgramReturns<'p>,
+    callees: &'c Callees<'p>,
     judged: Judged,
     diagnostics: &'c mut Vec<Diagnostic>,
 }
@@ -332,13 +343,14 @@ impl Check<'_, '_> {
         }
         let func = &*placed.func;
         let text = CodeOfFn::new(placed, Rc::clone(&code), kind);
+        let returns = Returns::Callees(Asking::new(self.callees, Known::Written));
         let mut scan = Scan {
             seals,
             symbols,
             module,
             owner: placed.owner_type(),
             scopes: Scopes::new(symbols, module, code.text()),
-            reading: types::infer_expanded(&code, placed, symbols, self.returns),
+            reading: types::infer_expanded(&code, placed, symbols, returns),
             text: Text::Head(&text),
             subject: if placed.nameless {
                 format!("the value of `{}`", func.name.written())

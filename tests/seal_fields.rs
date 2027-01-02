@@ -1403,3 +1403,378 @@ fn main() {{}}
     assert!(output.contains("error[E0071]"), "{output}");
     assert!(!output.contains("E0412"), "{output}");
 }
+
+/// The text of an attribute and that of a note, with the first one sealed.
+const ATTR_AND_NOTE: &str = "
+mod ast {
+    pub struct Attr { pub text: String }
+    pub struct Note { pub text: String }
+}
+
+#[seal_fields(crate::ast::Attr::text)]
+mod classifier {}
+";
+
+/// The field is read of what a call returns. The calls combine the way of the call, the `impl` that
+/// it leads to, and whether the type of the receiver is known: `black_box` hides it.
+/// `Behind::behind(&x)` of an `Outer` is an error of `rustc`. `KNOWN` marks the lines where the type
+/// of the value is known.
+const RETURNED: &str = r#"
+use ast::{Attr, Note};
+use std::hint::black_box;
+
+pub struct Plain;
+pub struct Inherits;
+pub struct Blanketed;
+pub struct Held;
+pub struct Inner;
+pub struct Outer(Inner);
+
+impl std::ops::Deref for Outer {
+    type Target = Inner;
+    fn deref(&self) -> &Inner { &self.0 }
+}
+
+fn made() -> Made { Made { text: String::new() } }
+
+pub trait Direct { fn direct(&self) -> Made; }
+impl Direct for Plain { fn direct(&self) -> Made { made() } }
+
+pub trait Defaulted { fn defaulted(&self) -> Made { made() } }
+impl Defaulted for Inherits {}
+
+pub trait Blanket { fn blanket(&self) -> Made; }
+impl<T> Blanket for T { fn blanket(&self) -> Made { made() } }
+
+pub trait Added { fn added(&self) -> Made; }
+impl Added for Option<Held> { fn added(&self) -> Made { made() } }
+
+pub trait Numbered { fn numbered(&self) -> Made; }
+impl Numbered for u32 { fn numbered(&self) -> Made { made() } }
+
+pub trait Behind { fn behind(&self) -> Made; }
+impl Behind for Inner { fn behind(&self) -> Made { made() } }
+
+pub trait Marker {}
+impl Marker for u32 {}
+pub trait Bounded { fn bounded(&self) -> Made; }
+impl<T: Marker> Bounded for T { fn bounded(&self) -> Made { made() } }
+
+// The type of the receiver is known.
+pub fn method_direct(x: Plain) -> usize { x.direct().text.len() } // KNOWN
+pub fn path_direct(x: Plain) -> usize { Direct::direct(&x).text.len() } // KNOWN
+pub fn qualified_direct(x: Plain) -> usize { <Plain as Direct>::direct(&x).text.len() } // KNOWN
+pub fn bound_direct<T: Direct>(x: T) -> usize { T::direct(&x).text.len() } // KNOWN
+
+pub fn method_defaulted(x: Inherits) -> usize { x.defaulted().text.len() } // KNOWN
+pub fn path_defaulted(x: Inherits) -> usize { Defaulted::defaulted(&x).text.len() } // KNOWN
+pub fn qualified_defaulted(x: Inherits) -> usize { <Inherits as Defaulted>::defaulted(&x).text.len() } // KNOWN
+pub fn bound_defaulted<T: Defaulted>(x: T) -> usize { T::defaulted(&x).text.len() } // KNOWN
+
+pub fn method_blanket(x: Blanketed) -> usize { x.blanket().text.len() } // KNOWN
+pub fn path_blanket(x: Blanketed) -> usize { Blanket::blanket(&x).text.len() } // KNOWN
+pub fn qualified_blanket(x: Blanketed) -> usize { <Blanketed as Blanket>::blanket(&x).text.len() } // KNOWN
+pub fn bound_blanket<T: Blanket>(x: T) -> usize { T::blanket(&x).text.len() } // KNOWN
+
+pub fn method_added(x: Option<Held>) -> usize { x.added().text.len() } // KNOWN
+pub fn path_added(x: Option<Held>) -> usize { Added::added(&x).text.len() } // KNOWN
+pub fn qualified_added(x: Option<Held>) -> usize { <Option<Held> as Added>::added(&x).text.len() } // KNOWN
+pub fn bound_added<T: Added>(x: T) -> usize { T::added(&x).text.len() } // KNOWN
+
+pub fn method_behind(x: Outer) -> usize { x.behind().text.len() } // KNOWN
+pub fn path_behind(x: Inner) -> usize { Behind::behind(&x).text.len() } // KNOWN
+pub fn qualified_behind(x: Outer) -> usize { <Inner as Behind>::behind(&x).text.len() } // KNOWN
+pub fn bound_behind<T: Behind>(x: T) -> usize { T::behind(&x).text.len() } // KNOWN
+
+pub fn method_numbered() -> usize { 7u32.numbered().text.len() } // KNOWN
+
+// The bound of the `impl` is not one that `rsfx` knows `u32` to satisfy.
+pub fn path_bounded_unsure() -> usize { Bounded::bounded(&7u32).text.len() } // KNOWN
+pub fn method_bounded_unsure() -> usize { 7u32.bounded().text.len() } // UNSURE
+
+// The type of the receiver is not known: a method call does not tell what it leads to.
+pub fn unknown_method_direct(x: Plain) -> usize { let x = black_box(x); x.direct().text.len() } // UNSURE
+pub fn unknown_method_defaulted(x: Inherits) -> usize { let x = black_box(x); x.defaulted().text.len() } // UNSURE
+pub fn unknown_method_blanket(x: Blanketed) -> usize { let x = black_box(x); x.blanket().text.len() } // UNSURE
+pub fn unknown_method_added(x: Option<Held>) -> usize { let x = black_box(x); x.added().text.len() } // UNSURE
+pub fn unknown_method_behind(x: Outer) -> usize { let x = black_box(x); x.behind().text.len() } // UNSURE
+
+// A path through a trait of the program does.
+pub fn unknown_path_direct(x: Plain) -> usize { let x = black_box(x); Direct::direct(&x).text.len() } // KNOWN
+pub fn unknown_path_defaulted(x: Inherits) -> usize { let x = black_box(x); Defaulted::defaulted(&x).text.len() } // KNOWN
+pub fn unknown_path_blanket(x: Blanketed) -> usize { let x = black_box(x); Blanket::blanket(&x).text.len() } // KNOWN
+pub fn unknown_path_added(x: Option<Held>) -> usize { let x = black_box(x); Added::added(&x).text.len() } // KNOWN
+pub fn unknown_path_behind(x: Inner) -> usize { let x = black_box(x); Behind::behind(&x).text.len() } // KNOWN
+
+pub fn unknown_qualified_direct(x: Plain) -> usize { let x = black_box(x); <Plain as Direct>::direct(&x).text.len() } // KNOWN
+pub fn unknown_qualified_added(x: Option<Held>) -> usize { let x = black_box(x); <Option<Held> as Added>::added(&x).text.len() } // KNOWN
+pub fn unknown_qualified_behind(x: Outer) -> usize { let x = black_box(x); <Inner as Behind>::behind(&x).text.len() } // KNOWN
+
+pub fn unknown_bound_direct<T: Direct>(x: T) -> usize { let x = black_box(x); T::direct(&x).text.len() } // KNOWN
+pub fn unknown_bound_added<T: Added>(x: T) -> usize { let x = black_box(x); T::added(&x).text.len() } // KNOWN
+"#;
+
+#[test]
+fn the_field_of_what_a_call_returns_is_checked() {
+    let returning = |made: &str, mark: &str| {
+        let code = RETURNED.replace("Made", made).replace("KNOWN", mark);
+        format!("{ATTR_AND_NOTE}{code}")
+    };
+    check_all(&[
+        ("returns-the-sealed-struct", returning("Attr", "SEALED")),
+        ("returns-another-struct", returning("Note", "OTHER")),
+    ]);
+}
+
+/// A method of the type itself is not certain to be missing, so the one of what it dereferences to
+/// is not the one that is told. `rustc` calls that of the trait.
+#[test]
+fn a_method_that_the_type_may_have_hides_that_of_its_deref_target() {
+    let code = r#"
+use ast::{Attr, Note};
+
+pub struct Inner;
+impl Inner {
+    pub fn code(&self) -> Attr { Attr { text: String::new() } }
+}
+pub struct Outer(pub Inner);
+impl std::ops::Deref for Outer {
+    type Target = Inner;
+    fn deref(&self) -> &Inner { &self.0 }
+}
+
+pub trait Code { fn code(&self) -> Note; }
+impl<T: Send> Code for T { fn code(&self) -> Note { Note { text: String::new() } } }
+
+pub fn uncertain(x: Outer) -> usize { x.code().text.len() } // UNSURE
+"#;
+    check_all(&[("may-have-a-method", format!("{ATTR_AND_NOTE}{code}"))]);
+}
+
+#[test]
+fn a_function_that_a_macro_generates_in_a_module_tells_what_it_returns() {
+    let code = r#"
+mod consumer {
+    use super::ast::{Attr, Note};
+
+    pub struct Maker;
+
+    macro_rules! function {
+        ($name:ident, $made:ident) => {
+            pub fn $name() -> $made { $made { text: String::new() } }
+        };
+    }
+    macro_rules! method {
+        ($name:ident, $made:ident) => {
+            impl Maker {
+                pub fn $name(&self) -> $made { $made { text: String::new() } }
+            }
+        };
+    }
+    function!(attr, Attr);
+    function!(note, Note);
+    method!(own_attr, Attr);
+    method!(own_note, Note);
+
+    pub fn sealed() -> usize { attr().text.len() } // SEALED
+    pub fn other() -> usize { note().text.len() }
+    pub fn sealed_method(m: Maker) -> usize { m.own_attr().text.len() } // SEALED
+    pub fn other_method(m: Maker) -> usize { m.own_note().text.len() }
+}
+"#;
+    check_all(&[("macro-made-function", format!("{ATTR_AND_NOTE}{code}"))]);
+}
+
+/// Where a call may lead to functions that a macro call generates beside the written ones, and they
+/// return different types, the written ones tell the type.
+#[test]
+fn an_impl_that_a_macro_generates_takes_no_known_type_away() {
+    let code = r#"
+use ast::{Attr, Note};
+use std::hint::black_box;
+use std::marker::PhantomData;
+
+pub struct Left;
+pub struct Right;
+pub struct Holder<T>(PhantomData<T>);
+
+fn made() -> Attr { Attr { text: String::new() } }
+fn note() -> Note { Note { text: String::new() } }
+fn holder() -> Holder<u8> { Holder(PhantomData) }
+
+pub trait Split { type Out; fn split(&self) -> Self::Out; }
+impl Split for Left { type Out = Attr; fn split(&self) -> Attr { made() } }
+
+pub trait Make { type Out; fn make(&self) -> Self::Out; }
+impl Make for Left { type Out = Attr; fn make(&self) -> Attr { made() } }
+
+impl Holder<u8> { pub fn held(&self) -> Attr { made() } }
+
+pub trait Same { fn same(&self) -> Self; }
+impl Same for Attr { fn same(&self) -> Self { made() } }
+
+macro_rules! for_note {
+    () => {
+        impl Split for Right { type Out = Note; fn split(&self) -> Note { note() } }
+        impl Make for Right { type Out = Note; fn make(&self) -> Note { note() } }
+        impl Holder<u16> { pub fn held(&self) -> Note { note() } }
+        impl Same for Note { fn same(&self) -> Self { note() } }
+    };
+}
+for_note!();
+
+pub fn through_the_trait() -> usize {
+    let x = black_box(Left);
+    Split::split(&x).text.len() // SEALED
+}
+pub fn by_a_bound<T: Make<Out = Attr>>(t: T) -> usize { t.make().text.len() } // SEALED
+pub fn unknown_argument() -> usize {
+    let h: Holder<_> = holder();
+    h.held().text.len() // SEALED
+}
+pub fn sealed_value() -> usize {
+    let x = black_box(made());
+    Same::same(&x).text.len() // SEALED
+}
+// `rustc` calls the function for a `Note`, which `rsfx` does not tell from the one above.
+pub fn other_value() -> usize {
+    let x = black_box(note());
+    Same::same(&x).text.len() // SEALED
+}
+"#;
+    check_all(&[("macro-made-impl", format!("{ATTR_AND_NOTE}{code}"))]);
+}
+
+/// Where it is not known what `Self` is, an `impl` that a macro call generates does not make its
+/// type the likely one: here `Self` is a `Note`, whose `Default` is derived.
+#[test]
+fn a_generated_impl_alone_does_not_tell_what_self_is() {
+    let src = r#"
+mod ast {
+    pub struct Attr { pub text: String }
+    #[derive(Default)]
+    pub struct Note { pub text: String }
+    macro_rules! defaulted {
+        ($t:ident) => {
+            impl Default for $t { fn default() -> Self { $t { text: String::new() } } }
+        };
+    }
+    defaulted!(Attr);
+}
+
+#[seal_fields(crate::ast::Attr::text)]
+mod classifier {}
+
+use ast::Note;
+
+fn read(_: &Note) {}
+
+pub fn only_generated() -> usize {
+    let value = Default::default();
+    read(&value);
+    value.text.len() // UNSURE
+}
+"#;
+    check_all(&[("generated-impl-alone", src.to_string())]);
+}
+
+/// The type behind a bound is any that implements the trait, and mostly not the one of the program
+/// with an `impl` that a macro call generates: here each value is a `Note` of a type of the standard
+/// library.
+#[test]
+fn a_generated_impl_does_not_tell_what_a_bound_gives() {
+    let src = r#"
+mod ast {
+    pub struct Attr { pub text: u32 }
+    pub struct Note { pub text: u32 }
+}
+
+#[seal_fields(crate::ast::Attr::text)]
+mod classifier {}
+
+use ast::{Attr, Note};
+use std::borrow::Borrow;
+use std::ops::{Deref, Index};
+
+static ATTR: Attr = Attr { text: 1 };
+pub struct W;
+
+pub trait Make { type Out; fn make(&self) -> Self::Out; }
+pub trait Flat { fn flatten(self) -> Option<Attr>; }
+
+macro_rules! for_attr {
+    () => {
+        impl AsRef<Attr> for W { fn as_ref(&self) -> &Attr { &ATTR } }
+        impl Borrow<Attr> for W { fn borrow(&self) -> &Attr { &ATTR } }
+        impl Into<Attr> for W { fn into(self) -> Attr { Attr { text: 1 } } } // UNSURE
+        impl Deref for W { type Target = Attr; fn deref(&self) -> &Attr { &ATTR } }
+        impl Index<usize> for W { type Output = Attr; fn index(&self, _: usize) -> &Attr { &ATTR } }
+        impl Iterator for W { type Item = Attr; fn next(&mut self) -> Option<Attr> { None } }
+        impl Make for W { type Out = Attr; fn make(&self) -> Attr { Attr { text: 1 } } } // UNSURE
+        impl Flat for Option<u8> { fn flatten(self) -> Option<Attr> { None } }
+    };
+}
+for_attr!();
+
+pub fn as_ref_method<T: AsRef<Note>>(t: T) -> u32 { t.as_ref().text } // UNSURE
+pub fn as_ref_trait<T: AsRef<Note>>(t: T) -> u32 { AsRef::as_ref(&t).text } // UNSURE
+pub fn as_ref_param<T: AsRef<Note>>(t: T) -> u32 { T::as_ref(&t).text } // UNSURE
+pub fn as_ref_impl(t: impl AsRef<Note>) -> u32 { t.as_ref().text } // UNSURE
+pub fn as_ref_dyn(t: &dyn AsRef<Note>) -> u32 { t.as_ref().text } // UNSURE
+pub fn borrow_method<T: Borrow<Note>>(t: T) -> u32 { t.borrow().text } // UNSURE
+pub fn borrow_param<T: Borrow<Note>>(t: T) -> u32 { T::borrow(&t).text } // UNSURE
+pub fn into_method<T: Into<Note>>(t: T) -> u32 { t.into().text } // UNSURE
+pub fn into_param<T: Into<Note>>(t: T) -> u32 { T::into(t).text } // UNSURE
+pub fn into_impl(t: impl Into<Note>) -> u32 { t.into().text } // UNSURE
+pub fn deref_method<T: Deref<Target = Note>>(t: T) -> u32 { t.deref().text } // UNSURE
+pub fn deref_param<T: Deref<Target = Note>>(t: T) -> u32 { T::deref(&t).text } // UNSURE
+pub fn index_method<T: Index<usize, Output = Note>>(t: T) -> u32 { t.index(0).text } // UNSURE
+pub fn next_param<T: Iterator<Item = Note>>(mut t: T) -> u32 { T::next(&mut t).unwrap().text } // UNSURE
+pub fn next_trait<T: Iterator<Item = Note>>(mut t: T) -> u32 { Iterator::next(&mut t).unwrap().text } // UNSURE
+pub fn make_method<T: Make<Out = Note>>(t: T) -> u32 { t.make().text } // UNSURE
+pub fn make_param<T: Make<Out = Note>>(t: T) -> u32 { T::make(&t).text } // UNSURE
+pub fn flatten_path(x: Option<Option<Note>>) -> u32 {
+    let x = std::hint::black_box(x);
+    Option::flatten(x).unwrap().text // UNSURE
+}
+
+// It is certain which function this leads to.
+pub fn of_the_type(w: W) -> u32 { w.make().text } // SEALED
+"#;
+    check_all(&[("generated-impl-and-bound", src.to_string())]);
+}
+
+/// The values of `const`s and the contracts are checked with the types that their calls return.
+#[test]
+fn a_call_in_a_const_or_a_contract_tells_what_it_returns() {
+    let src = r#"
+mod ast { pub struct Attr { pub text: &'static str } }
+
+#[seal_fields(crate::ast::Attr::text)]
+mod classifier {}
+
+use ast::Attr;
+
+pub struct Inherits;
+
+const fn made() -> Attr { Attr { text: "" } }
+
+pub trait Defaulted { fn defaulted(&self) -> Attr { made() } }
+impl Defaulted for Inherits {}
+
+pub const LENGTH: usize = made().text.len(); // SEALED
+
+pub fn by_a_function() -> usize
+    requires made().text.is_empty() // SEALED
+{
+    0
+}
+
+pub fn by_a_default_method(x: Inherits) -> usize
+    requires x.defaulted().text.is_empty() // SEALED
+{
+    0
+}
+"#;
+    check_all(&[("const-and-contracts", src.to_string())]);
+}

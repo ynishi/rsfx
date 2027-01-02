@@ -40,6 +40,11 @@ impl Symbols {
         self.takes_mut_self.contains(&id)
     }
 
+    /// Whether a macro call generates the function.
+    pub fn is_from_macro(&self, id: FnId) -> bool {
+        self.from_macros.contains(&id)
+    }
+
     /// The slice or the array that the `impl` with the function is for (`None`: it is for another
     /// type, or there is none).
     pub fn built_in_owner(&self, id: FnId) -> Option<&Ty> {

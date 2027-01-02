@@ -359,6 +359,8 @@ pub struct Symbols {
     pub fns: Vec<FnSig>,
     /// The methods among them that take `&mut self`.
     takes_mut_self: BTreeSet<FnId>,
+    /// Those among them that a macro call generates ([`Placed::expanded_from`]).
+    from_macros: BTreeSet<FnId>,
     /// [`Placed::built_in_owner`] of those that have one.
     built_in_owners: BTreeMap<FnId, Ty>,
     /// [`Symbols::provided_return`] of those that have one.

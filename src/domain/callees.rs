@@ -109,7 +109,7 @@ impl Target {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Returned {
     Type(Ty),
-    /// It is a call of something whose return type is not told. Only with [`Known::All`].
+    /// It is a call of something whose return type is not told. Not with [`Known::AsBefore`].
     NotKnown,
     /// It is to be looked up among those of the standard library, by the path or the name.
     Standard,
@@ -263,6 +263,12 @@ pub(crate) enum Known {
     /// none, it takes one that the standard library has for the path or the name.
     AsBefore,
     All,
+    /// [`Self::All`], for a check of the code as it is written, where a macro call among the items
+    /// has not generated its functions yet. One of them tells the type if it is certain that the call
+    /// leads to it ([`Why::One`]). Where the call may lead to others as well, only the written ones
+    /// tell it: a generated one takes away no type that they share, and one that is generated for
+    /// some type does not make that type the likely one.
+    Written,
 }
 
 /// A [`Site`] with what is known of the program.
@@ -352,7 +358,7 @@ pub(crate) fn return_type(
             before,
         } => match known {
             Known::AsBefore => common_return(symbols, before, on.as_deref(), known),
-            Known::All => match why {
+            Known::All | Known::Written => match why {
                 // The `Item` of the bound tells what an iterator of any type gives. What the
                 // program returns from its own iterators does not.
                 _ if is_of_any_iterator(symbols, all, on.as_deref()) => return Returned::Standard,
@@ -364,9 +370,12 @@ pub(crate) fn return_type(
                 Why::SelfUnknown if is_clone_of_std(symbols, all) => return Returned::Standard,
                 // The type that is meant may be one of another crate, for a trait that is not of
                 // the program. What the program has is taken for it if all of that agrees.
-                Why::SelfUnknown | Why::One | Why::AnyOf | Why::SameName { .. } => {
-                    common_return(symbols, all, on.as_deref(), known)
-                }
+                Why::SelfUnknown | Why::One | Why::AnyOf | Why::SameName { .. } => match known {
+                    Known::Written => written_first(symbols, all, *why, on.as_deref()),
+                    Known::All | Known::AsBefore => {
+                        common_return(symbols, all, on.as_deref(), known)
+                    }
+                },
             },
         },
         Target::Operation { op, .. } => symbols.sig(*op).full_ret.clone(),
@@ -386,6 +395,17 @@ pub(crate) fn return_type(
         Some(ty) => Returned::Type(ty),
         None if known == Known::AsBefore => Returned::Standard,
         None => Returned::NotKnown,
+    }
+}
+
+/// The return type of the functions that a call may lead to, as [`Known::Written`] takes it.
+fn written_first(symbols: &Symbols, all: &[FnId], why: Why, on: Option<&Ty>) -> Option<Ty> {
+    let written = all.iter().copied();
+    let written: Vec<FnId> = written.filter(|id| !symbols.is_from_macro(*id)).collect();
+    let of_written = common_return(symbols, &written, on, Known::Written).filter(Ty::is_known);
+    match why {
+        Why::One => of_written.or_else(|| common_return(symbols, all, on, Known::Written)),
+        _ => of_written,
     }
 }
 
@@ -457,7 +477,7 @@ fn step(reference: Option<bool>, takes: Takes, derefs: usize) -> usize {
 fn common_return(symbols: &Symbols, all: &[FnId], on: Option<&Ty>, known: Known) -> Option<Ty> {
     let returned = |id: FnId| match known {
         Known::AsBefore => symbols.sig(id).full_ret.clone(),
-        Known::All => return_on(symbols, id, on),
+        Known::All | Known::Written => return_on(symbols, id, on),
     };
     let (id, rest) = all.split_first()?;
     let first = symbols.sig(*id);
@@ -478,13 +498,13 @@ fn common_return(symbols: &Symbols, all: &[FnId], on: Option<&Ty>, known: Known)
         ret = ret.common(&ty);
     }
     // The arguments of `on` are those of a type, not of the trait that provides a function.
-    let is_provided = known == Known::All && symbols.provided_return(*id).is_some();
+    let is_provided = known != Known::AsBefore && symbols.provided_return(*id).is_some();
     let Some(on) = on.filter(|_| !is_provided) else {
         return Some(ret);
     };
     let params = first.owner_ty.as_ref();
     let params = params.map(|of| symbols.params_of_type(&of.type_ref()));
-    let forget = known == Known::All;
+    let forget = known != Known::AsBefore;
     Some(ret.with_args(params.unwrap_or_default(), &on.args, forget))
 }
 
