@@ -1662,7 +1662,7 @@ impl<'a> Scopes<'a> {
             .into_iter()
             .map(|arg| self.type_in(chain, arg, owner, lookup))
             .collect();
-        let by_ref = ty.by_ref;
+        let (by_ref, hides_reference) = (ty.by_ref, ty.hides_reference);
         let (head, of_alias) = self.type_head(chain, ty, owner, lookup);
         let args = match of_alias {
             Some(of_alias) => of_alias.given(&args),
@@ -1674,7 +1674,8 @@ impl<'a> Scopes<'a> {
                     Decl::Type(decl) => decl.home.clone(),
                     _ => Home::Unknown,
                 };
-                let local = Ty::local(args).at(home);
+                let mut local = Ty::local(args).at(home);
+                local.hides_reference = hides_reference;
                 return if by_ref { local.referenced() } else { local };
             }
             TypeHead::Outside(ty) => ty,
@@ -1715,6 +1716,7 @@ impl<'a> Scopes<'a> {
             return outside(match owner {
                 Some(owner) => {
                     let mut of = self.own_type(owner);
+                    of.hides_reference |= ty.hides_reference || (ty.by_ref && of.by_ref);
                     of.by_ref |= ty.by_ref;
                     of
                 }

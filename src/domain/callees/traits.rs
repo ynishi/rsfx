@@ -11,23 +11,26 @@
 //!
 //! both hold              --> the type has the method
 //! one of them does not   --> it does not have it from this trait
-//! otherwise              --> not known: the call leads to `Target::Unknown`, or for a type of a
-//!                            body to `Target::MayHave`
+//! otherwise              --> not known: the call leads to `Target::MayHave`, with the functions
+//!                            that the type may have
 //! ```
+//!
+//! With [`Site::only_certain`](super::Site::only_certain), a method that another crate may give the
+//! type without a trait that is seen leads to `Target::MayHave` as well.
 
 use std::rc::Rc;
 
-use crate::domain::members::Member;
+use crate::domain::members::{Member, Members};
 use crate::domain::scopes::Scopes;
 use crate::domain::std_effects::{
     TRAITS_OF_EVERY_TYPE, is_by_impl_only, is_of_pointers, is_prelude, known_std_trait_methods,
     std_trait_methods,
 };
 use crate::domain::symbols::{FnId, FnSig, Home, Receiver, Ty};
-use crate::domain::type_facts::{Blanket, Declared, written};
+use crate::domain::type_facts::{Blanket, Declared, TraitImpl, written};
 use crate::domain::word::Word;
 
-use super::{Lookup, Target, Unsure, Why};
+use super::{Lookup, Target, Why, fits, may_have};
 
 /// Whether something holds, as far as the program shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,17 +95,21 @@ impl Provided {
     ) -> Option<Target> {
         let Self { sure, unsure } = self;
         if sure.is_empty() {
-            return (!unsure.is_empty()).then_some(Target::Unknown(Unsure::HasMethod));
+            return (!unsure.is_empty()).then(|| may_have(on, unsure, None));
         }
         let all = [sure, unsure].concat();
         Some(Target::Functions {
-            why: why(all.len()),
+            why: match all.len() {
+                1 => why(1),
+                _ => Why::NotSure,
+            },
             on: Some(Box::new(on.clone())),
             before: match is_before {
                 true => all.clone(),
                 false => Vec::new(),
             },
             all,
+            is_behind: false,
         })
     }
 }
@@ -141,6 +148,15 @@ fn is_written(declared: &Declared, of_trait: &Ty, may_deref: bool) -> Holds {
         true if may_deref => Holds::Unknown,
         is_there => Holds::of(is_there),
     }
+}
+
+/// Whether the `impl` may be for the type, or for a reference to it.
+fn is_impl_for(one: &TraitImpl, on: &Ty) -> bool {
+    let is_named = match (&one.of.home, &on.home) {
+        (Home::Body { .. }, _) | (_, Home::Body { .. }) => one.of.home == on.home,
+        _ => one.of.type_ref().may_be(&on.name, &on.home),
+    };
+    one.of.param_name().is_some() || (is_named && fits(&one.of, on))
 }
 
 impl Lookup<'_, '_> {
@@ -278,6 +294,56 @@ impl Lookup<'_, '_> {
         declared.is_some_and(|declared| is_written(declared, of_trait, false) == Holds::Yes)
     }
 
+    /// Each `impl` of the trait that the modules and the bodies of the program have, also those of
+    /// the body at hand for its own types.
+    fn impls_of<'f>(&'f self, of_trait: &'f Ty) -> impl Iterator<Item = &'f TraitImpl> {
+        let of_bodies = self.callees.in_bodies().impls.iter();
+        let members = self.members.into_iter();
+        let of_body = members.flat_map(|members| &members.facts.impls);
+        let of_body = of_body.filter(|one| one.of.is_local());
+        let all = self.facts.impls.iter().chain(of_bodies).chain(of_body);
+        all.filter(move |one| {
+            let found = &one.of_trait;
+            of_trait
+                .refs()
+                .any(|of_trait| of_trait.may_be(&found.name, &found.home))
+        })
+    }
+
+    /// Whether the type may have several `impl`s of the trait, which its type arguments tell apart.
+    /// A call does not show them, and the functions of one `impl` are not those of another.
+    pub(super) fn has_impls_by_args(&self, on: &Ty, of_trait: &Ty) -> bool {
+        let fitting = self.impls_of(of_trait).filter(|one| is_impl_for(one, on));
+        let (mut count, mut has_args) = (0, false);
+        for one in fitting {
+            count += 1;
+            has_args |= one.has_args;
+        }
+        count > 1 && has_args
+    }
+
+    /// Whether the program has an `impl` of the trait for a reference.
+    pub(super) fn is_implemented_for_reference(&self, of_trait: &Ty) -> bool {
+        self.impls_of(of_trait).any(|one| one.of.by_ref)
+    }
+
+    /// Whether an `impl` for a type of the program has a macro call that could not be expanded.
+    pub(super) fn has_unexpanded_members(&self, on: &Ty) -> bool {
+        let mut all = self
+            .declared(on)
+            .into_iter()
+            .chain(self.added_in_bodies(on));
+        all.any(|one| one.has_unexpanded_members)
+    }
+
+    /// Whether a trait of the program may give a type outside of it a method of this name, by an
+    /// `impl` with the default method or by an `impl<T> Trait for T`.
+    pub(super) fn may_be_provided_to_outside(&self, on: &Ty, name: &Word) -> bool {
+        let has_impl = |of: Ty| self.impls_of(&of).any(|one| is_impl_for(one, on));
+        self.of_traits(name, true)
+            .any(|(_, sig)| sig.trait_ref.is_some() || trait_of(sig).is_some_and(has_impl))
+    }
+
     /// Whether the type, or a reference to it, implements the trait.
     pub(super) fn implements(&self, ty: &Ty, of_trait: &Ty) -> Holds {
         self.implements_within(ty, of_trait, &mut Vec::new())
@@ -410,13 +476,59 @@ impl Lookup<'_, '_> {
         }
     }
 
+    /// Whether another crate may give the type a method `name` that is not seen, which `rustc`
+    /// would call before a default method of a trait, or before a method of what the type
+    /// dereferences to. Asked only with [`Site::only_certain`](super::Site::only_certain), and not
+    /// for `clone`: of a trait with a method of that name, only the `Clone` of the standard library
+    /// is known.
+    pub(super) fn may_have_unseen(&self, on: &Ty, name: &Word) -> bool {
+        if !self.only_certain || name == "clone" {
+            return false;
+        }
+        let declared = self.declared(on).filter(|declared| !declared.is_trait);
+        let Some(declared) = declared else {
+            return false;
+        };
+        // A macro call that is not expanded may give a type of the body an `impl`.
+        let by_macro =
+            || matches!(on.home, Home::Body { .. }) && self.members.is_some_and(Members::may_deref);
+        // A handler has the default operation of its effect.
+        let is_operation = |of: &Ty| {
+            let effect = self.symbols.effect_of(&of.type_ref());
+            effect.is_some_and(|effect| self.symbols.op(effect, name).is_some())
+        };
+        declared.may_be_extended
+            || self.has_unexpanded_members(on)
+            || by_macro()
+            || self.sees_unknown_trait()
+            || declared.traits.iter().any(is_operation)
+    }
+
+    /// Whether a `use` may bring into scope a trait of another crate that is not known.
+    fn sees_unknown_trait(&self) -> bool {
+        let Some(scopes) = self.scopes else {
+            return true;
+        };
+        // By convention, the name of a trait starts in upper case, and that of a module does not.
+        let may_be_trait = |ty: &Ty| {
+            let name = ty.name.key();
+            is_outside(ty) && ty.of_std != Some(true) && name.starts_with(char::is_uppercase)
+        };
+        self.is_imported(scopes, false, &may_be_trait) != Holds::No
+    }
+
     /// What a method call leads to on a type of the program that declares no method of the name, if
     /// not to what the type dereferences to: a method of a trait of another crate, or one that is
     /// not known (`None`: the type has none).
     pub(super) fn before_deref(&self, on: &Ty, name: &Word) -> Option<Target> {
         let declared = self.declared(on).filter(|declared| !declared.is_trait)?;
         if self.is_written_in_a_body(on, name) || self.may_have_more(on) {
-            return Some(Target::Unknown(Unsure::HasMethod));
+            return Some(may_have(on, Vec::new(), None));
+        }
+        // What the methods of a trait of another crate are is not known, and of them, `clone` is
+        // doubted by nothing else.
+        if self.only_certain && name == "clone" {
+            return None;
         }
         let all = || std::iter::once(declared).chain(self.added_in_bodies(on));
         let traits = all().flat_map(|one| &one.traits);
@@ -454,6 +566,6 @@ impl Lookup<'_, '_> {
                 Holds::No => {}
             }
         }
-        is_unsure.then_some(Target::Unknown(Unsure::HasMethod))
+        is_unsure.then(|| may_have(on, Vec::new(), None))
     }
 }

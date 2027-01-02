@@ -43,6 +43,7 @@ impl PartialEq for Ty {
             by_ref,
             reference: _,
             also,
+            hides_reference: _,
             is_constructed,
             home,
             of_std: _,
@@ -67,6 +68,7 @@ impl Ty {
             by_ref: false,
             reference: Reference::Unknown,
             also: Vec::new(),
+            hides_reference: false,
             is_constructed: false,
             home,
             of_std: None,
@@ -214,11 +216,13 @@ impl Ty {
             && path.first().is_some_and(|first| params.contains(first))
         {
             let param = Self::param(&path_key(path));
-            return if self.by_ref {
+            let mut param = if self.by_ref {
                 param.referenced()
             } else {
                 param
             };
+            param.hides_reference = self.hides_reference;
+            return param;
         }
         let args = self.args.into_iter();
         self.args = args.map(|arg| arg.mark_params(params)).collect();
@@ -283,6 +287,9 @@ impl Ty {
     pub fn referenced(mut self) -> Self {
         if !self.by_ref || self.reference == Reference::Field {
             self.reference = Reference::Unknown;
+        } else {
+            // `&&T` is told as `&T`.
+            self.hides_reference = true;
         }
         self.by_ref = true;
         self
@@ -304,7 +311,12 @@ impl Ty {
 
     /// Makes it a reference if `other` is one.
     pub(super) fn by_ref_of(&mut self, other: &Self) {
-        if other.by_ref && !self.by_ref {
+        if !other.by_ref {
+            return;
+        }
+        // Two references are told as one.
+        self.hides_reference |= self.by_ref || other.hides_reference;
+        if !self.by_ref {
             self.by_ref = true;
             self.reference = match other.reference {
                 // What is in a field is no field itself.
@@ -598,6 +610,34 @@ fn without_parens(mut ty: &syn::Type) -> &syn::Type {
             syn::Type::Group(inner) => ty = &inner.elem,
             _ => return ty,
         }
+    }
+}
+
+/// The segments of a path in an expression, with its type: `<a::T<U> as Trait>::c` is `T::c` with
+/// its modules, and a type without a name is `_`.
+pub(crate) fn names_with_type(path: &syn::ExprPath) -> Vec<Word> {
+    names_with_qself(path.qself.as_ref(), &path.path)
+}
+
+/// [`names_with_type`] of a path in parts, as that of a struct literal is.
+pub(crate) fn names_with_qself(qself: Option<&syn::QSelf>, path: &syn::Path) -> Vec<Word> {
+    let names = names_of(path);
+    let Some(of) = qself else {
+        return names;
+    };
+    let mut all = names_of_type(&of.ty);
+    all.extend(names.into_iter().skip(of.position));
+    all
+}
+
+fn names_of_type(ty: &syn::Type) -> Vec<Word> {
+    match without_parens(ty) {
+        syn::Type::Path(path) => match &path.qself {
+            Some(of) => names_of_type(&of.ty),
+            None => names_of(&path.path),
+        },
+        syn::Type::Reference(inner) => names_of_type(&inner.elem),
+        _ => vec![Word::from_source("_")],
     }
 }
 

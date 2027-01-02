@@ -14,8 +14,10 @@ use std::rc::Rc;
 
 use proc_macro2::Ident;
 use quote::ToTokens;
+use syn::visit::{self, Visit};
 
 use crate::domain::ast::{Item, Program};
+use crate::domain::cfg_doubt::is_builtin_attr_path;
 use crate::domain::generated_items::{CallPosition, CodeText, GeneratedItem, generated_at};
 use crate::domain::macros::BodyCalls;
 use crate::domain::scopes::{Namespace, Scopes};
@@ -39,9 +41,23 @@ pub(crate) struct TypeFacts {
     pub(crate) of_any: Declared,
     /// The `impl<T> Trait for T`, each with what `T` must be.
     pub(crate) blankets: Vec<Blanket>,
+    /// Each `impl` of a trait. The same one may be here more than once if a macro call is read more
+    /// than once.
+    pub(crate) impls: Vec<TraitImpl>,
     /// Whether a macro call among the items of the modules, or for the facts of bodies in one of
     /// them, was not expanded: it may give a type an `impl` that is not known.
     pub(crate) has_unexpanded: bool,
+}
+
+/// An `impl Trait for Type`.
+#[derive(Clone)]
+pub(crate) struct TraitImpl {
+    pub(crate) of_trait: Ty,
+    /// The type, with each type parameter of the `impl` in it as [`Ty::param`].
+    pub(crate) of: Ty,
+    /// Whether the trait has arguments there, as in `impl Trait<u8> for Type`: a type may then have
+    /// several `impl`s of the trait.
+    pub(crate) has_args: bool,
 }
 
 /// An `impl<T> Trait for T`.
@@ -72,6 +88,11 @@ pub(crate) struct Declared {
     pub(crate) derived: BTreeSet<&'static str>,
     /// Whether the attributes of the type may give it an `impl Deref`.
     pub(crate) may_deref: bool,
+    /// Whether they may give it methods that are not known ([`may_add_methods`]).
+    pub(crate) may_be_extended: bool,
+    /// Whether a macro call among the members of an `impl` for it was not expanded: the `impl` may
+    /// have functions that are not known, also one in the place of a default method.
+    pub(crate) has_unexpanded_members: bool,
     /// Its fields, of all variants for an `enum`.
     pub(crate) fields: Vec<LocalField>,
     /// The traits that its attributes derive, by the names of the derive macros.
@@ -107,6 +128,20 @@ pub(crate) struct SelfIn {
     pub(crate) params: Vec<(usize, usize)>,
     /// Whether the return type is exactly `Self`.
     pub(crate) returns: bool,
+    /// Whether `Self` is the return type or a part of it, as in `Option<Self>`. An associated type
+    /// (`Self::Item`) does not tell what `Self` is.
+    pub(crate) is_in_return: bool,
+}
+
+/// Finds `Self` in a type.
+#[derive(Default)]
+struct FindSelf(bool);
+
+impl<'ast> Visit<'ast> for FindSelf {
+    fn visit_type_path(&mut self, ty: &'ast syn::TypePath) {
+        self.0 |= ty.qself.is_none() && ty.path.is_ident("Self");
+        visit::visit_type_path(self, ty);
+    }
 }
 
 impl SelfIn {
@@ -136,9 +171,12 @@ impl SelfIn {
             syn::ReturnType::Type(_, ty) => references(ty) == Some(0),
             syn::ReturnType::Default => false,
         };
+        let mut in_return = FindSelf::default();
+        in_return.visit_return_type(&sig.output);
         Self {
             params: params.collect(),
             returns,
+            is_in_return: in_return.0,
         }
     }
 }
@@ -206,6 +244,7 @@ impl TypeFacts {
             }
             let declared = self.of.entry(home.clone()).or_default();
             declared.add_functions(added.functions.clone());
+            declared.has_unexpanded_members |= added.has_unexpanded_members;
             let traits = added.traits.iter().filter(is_outside);
             declared.traits.extend(traits.cloned());
             let of_each = added.traits_of_each.iter().filter(is_outside);
@@ -214,6 +253,9 @@ impl TypeFacts {
         let blankets = body.blankets.iter();
         let blankets = blankets.filter(|one| is_outside(&&one.of_trait));
         self.blankets.extend(blankets.cloned());
+        let impls = body.impls.iter();
+        let impls = impls.filter(|one| is_outside(&&one.of_trait) && is_outside(&&one.of));
+        self.impls.extend(impls.cloned());
     }
 
     /// What the type or the trait of the body that is declared at `of` has by a name. If
@@ -401,6 +443,41 @@ fn is_for_each_value(item: &syn::ItemImpl, of: &Ty) -> bool {
         && given.len() == of.args.len()
 }
 
+/// Whether the last segment of a path has arguments other than lifetimes.
+fn has_args(path: &syn::Path) -> bool {
+    path.segments.last().is_some_and(|last| {
+        let syn::PathArguments::AngleBracketed(all) = &last.arguments else {
+            return false;
+        };
+        let mut all = all.args.iter();
+        all.any(|arg| !matches!(arg, syn::GenericArgument::Lifetime(_)))
+    })
+}
+
+/// Whether an attribute of a type may give it methods: one that is built into neither rustc nor
+/// rsfx, or a derive macro that is none of the standard library.
+fn may_add_methods(meta: &syn::Meta) -> bool {
+    type Metas = syn::punctuated::Punctuated<syn::Meta, syn::Token![,]>;
+    let is_of_other = |path: &Vec<Word>| {
+        let is_of_std = path.split_last().is_some_and(|(name, of)| {
+            of.first().is_none_or(|root| is_std(root.key()))
+                && derived_methods(name.key()).is_some()
+        });
+        !is_of_std
+    };
+    if !is_builtin_attr_path(meta.path()) || derives_in(meta).iter().any(is_of_other) {
+        return true;
+    }
+    // Those that a `cfg_attr` gives, which follow its predicate.
+    let syn::Meta::List(list) = meta else {
+        return false;
+    };
+    list.path.is_ident("cfg_attr")
+        && list
+            .parse_args_with(Metas::parse_terminated)
+            .is_ok_and(|given| given.iter().skip(1).any(may_add_methods))
+}
+
 /// The name of a function, with whether it takes `self`.
 fn named_function(sig: &syn::Signature) -> (Word, bool) {
     (Word::of(&sig.ident), sig.receiver().is_some())
@@ -503,7 +580,19 @@ impl Collector<'_, '_> {
             syn::ImplItem::Macro(item) => Some(&item.mac),
             _ => None,
         });
-        let generated = self.generated_members(calls, CallPosition::Impl);
+        // A call that gives nothing could not be expanded, as far as it is known.
+        let text = self.scopes.text();
+        let generated = calls.map(|call| generated_at(call, CallPosition::Impl, text));
+        let (mut given, mut has_unexpanded_members) = (Vec::new(), false);
+        for one in generated {
+            has_unexpanded_members |= one.items.is_empty() || !one.unexpanded.is_empty();
+            given.extend(one.items);
+        }
+        let generated: Vec<GeneratedItem> = given.into_iter().map(|(item, _)| item).collect();
+        // What is still a call among them is one of a macro that is not known.
+        has_unexpanded_members |= generated
+            .iter()
+            .any(|item| matches!(item, GeneratedItem::Impl(syn::ImplItem::Macro(_))));
         let generated = generated.iter().filter_map(|item| match item {
             GeneratedItem::Impl(item) => Some(item),
             _ => None,
@@ -528,6 +617,13 @@ impl Collector<'_, '_> {
             };
             self.facts.blankets.push(blanket);
         }
+        if let Some(((_, path, _), of_trait)) = item.trait_.as_ref().zip(of_trait.as_ref()) {
+            self.facts.impls.push(TraitImpl {
+                of_trait: of_trait.clone(),
+                of: of.clone(),
+                has_args: has_args(path),
+            });
+        }
         let is_of_each = is_for_each_value(item, &of);
         let deref = item.trait_.as_ref();
         let deref = deref.filter(|(_, path, _)| self.is_std_deref(path));
@@ -547,6 +643,10 @@ impl Collector<'_, '_> {
         };
         if let Some(declared) = declared {
             declared.add_functions(functions);
+            declared.has_unexpanded_members |= has_unexpanded_members;
+            // An attribute macro may add methods to the `impl`.
+            let mut attrs = item.attrs.iter();
+            declared.may_be_extended |= attrs.any(|attr| may_add_methods(&attr.meta));
             if is_of_each {
                 declared.traits_of_each.extend(of_trait.clone());
             }
@@ -702,6 +802,7 @@ impl Collector<'_, '_> {
         declared.derives_clone |= derives_clone;
         declared.derived_traits.extend(derived_traits);
         declared.may_deref |= may_deref;
+        declared.may_be_extended |= attrs.iter().any(|attr| may_add_methods(&attr.meta));
         let derived = derives.into_iter().flatten().flatten();
         declared.derived.extend(derived.copied());
         for field in all {

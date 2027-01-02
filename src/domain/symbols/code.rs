@@ -24,7 +24,7 @@ use super::collect::{read_items, type_params};
 use super::impls::is_for_any_type;
 use super::paths::submodule;
 use super::ty::names_of;
-use super::{ARRAY, Home, Lines, Params, Placed, Receiver, SLICE, Symbols, Ty};
+use super::{ARRAY, CodeOfFns, Home, Lines, Params, Placed, Receiver, SLICE, Symbols, Ty};
 
 impl Placed<'_> {
     /// The type that `Self` refers to, under the name that the `impl` has for it.
@@ -198,6 +198,13 @@ impl Symbols {
         let mut unreadable = Vec::new();
         self.collect_code(program, "", &mut code, &mut unreadable);
         (code, unreadable)
+    }
+
+    /// The code of the functions of the list ([`Symbols::sigs`]): [`Self::code_of`] without what
+    /// has no name that a call could use.
+    pub fn code_of_fns<'a>(&self, program: &'a Program) -> CodeOfFns<'a> {
+        let (code, _) = self.code_of(program);
+        CodeOfFns(code.into_iter().filter(|placed| !placed.nameless).collect())
     }
 
     fn collect_code<'a>(

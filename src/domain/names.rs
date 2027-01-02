@@ -18,6 +18,9 @@
 //!
 //! What a name refers to is looked up by its position in the types of the text
 //! ([`BodyTypes::names`]), and if it is no variable, in the scopes around it ([`Scopes::resolve`]).
+//! What a call leads to is what the inference kept at the position of the name
+//! ([`Context::leads_to`]); for a name that it does not read, such as one in the rules of a macro,
+//! [`callees`] tells it from what is around the name.
 //!
 //! Read are the expressions, also those in types, such as the length of an array, and in the items
 //! of a body. The names in patterns, types, attributes and `use`s are not.
@@ -43,6 +46,7 @@ use syn::visit::{self, Visit};
 use syn::{Expr, Pat, Stmt};
 
 use crate::domain::call_code::{CallCode, CodeOf, OwnText, code_of_call};
+use crate::domain::callees::{self, PathUse, Target, Unsure};
 use crate::domain::expanded_body::{CodeOfFn, Location, Root};
 use crate::domain::generated_items::bang_of;
 use crate::domain::macro_args::{Matches, macro_args, matches_args, std_macro, takes_pattern};
@@ -52,8 +56,10 @@ use crate::domain::macros::{
 use crate::domain::members::{Brace, Environment, Members};
 use crate::domain::name_tokens::{read_rules, read_tokens};
 use crate::domain::scopes::{Construction, Namespace, Resolved, Scopes};
-use crate::domain::symbols::{Ty, names_of, thread_locals};
-use crate::domain::types::{Around, AroundMacro, AroundMacros, BodyTypes, Passed, macros_of_text};
+use crate::domain::symbols::{Open, Ty, names_of, names_with_qself, thread_locals};
+use crate::domain::types::{
+    Around, AroundMacro, AroundMacros, Asking, BodyTypes, Passed, macros_of_text,
+};
 use crate::domain::word::Word;
 
 /// A name that refers to no variable. The same one may be found again at the same
@@ -61,17 +67,25 @@ use crate::domain::word::Word;
 pub(crate) enum Name<'n> {
     /// `resolved` is what it is as a value. `may_call` is false for a name of one segment that is
     /// neither called nor a value of its own, such as an operand: a function of that name is not
-    /// called there.
+    /// called there. `at` is the position of the last segment in the text (`None`: the name is in
+    /// the rules of a macro).
     Path {
         path: &'n [Word],
         role: Role,
         resolved: Resolved,
         may_call: bool,
+        at: Option<usize>,
     },
-    /// A method call. `ty` is the type of the receiver, if it was inferred.
-    Method { name: &'n Word, ty: Option<Ty> },
-    /// A call of a macro that neither the body nor the program defines.
-    Macro { path: &'n [Word] },
+    /// A method call. `ty` is the type of the receiver, if it was inferred, and `at` the position
+    /// of the name, as for a path.
+    Method {
+        name: &'n Word,
+        ty: Option<Ty>,
+        at: Option<usize>,
+    },
+    /// A call of a macro that neither the body nor the program defines, with the position of its
+    /// path, as for the others.
+    Macro { path: &'n [Word], at: Option<usize> },
 }
 
 /// Receives each name, with what holds around it.
@@ -85,6 +99,64 @@ pub(crate) struct Context<'r, 'a> {
     pub(crate) owner: Option<&'r Ty>,
     pub(crate) bounds: &'r HashMap<Word, Ty>,
     pub(crate) members: &'r Members,
+    /// The types of the text with the name, with what the inference kept for its calls.
+    types: &'r BodyTypes,
+    /// Which type parameters are effects there.
+    open: &'r Open,
+}
+
+impl Context<'_, '_> {
+    /// What the name leads to: what the inference kept at its position, and for a name that it
+    /// does not read, what [`callees`] tells from what is around it.
+    pub(crate) fn leads_to(&self, asking: Asking<'_>, name: &Name<'_>) -> Rc<Target> {
+        let at = match name {
+            Name::Path { at, .. } | Name::Method { at, .. } => *at,
+            Name::Macro { .. } => None,
+        };
+        let targets = self.types.targets.as_ref();
+        let kept = at.and_then(|at| targets?.shared_at(at));
+        if let Some(kept) = kept {
+            return kept;
+        }
+        let site = self.site(asking);
+        match name {
+            Name::Method { name, ty, .. } => {
+                callees::of_method(asking.callees(), &site, ty.as_ref(), name)
+            }
+            Name::Path { path, .. } => {
+                let used = PathUse {
+                    names: path,
+                    qualified: None,
+                    args: &[],
+                    expected: None,
+                    is_called: false,
+                    is_of_reference: false,
+                };
+                callees::of_path(asking.callees(), &site, &used)
+            }
+            Name::Macro { .. } => Rc::new(Target::Unknown(Unsure::Path)),
+        }
+    }
+
+    /// What `<ty as Clone>::clone` leads to here ([`callees::of_clone`]).
+    pub(crate) fn clone_of(&self, asking: Asking<'_>, ty: &Ty) -> Rc<Target> {
+        callees::of_clone(asking.callees(), &self.site(asking), ty)
+    }
+
+    /// The methods of this name, for a receiver of which no type tells them.
+    pub(crate) fn by_name(&self, asking: Asking<'_>, name: &Word) -> Rc<Target> {
+        callees::by_name(asking.callees().symbols(), name)
+    }
+
+    fn site<'s>(&'s self, asking: Asking<'_>) -> callees::Site<'s, 's> {
+        asking.site(
+            self.scopes,
+            self.members,
+            self.owner,
+            self.bounds,
+            self.open,
+        )
+    }
 }
 
 /// How an expression uses a path.
@@ -120,6 +192,8 @@ pub(crate) struct PathAt {
     pub(crate) is_called: bool,
     /// As in [`Name::Path`], for a path of one segment.
     pub(crate) may_call: bool,
+    /// The position of the last segment.
+    pub(crate) name: Option<usize>,
 }
 
 /// A macro call in the current text.
@@ -340,6 +414,8 @@ impl<'r, 'a> Reader<'r, 'a> {
             owner: self.owner.as_ref(),
             bounds: &self.bounds,
             members: &self.members,
+            types: &self.types,
+            open: self.environment.open,
         };
         found(name, &context, location);
     }
@@ -350,6 +426,7 @@ impl<'r, 'a> Reader<'r, 'a> {
         path: &[Word],
         role: Role,
         may_call: bool,
+        at: Option<usize>,
         location: Location,
     ) {
         if let Sink::Names(_) = self.sink {
@@ -358,18 +435,25 @@ impl<'r, 'a> Reader<'r, 'a> {
                 role,
                 resolved: self.scopes.resolve(path, Namespace::Value),
                 may_call,
+                at,
             };
             self.report(name, location);
         }
     }
 
-    pub(crate) fn report_method(&mut self, name: &Word, ty: Option<Ty>, location: Location) {
-        self.report(Name::Method { name, ty }, location);
+    pub(crate) fn report_method(
+        &mut self,
+        name: &Word,
+        ty: Option<Ty>,
+        at: Option<usize>,
+        location: Location,
+    ) {
+        self.report(Name::Method { name, ty, at }, location);
     }
 
     /// Reports the call of a macro that neither the body nor the program defines.
-    pub(crate) fn report_macro(&mut self, path: &[Word], location: Location) {
-        self.report(Name::Macro { path }, location);
+    pub(crate) fn report_macro(&mut self, path: &[Word], at: Option<usize>, location: Location) {
+        self.report(Name::Macro { path, at }, location);
     }
 
     /// The location of a path whose first and last tokens are at these positions of the text.
@@ -398,14 +482,14 @@ impl<'r, 'a> Reader<'r, 'a> {
         };
         let may_call = at.may_call || at.is_called || path.len() > 1;
         let location = self.location(at.first, at.last);
-        self.report_path(path, role, may_call, location);
+        self.report_path(path, role, may_call, at.name, location);
     }
 
     /// Reads the name of a method call, which is at this position.
     pub(crate) fn method(&mut self, name: &Word, at: usize) {
         let ty = self.types.receivers.get(&at).cloned();
         let location = self.text.location(at);
-        self.report_method(name, ty, location);
+        self.report_method(name, ty, Some(at), location);
     }
 
     // ---- scopes ----
@@ -595,7 +679,7 @@ impl<'r, 'a> Reader<'r, 'a> {
             CodeOf::NotCode => return false,
             CodeOf::NotDefined => {
                 let location = self.location(call.first, call.last);
-                self.report_macro(&call.path, location);
+                self.report_macro(&call.path, Some(call.last), location);
                 return true;
             }
             CodeOf::Call(code) => code,
@@ -695,8 +779,12 @@ impl<'r, 'a> Reader<'r, 'a> {
             role: if is_of_trait { Role::Unknown } else { role },
             is_called: role == Role::Makes(Construction::Call),
             may_call,
+            name: path.segments.last().map(|last| {
+                let span = last.ident.span();
+                span.byte_range().start
+            }),
         };
-        self.path(&names_in_path(qself, path), &at);
+        self.path(&names_with_qself(qself, path), &at);
         // The type arguments may have code of their own.
         if let Some(of) = qself {
             self.visit_type(&of.ty);
@@ -790,29 +878,6 @@ fn end_of_path(path: &syn::Path) -> Option<usize> {
         syn::PathArguments::Parenthesized(args) => args.paren_token.span.open(),
     };
     Some(span.byte_range().start)
-}
-
-/// The segments of a path in an expression: `<a::T<U> as Trait>::c` is `T::c` with its modules, and
-/// a type without a name is `_`.
-fn names_in_path(qself: Option<&syn::QSelf>, path: &syn::Path) -> Vec<Word> {
-    let names = names_of(path);
-    let Some(of) = qself else {
-        return names;
-    };
-    let mut all = names_of_type(&of.ty);
-    all.extend(names.into_iter().skip(of.position));
-    all
-}
-
-fn names_of_type(ty: &syn::Type) -> Vec<Word> {
-    match ty {
-        syn::Type::Path(path) => match &path.qself {
-            Some(of) => names_of_type(&of.ty),
-            None => names_of(&path.path),
-        },
-        syn::Type::Reference(inner) => names_of_type(&inner.elem),
-        _ => vec![Word::from_source("_")],
-    }
 }
 
 impl<'ast> Visit<'ast> for Reader<'_, '_> {

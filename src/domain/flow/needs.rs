@@ -61,8 +61,8 @@ impl Needs {
                 }
                 needs
             }
-            Name::Method { name, ty } => Self::of_method(name, ty.as_ref(), context, symbols),
-            Name::Macro { path } => Self {
+            Name::Method { name, ty, .. } => Self::of_method(name, ty.as_ref(), context, symbols),
+            Name::Macro { path, .. } => Self {
                 effects: (context.scopes)
                     .is_console(path)
                     .then_some(Effect::Console)
@@ -83,7 +83,7 @@ impl Needs {
         let local = ty.map(Ty::pointee).filter(|ty| ty.is_local());
         let of_body = local.map(|ty| context.members.callee(symbols, ty, name));
         let target = match of_body {
-            Some(Method::OfBody) => return Self::default(),
+            Some(Method::OfBody | Method::NotFound) => return Self::default(),
             Some(Method::Provided(callee)) => {
                 return Self::of_callee(&callee, true, &shown, symbols);
             }

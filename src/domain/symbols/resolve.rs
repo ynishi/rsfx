@@ -263,7 +263,11 @@ impl Symbols {
                 let named = ty.args.get(1);
                 self.associated(of, named, name)
             });
-            let by_ref = ty.by_ref;
+            let (by_ref, hides_reference) = (ty.by_ref, ty.hides_reference);
+            let known = known.map(|mut known| {
+                known.hides_reference |= hides_reference || (by_ref && known.by_ref);
+                known
+            });
             let mut known = known.unwrap_or_else(|| {
                 ty.args.clear();
                 ty.home = Home::Unknown;

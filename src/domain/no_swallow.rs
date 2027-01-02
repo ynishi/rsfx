@@ -286,7 +286,7 @@ impl SwallowScanner<'_> {
                 ..
             } => (all.first().map(|id| &self.symbols.sig(*id).name), on),
             // That the type of the body has a method of the name is not known either.
-            Target::MayHave { otherwise } => return self.discarded_by(otherwise),
+            Target::MayHave { otherwise, .. } => return self.discarded_by(otherwise),
             Target::Functions {
                 why: Why::ByName(Unsure::Receiver),
                 ..
@@ -298,7 +298,9 @@ impl SwallowScanner<'_> {
             | Target::DerivedClone(_)
             | Target::Makes(..)
             | Target::Static { .. }
-            | Target::Unknown(Unsure::NotFound | Unsure::HasMethod | Unsure::Path) => {
+            | Target::Unknown(
+                Unsure::NotFound | Unsure::HasMethod | Unsure::Path | Unsure::InBody,
+            ) => {
                 return Discard::Other;
             }
         };

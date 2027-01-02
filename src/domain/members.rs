@@ -65,7 +65,7 @@ pub(crate) enum Brace {
 ///   4. the type implements `Deref`        --> its `Target`: again from 1 if it is a type of the
 ///                                             body, otherwise Method::Of
 ///   5. a macro may implement `Deref`      --> Method::Of, of a type that is not known
-///   6. nothing of these                   --> Method::OfBody
+///   6. nothing of these                   --> Method::NotFound
 /// ```
 ///
 /// A macro may implement `Deref` for a type of the body if
@@ -85,8 +85,10 @@ pub(crate) struct Members {
 
 /// What a method call on a value of a type of a body refers to.
 pub(crate) enum Method<T> {
-    /// A method that the body declares, or none that is known, such as a derived one.
+    /// A method that the body declares, or a derived one.
     OfBody,
+    /// None that is known: neither the type nor what it dereferences to has one.
+    NotFound,
     /// What the modules provide.
     Provided(T),
     /// A method of this type, which the type dereferences to and which is not declared in the body
@@ -110,7 +112,7 @@ impl Members {
         mut scopes: Scopes<'_>,
     ) -> (Self, HashMap<usize, Brace>) {
         let mut members = Self {
-            may_deref: macros_may_deref(block, &scopes),
+            may_deref: macros_may_deref(&Root::Block(block), &scopes),
             ..Self::default()
         };
         let mut braces = Braces::new(&mut scopes, &mut members);
@@ -126,6 +128,7 @@ impl Members {
         code: &Root<'_>,
         scopes: &mut Scopes<'_>,
     ) -> HashMap<usize, Brace> {
+        self.may_deref = self.may_deref || macros_may_deref(code, scopes);
         let mut braces = Braces::new(scopes, self);
         match *code {
             Root::Block(block) => braces.visit_block(block),
@@ -188,7 +191,7 @@ impl Members {
                 let is_trait = own.is_some_and(|own| own.is_trait);
                 return match may_deref && !is_trait {
                     true => Method::Of(Ty::unknown()),
-                    false => Method::OfBody,
+                    false => Method::NotFound,
                 };
             };
             ty = target.pointee().clone();
@@ -206,6 +209,12 @@ impl Members {
         self.method(ty, name, |traits, is_trait| {
             symbols.method_of_traits(traits, is_trait, name)
         })
+    }
+
+    /// Whether a macro call of the code may implement `Deref` for one of its types, and so may be
+    /// one that gives a type what is not known.
+    pub(crate) fn may_deref(&self) -> bool {
+        self.may_deref
     }
 
     /// [`TypeFacts::find`]
@@ -239,11 +248,26 @@ impl Members {
         self.facts.target_of(ty)
     }
 }
-/// Whether the code that the macro calls of a body lead to may have an `impl Deref`
+/// Whether the code that the macro calls of some code lead to may have an `impl Deref`
 /// ([`Members`]).
-fn macros_may_deref(block: &syn::Block, scopes: &Scopes<'_>) -> bool {
+fn macros_may_deref(code: &Root<'_>, scopes: &Scopes<'_>) -> bool {
+    // Of tokens, which have no tree, the blocks among them do.
+    let mut blocks = Vec::new();
+    if let Root::Tokens(tokens) = code {
+        take_blocks((*tokens).clone(), &mut blocks);
+    }
     let mut calls = CallsInTree::default();
-    calls.visit_block(block);
+    match *code {
+        Root::Block(block) => calls.visit_block(block),
+        Root::Statements(stmts) => stmts.iter().for_each(|stmt| calls.visit_stmt(stmt)),
+        Root::Value(value) => calls.visit_expr(value),
+        Root::Type(ty) => calls.visit_type(ty),
+        Root::Pattern(pat) => calls.visit_pat(pat),
+        Root::Impl(items) => items.iter().for_each(|item| calls.visit_impl_item(item)),
+        Root::Trait(items) => items.iter().for_each(|item| calls.visit_trait_item(item)),
+        Root::Extern(items) => items.iter().for_each(|item| calls.visit_foreign_item(item)),
+        Root::Tokens(_) => blocks.iter().for_each(|block| calls.visit_block(block)),
+    }
     let mut search = DerefSearch {
         symbols: scopes.symbols(),
         module: scopes.module(),

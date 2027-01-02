@@ -122,6 +122,8 @@ pub(super) fn fill_unknown(annotated: Ty, inferred: Option<Ty>) -> Ty {
     if annotated.name == inferred.name && annotated.args.is_empty() {
         return Ty {
             by_ref: annotated.by_ref,
+            // With the reference, which the annotation writes.
+            hides_reference: annotated.hides_reference,
             home: match annotated.home {
                 Home::Unknown => inferred.home,
                 home => home,
